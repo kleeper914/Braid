@@ -1,0 +1,19 @@
+{
+  "role": "toolResult",
+  "toolCallId": "call_01",
+  "toolName": "read",
+  "content": [
+    {
+      "type": "text",
+      "text": "import { runAgent } from \"./agent\";\n\nexport async function main(): Promise<void> {\n\tawait runAgent(process.argv.slice(2));\n}\n"
+    }
+  ],
+  "details": {
+    "truncated": false,
+    "lines": 5,
+    "bytes": 118
+  },
+  "isError": false,
+  "timestamp": 1733234410000,
+  "durationMs": 3
+}

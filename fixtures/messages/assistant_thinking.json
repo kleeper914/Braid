@@ -1,0 +1,38 @@
+{
+  "role": "assistant",
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "The file is short and I already read it, so a two-sentence summary is enough. I should mention both responsibilities: flag parsing and handing off to runAgent.",
+      "thinkingSignature": "EuYBCkQIBRABGAIiQHNvbWUtb3BhcXVlLXNpZ25hdHVyZS1ieXRlcw=="
+    },
+    {
+      "type": "text",
+      "text": "It parses CLI flags, then hands control to `runAgent`."
+    }
+  ],
+  "api": "anthropic-messages",
+  "provider": "anthropic",
+  "model": "claude-sonnet-4-5",
+  "responseModel": "claude-sonnet-4-5-20250929",
+  "providerThinkingLevel": "medium",
+  "thinkingLevel": "medium",
+  "usage": {
+    "input": 1310,
+    "output": 148,
+    "cacheRead": 1024,
+    "cacheWrite": 0,
+    "reasoning": 96,
+    "totalTokens": 2482,
+    "cost": {
+      "input": 0.00393,
+      "output": 0.00222,
+      "cacheRead": 0.0003072,
+      "cacheWrite": 0.0,
+      "total": 0.0064572
+    }
+  },
+  "stopReason": "stop",
+  "timestamp": 1733234407000,
+  "durationMs": 3260
+}

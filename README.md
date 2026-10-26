@@ -21,6 +21,8 @@ packages/pi-ai/           模型边界：消息协议、事件流、Provider
 packages/pi-agent/        Agent 内核：回合状态机、工具执行、有状态 Agent
 packages/pi-coding-agent/ 产品组装：会话、编码工具、提示词、CLI
 tests/                    跨包契约（冒烟、导入边界、CLI 端到端）
+fixtures/                 离线 golden：消息 wire 样本、事件序列、SSE 录制
+examples/                 每个切片一条可离线运行的演示命令
 docs/learning/            每个切片的学习文档（从 000 基线读到当前）
 ```
 
@@ -38,5 +40,11 @@ pi_ai  ←  pi_agent  ←  pi_coding_agent
 
 ## 注意
 
-当前阶段只有骨架（S00），三个包除了 `__version__` 之外没有任何实现。
+当前进度：S00 骨架、S01 协议类型与 JSON 往返。可用的是 `pi_ai.types` / `pi_ai.wire`
+（消息读写与提示词重放）；事件流、Provider、Agent 循环尚未实现。
+
+```bash
+uv run python examples/s01_wire.py    # 13 份消息 fixture 的往返演示（离线）
+```
+
 `bash` 类工具一旦实现，将以当前用户权限直接执行命令；本项目不内置沙箱。

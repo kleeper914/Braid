@@ -88,6 +88,10 @@ typeCheckingMode = "strict"
 pythonVersion = "3.12"
 venvPath = "."
 venv = ".venv"
+# uv 的可编辑安装只在 site-packages 里放一个 .pth，pyright 不读 .pth，
+# 于是 `import pi_ai.types` 会被当成"没有 stub 的第三方库"。显式给出源码目录，
+# 跨模块导入才会被当作第一方代码解析（S01 引入第一个跨模块导入时暴露的问题）。
+extraPaths = ["packages/pi-ai/src", "packages/pi-agent/src", "packages/pi-coding-agent/src"]
 
 # ---------------------------------------------------------------- pytest
 

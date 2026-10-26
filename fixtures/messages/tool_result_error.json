@@ -1,0 +1,19 @@
+{
+  "role": "toolResult",
+  "toolCallId": "call_02",
+  "toolName": "bash",
+  "content": [
+    {
+      "type": "text",
+      "text": "ENOENT: no such file or directory, open 'src/cli.ts'\n\nCommand exited with code 1"
+    }
+  ],
+  "details": {
+    "exitCode": 1,
+    "cancelled": false,
+    "truncated": false
+  },
+  "isError": true,
+  "timestamp": 1733234411000,
+  "durationMs": 12
+}

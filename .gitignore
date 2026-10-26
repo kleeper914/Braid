@@ -17,3 +17,7 @@ htmlcov/
 
 # 上游 TypeScript 参考实现：只读，不纳入版本控制
 pi/
+
+.workbuddy
+
+.DS_store

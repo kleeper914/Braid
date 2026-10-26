@@ -7,10 +7,12 @@
 |---|---|---|---|
 | 000 | [上游基线](./source-baseline.md) | — | 已固定（Pi 1.4.0） |
 | 001 | [工作区骨架：让 `uv sync` 一次装好可验证的环境](./001-workspace-skeleton.md) | S00 | 完成 |
+| 002 | [协议类型与 JSON 往返：让消息无损穿过 Python](./002-protocol-types-wire.md) | S01 | 完成 |
 
 相关文档：
 
 - [PLAN.md 初步评估](../plan-review.md) —— 重构方案的质量/准确性/合理性对账，含 8 条修订建议。
+- [PARITY.md](../../PARITY.md) —— 与 Pi 的已知行为差异台账（逐条带测试证据）。
 
 ## 阅读顺序
 

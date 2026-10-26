@@ -1,0 +1,48 @@
+{
+  "role": "system",
+  "content": "",
+  "sections": {
+    "preamble": "You are an expert coding assistant operating inside pi, a coding agent harness. You help users by reading files, executing commands, editing code, and writing new files.",
+    "tools": "<tools>\n- read: Read the contents of a file\n- bash: Execute a bash command\n</tools>",
+    "cwd": "<cwd>/Users/roy/Workspace/ppi</cwd>"
+  },
+  "toolsAdded": [
+    {
+      "name": "read",
+      "description": "Read the contents of a file. Supports text files and images.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Path to the file to read"
+          },
+          "offset": {
+            "type": "number",
+            "description": "Line number to start reading from"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "bash",
+      "description": "Execute a bash command in the current working directory.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "command"
+        ]
+      }
+    }
+  ],
+  "timestamp": 1733234400000
+}

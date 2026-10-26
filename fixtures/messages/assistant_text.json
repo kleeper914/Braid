@@ -1,0 +1,32 @@
+{
+  "role": "assistant",
+  "content": [
+    {
+      "type": "text",
+      "text": "`src/main.ts` boots the CLI, parses flags, then hands control to `runAgent`. It stays deliberately thin: argument handling only, no session logic.",
+      "textSignature": "{\"v\":1,\"id\":\"msg_01XyZ\",\"phase\":\"final_answer\"}"
+    }
+  ],
+  "api": "anthropic-messages",
+  "provider": "anthropic",
+  "model": "claude-sonnet-4-5",
+  "responseId": "msg_01XyZ",
+  "usage": {
+    "input": 1284,
+    "output": 62,
+    "cacheRead": 1024,
+    "cacheWrite": 0,
+    "totalTokens": 2370,
+    "cost": {
+      "input": 0.003852,
+      "output": 0.00093,
+      "cacheRead": 0.0003072,
+      "cacheWrite": 0.0,
+      "total": 0.0050892
+    }
+  },
+  "stopReason": "stop",
+  "endTurn": true,
+  "timestamp": 1733234405000,
+  "durationMs": 1840
+}

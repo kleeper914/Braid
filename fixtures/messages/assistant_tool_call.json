@@ -1,0 +1,47 @@
+{
+  "role": "assistant",
+  "content": [
+    {
+      "type": "text",
+      "text": "I'll read both files first."
+    },
+    {
+      "type": "toolCall",
+      "id": "call_01",
+      "name": "read",
+      "arguments": {
+        "path": "src/main.ts",
+        "offset": 1
+      }
+    },
+    {
+      "type": "toolCall",
+      "id": "call_02",
+      "name": "read",
+      "arguments": {
+        "path": "src/cli.ts"
+      }
+    }
+  ],
+  "api": "openai-completions",
+  "provider": "deepseek",
+  "model": "deepseek-chat",
+  "usage": {
+    "input": 980,
+    "output": 84,
+    "cacheRead": 0,
+    "cacheWrite": 0,
+    "totalTokens": 1064,
+    "cost": {
+      "input": 0.00294,
+      "output": 0.00126,
+      "cacheRead": 0.0,
+      "cacheWrite": 0.0,
+      "total": 0.0042
+    }
+  },
+  "stopReason": "toolUse",
+  "rawStopReason": "tool_calls",
+  "timestamp": 1733234409000,
+  "durationMs": 920
+}

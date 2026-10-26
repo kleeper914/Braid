@@ -1,0 +1,14 @@
+{
+  "role": "system",
+  "content": "",
+  "sections": {
+    "skills": "<skills>\n- commit: Create a git commit from staged changes\n</skills>",
+    "docs": null
+  },
+  "toolsRemoved": [
+    {
+      "name": "write"
+    }
+  ],
+  "timestamp": 1733234640000
+}
