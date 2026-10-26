@@ -4,6 +4,12 @@
 四种 LLM 角色消息（system / user / assistant / toolResult），以及系统消息里
 声明的工具。Provider、事件流、会话文件都建立在这几个类型之上。
 
+S02 在此基础上补了三组"边界形状"，都没离开这个模块：
+
+- ``Model`` / ``ModelCost``：Provider 的入参之一，不是会话状态；
+- ``TranscriptContext`` / ``StreamOptions``：一次请求的上下文与选项；
+- ``AssistantMessageEvent`` 及其 12 个事件类：流式响应的线上协议。
+
 三条约定（PLAN.md S01「契约」一节）：
 
 1. **内部 snake_case，wire camelCase**。类型模块只描述内存形状，不出现任何
@@ -30,6 +36,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import ClassVar, Literal
+
+from pi_ai.cancel import CancelToken
 
 # --------------------------------------------------------------------------- JSON
 
@@ -174,6 +182,54 @@ class Tool:
     extra: dict[str, JsonValue] = field(default_factory=dict[str, JsonValue])
 
 
+# -------------------------------------------------------------------------- 模型
+
+
+@dataclass(slots=True)
+class ModelCost:
+    """模型目录里的单价（美元 / 百万 token）。
+
+    与 :class:`Cost` 是两个东西：``Cost`` 是**一次调用**的账单（带 ``total`` 与
+    ``total_from_provider``），``ModelCost`` 是**价目表**（只有四个单价）。
+    合用一个类会让"这次花了多少钱"和"这个模型多少钱"混为一谈。
+    """
+
+    input: float = 0.0
+    output: float = 0.0
+    cache_read: float = 0.0
+    cache_write: float = 0.0
+
+
+#: 模型支持的输入模态。上游用 ``ModelInputModality``，另有 ``audio``/``video`` 等，
+#: Python 侧按需扩展——目前只有文本与图片会影响请求构造（S03）。
+type ModelInput = Literal["text", "image"]
+
+
+@dataclass(slots=True, kw_only=True)
+class Model:
+    """模型目录项：能力、价格、上下文窗口。
+
+    这是**纯数据**，不持有 HTTP 客户端、凭证或重试策略（PLAN S04「坑」）。传输细节
+    属于 Provider，认证属于 ``AuthResolver``，三者分开才能单独测试与替换。
+
+    ``api`` 决定用哪个适配器（``openai-completions``/``anthropic-messages``/``faux``…），
+    ``provider`` 决定向谁取凭证；两者合起来唯一标识一个模型，所以 ``Model`` 不能被
+    "当前选中的模型"这类会话状态复用——历史消息里记录的永远是产生它的那个模型。
+    """
+
+    id: str
+    name: str
+    api: str
+    provider: str
+    base_url: str = ""
+    reasoning: bool = False
+    #: 可接受的输入模态。不支持 ``image`` 的模型收到图片时应当返回错误，而不是静默丢弃。
+    input: list[ModelInput] = field(default_factory=lambda: ["text"])
+    cost: ModelCost = field(default_factory=ModelCost)
+    context_window: int = 0
+    max_tokens: int = 0
+
+
 # -------------------------------------------------------------------------- 消息
 
 
@@ -288,22 +344,224 @@ class ToolResultMessage:
 #: 这是"转录"与"模型输入"之间唯一的一道闸门：进不来，就去不了 Provider。
 type Message = SystemMessage | UserMessage | AssistantMessage | ToolResultMessage
 
+# ------------------------------------------------------------------ 请求上下文
+
+
+@dataclass(slots=True)
+class TranscriptContext:
+    """Provider 收到的请求上下文，**只有消息**。
+
+    提示词与工具声明都不在这里：它们是转录里系统消息的一部分（S01 的
+    ``SystemMessage.sections`` / ``tools_added``）。这不是省略，而是设计——把
+    "模型能看到的工具"存进请求参数，压缩、分支、恢复之后就没人知道当时声明了什么
+    （PLAN §1.6-6）。上游用类型品牌（``TranscriptContext`` 只能由 ``normalizeContext()``
+    生产）保证"未归一化的裸 context 进不了 Provider"；Python 没有等价物，靠调用方
+    在 S04 的 ``Models.stream`` 里完成归一化。
+    """
+
+    messages: list[Message] = field(default_factory=list[Message])
+
+
+@dataclass(slots=True, kw_only=True)
+class StreamOptions:
+    """一次流式请求的可选项。S03/S04 会往上加采样参数、凭证、headers。
+
+    现在只有 ``signal``，因为它是**唯一影响控制流**的选项：取消必须能在流内部被观察到
+    （每个 delta 之间检查一次），否则"取消后不再产生事件"这条契约无从实现。
+    """
+
+    signal: CancelToken | None = None
+
+
+# -------------------------------------------------------------------- 事件协议
+
+
+@dataclass(slots=True, kw_only=True)
+class StartEvent:
+    """响应开始。``partial`` 是空内容 + ``stop_reason="pending"`` 的消息。"""
+
+    partial: AssistantMessage
+
+    type: ClassVar[Literal["start"]] = "start"
+
+
+@dataclass(slots=True, kw_only=True)
+class TextStartEvent:
+    """一个文本块开始。此刻 ``partial`` 里该块存在但为空。"""
+
+    content_index: int
+    partial: AssistantMessage
+
+    type: ClassVar[Literal["text_start"]] = "text_start"
+
+
+@dataclass(slots=True, kw_only=True)
+class TextDeltaEvent:
+    """文本增量。``delta`` 只含新增字符，消费方自行累积。"""
+
+    content_index: int
+    delta: str
+    partial: AssistantMessage
+
+    type: ClassVar[Literal["text_delta"]] = "text_delta"
+
+
+@dataclass(slots=True, kw_only=True)
+class TextEndEvent:
+    """文本块结束。``content`` 是权威全文，用来校正增量累积的偏差。"""
+
+    content_index: int
+    content: str
+    partial: AssistantMessage
+
+    type: ClassVar[Literal["text_end"]] = "text_end"
+
+
+@dataclass(slots=True, kw_only=True)
+class ThinkingStartEvent:
+    content_index: int
+    partial: AssistantMessage
+
+    type: ClassVar[Literal["thinking_start"]] = "thinking_start"
+
+
+@dataclass(slots=True, kw_only=True)
+class ThinkingDeltaEvent:
+    content_index: int
+    delta: str
+    partial: AssistantMessage
+
+    type: ClassVar[Literal["thinking_delta"]] = "thinking_delta"
+
+
+@dataclass(slots=True, kw_only=True)
+class ThinkingEndEvent:
+    content_index: int
+    content: str
+    partial: AssistantMessage
+
+    type: ClassVar[Literal["thinking_end"]] = "thinking_end"
+
+
+@dataclass(slots=True, kw_only=True)
+class ToolCallStartEvent:
+    """工具调用开始。
+
+    此处 ``partial`` 里的 ``arguments`` 可能是 ``{}``，也可能是已解析出的前缀——取决于
+    Provider。**不要在这条事件上执行工具**，只有 :class:`ToolCallEndEvent` 的参数可信。
+    """
+
+    content_index: int
+    partial: AssistantMessage
+
+    type: ClassVar[Literal["toolcall_start"]] = "toolcall_start"
+
+
+@dataclass(slots=True, kw_only=True)
+class ToolCallDeltaEvent:
+    """工具参数增量：一段 JSON 文本，拼接起来才是完整参数。"""
+
+    content_index: int
+    delta: str
+    partial: AssistantMessage
+
+    type: ClassVar[Literal["toolcall_delta"]] = "toolcall_delta"
+
+
+@dataclass(slots=True, kw_only=True)
+class ToolCallEndEvent:
+    """工具调用结束。``tool_call`` 携带完整、已解析的参数对象。"""
+
+    content_index: int
+    tool_call: ToolCall
+    partial: AssistantMessage
+
+    type: ClassVar[Literal["toolcall_end"]] = "toolcall_end"
+
+
+@dataclass(slots=True, kw_only=True)
+class DoneEvent:
+    """成功终止：``message`` 是最终消息，也就是要写进转录的那一条。
+
+    ``done`` 与"迭代器关闭"是两件事：``done`` 携带结果，关闭只表示没有更多事件。
+    只监听关闭的消费方拿不到最终消息，也就没法把助手消息落盘。
+    """
+
+    reason: Literal["stop", "length", "toolUse", "deferred"]
+    message: AssistantMessage
+
+    type: ClassVar[Literal["done"]] = "done"
+
+
+@dataclass(slots=True, kw_only=True)
+class ErrorEvent:
+    """失败终止：``error`` 本身就是最终助手消息，``stop_reason`` 为 error/aborted。
+
+    失败不是异常，而是**一条消息**：它是转录的一部分，恢复后模型知道上一次尝试失败了。
+    这也是"Provider 失败必须编码进流"的具体形态（PLAN S02 目标）。
+    """
+
+    reason: Literal["aborted", "error"]
+    error: AssistantMessage
+
+    type: ClassVar[Literal["error"]] = "error"
+
+
+#: 事件协议。顺序契约：``start`` →（每个内容块 ``*_start``/``*_delta``/``*_end``）→
+#: ``done`` 或 ``error``。``*_delta``/``done`` 绝不出现在 ``start`` 之前。
+#:
+#: ``partial`` 是"截至目前的完整消息**副本**"。上游用对象展开做浅拷贝，多个事件会共享
+#: 同一个内容块对象；Python 侧改成每次 emit 前深拷贝，订阅者改坏一份不会污染其他事件
+#: 与转录（PLAN S02「坑」）。
+type AssistantMessageEvent = (
+    StartEvent
+    | TextStartEvent
+    | TextDeltaEvent
+    | TextEndEvent
+    | ThinkingStartEvent
+    | ThinkingDeltaEvent
+    | ThinkingEndEvent
+    | ToolCallStartEvent
+    | ToolCallDeltaEvent
+    | ToolCallEndEvent
+    | DoneEvent
+    | ErrorEvent
+)
+
 __all__ = [
     "AssistantMessage",
+    "AssistantMessageEvent",
     "ContentBlock",
     "Cost",
+    "DoneEvent",
+    "ErrorEvent",
     "ImageContent",
     "JsonValue",
     "Message",
+    "Model",
+    "ModelCost",
+    "ModelInput",
     "ModelThinkingLevel",
+    "StartEvent",
     "StopReason",
+    "StreamOptions",
     "SystemMessage",
     "TextContent",
+    "TextDeltaEvent",
+    "TextEndEvent",
+    "TextStartEvent",
     "ThinkingContent",
+    "ThinkingDeltaEvent",
+    "ThinkingEndEvent",
+    "ThinkingStartEvent",
     "Tool",
     "ToolCall",
+    "ToolCallDeltaEvent",
+    "ToolCallEndEvent",
+    "ToolCallStartEvent",
     "ToolReference",
     "ToolResultMessage",
+    "TranscriptContext",
     "Usage",
     "UserMessage",
 ]

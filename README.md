@@ -40,11 +40,13 @@ pi_ai  ←  pi_agent  ←  pi_coding_agent
 
 ## 注意
 
-当前进度：S00 骨架、S01 协议类型与 JSON 往返。可用的是 `pi_ai.types` / `pi_ai.wire`
-（消息读写与提示词重放）；事件流、Provider、Agent 循环尚未实现。
+当前进度：S00 骨架、S01 协议类型与 JSON 往返、S02 事件流与 Faux Provider。可用的是
+`pi_ai.types` / `pi_ai.wire`（消息读写与提示词重放）、`pi_ai.event_stream`（异步事件流）
+与 `pi_ai.providers.faux`（脚本化 Provider）；真实 Provider 与 Agent 循环尚未实现。
 
 ```bash
-uv run python examples/s01_wire.py    # 13 份消息 fixture 的往返演示（离线）
+uv run python examples/s01_wire.py      # 13 份消息 fixture 的往返演示（离线）
+uv run python examples/s02_stream.py    # 脚本化流式响应：事件序列 + 取消 + golden 对拍（离线）
 ```
 
 `bash` 类工具一旦实现，将以当前用户权限直接执行命令；本项目不内置沙箱。

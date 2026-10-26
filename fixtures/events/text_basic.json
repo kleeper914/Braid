@@ -1,0 +1,49 @@
+{
+  "description": "纯文本流：固定 12 字符分块（chunk_size=[3,3] → 3 token × 4 字符），记录完整事件序列与最终消息摘要",
+  "chunk_size": [3, 3],
+  "prompt": "hi",
+  "text": "The quick brown fox jumps over the lazy dog.",
+  "expected": [
+    { "event": "start", "stop_reason": "pending", "blocks": [] },
+    { "event": "text_start", "content_index": 0, "text": "" },
+    {
+      "event": "text_delta",
+      "content_index": 0,
+      "delta": "The quick br",
+      "text": "The quick br"
+    },
+    {
+      "event": "text_delta",
+      "content_index": 0,
+      "delta": "own fox jump",
+      "text": "The quick brown fox jump"
+    },
+    {
+      "event": "text_delta",
+      "content_index": 0,
+      "delta": "s over the l",
+      "text": "The quick brown fox jumps over the l"
+    },
+    {
+      "event": "text_delta",
+      "content_index": 0,
+      "delta": "azy dog.",
+      "text": "The quick brown fox jumps over the lazy dog."
+    },
+    {
+      "event": "text_end",
+      "content_index": 0,
+      "text": "The quick brown fox jumps over the lazy dog."
+    },
+    { "event": "done", "reason": "stop", "stop_reason": "stop" }
+  ],
+  "final": {
+    "api": "faux",
+    "provider": "faux",
+    "model": "faux-1",
+    "stop_reason": "stop",
+    "text": "The quick brown fox jumps over the lazy dog.",
+    "usage": { "input": 2, "output": 11, "total_tokens": 13 },
+    "duration_ms": 0
+  }
+}

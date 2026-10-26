@@ -24,6 +24,16 @@
 | P-05 | 消息 JSON | 类型允许 `redacted: false`，但实际只在被遮蔽时写 `true` | 读入 `false` 等价于"未设置"，写回省略该键 | 与上游实际输出保持一致；避免产生 TS 永远不产生的键 | `test_thinking_redacted_only_written_when_true` |
 | P-06 | 内部类型 | `type`/`role` 是对象上的普通字段，可被运行时改写 | 类常量（`ClassVar`），不可作为构造参数 | 判别量是"这个类是什么"，不是"这个对象现在是什么"。构造不出 `type="image"` 的 `TextContent`，也不让判别量混进 `__eq__`。wire 形状不变 | `test_role_maps_to_expected_class` |
 
+### S02 事件流与 Faux Provider
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-07 | 事件流 / 文本测量 | JS 字符串按 **UTF-16 码元**计数：`splitByTokenSize` 的分块边界与 `length / 4` 的 token 估算都基于码元 | 按 **Unicode 码点**计数（Python `len` 的语义） | BMP 以内两者完全相同；emoji、生僻字等补充平面字符上，同样的字符数会算出一半的码元数，因此 delta 边界更粗、token 估算更小。拼回去的文本一致，只有分块粒度与 usage 数值受影响 | `test_chunks_count_code_points_not_utf16_units` |
+| P-08 | 事件流 | `end()` 之后若没有结果，`result()` 返回一个**永不 resolve** 的 Promise | 抛 `StreamEndedWithoutResult` | Python 没有"未处理的 pending Promise"告警，永久挂起会变成 CI 里的死锁/超时——看起来像"跑得慢"，而不是"契约破了"。两者都不会让调用方继续，但失败方式不同 | `test_result_raises_when_ended_without_result` |
+| P-09 | Faux Provider 入口 | `stream()` 普通同步函数，内部 `queueMicrotask` 启动生产，不要求调用方处于事件循环 | 必须在运行中的事件循环内调用，否则抛 `RuntimeError` | JS 运行时自带事件循环，Python 没有"隐式 loop"可以挂任务。代价：示例与测试必须先 `asyncio.run` / `pytest-asyncio`，不能像 TS 那样在任意同步代码里拿到流 | `test_stream_requires_a_running_event_loop` |
+| P-10 | Faux 用量估算 | 支持 `sessionId` + `cacheRetention` 的 prompt cache 模拟（`cacheRead`/`cacheWrite` 非 0） | 只估算 `input`/`output`，缓存两项恒为 0 | 缓存模拟依赖会话级缓存保留策略，属 S14 能力，且目前没有调用方读这两个字段。代价：想用 faux 构造"缓存命中"场景要等 S14 | `test_usage_estimate_uses_the_whole_prompt_and_output_text` |
+| P-11 | 事件协议 | `partial` 用对象展开做**浅拷贝**：所有事件共享同一个 `content` 数组与内容块对象，后到的 delta 会改到先前事件里的 partial | 每次 emit 前 `copy.deepcopy`，partial 是真正的快照 | 契约要求 partial 是"到目前为止的副本"（PLAN S02）。上游的共享引用会让"边流边读已有事件"的 UI 看到已变化的内容，也让测试无法断言中间态。代价：每个 delta 一次深拷贝，总量 O(n²)；faux 的消息规模可忽略，S03 的真实流若成瓶颈，可改为不可变内容块 + 结构共享 | `test_partial_is_a_snapshot_not_a_shared_reference` |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：
@@ -45,9 +55,11 @@
 
 | 内容 | 归属 |
 |---|---|
-| `Model`（模型目录项、能力、价格） | S03 / S04 |
+| 真实 SSE 解析、`finish_reason` 映射、HTTP 错误 | S03 |
+| 工具参数的**增量** JSON 容错解析（S02 的 `toolcall_delta` 期间 `partial.arguments` 恒为 `{}`，完整参数在 `toolcall_end` 给出；PLAN S02 明确把解析器留给 S03） | S03 |
+| `Model` 的目录项细节（`inputLimits` / `samplingParams` / `thinkingLevelMap` / `compat`）与模型注册、凭证 | S04 |
+| Faux 的多模型、`tokensPerSecond` 节流、`deferred` 延迟回取 | S04 / 不移植（PLAN §2.6） |
 | `AgentMessage` 与自定义角色（`bashExecution`/`custom`/…） | S05（`pi_agent`） |
-| `AssistantMessageEvent` 流式事件 | S02 |
 | 会话 entry 的 ISO 8601 时间戳、JSONL 树 | S09 |
 | `DeferredHandle` / 延迟结果回取 | 不移植（PLAN §2.6） |
 
