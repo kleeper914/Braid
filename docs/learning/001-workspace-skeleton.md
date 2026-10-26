@@ -147,6 +147,9 @@ PLAN §3.6-8 写"依赖用 `==` 精确版本"。这一条在 npm 语境下成立
 
 ### 2.3 与 PLAN.md 的差异清单
 
+> 下表是骨架落地时与 PLAN.md v1 的差异。**其中 5 条已回写进 PLAN.md v1.1**（仓库根即工作区、
+> 文档路径、测试布局、依赖策略、`import-linter`），从 S01 起直接以 v1.1 为准；保留本表是为了记录"当时为什么这么定"。
+
 | PLAN.md | 本次实现 | 原因 |
 |---|---|---|
 | `python/` 为 workspace 根 | 仓库根 | `pi/` 已是只读兄弟目录（见 ①） |
@@ -242,5 +245,6 @@ $ uv run pytest -q   # 3 passed
 
 1. **S01 协议类型与 JSON 往返**：`pi_ai/types.py` + `wire.py` + 8 份 fixture，
    同时补上 `tests/test_import_boundary.py`（子进程 `sys.modules` 断言）。
-2. 开工前先修 PLAN.md 的四处命令/路径不一致（见 [../plan-review.md](../plan-review.md) §3），
-   否则 S01 的"验证命令"跑不通。
+2. ~~开工前先修 PLAN.md 的命令/路径不一致~~ —— **已完成**：PLAN.md 已升到 v1.1，
+   路径、测试目录、`--script`、trace 形态、停止原因表、`Models` 设计均已按
+   [../plan-review.md](../plan-review.md) §0 的对照表修正，S01 的验证命令现在可以直接复制执行。

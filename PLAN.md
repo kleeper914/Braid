@@ -1,9 +1,9 @@
 # Pi → Python：渐进式重构与 Agent Harness 学习计划
 
-> 状态：v1，可执行草案  
-> 参考实现：本仓库 TypeScript 代码（下称“TS 侧”），以当前 checkout 为准（`pi-ai` / `pi-agent-core` 1.4.x）  
-> 目标产物：`python/` 下的 Python 工作区  
-> 文档位置：`docs/python-refactor/PLAN.md`  
+> 状态：v1.1（2026-10-26 修订，见文首“修订记录”）  
+> 参考实现：`pi/packages/` 下的 TypeScript 代码（下称“TS 侧”），基线 Pi 1.4.0（见 `docs/learning/source-baseline.md`）  
+> 目标产物：仓库根即 Python 工作区（uv workspace，`packages/` 下三个包）  
+> 文档位置：`PLAN.md`（仓库根）；学习文档在 `docs/learning/`，评估与差异记录在 `docs/plan-review.md`、`PARITY.md`  
 > 适用读者：准备大厂 Agent / LLM 应用 / 基础设施岗位面试，同时要把 Pi 的能力真正用 Python 重建的人  
 > 说明：文档描述契约与路线，不替代源码；行为有疑问时以源码和测试为准，并回写本文档
 
@@ -45,6 +45,21 @@
 - 卡住时：回到 2.2 的切片定义，先缩小范围；不要用“先跳过测试”换进度。
 - 这份文档是活的：每次发现 Pi 的真实行为与文档不符，先改文档，再改代码。
 
+### 修订记录
+
+**v1.1（2026-10-26）** —— 与仓库实际布局、上游 1.4.0 源码对账后修正，避免“照着做第一步就卡住”：
+
+| # | 改动 | 原因 |
+|---|---|---|
+| 1 | 全文去掉 `python/` 前缀（仓库根即工作区）；`docs/notes/` → `docs/learning/` | `pi/` 已是只读兄弟目录，且仓库 `AGENTS.md` 规定学习文档路径 |
+| 2 | §3.1 增补根 `tests/` 与 `packages/*/tests/` 的分工；各切片验证命令改为真实路径 | 原文只有包内 `tests/`，命令却引用根 `tests/` |
+| 3 | S13 的 CLI 契约补 `--script PATH`（testing-only） | 所有 faux 演示都依赖它，契约里却没有 |
+| 4 | S04 验证命令改为 `examples/s04_models.py`（原文用的 `pi_ai.cli` 不存在） | 目录树里没有该模块，且“列模型”属产品面 |
+| 5 | §6.3 统一 trace fixture 为目录形态，`--script` 指向 `<trace>/input.json` | 原文单文件与目录两种形态混用 |
+| 6 | §2.4 停止原因补齐 7 个值；§2.6 补 `deferred` / `replay` / `thoughtSignature` / `namespace` | 与 1.4.0 源码不一致，`match` 无法穷举 |
+| 7 | §3.6-8 改为“下界范围 + 锁文件”；S01 澄清 `content` 归一化契约 | `==` 在 uv workspace 内会制造无解约束；归一化与往返相等互相矛盾 |
+| 8 | S04 去掉 `ModelRegistry` 公开类型，由 `Models` 同时负责注册与分发 | 上游没有这一层，两个对象各存一份 provider 表是隐患 |
+
 ---
 
 ## 0. 一页摘要
@@ -64,7 +79,7 @@
 
 规模预期：
 
-- TS 侧约 18 万行，大部分是 Provider 广度、TUI、插件运行时和产品化代码。
+- TS 侧约 18.2 万行（仅 `src/`，11 个包，实测 181,704 行），大部分是 Provider 广度、TUI、插件运行时和产品化代码。
 - Python 侧不需要等量代码。Harness 主干（S00–S19）预计 1.5–2.5 万行，其中测试占三分之一以上。
 - 完整对齐所有 Provider、TUI、Durable、Chord 属于可选轨道，不属于主线里程碑。
 
@@ -262,7 +277,7 @@ Pi 的设计选择：
 
 ### 2.3 五条硬约束
 
-1. **不修改 TS 参考实现**。Python 工作区放在 `python/`，TS 侧只读。需要 fixture 时，用脚本生成并提交，不在 TS 源码里加临时代码。
+1. **不修改 TS 参考实现**。Python 工作区就是本仓库根，`pi/` 只读（已在 `.gitignore` 中排除）。需要 fixture 时，用脚本生成并提交，不在 TS 源码里加临时代码。
 2. **不引入未使用的抽象**。一个抽象至少有两个真实调用点才允许出现；否则用函数或简单类。
 3. **测试先行到“契约级”**。先写事件序列/JSON 形状/失败行为的测试，再写实现。允许实现过程中调整测试，但每次调整都要说明是契约变化还是理解修正。
 4. **所有外部输入都要可注入**。时钟、ID、随机数、HTTP 客户端、文件系统根目录、模型选择，都通过参数或构造器传入。
@@ -274,20 +289,20 @@ Pi 的设计选择：
 |---|---|---|
 | 消息 JSON | 字段名、类型、`null`/省略语义、时间戳单位 | 内部字段命名、序列化实现 |
 | 事件协议 | 事件类型、顺序、关联 ID、最终消息 | 事件总线实现、监听器调度细节 |
-| 停止原因 | `stop`/`length`/`toolUse`/`error`/`aborted` 的判定 | 错误文案（除 golden 测试外） |
+| 停止原因 | 7 个值 `pending`/`stop`/`length`/`toolUse`/`error`/`aborted`/`deferred` 的判定（`pending` 是助手消息初始态；`deferred` 属延迟结果机制，见 §2.6 明确不移植） | 错误文案（除 golden 测试外） |
 | 工具语义 | 参数校验、错误即结果、结果内容、截断规则 | 内部执行器、并发实现 |
 | 会话文件 | JSONL 字段、树结构、v3 迁移、压缩字段 | 文件写入缓冲策略、ID 生成器 |
 | 模型可见文本 | 系统提示词结构、工具声明、压缩摘要格式 | Provider 特有的请求包装 |
 | CLI | 核心 flag、stdout/stderr 纪律、退出码 | help 文案、颜色 |
 | TUI | 不要求 | 全部 |
 
-任何有意差异都要记录在 `python/PARITY.md`，并写一条测试说明“这是差异，不是 bug”。
+任何有意差异都要记录在 `PARITY.md`，并写一条测试说明“这是差异，不是 bug”。
 
 ### 2.5 移植优先级
 
 ```text
 Tier A（主线，必须）
-  ai: types / event-stream / streaming-json / faux / openai-compatible / registry / retry / overflow
+  ai: types / event-stream / streaming-json / faux / openai-compatible / models / auth / retry / overflow
   agent: loop / agent / queues
   coding-agent: messages / session-manager / system-prompt / tools / compaction / agent-session
 
@@ -313,6 +328,11 @@ Tier D（明确不做）
 - TUI 的原生模块、Kitty/iTerm 图像协议、鼠标、3D 彩蛋。
 - HTML 导出、bug report 上传、自动更新、包管理器。
 - 评测 Docker 编排。用 pytest 场景 + 轻量评分器替代。
+- **`deferred` 停止原因与 `DeferredHandle`**（延迟结果/批处理回取）。1.4.0 新增机制，属 durable 轨道；
+  Python 侧 `StopReason` 保留该字面值以便读写会话文件，但不实现回取逻辑。
+- **`AgentTool.replay: "never" | "safe"`**（副作用重放策略）。只有 durable 轨道需要，S06 的 `AgentTool` 不做该字段。
+- **`ToolCall.thoughtSignature` / `ToolCall.namespace`**。前者是 Google 的思考上下文签名，后者是 Responses 的动态工具命名空间；
+  Python 侧读入时放入 `extra` 原样保留，不建模、不发送。
 
 ---
 
@@ -321,13 +341,18 @@ Tier D（明确不做）
 ### 3.1 目录结构
 
 ```text
-python/
-├── pyproject.toml                 # uv workspace 根
-├── uv.lock
+ppi/                               # ← 仓库根即工作区（不是 python/ 子目录）
+├── pyproject.toml                 # uv workspace 根（package = false）+ 工具链配置
+├── uv.lock                        # 提交；精确版本唯一来源
 ├── .python-version                # 3.12
-├── Makefile                       # verify / test / lint / fmt
-├── PARITY.md                      # 已知行为差异
+├── Makefile                       # sync / verify / test / lint / fmt
+├── PARITY.md                      # 已知行为差异（S01 起维护）
 ├── README.md                      # 如何运行、如何做切片
+├── AGENTS.md                      # 工程纪律（本仓库已有）
+├── docs/
+│   ├── learning/                  # 每切片学习文档 NNN-<topic>.md + source-baseline.md
+│   ├── plan-review.md             # 对本文档的对账与修订依据
+│   └── adr/                       # 架构决策记录（按需，不占位）
 ├── packages/
 │   ├── pi-ai/
 │   │   ├── pyproject.toml
@@ -354,6 +379,7 @@ python/
 │   ├── pi-agent/
 │   │   ├── pyproject.toml
 │   │   ├── src/pi_agent/
+│   │   │   ├── __init__.py
 │   │   │   ├── types.py
 │   │   │   ├── loop.py
 │   │   │   ├── agent.py
@@ -363,6 +389,7 @@ python/
 │   ├── pi-coding-agent/
 │   │   ├── pyproject.toml
 │   │   ├── src/pi_coding_agent/
+│   │   │   ├── __init__.py
 │   │   │   ├── messages.py
 │   │   │   ├── cli.py
 │   │   │   ├── session/
@@ -396,6 +423,14 @@ python/
 │   │   │       ├── api.py
 │   │   │       └── runner.py
 │   │   └── tests/
+│   ├── pi-tui/                    # S20 加入（可选轨道）
+│   │   ├── pyproject.toml
+│   │   ├── src/pi_tui/
+│   │   │   ├── __init__.py
+│   │   │   ├── renderer.py
+│   │   │   ├── layout.py
+│   │   │   └── components/
+│   │   └── tests/
 │   └── pi-mcp/                    # S19 加入
 │       ├── pyproject.toml
 │       ├── src/pi_mcp/
@@ -406,22 +441,52 @@ python/
 │       │       ├── base.py
 │       │       └── stdio.py
 │       └── tests/
+├── tests/                         # 跨包契约：冒烟、导入边界、CLI/RPC 子进程端到端
+│   ├── test_smoke.py
+│   ├── test_import_boundary.py
+│   └── cli/                       # S13 起：subprocess 跑真实进程
 ├── fixtures/
-│   ├── traces/                    # 事件序列 golden
+│   ├── traces/                    # 事件序列 golden，一个场景一个目录（见 §6.3）
 │   ├── sessions/                  # JSONL 会话样本
+│   ├── messages/                  # S01 消息 wire 样本
+│   ├── scripts/                   # S13/S16 的 faux 脚本（hello / summarize / repl）
+│   ├── mcp/                       # S19 假 MCP Server
 │   └── sse/                       # 录制的 Provider SSE
 ├── examples/
+│   ├── s01_wire.py
+│   ├── s03_stream.py
+│   ├── s04_models.py
 │   ├── s05_text.py
 │   ├── s06_tool_loop.py
+│   ├── s08_steering.py
+│   ├── s09_session.py
+│   ├── s10_tools.py
+│   ├── s11_prompt.py
 │   ├── s12_session.py
-│   └── s15_compaction.py
+│   ├── s14_retry.py
+│   ├── s15_compaction.py
+│   ├── s18_extension.py
+│   ├── s19_mcp.py
+│   └── s20_tui.py
 └── tools/
     └── parity/                    # 可选的 TS→Python trace 生成器
 ```
 
+**测试放哪里（唯一规则）**
+
+| 测试类型 | 位置 | 例子 |
+|---|---|---|
+| 单包内的单元/契约测试 | `packages/<pkg>/tests/` | `packages/pi-ai/tests/test_wire.py` |
+| 跨包契约（导入边界、冒烟） | 根 `tests/` | `tests/test_import_boundary.py` |
+| 真实进程端到端（CLI/RPC） | 根 `tests/cli/` | `tests/cli/test_print_mode.py` |
+
+三条规则的理由：包内测试可以单独跑 `uv run pytest packages/pi-ai` 而不拖上别的包；
+跨包与进程级测试天然要装齐所有成员，放根目录才不会形成反向依赖。
+**本文档所有“验证命令”都按这张表写死路径，不再出现 `tests/test_xxx.py` 这种省略包名的写法。**
+
 ### 3.2 包边界规则
 
-用 `import-linter` 或一个简单的 subprocess 测试强制执行：
+用 `tests/test_import_boundary.py` 强制执行（子进程里 `import` 后断言 `sys.modules`，不引入 `import-linter`，少一个依赖）：
 
 ```text
 pi_ai         不得导入 pi_agent / pi_coding_agent
@@ -496,8 +561,10 @@ tools/*       只能依赖 pi_ai/pi_agent 的类型、Operations 协议和标准
 4. **HTTP 注入**：Provider 接受 `httpx.AsyncClient` 或 `Transport`，测试用 `MockTransport`。
 5. **路径注入**：工具接受 `cwd` 和 `Operations`；测试用 `tmp_path`。
 6. **Golden 归一化**：比较前把时间戳、时长、ID、临时路径替换成占位符。
-7. **离线默认**：`pytest.ini` 注册 `network` marker，默认 `-m "not network"`。
-8. **锁文件**：`uv.lock` 提交；依赖用 `==` 精确版本。
+7. **离线默认**：在 `[tool.pytest.ini_options]` 注册 `network` marker，默认 `-m "not network"`。
+8. **锁文件**：`uv.lock` 提交，是精确版本的唯一来源；`pyproject.toml` 只写下界范围（`>=x.y`），**不写 `==`**——
+   workspace 内多个包共享依赖时，`==` 会制造无法同时满足的约束，并阻断安全升级。
+   CI 用 `uv sync --frozen` + `uv lock --check` 防漂移。
 
 ---
 
@@ -507,11 +574,11 @@ tools/*       只能依赖 pi_ai/pi_agent 的类型、Operations 协议和标准
 
 | 阶段 | 切片 | 名称 | 主要产出 | 依赖 |
 |---|---|---|---|---|
-| P0 基础 | S00 | 工程骨架与验证基线 | workspace、Makefile、CI、ADR | 无 |
+| P0 基础 | S00 | 工程骨架与验证基线 | workspace、Makefile、冒烟测试、学习文档 | 无 |
 | P0 | S01 | 协议类型与 JSON 往返 | `pi_ai.types`、wire 映射 | S00 |
 | P0 | S02 | 事件流与 Faux Provider | `event_stream`、`faux` | S01 |
 | P1 模型边界 | S03 | OpenAI-compatible Provider | SSE 解析、流归一化 | S02 |
-| P1 | S04 | 模型注册、凭证与 facade | registry、auth、`stream_simple` | S03 |
+| P1 | S04 | 模型注册、凭证与 facade | `Models`、auth、`stream_simple` | S03 |
 | P2 内核 | S05 | 最小 Agent Loop | 无工具的单回合循环 | S04 |
 | P2 | S06 | 工具调用闭环 | 顺序工具执行、结果消息 | S05 |
 | P2 | S07 | 并行工具与钩子 | 并发、before/after、terminate | S06 |
@@ -594,28 +661,38 @@ S15 → T2
 
 **上游源码**
 
-- 根 `package.json`（脚本组织、精确版本）。
-- `packages/agent/package.json`（包边界）。
-- `AGENTS.md`（工程纪律，改写成 Python 版）。
+- `packages/agent/package.json`、`packages/ai/package.json`（依赖清单即包边界与同版本发布策略）。
+- `packages/ai/src/types.ts` 顶部（先看导出面，确认“模型边界层”有多大）。
+- 本仓库 `AGENTS.md`（工程纪律，等价于上游根 `AGENTS.md` 的角色）。
+- 注意：本地 `pi/` 快照只有 `packages/`，**没有根 `package.json`、没有根 `AGENTS.md`、没有 `.git`**，
+  所以无法引用根级脚本组织，也无法记录 commit SHA（见 `docs/learning/source-baseline.md` §3）。
 
 **交付物**
 
 ```text
-python/pyproject.toml
-python/uv.lock
-python/.python-version
-python/Makefile
-python/packages/pi-ai/pyproject.toml
-python/packages/pi-ai/src/pi_ai/__init__.py
-python/packages/pi-agent/pyproject.toml
-python/packages/pi-coding-agent/pyproject.toml
-python/tests/test_smoke.py
-python/docs/adr/0001-parity-contract.md
+pyproject.toml                     # workspace 根（package = false）+ 工具链
+uv.lock
+.python-version
+Makefile
+packages/pi-ai/pyproject.toml
+packages/pi-ai/src/pi_ai/__init__.py
+packages/pi-agent/pyproject.toml
+packages/pi-agent/src/pi_agent/__init__.py
+packages/pi-coding-agent/pyproject.toml
+packages/pi-coding-agent/src/pi_coding_agent/__init__.py
+tests/test_smoke.py
+docs/learning/001-workspace-skeleton.md   # 学习文档（template 见 7.2）
 ```
+
+ADR（`docs/adr/0001-parity-contract.md`）推迟到 S01：契约表的正式版本要等第一条 wire 映射落地后再写，
+现在写只会是空话，且和本文档 §2.4 重复。
 
 `Makefile` 目标：
 
 ```make
+sync:
+	uv sync
+
 verify:
 	uv run ruff check .
 	uv run ruff format --check .
@@ -633,7 +710,8 @@ fmt:
 **契约**
 
 - `pi_ai.__version__` 可读。
-- 三个包都能被导入；依赖方向先靠目录约定，S01 加自动边界测试。
+- 三个包都能被导入；依赖方向先靠 `pyproject.toml` 声明，S01 加自动边界测试。
+- 裸 `uv sync` 就能装好三个成员包（不要求用户记住 `--all-packages`）。
 - `pytest` 默认不访问网络。
 
 **测试**
@@ -644,7 +722,7 @@ fmt:
 **验证命令**
 
 ```bash
-cd python && make verify
+make verify
 ```
 
 **非目标**
@@ -655,7 +733,16 @@ cd python && make verify
 **坑**
 
 - 不要在 workspace 根放 `src/`；每个包独立 `src/`，否则导入边界会糊掉。
-- `pyright` 对 workspace 包的解析需要 `pyproject.toml` 里的 `[tool.pyright]` 或根配置；先跑通再写代码。
+- 成员包互相引用**必须**写 `[tool.uv.sources] pi-ai = { workspace = true }`；否则 uv 会去索引里找同名发行包，
+  报 “is included as a workspace member, but is missing an entry in `tool.uv.sources`”。
+- 裸 `uv sync` 只装**根本身**的依赖。根是虚拟项目（`package = false`）时，若不把成员写进根的 `dependencies`，
+  成员不会被安装（实测只装工具链）；要么根聚合成员，要么统一用 `uv sync --all-packages`。
+- `pyright` 对 workspace 包的解析需要 `pyproject.toml` 里的 `[tool.pyright]` + `venvPath`/`venv`；先跑通再写代码。
+  用 `uv run pyright --outputjson | python3 -c "...['summary']"` 确认 `filesAnalyzed > 0`，
+  否则“0 error”可能只是没分析到文件。
+- `ruff format` 默认会重排 Markdown 里的代码块，把本文档这类“手写草图”改得面目全非；
+  用 `extend-exclude = ["**/*.md"]` 排除。
+- 中文注释会被 `RUF001/002/003` 判为“歧义 Unicode”（全角标点）；按项目语言约定关掉这三条，而不是改注释。
 - `pytest-asyncio` 的模式要固定（`asyncio_mode = "auto"` 或显式 marker），不要两种混用。
 
 ---
@@ -737,13 +824,15 @@ class AssistantMessage:
 - `message_to_wire(message) -> dict`
 - `message_from_wire(data) -> Message`
 - `system_message_text(message) -> str`（按 sections 顺序重放）
-- 显式处理 `content: str | list[...]` 的归一化。
+- 显式处理 `content: str | list[...]` 的两种形态：读入保留原形态，只在需要文本时归一化。
 
 **契约**
 
 - 内部用 `snake_case`；wire 用 `camelCase`。
 - 时间戳是毫秒整数，不是浮点，不是 ISO 字符串（会话 entry 的时间戳才是 ISO）。
-- `content` 为字符串的 user/system 消息，读入后归一化为内容块数组；写回时可保持数组（与 TS 的宽松输入兼容）。
+- `content` 有两种合法形态：`str` 或内容块数组。**读入时保留原形态**，只在构造 Provider 请求或重放系统消息文本时归一化。
+  `from_wire → to_wire` 要求“语义相等，且未触碰的字段形态不变”——若读入即改写形态，往返测试就分不清
+  “差异来自归一化”还是“差异来自 bug”。
 - 未知字段进入 `extra`，写回时合并；显式字段优先。
 - `None` 字段在 wire 中省略，不写 `null`（除非 TS 侧明确写 `null`）。
 
@@ -751,17 +840,17 @@ class AssistantMessage:
 
 - `fixtures/messages/*.json` 至少 8 份：system（含 sections/toolsAdded）、user 文本、user 图片、assistant 文本、assistant thinking、assistant toolCall、toolResult 成功、toolResult 错误。
 - 每份 fixture：`from_wire → to_wire` 结构相等。
+- 形态保持：`content` 为字符串的 user/system 消息往返后仍是字符串；另一条测试断言“归一化后的语义与数组形态一致”。
 - 未知字段保留测试：加 `"futureField": 1`，往返后仍在。
 - 时间戳类型测试：读入后是 `int`，不是 `float`。
 - 系统消息重放测试：`content + sections` 的顺序和 TS 一致。
-- 导入边界测试：子进程里 `import pi_ai` 后，断言 `pi_agent`/`pi_coding_agent` 不在 `sys.modules`。
+- 导入边界测试（`tests/test_import_boundary.py`，放在根目录）：子进程里 `import pi_ai` 后，断言 `pi_agent`/`pi_coding_agent` 不在 `sys.modules`。
 
 **验证命令**
 
 ```bash
-cd python
-uv run pytest tests/test_wire.py -q
-uv run python -c "from pi_ai.wire import demo; demo()"
+uv run pytest packages/pi-ai/tests/test_wire.py -q
+uv run python examples/s01_wire.py
 ```
 
 **非目标**
@@ -845,8 +934,7 @@ class FauxProvider:
 **验证命令**
 
 ```bash
-cd python
-uv run pytest tests/test_event_stream.py tests/test_faux.py -q
+uv run pytest packages/pi-ai/tests/test_event_stream.py packages/pi-ai/tests/test_faux.py -q
 ```
 
 **非目标**
@@ -964,8 +1052,7 @@ class ToolCallArgumentsStream:
 **验证命令**
 
 ```bash
-cd python
-uv run pytest tests/providers/test_openai_compat.py -q
+uv run pytest packages/pi-ai/tests/providers/test_openai_compat.py -q
 uv run python examples/s03_stream.py --fixture fixtures/sse/tool_single.sse
 ```
 
@@ -1004,11 +1091,16 @@ uv run python examples/s03_stream.py --fixture fixtures/sse/tool_single.sse
 
 **交付物**
 
+`pi_ai/models.py` —— 一个对象同时负责“注册 + 分发”，与上游 `Models` 接口一致：
+
 ```python
-class ModelRegistry:
-    def register_provider(self, provider: Provider) -> None: ...
+class Models:
+    def __init__(self, *, auth: AuthResolver | None = None) -> None: ...
+    def set_provider(self, provider: Provider) -> None: ...      # 上游 createModels().setProvider(...)
     def get_model(self, provider: str, model_id: str) -> Model | None: ...
     def list_models(self) -> list[Model]: ...
+    def stream(self, model: Model, context: TranscriptContext, options: StreamOptions) -> AssistantMessageEventStream: ...
+    def stream_simple(self, model: Model, context: TranscriptContext, options: SimpleStreamOptions) -> AssistantMessageEventStream: ...
 
 class Provider(Protocol):
     id: str
@@ -1019,17 +1111,15 @@ class AuthResolver:
     def resolve(self, provider: str) -> str | None: ...
 ```
 
-`pi_ai/models.py`：
-
-```python
-class Models:
-    def __init__(self, registry: ModelRegistry, auth: AuthResolver) -> None: ...
-    def stream_simple(self, model: Model, context: TranscriptContext, options: SimpleStreamOptions) -> AssistantMessageEventStream: ...
-```
+**不要再拆出独立的 `ModelRegistry`**：上游没有这一层，provider 表就在 `Models` 内部
+（`models.ts` 的 `Models` 接口、`createModels()`、`createProvider()`）。
+拆成两个对象就要维护两份 provider 表，S03 的 fake provider 与 S12 的模型切换都得同步两处——
+这正是 §2.3-2 禁止的“没有两个调用点却先造抽象”。
 
 **契约**
 
-- `provider/model` 唯一标识一个模型；重复注册报错。
+- `provider/model` 唯一标识一个模型；同一 `provider.id` 再次 `set_provider` 视为**替换**（与上游一致），
+  同一 provider 内的模型 id 冲突才报错。
 - 凭证优先级：显式参数 > 环境变量 > 配置文件 > 无。
 - 缺少凭证时，`stream_simple` 可以在返回流之前同步抛错（与 TS 的“直接调用可同步抛错”一致）；返回流之后的失败必须编码进流。
 - 模型能力校验：不支持图片的模型收到图片时，返回错误结果，而不是静默丢弃。
@@ -1046,9 +1136,8 @@ class Models:
 **验证命令**
 
 ```bash
-cd python
-uv run pytest tests/test_models.py -q
-uv run python -m pi_ai.cli list-models
+uv run pytest packages/pi-ai/tests/test_models.py -q
+uv run python examples/s04_models.py
 ```
 
 **非目标**
@@ -1139,9 +1228,8 @@ def agent_loop_continue(...) -> EventStream[AgentEvent, list[AgentMessage]]: ...
 **验证命令**
 
 ```bash
-cd python
-uv run pytest tests/test_agent_loop_text.py -q
-uv run python examples/s05_text.py --script fixtures/traces/s05_text.json
+uv run pytest packages/pi-agent/tests/test_agent_loop_text.py -q
+uv run python examples/s05_text.py --script fixtures/traces/s05_text/input.json
 ```
 
 **非目标**
@@ -1216,6 +1304,9 @@ async def run_tool_call(tool_call: ToolCall, options: RunToolCallOptions) -> Age
 - 工具返回 `is_error=True`：保留 `details` 和 `structured_content`，模型看到错误内容。
 - `stop_reason=length` 且有工具调用：不执行任何工具，为每个调用生成错误结果，提示模型重新发起。
 - 工具结果消息顺序：与助手消息中的工具调用顺序一致（顺序模式下天然一致）。
+- **与上游默认值的已知差异**：上游 `toolExecution` 默认 `"parallel"`，本切片固定顺序执行。
+  在 `PARITY.md` 记一条“S06 阶段默认串行、S07 起对齐”，并让 S06 的 golden 只断言消息序列，
+  不断言事件并发顺序——否则这份 golden 到 S07 会被迫重写。
 - 工具执行时长：用单调时钟测量，写入 `duration_ms`；未执行时省略。
 
 **测试**
@@ -1231,9 +1322,8 @@ async def run_tool_call(tool_call: ToolCall, options: RunToolCallOptions) -> Age
 **验证命令**
 
 ```bash
-cd python
-uv run pytest tests/test_agent_loop_tools.py -q
-uv run python examples/s06_tool_loop.py --script fixtures/traces/s06_tool_loop.json
+uv run pytest packages/pi-agent/tests/test_agent_loop_tools.py -q
+uv run python examples/s06_tool_loop.py --script fixtures/traces/s06_tool_loop/input.json
 ```
 
 **非目标**
@@ -1286,6 +1376,8 @@ uv run python examples/s06_tool_loop.py --script fixtures/traces/s06_tool_loop.j
 - `after_tool_call` 覆盖 `content` 但未提供 `structured_content` 时，丢弃 `structured_content`（避免不一致）。
 - `terminate=True` 只在整批所有最终结果都为 true 时阻止下一回合。
 - 取消：已开始的任务收到取消；未开始的任务生成 “Operation aborted” 错误结果。
+- 默认执行模式与上游对齐为 `"parallel"`；工具可用 `execution_mode="sequential"` 覆盖，任一覆盖则整批串行。
+  同步删除 `PARITY.md` 里 S06 阶段那条“默认串行”的临时差异。
 
 **测试**
 
@@ -1300,8 +1392,7 @@ uv run python examples/s06_tool_loop.py --script fixtures/traces/s06_tool_loop.j
 **验证命令**
 
 ```bash
-cd python
-uv run pytest tests/test_agent_loop_parallel.py -q
+uv run pytest packages/pi-agent/tests/test_agent_loop_parallel.py -q
 ```
 
 **非目标**
@@ -1383,8 +1474,7 @@ class Agent:
 **验证命令**
 
 ```bash
-cd python
-uv run pytest tests/test_agent_state.py -q
+uv run pytest packages/pi-agent/tests/test_agent_state.py -q
 uv run python examples/s08_steering.py
 ```
 
@@ -1482,8 +1572,7 @@ class SessionManager:
 **验证命令**
 
 ```bash
-cd python
-uv run pytest tests/session/test_manager.py -q
+uv run pytest packages/pi-coding-agent/tests/session/test_manager.py -q
 uv run python examples/s09_session.py --replay fixtures/sessions/basic.jsonl
 ```
 
@@ -1553,8 +1642,7 @@ uv run python examples/s09_session.py --replay fixtures/sessions/basic.jsonl
 **验证命令**
 
 ```bash
-cd python
-uv run pytest tests/tools -q
+uv run pytest packages/pi-coding-agent/tests/tools -q
 uv run python examples/s10_tools.py --workspace /tmp/pi-py-demo
 ```
 
@@ -1637,8 +1725,7 @@ def diff_system_prompt_sections(previous: dict[str, str | None], current: dict[s
 **验证命令**
 
 ```bash
-cd python
-uv run pytest tests/prompt -q
+uv run pytest packages/pi-coding-agent/tests/prompt -q
 uv run python examples/s11_prompt.py --cwd /tmp/pi-py-demo
 ```
 
@@ -1722,9 +1809,8 @@ class AgentSession:
 **验证命令**
 
 ```bash
-cd python
-uv run pytest tests/session/test_agent_session.py -q
-uv run python examples/s12_session.py --script fixtures/traces/s12_session.json
+uv run pytest packages/pi-coding-agent/tests/session/test_agent_session.py -q
+uv run python examples/s12_session.py --script fixtures/traces/s12_session/input.json
 ```
 
 **非目标**
@@ -1774,6 +1860,7 @@ pi-py [options] [--] [@files...] [message...]
   --no-session
   --tools LIST
   --cwd PATH
+  --script PATH                    # testing-only：从 JSON 读取 faux 响应脚本
 ```
 
 `modes/json_mode.py`：事件序列化 + `message_update` 裁剪。
@@ -1786,6 +1873,9 @@ pi-py [options] [--] [@files...] [message...]
 - JSON 模式 stdout 不允许多余输出；调试日志必须 stderr。
 - SIGINT：取消当前 run，输出已产生的事件，退出码 130。
 - 无 session 模式：不写文件；`--session` 恢复指定文件。
+- `--script PATH`：从一个 JSON 文件读出 faux 响应序列并灌给 faux provider，供离线演示与端到端测试使用。
+  只对 `faux/*` 模型有效（其他模型传该参数直接报错）。这是**测试专用入口，不属于与上游对齐的稳定面**，
+  逻辑放在 `cli.py`，不要渗进 Provider 或 Agent。
 
 **测试**
 
@@ -1798,7 +1888,6 @@ pi-py [options] [--] [@files...] [message...]
 **验证命令**
 
 ```bash
-cd python
 uv run pytest tests/cli -q
 uv run python -m pi_coding_agent.cli -p "hello" --model faux/faux-1 --script fixtures/scripts/hello.json
 uv run python -m pi_coding_agent.cli --mode json "hello" --model faux/faux-1 --script fixtures/scripts/hello.json | head
@@ -1867,8 +1956,7 @@ uv run python -m pi_coding_agent.cli --mode json "hello" --model faux/faux-1 --s
 **验证命令**
 
 ```bash
-cd python
-uv run pytest tests/test_retry.py tests/test_overflow.py -q
+uv run pytest packages/pi-ai/tests/test_retry.py packages/pi-ai/tests/test_overflow.py -q
 uv run python examples/s14_retry.py
 ```
 
@@ -1936,9 +2024,8 @@ uv run python examples/s14_retry.py
 **验证命令**
 
 ```bash
-cd python
-uv run pytest tests/compaction -q
-uv run python examples/s15_compaction.py --script fixtures/traces/s15_compaction.json
+uv run pytest packages/pi-coding-agent/tests/compaction -q
+uv run python examples/s15_compaction.py --script fixtures/traces/s15_compaction/input.json
 ```
 
 **非目标**
@@ -1977,6 +2064,7 @@ uv run python examples/s15_compaction.py --script fixtures/traces/s15_compaction
 
 - `modes/repl.py`：`prompt_toolkit` 会话、历史、补全。
 - `render/stream.py`：文本增量、thinking 折叠、工具调用状态。
+- `cli.py` 增加 `--repl`（S13 的非目标，本切片补上）。
 - 命令：`/help`、`/model`、`/compact`、`/resume`、`/clear`、`/quit`。
 
 **契约**
@@ -1997,8 +2085,7 @@ uv run python examples/s15_compaction.py --script fixtures/traces/s15_compaction
 **验证命令**
 
 ```bash
-cd python
-uv run pytest tests/repl -q
+uv run pytest packages/pi-coding-agent/tests/repl -q
 uv run python -m pi_coding_agent.cli --repl --model faux/faux-1 --script fixtures/scripts/repl.json
 ```
 
@@ -2071,8 +2158,7 @@ class RpcServer:
 **验证命令**
 
 ```bash
-cd python
-uv run pytest tests/rpc -q
+uv run pytest tests/cli/test_rpc.py -q
 printf '%s\n' '{"id":"1","type":"get_state"}' | uv run python -m pi_coding_agent.cli --mode rpc --model faux/faux-1
 ```
 
@@ -2149,8 +2235,7 @@ Hook 子集：
 **验证命令**
 
 ```bash
-cd python
-uv run pytest tests/extensions -q
+uv run pytest packages/pi-coding-agent/tests/extensions -q
 uv run python examples/s18_extension.py
 ```
 
@@ -2190,7 +2275,7 @@ uv run python examples/s18_extension.py
 
 **交付物**
 
-新建 `packages/pi-mcp`（独立包，不依赖 coding-agent）：
+新建 `packages/pi-mcp`（独立包，不依赖 coding-agent，也不依赖 pi-agent）：
 
 ```python
 class McpClient:
@@ -2226,8 +2311,7 @@ class StdioTransport(Transport):
 **验证命令**
 
 ```bash
-cd python
-uv run pytest tests/mcp -q
+uv run pytest packages/pi-mcp/tests -q
 uv run python examples/s19_mcp.py --server "python fixtures/mcp/fake_server.py"
 ```
 
@@ -2293,8 +2377,7 @@ B. Textual 适配：
 **验证命令**
 
 ```bash
-cd python
-uv run pytest tests/tui -q
+uv run pytest packages/pi-tui/tests -q
 uv run python examples/s20_tui.py
 ```
 
@@ -2374,6 +2457,11 @@ fixtures/traces/s06_tool_loop/
   final.json          # 最终消息/状态
   meta.json           # 来源、日期、Pi 版本
 ```
+
+**一个场景一个目录**，所有命令里的 `--script` 都指向 `<trace>/input.json`，
+不存在 `fixtures/traces/s05_text.json` 这种单文件形态。
+理由：归一化后的 `events.jsonl`、`final.json`、`meta.json` 必须和输入待在一起，
+否则“这个 golden 是谁、什么时候录的”只能靠文件名猜。
 
 归一化规则：
 
@@ -2477,7 +2565,7 @@ fixtures/traces/s06_tool_loop/
 
 ### 7.2 学习笔记模板
 
-每个切片写一份 `python/docs/notes/SXX.md`：
+每个切片写一份 `docs/learning/NNN-<topic>.md`（编号按顺序递增，文件里保留切片号以便和本文对照）：
 
 ```markdown
 # S06 — 工具调用闭环
@@ -2582,8 +2670,7 @@ fixtures/traces/s06_tool_loop/
 演示：
 
 ```bash
-cd python
-uv run python examples/s05_text.py --script fixtures/traces/s05_text.json
+uv run python examples/s05_text.py --script fixtures/traces/s05_text/input.json
 ```
 
 验收：
@@ -2598,7 +2685,7 @@ uv run python examples/s05_text.py --script fixtures/traces/s05_text.json
 演示：
 
 ```bash
-uv run python examples/s06_tool_loop.py --script fixtures/traces/s06_tool_loop.json
+uv run python examples/s06_tool_loop.py --script fixtures/traces/s06_tool_loop/input.json
 uv run python examples/s08_steering.py
 ```
 
@@ -2614,7 +2701,7 @@ uv run python examples/s08_steering.py
 演示：
 
 ```bash
-uv run python examples/s12_session.py --script fixtures/traces/s12_session.json
+uv run python examples/s12_session.py --script fixtures/traces/s12_session/input.json
 ```
 
 验收：
@@ -2644,7 +2731,7 @@ uv run python -m pi_coding_agent.cli -p " summarize this repo" --model faux/faux
 演示：
 
 ```bash
-uv run python examples/s15_compaction.py --script fixtures/traces/s15_compaction.json
+uv run python examples/s15_compaction.py --script fixtures/traces/s15_compaction/input.json
 ```
 
 验收：
@@ -2677,7 +2764,7 @@ uv run python examples/s19_mcp.py --server "python fixtures/mcp/fake_server.py"
 
 ### 10.1 分支与提交
 
-本仓库可能同时有多个 pi session 在工作。Python 重构只修改 `python/` 和 `docs/python-refactor/`；不要动 TS 包，不要 `git add -A`，不要在未被要求时提交。需要 fixture 生成器时放在 `python/tools/parity/`，不要塞进 TS 包。
+本仓库可能同时有多个 pi session 在工作。Python 重构只修改 `packages/`、`tests/`、`fixtures/`、`examples/`、`docs/` 与根级配置文件；`pi/` 是只读快照，一个字节都不要改。不要 `git add -A`，不要在未被要求时提交。需要 fixture 生成器时放在 `tools/parity/`，不要塞进 `pi/`。
 
 ```text
 分支：py/slice-06-tool-loop
@@ -2696,8 +2783,8 @@ S06 — 工具调用闭环（顺序执行）
 - stop_reason=length 时整批不执行
 
 ## Tests
-- tests/test_agent_loop_tools.py（8 个）
-- fixtures/traces/s06_tool_loop/
+- packages/pi-agent/tests/test_agent_loop_tools.py（8 个）
+- fixtures/traces/s06_tool_loop/（input.json + events.jsonl + final.json + meta.json）
 
 ## Demo
 `uv run python examples/s06_tool_loop.py ...`
@@ -2707,7 +2794,7 @@ S06 — 工具调用闭环（顺序执行）
 - 真实文件工具（S10）
 
 ## Learning note
-python/docs/notes/S06.md
+docs/learning/NNN-tool-call-loop.md
 ```
 
 ### 10.2 每次会话的节奏
@@ -2724,7 +2811,7 @@ python/docs/notes/S06.md
 
 ### 10.3 进度表
 
-复制到 `python/README.md`，每完成一个打勾：
+复制到 `README.md`，每完成一个打勾：
 
 ```markdown
 - [ ] S00 工程骨架
@@ -2904,7 +2991,7 @@ AgentToolResult(
 4. 做 S02：EventStream + Faux Provider，纯文本和工具调用两条 golden。
 5. 做 S03 的第一半：SSE 解析器 + 纯文本/usage fixture。
 6. 做 S03 的第二半：工具调用 delta + 错误路径。
-7. 做 S04：registry + auth + `stream_simple`。
+7. 做 S04：`Models` + auth + `stream_simple`。
 8. 做 S05：最小循环，事件顺序 golden。
 9. 复盘：白板重画一次完整链路；写 S00–S05 的学习笔记；打 M0 tag。
 
