@@ -1,0 +1,17 @@
+[project]
+name = "pi-coding-agent"
+version = "0.1.0"
+description = "产品组装层：会话、编码工具、提示词、CLI"
+requires-python = ">=3.12"
+dependencies = [
+    "pi-ai",
+    "pi-agent",
+]
+
+[tool.uv.sources]
+pi-ai = { workspace = true }
+pi-agent = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"

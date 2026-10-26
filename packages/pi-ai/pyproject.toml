@@ -1,0 +1,15 @@
+[project]
+name = "pi-ai"
+version = "0.1.0"
+description = "模型边界层：消息协议、流式事件、Provider 适配"
+requires-python = ">=3.12"
+dependencies = [
+    # S03：Provider 需要 async HTTP + 流式读取 + MockTransport（PLAN §3.3）。
+    "httpx>=0.28",
+    # S06：工具参数校验直接使用 Provider/MCP 的原始 JSON Schema（PLAN §3.3）。
+    "jsonschema>=4.23",
+]
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"

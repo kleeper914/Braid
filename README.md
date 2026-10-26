@@ -1,0 +1,42 @@
+# ppi — 用 Python 渐进式重构 Pi（Agent Harness）
+
+以 [Pi](https://github.com/earendil-works/pi) 为唯一行为参照，用 Python 逐个切片重建 Agent Harness 主干。
+`./pi/` 是只读的 TypeScript 参考实现（1.4.0），**不修改、不提交**。
+
+## 快速开始
+
+```bash
+uv sync          # 按 uv.lock 安装：三个成员包（可编辑）+ 开发工具链
+make verify      # ruff check / ruff format --check / pyright / pytest
+make test        # 只跑测试（默认离线，排除 network 标记）
+```
+
+要求：`uv` ≥ 0.11，Python 3.12（`.python-version` 已指定，uv 会自动使用或下载）。
+
+## 工作区布局
+
+```text
+pyproject.toml            uv workspace 根（非包）+ 全部工具配置
+packages/pi-ai/           模型边界：消息协议、事件流、Provider
+packages/pi-agent/        Agent 内核：回合状态机、工具执行、有状态 Agent
+packages/pi-coding-agent/ 产品组装：会话、编码工具、提示词、CLI
+tests/                    跨包契约（冒烟、导入边界、CLI 端到端）
+docs/learning/            每个切片的学习文档（从 000 基线读到当前）
+```
+
+依赖方向是单向的，不允许反向引用：
+
+```text
+pi_ai  ←  pi_agent  ←  pi_coding_agent
+```
+
+## 怎么读这个项目
+
+1. `PLAN.md` —— 重构路线图（切片划分、契约、里程碑）。
+2. `docs/plan-review.md` —— 对路线图的对账与已知问题。
+3. `docs/learning/` —— 每完成一个切片就多一份文档，先读索引。
+
+## 注意
+
+当前阶段只有骨架（S00），三个包除了 `__version__` 之外没有任何实现。
+`bash` 类工具一旦实现，将以当前用户权限直接执行命令；本项目不内置沙箱。
