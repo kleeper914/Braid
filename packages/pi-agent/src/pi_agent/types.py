@@ -13,10 +13,15 @@
   钩子的输入；它们的返回值 :class:`BeforeToolCallResult` / :class:`AfterToolCallResult`
   表达"拦不拦"与"结果改成什么样"。钩子只动单次调用，不动回合边界。
 - :class:`AgentLoopConfig` —— run 期间的可替换配置：模型、两个上下文钩子、凭证钩子、
-  流式选项、时钟、工具批次的执行方式与两个工具钩子。循环本身不读环境变量、不建 HTTP 客户端。
+  流式选项、时钟、工具批次的执行方式与两个工具钩子、回合完成的决策与两条队列的
+  轮询点。循环本身不读环境变量、不建 HTTP 客户端。
 - :class:`AgentEvent` —— 循环对外发出的全部事件。UI、JSON 模式、RPC、测试都消费同一套，
   所以顺序是契约（PLAN §1.3 不变量 3）。S06 起包含工具执行的三类事件，S07 起并发执行
-  让"结束事件顺序"与"结果消息顺序"分离。
+  让"结束事件顺序"与"结果消息顺序"分离，S08 起队列消息在回合边界注入，因此同一个
+  ``turn_start`` 之后可能出现两条用户消息。
+
+S08 另加两组类型：:class:`AgentTurnContext` / :class:`TurnAction` 描述"回合完成后要不要
+再请求一次"的决策；:class:`AgentState` 是有状态封装对外的状态面。
 
 S05 留下的两处刻意差异，原因写在 ``docs/learning/007-minimal-agent-loop.md``：
 
@@ -29,7 +34,7 @@ S05 留下的两处刻意差异，原因写在 ``docs/learning/007-minimal-agent
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import ClassVar, Literal, Protocol
 
@@ -43,6 +48,7 @@ from pi_ai.types import (
     JsonValue,
     Message,
     Model,
+    ModelThinkingLevel,
     SimpleStreamOptions,
     TextContent,
     ToolCall,
@@ -102,6 +108,12 @@ type GetApiKey = Callable[[str], Awaitable[str | None] | str | None]
 
 #: 事件接收器。同步/异步均可：流式包装传进来的就是 ``EventStream.push``。
 type AgentEventSink = Callable[["AgentEvent"], Awaitable[None] | None]
+
+#: 队列轮询钩子：取出下一批要注入的消息，没有时返回 ``[]``。
+#:
+#: 契约：不得抛异常。它是循环在回合边界上的一次普通读取，不该成为失败来源；
+#: 取空了就返回空列表，循环据此决定"继续还是停下"。
+type MessagePoller = Callable[[], Awaitable[list[AgentMessage]] | list[AgentMessage]]
 
 #: 发起一次流式响应的函数。``Models.stream`` 直接满足这个形状。
 #:
@@ -227,6 +239,46 @@ type AfterToolCall = Callable[
 ]
 
 
+# ------------------------------------------------------------------ 回合完成
+
+
+@dataclass(slots=True, kw_only=True)
+class AgentTurnContext:
+    """一个回合完成时的快照，交给 ``finish_turn`` 决定这个回合之后做什么。
+
+    ``context`` 与 ``new_messages`` 是循环**正在使用的**那两个列表（不是副本）：
+    钩子可以通过返回的决策影响下一回合，但不应该在钩子里改这两个列表，否则循环的
+    ``agent_end`` 会带着一份钩子改过的历史。要做上下文改写，用 ``transform_context``。
+    """
+
+    #: 本回合的助手消息（已终态）。
+    message: AssistantMessage
+    #: 本回合产生的工具结果消息，源顺序。
+    tool_results: list[ToolResultMessage]
+    #: 本回合结束时的循环上下文。
+    context: AgentContext
+    #: 本次 run 到目前为止产出的消息（``agent_end.messages`` 的来源）。
+    new_messages: list[AgentMessage]
+
+
+#: ``finish_turn`` 的决策：``end`` 立刻结束本次 run，``continue`` 保证再请求一次。
+#:
+#: ``None`` 表示"不改调度"——工具结果、steering、follow-up 该不该引出下一回合，
+#: 仍按原本的规则判断。
+type TurnAction = Literal["end", "continue"]
+
+#: 回合完成钩子。在 ``turn_end`` 之前调用，正常回合、``error``、``aborted`` 都会调用。
+#:
+#: ``end`` 是**硬出口**：发完 ``turn_end`` 就发 ``agent_end``，不去轮询 steering 与
+#: follow-up，队列里的消息留到下一次 run。``continue`` 是软出口：如果工具结果、
+#: steering 或 follow-up 已经能引出下一回合，它不产生额外请求；否则循环用当前上下文
+#: 再请求一次（这就是"模型没说话但需要它再说一次"的场景）。
+type FinishTurn = Callable[
+    [AgentTurnContext, CancelToken | None],
+    Awaitable[TurnAction | None] | TurnAction | None,
+]
+
+
 @dataclass(slots=True, kw_only=True)
 class AgentLoopConfig:
     """一次 run 的配置。
@@ -235,9 +287,13 @@ class AgentLoopConfig:
     请求参数；``get_api_key`` 在每次请求前解析凭证（解析不到就交给 ``Models`` 的解析链）。
 
     工具批次相关的三项（``tool_execution``、``before_tool_call``、``after_tool_call``）
-    只影响"这一批调用怎么跑、结果能不能改"，不改变事件协议。其余钩子
-    （``finish_turn``、``prepare_request``、``prepare_next_turn``）与分析队列的通道
-    属于 S08：它们改的是回合边界，混进来会把"批内并发"和"回合间调度"两件事搅在一起。
+    只影响"这一批调用怎么跑、结果能不能改"，不改变事件协议。回合边界相关的四项
+    （``finish_turn``、``get_steering_messages``、``get_follow_up_messages`` 以及
+    :class:`AgentTurnContext`）决定"这个回合之后还跑不跑、带哪些消息再跑"。
+
+    ``prepare_request`` / ``prepare_next_turn`` 两个上游钩子没有建模：它们服务于
+    "在一轮 run 中间换模型、换上下文"（S12 的会话恢复与 S15 的压缩），本切片没有
+    调用方，加进来只是一份没人验证的签名。
     """
 
     model: Model
@@ -257,6 +313,13 @@ class AgentLoopConfig:
     before_tool_call: BeforeToolCall | None = None
     #: 执行后钩子（结果改写、补用量）。字段级替换，未提供的字段保留原值。
     after_tool_call: AfterToolCall | None = None
+    #: 回合完成钩子。``end`` 立刻收尾，``continue`` 保证再请求一次。
+    finish_turn: FinishTurn | None = None
+    #: 每个回合结束、下一次请求之前轮询一次。启动时也会先轮询一次（用户可能在
+    #: ``prompt`` 之前就排了指令）。
+    get_steering_messages: MessagePoller | None = None
+    #: 只在"本来要停下来"时轮询：没有工具调用、没有 steering 之后才问。
+    get_follow_up_messages: MessagePoller | None = None
 
 
 # ---------------------------------------------------------------------- 事件
@@ -419,6 +482,85 @@ type AgentEvent = (
     | ToolExecutionEndEvent
 )
 
+
+# ---------------------------------------------------------------------- 状态
+
+
+class AgentState:
+    """一次会话在内存里的全部状态。
+
+    两个字段有赋值语义：给 :attr:`messages` / :attr:`tools` 赋一个新列表时**复制顶层
+    列表**。原因是调用方常常交出一个"临时拼出来的"列表然后继续用同一个变量（或把它
+    再传给别的对象），共享引用会让 Agent 的历史在别处被悄悄追加。
+
+    其余四个字段（:attr:`is_streaming`、:attr:`streaming_message`、
+    :attr:`pending_tool_calls`、:attr:`error_message`）是**运行时状态**，由
+    :class:`pi_agent.agent.Agent` 维护，订阅者只读。Python 不强制这一点：它们写成普通
+    属性而不是只读 property，是因为 Agent 需要在十几个分支里更新它们，包一层 setter
+    只会多一层转发。改它们不会让循环出错，但会让 UI 与真实状态不一致。
+
+    ``pending_tool_calls`` 每次变化都换成新的 ``frozenset``：订阅者手里那份是稳定快照，
+    不会在自己处理事件的间隙被改掉。
+    """
+
+    __slots__ = (
+        "_messages",
+        "_tools",
+        "error_message",
+        "is_streaming",
+        "model",
+        "pending_tool_calls",
+        "streaming_message",
+        "thinking_level",
+    )
+
+    def __init__(
+        self,
+        *,
+        model: Model,
+        thinking_level: ModelThinkingLevel = "off",
+        tools: Sequence[AgentTool] = (),
+        messages: Sequence[AgentMessage] = (),
+    ) -> None:
+        self.model = model
+        self.thinking_level: ModelThinkingLevel = thinking_level
+        self._tools: list[AgentTool] = list(tools)
+        self._messages: list[AgentMessage] = list(messages)
+        #: 一次 run 是否在进行中。它覆盖到 ``agent_end`` 的订阅者全部完成，不只是循环结束。
+        self.is_streaming = False
+        #: 当前流式助手消息的最近一次快照；不在流式响应中时为 ``None``。
+        self.streaming_message: AgentMessage | None = None
+        #: 正在执行的工具调用 id。
+        self.pending_tool_calls: frozenset[str] = frozenset()
+        #: 最近一次失败或取消的助手消息带来的错误文本。
+        self.error_message: str | None = None
+
+    @property
+    def messages(self) -> list[AgentMessage]:
+        """转录。直接改这个列表就是改历史（循环读的也是它）。"""
+        return self._messages
+
+    @messages.setter
+    def messages(self, value: Sequence[AgentMessage]) -> None:
+        self._messages = list(value)
+
+    @property
+    def tools(self) -> list[AgentTool]:
+        """当前**可执行**的工具集。"""
+        return self._tools
+
+    @tools.setter
+    def tools(self, value: Sequence[AgentTool]) -> None:
+        self._tools = list(value)
+
+    def __repr__(self) -> str:
+        return (
+            f"AgentState(model={self.model.provider}/{self.model.id}, "
+            f"messages={len(self._messages)}, tools={len(self._tools)}, "
+            f"is_streaming={self.is_streaming})"
+        )
+
+
 __all__ = [
     "AfterToolCall",
     "AfterToolCallContext",
@@ -430,12 +572,16 @@ __all__ = [
     "AgentLoopConfig",
     "AgentMessage",
     "AgentStartEvent",
+    "AgentState",
+    "AgentTurnContext",
     "BeforeToolCall",
     "BeforeToolCallContext",
     "BeforeToolCallResult",
     "ConvertToLlm",
+    "FinishTurn",
     "GetApiKey",
     "MessageEndEvent",
+    "MessagePoller",
     "MessageStartEvent",
     "MessageUpdateEvent",
     "StreamFn",
@@ -444,6 +590,7 @@ __all__ = [
     "ToolExecutionStartEvent",
     "ToolExecutionUpdateEvent",
     "TransformContext",
+    "TurnAction",
     "TurnEndEvent",
     "TurnStartEvent",
 ]

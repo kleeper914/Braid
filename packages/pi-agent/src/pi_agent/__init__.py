@@ -13,12 +13,17 @@ S06 加工具闭环：助手发出 ``toolCall``，循环校验参数、执行工
 S07 加并发与钩子：一批调用预检串行、执行并发，``tool_execution_end`` 按完成顺序、
 结果消息按源顺序；``before_tool_call`` 可拦截，``after_tool_call`` 可字段级改写结果，
 整批都可 ``terminate`` 时提前结束。
+
+S08 加有状态封装与队列：``Agent`` 持有转录、可被订阅、能 ``steer`` / ``follow_up`` /
+``abort`` / ``wait_for_idle`` / ``reset``；循环在回合边界注入 steering、在将要停下时注入
+follow-up，``finish_turn`` 决定这一回合之后还跑不跑。
 """
 
 from __future__ import annotations
 
 from typing import Final
 
+from pi_agent.agent import Agent, Listener, default_convert_to_llm
 from pi_agent.loop import (
     AgentEventStream,
     agent_loop,
@@ -27,6 +32,7 @@ from pi_agent.loop import (
     run_agent_loop_continue,
     run_tool_call,
 )
+from pi_agent.queues import PendingMessageQueue, QueueMode
 from pi_agent.tools import (
     AgentTool,
     AgentToolCallOutcome,
@@ -47,12 +53,16 @@ from pi_agent.types import (
     AgentLoopConfig,
     AgentMessage,
     AgentStartEvent,
+    AgentState,
+    AgentTurnContext,
     BeforeToolCall,
     BeforeToolCallContext,
     BeforeToolCallResult,
     ConvertToLlm,
+    FinishTurn,
     GetApiKey,
     MessageEndEvent,
+    MessagePoller,
     MessageStartEvent,
     MessageUpdateEvent,
     StreamFn,
@@ -60,6 +70,7 @@ from pi_agent.types import (
     ToolExecutionStartEvent,
     ToolExecutionUpdateEvent,
     TransformContext,
+    TurnAction,
     TurnEndEvent,
     TurnStartEvent,
 )
@@ -70,6 +81,7 @@ __all__ = [
     "AfterToolCall",
     "AfterToolCallContext",
     "AfterToolCallResult",
+    "Agent",
     "AgentContext",
     "AgentEndEvent",
     "AgentEvent",
@@ -78,18 +90,25 @@ __all__ = [
     "AgentLoopConfig",
     "AgentMessage",
     "AgentStartEvent",
+    "AgentState",
     "AgentTool",
     "AgentToolCallOutcome",
     "AgentToolResult",
+    "AgentTurnContext",
     "BeforeToolCall",
     "BeforeToolCallContext",
     "BeforeToolCallResult",
     "ConvertToLlm",
+    "FinishTurn",
     "GetApiKey",
+    "Listener",
     "MessageEndEvent",
+    "MessagePoller",
     "MessageStartEvent",
     "MessageUpdateEvent",
+    "PendingMessageQueue",
     "PrepareArguments",
+    "QueueMode",
     "StreamFn",
     "ToolExecute",
     "ToolExecutionEndEvent",
@@ -98,11 +117,13 @@ __all__ = [
     "ToolExecutionUpdateEvent",
     "ToolUpdateSink",
     "TransformContext",
+    "TurnAction",
     "TurnEndEvent",
     "TurnStartEvent",
     "__version__",
     "agent_loop",
     "agent_loop_continue",
+    "default_convert_to_llm",
     "run_agent_loop",
     "run_agent_loop_continue",
     "run_tool_call",

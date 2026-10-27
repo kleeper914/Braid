@@ -15,6 +15,8 @@
    结果，不打断循环。批内预检串行、执行并发。
 5. **收尾**：``turn_end`` → 下一个 ``turn_start`` 或 ``agent_end``。终态是 ``error`` /
    ``aborted`` 时同样要走完，因为"失败"本身是转录里的一条消息（PLAN §1.3 不变量 2）。
+6. **注入队列**（S08）：每个回合结束、下一次请求之前取一次 steering；只在"本来要停"
+   时取 follow-up。两条队列的时机不同，写法上也必须分成两层循环（见 :func:`_run_loop`）。
 
 ## 四条容易写错的地方
 
@@ -40,10 +42,10 @@
 
 ## 本切片的范围
 
-S07 引入并发执行、``before_tool_call`` / ``after_tool_call`` 两个钩子与 ``terminate``
-早停。仍然没有 steering/follow-up 队列、``finish_turn`` / ``prepare_request``：那些改的是
-回合边界与消息注入，属于 S08。一圈可以是多个回合（工具结果会引出下一回合），但还没有
-"回合之间插入用户消息"的通道。
+S08 引入回合边界的调度：``finish_turn`` 决策（``end`` / ``continue``）、steering 与
+follow-up 两条队列的注入点、以及有状态的 :class:`pi_agent.agent.Agent` 封装。仍然没有
+持久化、重试、压缩（S09/S14/S15），也没有"在一轮 run 中间换模型或换上下文"的两个钩子
+（``prepare_request`` / ``prepare_next_turn``，S12/S15 需要时再加）。
 """
 
 from __future__ import annotations
@@ -72,15 +74,18 @@ from pi_agent.types import (
     AgentLoopConfig,
     AgentMessage,
     AgentStartEvent,
+    AgentTurnContext,
     BeforeToolCall,
     BeforeToolCallContext,
     MessageEndEvent,
+    MessagePoller,
     MessageStartEvent,
     MessageUpdateEvent,
     StreamFn,
     ToolExecutionEndEvent,
     ToolExecutionStartEvent,
     ToolExecutionUpdateEvent,
+    TurnAction,
     TurnEndEvent,
     TurnStartEvent,
 )
@@ -233,54 +238,106 @@ async def _run_loop(
 ) -> None:
     """回合循环：请求模型、执行它要求的工具、决定要不要再来一回合。
 
-    出口有三个：助手消息终态是 ``error``/``aborted``（硬退出，不执行工具、不再请求）；
-    这一回合没有工具调用（正常停下）；工具批次整批要求 ``terminate``（做完就停，
-    不再请求）。第三种是"工具知道任务已经完成"的出口，例如它已经把结果直接写进了文件。
+    出口有四个：
 
-    第一个回合的 ``turn_start`` 由 :func:`run_agent_loop` 发出，这里只为后续回合补——
-    与上游 ``runLoop`` 只在 ``lastCompletedTurn`` 存在时才发 ``turn_start`` 是同一条规则。
+    - 助手消息终态是 ``error``/``aborted``：硬退出，不执行工具、不再请求。
+    - ``finish_turn`` 返回 ``"end"``：这一回合做完就停，**不去轮询队列**。
+    - 这一回合没有工具调用，且两条队列都空：正常停下。
+    - 工具批次整批要求 ``terminate``：做完就停。
+
+    两层循环的分工是这一节最容易被写错的地方：
+
+    - **内层**跑完一个回合就检查 steering。它可能因为"还有工具结果要发回去"或
+      "有新指令要注入"而继续，也可能退出。
+    - **外层**只在内层真的停下来之后才检查 follow-up。把 follow-up 放进内层，
+      它就会和 steering 一样在每次工具批次后注入——那等于把"等它干完"变成
+      "打断它"。
+
+    第一个回合的 ``turn_start`` 由 :func:`run_agent_loop` 发出，这里只为后续回合补。
+    "后续回合"的判据是 ``last_turn is not None``：用状态而不是计数器，增量注入
+    （steering / follow-up）与工具结果引出下一回合走的是同一条路径。
     """
-    first_turn = True
+    pending = await _poll(config.get_steering_messages)
+    last_turn: AgentTurnContext | None = None
+    explicit_continuation = False
+
     while True:
-        if not first_turn:
-            await _emit(emit, TurnStartEvent())
-        first_turn = False
+        has_more_tool_calls = True
 
-        message = await _stream_assistant_response(context, config, signal, emit, stream_fn)
-        new_messages.append(message)
+        while has_more_tool_calls or pending:
+            if last_turn is not None:
+                await _emit(emit, TurnStartEvent())
 
-        if message.stop_reason == "error" or message.stop_reason == "aborted":
-            await _emit(emit, TurnEndEvent(message=_snapshot(message)))
-            await _emit(emit, AgentEndEvent(messages=list(new_messages)))
-            return
+            for message in pending:
+                await _emit(emit, MessageStartEvent(message=_snapshot(message)))
+                await _emit(emit, MessageEndEvent(message=_snapshot(message)))
+                context.messages.append(message)
+                new_messages.append(message)
+            pending = []
 
-        tool_calls = [block for block in message.content if isinstance(block, ToolCall)]
-        tool_results: list[ToolResultMessage] = []
-        terminate = False
-        if tool_calls:
-            # ``length`` 意味着输出被 token 上限截断，这批调用可能带着被截断的参数：
-            # 全部判失败，让模型重新发起，而不是拿半截参数去动文件系统。
-            batch = (
-                await _fail_truncated_tool_calls(tool_calls, config, emit)
-                if message.stop_reason == "length"
-                else await _execute_tool_calls(context, message, tool_calls, config, signal, emit)
+            message = await _stream_assistant_response(context, config, signal, emit, stream_fn)
+            new_messages.append(message)
+
+            if message.stop_reason == "error" or message.stop_reason == "aborted":
+                last_turn = _turn_context(message, [], context, new_messages)
+                # 决策被忽略：失败与取消是硬出口，钩子只在这里做记录。
+                await _decide_finish_turn(config, last_turn, signal)
+                await _emit(emit, TurnEndEvent(message=_snapshot(message)))
+                await _emit(emit, AgentEndEvent(messages=list(new_messages)))
+                return
+
+            tool_calls = [block for block in message.content if isinstance(block, ToolCall)]
+            tool_results: list[ToolResultMessage] = []
+            has_more_tool_calls = False
+            if tool_calls:
+                # ``length`` 意味着输出被 token 上限截断，这批调用可能带着被截断的参数：
+                # 全部判失败，让模型重新发起，而不是拿半截参数去动文件系统。
+                batch = (
+                    await _fail_truncated_tool_calls(tool_calls, config, emit)
+                    if message.stop_reason == "length"
+                    else await _execute_tool_calls(
+                        context, message, tool_calls, config, signal, emit
+                    )
+                )
+                tool_results = batch.messages
+                has_more_tool_calls = not batch.terminate
+                context.messages.extend(tool_results)
+                new_messages.extend(tool_results)
+
+            last_turn = _turn_context(message, tool_results, context, new_messages)
+            decision = await _decide_finish_turn(config, last_turn, signal)
+            await _emit(
+                emit,
+                TurnEndEvent(
+                    message=_snapshot(message),
+                    tool_results=[_snapshot(result) for result in tool_results],
+                ),
             )
-            tool_results = batch.messages
-            terminate = batch.terminate
-            context.messages.extend(tool_results)
-            new_messages.extend(tool_results)
 
-        await _emit(
-            emit,
-            TurnEndEvent(
-                message=_snapshot(message),
-                tool_results=[_snapshot(result) for result in tool_results],
-            ),
-        )
+            if decision == "end":
+                await _emit(emit, AgentEndEvent(messages=list(new_messages)))
+                return
 
-        if not tool_calls or terminate:
-            await _emit(emit, AgentEndEvent(messages=list(new_messages)))
-            return
+            explicit_continuation = decision == "continue"
+            pending = await _poll(config.get_steering_messages)
+            if has_more_tool_calls or pending:
+                # 工具结果或新指令已经能引出下一回合，``continue`` 不必再单独兑现。
+                explicit_continuation = False
+
+        follow_ups = await _poll(config.get_follow_up_messages)
+        if follow_ups:
+            explicit_continuation = False
+            pending = follow_ups
+            continue
+
+        if explicit_continuation:
+            # 钩子要求再请求一次，但没有任何消息能引出它：用当前上下文跑一个"空回合"。
+            explicit_continuation = False
+            continue
+
+        break
+
+    await _emit(emit, AgentEndEvent(messages=list(new_messages)))
 
 
 async def _stream_assistant_response(
@@ -1036,6 +1093,44 @@ async def _resolve[T](value: T | Awaitable[T]) -> T:
     if inspect.isawaitable(value):
         return cast("T", await value)
     return value
+
+
+async def _poll(poller: MessagePoller | None) -> list[AgentMessage]:
+    """轮询一条队列。没配钩子与钩子返回空列表是同一件事：这一次没有消息。
+
+    ``list(...)`` 是刻意的：钩子（``PendingMessageQueue.drain``）已经返回新列表，
+    但循环不该假设这一点——返回内部列表的实现会在这里被复制一次，代价是每次轮询一次
+    指针复制，收益是"队列被清空不影响已排入本回合的消息"。
+    """
+    if poller is None:
+        return []
+    return list(await _resolve(poller()))
+
+
+def _turn_context(
+    message: AssistantMessage,
+    tool_results: list[ToolResultMessage],
+    context: AgentContext,
+    new_messages: list[AgentMessage],
+) -> AgentTurnContext:
+    """构造回合快照。三个列表都是循环正在用的对象，不复制（见 ``AgentTurnContext``）。"""
+    return AgentTurnContext(
+        message=message,
+        tool_results=tool_results,
+        context=context,
+        new_messages=new_messages,
+    )
+
+
+async def _decide_finish_turn(
+    config: AgentLoopConfig,
+    turn: AgentTurnContext,
+    signal: CancelToken | None,
+) -> TurnAction | None:
+    """问一次"这个回合之后还跑不跑"。钩子抛异常照常向上传播（属于编程错误）。"""
+    if config.finish_turn is None:
+        return None
+    return await _resolve(config.finish_turn(turn, signal))
 
 
 def _snapshot[T](value: T) -> T:

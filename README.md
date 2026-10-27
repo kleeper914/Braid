@@ -50,7 +50,7 @@ pi_ai  ←  pi_agent  ←  pi_coding_agent
 - [x] S05 最小 Loop
 - [x] S06 工具闭环
 - [x] S07 并行/钩子
-- [ ] S08 有状态 Agent
+- [x] S08 有状态 Agent
 - [ ] S09 会话树
 - [ ] S10 编码工具
 - [ ] S11 提示词/装载
@@ -70,7 +70,9 @@ pi_ai  ←  pi_agent  ←  pi_coding_agent
 `pi_ai.models` + `pi_ai.auth`（模型注册、凭证解析、两种流入口）、
 `pi_ai.validation`（工具参数校验）与 `pi_agent`（Agent Loop：一次 prompt 的完整事件序列，
 失败与取消都以消息收尾；工具批次预检串行、执行并发，结果按源顺序作为 `toolResult` 消息
-送回模型，`before_tool_call` / `after_tool_call` 可以拦截与改写，整批 `terminate` 时提前结束）。
+送回模型，`before_tool_call` / `after_tool_call` 可以拦截与改写，整批 `terminate` 时提前结束；
+`pi_agent.Agent` 是长期存在的有状态封装：持有转录、可被订阅、`steer` / `follow_up` 排队注入、
+`abort` 取消、`wait_for_idle` 等到 `agent_end` 的订阅者全部完成）。
 
 ```bash
 uv run python examples/s01_wire.py      # 13 份消息 fixture 的往返演示（离线）
@@ -81,6 +83,7 @@ uv run python examples/s04_models.py    # 注册表、凭证优先级、能力�
 uv run python examples/s05_text.py      # 最小 Agent Loop：事件序列 + golden 对拍 + 失败/取消（离线）
 uv run python examples/s06_tool_loop.py # 工具闭环：调用 → 结果消息 → 第二回合 + 三种失败 + 截断（离线）
 uv run python examples/s07_parallel.py  # 并发执行、两个钩子、terminate 早停（离线）
+uv run python examples/s08_steering.py  # 有状态 Agent：steering / follow-up 的注入时机、空闲点、取消（离线）
 ```
 
 真实端点的冒烟测试需要显式开启（默认离线，见 `pyproject.toml` 的 `addopts`）：
@@ -89,6 +92,7 @@ uv run python examples/s07_parallel.py  # 并发执行、两个钩子、terminat
 uv run --env-file .env pytest packages/pi-agent/tests/test_agent_loop_live.py -m network -q
 uv run --env-file .env pytest packages/pi-agent/tests/test_agent_loop_tools_live.py -m network -q -s
 uv run --env-file .env pytest packages/pi-agent/tests/test_agent_loop_parallel_live.py -m network -q -s
+uv run --env-file .env pytest packages/pi-agent/tests/test_agent_state_live.py -m network -q -s
 ```
 
 `bash` 类工具一旦实现，将以当前用户权限直接执行命令；本项目不内置沙箱。

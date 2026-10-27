@@ -370,8 +370,8 @@ golden 没有归一化步骤。时钟固定在 `input.json` 的 `clock_ms`，fau
 
 - **`stop_reason="toolUse"` 的响应会被当成普通结束。** S05 没有工具执行，模型若返回工具调用，循环只把这条消息写进转录就收尾，不生成任何工具结果。S06 补齐。
 - **`length` 没有特殊处理。** 上游在 `length` 且带工具调用时整批失败；S05 无工具，因此与 `stop` 同路。
-- **没有 steering / follow-up 队列。** 上游 `runLoop` 的内层循环在每回合结束时轮询队列，Python 侧要到 S08。
-- **没有 `finish_turn` / `prepare_request` / `prepare_next_turn` 钩子。** 它们的调用点已经清楚（回合结束前、每次请求前、下一回合前），但要等有真实调用方（S12 的持久化与压缩）再加。
+- **steering / follow-up 队列与 `finish_turn` 已在 S08 补上**，双层回合循环的实现与验证见 `010-stateful-agent-queues.md`。
+- **`prepare_request` / `prepare_next_turn` 仍等真实调用方**（S12 的会话恢复与 S15 的压缩）。它们的调用点已经清楚（每次请求前、下一回合前）。
 - **失败消息的 `usage` 是零值。** 与上游一致，代价是用量统计里看不出失败请求，S14 做重试与成本统计时要复查。
 - **`agent_loop` 的后台任务没有对外句柄。** 调用方只能通过 `stream.result()` 等结果，无法单独 `cancel` 那个任务。取消走 `CancelToken`，这是设计选择；如果将来需要任务级取消（例如事件循环收尾），要补一个返回句柄。
 - **真实端点只用了一家。** DeepSeek 的 `deepseek-chat`，非推理模型。推理模型（`reasoning_content`）与 `length` 截断在 S03 的 fixture 里覆盖，S05 没有对真实推理模型跑过。

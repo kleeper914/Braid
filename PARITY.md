@@ -73,6 +73,16 @@
 | P-25 | 取消时的工具结果 | 批次中途取消即跳出循环：后续调用既没有 `tool_execution_end`，也没有 `toolResult` 消息，转录里留下没有结果的 `toolCall` | 每个调用都产出结果：已开始的交给工具自己响应取消，未开始的直接得到 `is_error=True` 的 `Operation aborted` | 下一回合的请求要求"每个 `toolCall` 都有对应结果"，悬空调用会被 Provider 拒掉；取消之后通常还要继续对话（用户按了 Ctrl+C 只是想停下当前动作），转录必须仍然成立。代价：取消时的结果消息比上游多几条，UI 会显示"这批里有几个被取消" | `test_cancelled_batch_still_produces_a_result_for_every_call`、`test_cancel_from_the_first_hook_aborts_the_remaining_calls` |
 | P-26 | `after_tool_call` 的合并语义 | 字段为 `undefined` 表示不覆盖，因此可以把 `details` 显式设成 `null`（清空但保留键） | `None` 一律表示"不覆盖"，无法把 `details` / `usage` / `structured_content` 清成空值；`content` 可以传空列表来清空 | Python 只有一个空值，区分"没给"与"给了空"要靠哨兵，而这三个字段没有"必须清空"的真实场景（P-01 已把 `details` 的两种空语义合并）。代价：将来若出现"抹掉工具细节"的需求，要引入哨兵并同步 `AfterToolCallResult` | `test_after_hook_keeps_omitted_fields` |
 
+### S08 有状态 Agent 与消息队列
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-27 | `Agent` 的构造参数 | `new Agent({ initialState: { systemPrompt, model, tools, messages }, ... })`，两层结构；`systemPrompt` 与工具声明会被合成首条系统消息（`createInitialSystemMessage`） | 关键字参数平铺：`model` / `messages` / `tools` / …；没有 `system_prompt` 参数，首条系统消息由调用方作为 `messages[0]` 传入 | 合成首条系统消息要重放工具声明（`toToolDeclaration`），那是 S11 的 `declareToolChanges` 与前缀合成能力；现在做只能做一半。平铺参数也省掉一层只做转发的壳。代价：调用方要自己写 `SystemMessage`；S11 落地后可加一个便捷构造器，不必改这里 | `test_prompt_records_the_transcript_in_state` |
+| P-28 | `finish_turn` 的返回值 | `{ action: "continue" }` / `{ action: "end" }` / `undefined` | `"continue"` / `"end"` / `None` | 单个判别量的联合类型在 Python 里就是一个 `Literal`，包成对象只会多一层 `.action`。语义一字不差：`None` 保留原调度，`end` 在 `turn_end` 之后立刻收尾 | `test_finish_turn_end_stops_before_polling_the_queues`、`test_finish_turn_continue_forces_one_more_request_without_new_messages` |
+| P-29 | `reset()` 保留的基线 | 从**当前**转录重放首条系统消息（`getCurrentSystemMessage`），因此中途用系统消息打过补丁的提示词会被保留 | 恢复**构造时**传入的 `messages` 深拷贝；中途追加的系统消息补丁会一起丢掉 | 重放需要 "系统消息合并 + 工具声明差异" 这套能力，属 S11。当前实现把"基线"定义成一个可解释的快照而不是重放结果，行为确定且可测。代价：S11 之前，`reset` 之后提示词回到初始版本；补丁类系统消息不能靠 `reset` 保留 | `test_reset_keeps_the_system_message_and_clears_the_queues` |
+| P-30 | `abort()` 的实现 | `AbortController.abort()`，`AbortSignal` 同步通知监听者 | `CancelToken.cancel()`，只置标志；Provider 在两帧之间、工具在自己的检查点轮询 | 取消是协作式的（见 `pi_ai.cancel` 的模块注释）：Python 没有同步 abort 通知，用 `Task.cancel()` 会让异常穿透清理路径。代价：取消的生效延迟取决于被取消方的检查点密度；真实 SSE 上实测在下一帧就停住 | `test_abort_produces_an_aborted_message_and_the_agent_goes_idle`、`test_agent_state_live.py::test_live_abort_mid_stream_leaves_an_aborted_message` |
+| P-31 | 订阅者异常 | `processEvents` 里直接 `await listener`，异常冒到 `runWithLifecycle` 的 catch，转成失败消息 | 同一条规则；区别是 Python 把"监听器在失败消息上再次抛错"也照实传播给 `prompt()` 的调用方，因此那种情况下转录里没有失败消息 | 事件通道是同一个：失败消息也要经过监听器，监听器坏了就没有"能送达的失败消息"这回事。把异常吞掉会让调用方以为 run 正常结束。代价：一个总在抛错的监听器会让每次 `prompt()` 都抛异常，且看不到错误消息 | `test_listener_that_keeps_failing_resets_state_and_raises`、`test_listener_error_is_turned_into_an_error_message` |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：
@@ -105,7 +115,7 @@
 | `AgentMessage` 的具体自定义角色（`bashExecution`/`custom`/…）与声明合并机制 | S12/S18（S05 已提供 `CustomAgentMessage` 接入点与 `convert_to_llm` 投影） |
 | 工具装载声明（`declareToolChanges`，`toolsAdded` / `toolsRemoved` 的差异计算） | S11（S06 的可执行工具在 `AgentContext.tools`，声明要由调用方自己写进系统消息） |
 | 工具的 `outputSchema` 与 `structuredContent` 校验 | 没有调用方（S19 的 MCP 工具接入时才需要）；`structured_content` 字段本身已按原样保留 |
-| steering / follow-up 队列、`finishTurn` / `prepareRequest` / `prepareNextTurn` 钩子 | S08 |
+| `prepareRequest` / `prepareNextTurn` 两个"run 中间换上下文/换模型"的钩子 | S12（会话恢复）/ S15（压缩） |
 | `agent_settled`、会话级事件 | S12 |
 | 会话 entry 的 ISO 8601 时间戳、JSONL 树 | S09 |
 | `DeferredHandle` / 延迟结果回取 | 不移植（PLAN §2.6） |

@@ -494,19 +494,18 @@ uv run pytest -q               315 passed, 5 deselected in 3.16s
   属于 S10 的工具实现或 S14 的恢复策略。
 - **真实端点只测了一家**。DeepSeek 支持 OpenAI 风格的并行 `tool_calls`；Anthropic 的
   `tool_use` 块、某些只支持单调用的端点还没走过。
-- **事件发送锁没有独立的测试**。它的效果是"订阅者回调不交错"，用订阅者记录并发进入次数
-  可以断言，但当前没有订阅者会在交付期间 `await`（`EventStream.push` 是同步的），写出来
-  的测试会永远通过。等 S08 的 `Agent` 用异步监听器时再补。
+- **事件发送锁的测试已在 S08 补上**：`Agent` 的订阅者可以 `await`，锁的效果第一次变得
+  可观察，见 `test_agent_state.py::test_async_listener_delivery_is_atomic_during_parallel_tools`。
+  移除锁后 enter/exit 交错、测试变红，实验记录在 010 §4.2。
 
 ---
 
 ## 5. 下一步
 
-S08 在同一处结构上长出"有状态 Agent"：
+S08 已在同一处结构上长出"有状态 Agent"，见 `010-stateful-agent-queues.md`：
 
 - `Agent` 包装 `agent_loop`，维护转录、订阅者、`is_streaming`；
-- steering / follow-up 队列接到 `getSteeringMessages` / `getFollowUpMessages` 两个钩子
-  （`AgentLoopConfig` 已经通过 `_resolve` 支持同步与异步两种返回值）；
+- steering / follow-up 队列接到 `getSteeringMessages` / `getFollowUpMessages` 两个钩子；
 - `abort` 从"传一个 `CancelToken`"变成"取消当前 run 并写出 aborted 消息"；
-- §4.4 的两条限制会在这里被碰到：订阅者变成可 `await` 的之后，事件发送锁才有可观察的
-  效果；`wait_for_idle` 则要等 `agent_end` 的监听器全部完成。
+- 本文档 §4.4 的两条限制在那里被碰到：订阅者变成可 `await` 的之后，事件发送锁有了
+  可观察的效果与测试；`wait_for_idle` 等 `agent_end` 的监听器全部完成。
