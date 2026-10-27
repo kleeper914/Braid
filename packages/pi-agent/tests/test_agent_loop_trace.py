@@ -2,24 +2,30 @@
 
 fixture 布局按 PLAN §6.3（一个场景一个目录）::
 
-    fixtures/traces/s05_text/
-      input.json     模型、时钟、初始上下文、prompt、faux 脚本
+    fixtures/traces/<scenario>/
+      input.json     模型、时钟、初始上下文、prompt、工具、faux 脚本
       events.jsonl   期望事件，一行一条
       final.json     结束时的转录与最终文本
       meta.json      来源、日期、上游版本
 
-这里**不做归一化**：时钟由 ``clock_ms`` 固定，faux 分块固定成 16 字符，S05 也没有
-工具调用 id 这类随机量。整条流因此可以逐字段相等地比对——比"归一化后差不多"强得多，
-因为归一化本身会掩盖真实差异（PLAN §6.3 给出的归一化规则是给真实 Provider 录制用的）。
+S05 的场景是纯文本，S06 的场景带一次工具调用。同一个回放器跑两个场景，是因为
+"事件是不是按契约发生"与"有没有工具"无关——差异只在投影里多三个事件和工具调用块。
+
+这里**不做归一化**：时钟由 ``clock_ms`` 固定，faux 分块固定成 16 字符，工具调用 id 与
+工具耗时都写在 ``input.json`` 里。整条流因此可以逐字段相等地比对——比"归一化后差不多"
+强得多，因为归一化本身会掩盖真实差异（PLAN §6.3 给出的归一化规则是给真实 Provider
+录制用的）。
 
 ``message_update`` 只投影 ``assistantMessageEvent``：每个 delta 都带上累计快照会让
-golden 变成 O(n²) 体积，而快照的正确性已由 ``test_event_messages_are_snapshots`` 固定。
+golden 变成 O(n²) 体积，而快照的正确性已由 ``test_event_messages_are_snapshots`` 与
+``test_tool_events_are_snapshots`` 固定。
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -33,9 +39,14 @@ from pi_agent import (
     AgentLoopConfig,
     AgentMessage,
     AgentStartEvent,
+    AgentTool,
+    AgentToolResult,
     MessageEndEvent,
     MessageStartEvent,
     MessageUpdateEvent,
+    ToolExecutionEndEvent,
+    ToolExecutionStartEvent,
+    ToolExecutionUpdateEvent,
     TurnEndEvent,
     TurnStartEvent,
     agent_loop,
@@ -50,22 +61,28 @@ from pi_ai import (
     Message,
     Models,
     SystemMessage,
+    TextContent,
     TextDeltaEvent,
     TextEndEvent,
     TextStartEvent,
     ThinkingDeltaEvent,
     ThinkingEndEvent,
     ThinkingStartEvent,
+    ToolCall,
     ToolCallDeltaEvent,
     ToolCallEndEvent,
     ToolCallStartEvent,
+    ToolResultMessage,
     UserMessage,
     faux_message,
     message_to_wire,
 )
 from pi_ai.types import StopReason
 
-TRACE = Path(__file__).resolve().parents[3] / "fixtures" / "traces" / "s05_text"
+TRACE_ROOT = Path(__file__).resolve().parents[3] / "fixtures" / "traces"
+
+#: 回放的场景。新增场景只要加目录并在这里登记，回放器不需要改。
+SCENARIOS = ["s05_text", "s06_tool_loop"]
 
 
 # ------------------------------------------------------------------- fixture 装载
@@ -92,7 +109,10 @@ def load_trace(directory: Path) -> Trace:
     return Trace(
         clock=clock,
         provider=provider,
-        context=AgentContext(messages=[_message(item, stamp) for item in spec["context"]]),
+        context=AgentContext(
+            messages=[_message(item, stamp) for item in spec["context"]],
+            tools=[_tool(item, clock) for item in spec.get("tools", [])],
+        ),
         prompts=[_message(item, stamp) for item in spec["prompts"]],
     )
 
@@ -107,10 +127,52 @@ def _message(spec: dict[str, str], timestamp: int) -> Message:
 
 
 def _response(spec: dict[str, JsonValue]) -> AssistantMessage:
+    blocks: list[TextContent | ToolCall] = []
+    text = spec.get("text")
+    if isinstance(text, str) and text:
+        blocks.append(TextContent(text=text))
+    for raw in cast("list[dict[str, JsonValue]]", spec.get("tool_calls") or []):
+        blocks.append(
+            ToolCall(
+                id=str(raw["id"]),
+                name=str(raw["name"]),
+                arguments=cast("dict[str, JsonValue]", raw.get("arguments") or {}),
+            )
+        )
     return faux_message(
-        str(spec.get("text", "")),
+        blocks,
         stop_reason=cast("StopReason", spec.get("stop_reason", "stop")),
         error_message=cast("str | None", spec.get("error_message")),
+    )
+
+
+def _tool(spec: dict[str, JsonValue], clock: FakeClock) -> AgentTool:
+    """按 fixture 造一个脚本化工具：固定结果、固定耗时、可选抛错。"""
+
+    async def execute(
+        tool_call_id: str, args: dict[str, JsonValue], signal: object, on_update: object
+    ) -> AgentToolResult:
+        clock.monotonic += int(spec.get("duration_ms", 0))  # type: ignore[arg-type]
+        error = spec.get("error")
+        if isinstance(error, str):
+            raise RuntimeError(error)
+        return _tool_result(spec.get("result"))
+
+    return AgentTool(
+        name=str(spec["name"]),
+        label=str(spec.get("label", spec["name"])),
+        description=str(spec.get("description", "")),
+        parameters=cast("dict[str, JsonValue]", spec.get("parameters") or {}),
+        execute=execute,  # type: ignore[arg-type]
+    )
+
+
+def _tool_result(spec: JsonValue) -> AgentToolResult:
+    data = spec if isinstance(spec, dict) else {}
+    blocks = cast("list[dict[str, JsonValue]]", data.get("content") or [])
+    return AgentToolResult(
+        content=[TextContent(text=str(block["text"])) for block in blocks],
+        details=data.get("details"),
     )
 
 
@@ -129,6 +191,29 @@ def project_event(event: AgentEvent) -> dict[str, JsonValue]:
                 "type": event.type,
                 "assistantMessageEvent": project_assistant_event(event.assistant_message_event),
             }
+        case ToolExecutionStartEvent():
+            return {
+                "type": event.type,
+                "toolCallId": event.tool_call_id,
+                "toolName": event.tool_name,
+                "args": event.args,
+            }
+        case ToolExecutionUpdateEvent():
+            return {
+                "type": event.type,
+                "toolCallId": event.tool_call_id,
+                "toolName": event.tool_name,
+                "partialResult": project_tool_result(event.partial_result),
+            }
+        case ToolExecutionEndEvent():
+            return {
+                "type": event.type,
+                "toolCallId": event.tool_call_id,
+                "toolName": event.tool_name,
+                "result": project_tool_result(event.result),
+                "isError": event.is_error,
+                "durationMs": event.duration_ms,
+            }
         case TurnEndEvent():
             return {
                 "type": event.type,
@@ -142,11 +227,17 @@ def project_event(event: AgentEvent) -> dict[str, JsonValue]:
             }
 
 
-def project_assistant_event(event: AssistantMessageEvent) -> dict[str, JsonValue]:
-    """助手事件 → JSON，去掉 ``partial``（累计快照不重复进 golden）。
+def project_tool_result(result: AgentToolResult) -> dict[str, JsonValue]:
+    """工具结果 → JSON。只投影文本块：S06 的 fixture 里没有图片工具。"""
+    return {
+        "content": [{"type": "text", "text": block.text} for block in result.content],
+        "details": result.details,
+        "isError": result.is_error,
+    }
 
-    S05 只会出现文本事件；thinking 与工具调用事件在 S06 的 trace 里补全。
-    """
+
+def project_assistant_event(event: AssistantMessageEvent) -> dict[str, JsonValue]:
+    """助手事件 → JSON，去掉 ``partial``（累计快照不重复进 golden）。"""
     match event:
         case TextStartEvent() | ThinkingStartEvent() | ToolCallStartEvent():
             return {"type": event.type, "contentIndex": event.content_index}
@@ -163,20 +254,30 @@ def project_assistant_event(event: AssistantMessageEvent) -> dict[str, JsonValue
                 "content": event.content,
             }
         case ToolCallEndEvent():
-            raise AssertionError("S05 不产生工具调用终态；S06 的 trace 再补这一段投影")
+            return {
+                "type": event.type,
+                "contentIndex": event.content_index,
+                "toolCall": {
+                    "id": event.tool_call.id,
+                    "name": event.tool_call.name,
+                    "arguments": event.tool_call.arguments,
+                },
+            }
     raise AssertionError(f"未覆盖的助手事件: {event.type}")
 
 
 def _as_message(message: AgentMessage) -> Message:
-    assert isinstance(message, (SystemMessage, UserMessage, AssistantMessage))
+    assert isinstance(message, (SystemMessage, UserMessage, AssistantMessage, ToolResultMessage))
     return message
 
 
 # ------------------------------------------------------------------------ 测试
 
 
-async def test_trace_matches_golden() -> None:
-    trace = load_trace(TRACE)
+@pytest.mark.parametrize("scenario", SCENARIOS)
+async def test_trace_matches_golden(scenario: str) -> None:
+    directory = TRACE_ROOT / scenario
+    trace = load_trace(directory)
     models = Models(auth=EnvAuthResolver({}))
     models.set_provider(trace.provider)
     config = AgentLoopConfig(
@@ -193,7 +294,10 @@ async def test_trace_matches_golden() -> None:
     result = await stream.result()
 
     actual = [project_event(event) for event in events]
-    golden = TRACE / "events.jsonl"
+    golden = directory / "events.jsonl"
+    final_path = directory / "final.json"
+    if _updating():
+        _write_golden(golden, final_path, actual, result)
     if not golden.exists():
         dump = "\n".join(json.dumps(item, ensure_ascii=False) for item in actual)
         pytest.fail(f"缺少 {golden}；本次运行的实际事件：\n{dump}")
@@ -203,7 +307,7 @@ async def test_trace_matches_golden() -> None:
     ]
     assert actual == expected
 
-    final = json.loads((TRACE / "final.json").read_text(encoding="utf-8"))
+    final = json.loads(final_path.read_text(encoding="utf-8"))
     assert [message_to_wire(_as_message(item)) for item in result] == final["messages"]
     answer = result[-1]
     assert isinstance(answer, AssistantMessage)
@@ -211,9 +315,46 @@ async def test_trace_matches_golden() -> None:
     assert answer.content[0].text == final["text"]  # type: ignore[union-attr]
 
 
+def _updating() -> bool:
+    """``PPI_UPDATE_TRACE=1`` 时重录 golden。
+
+    录制与比对分开是刻意的：默认路径只读，避免"跑一次测试就把期望值改成实际值"。
+    重录之后必须逐行 review diff，那才是这个 fixture 的价值所在。
+    """
+    return os.environ.get("PPI_UPDATE_TRACE") == "1"
+
+
+def _write_golden(
+    golden: Path,
+    final_path: Path,
+    events: list[dict[str, JsonValue]],
+    result: list[AgentMessage],
+) -> None:
+    golden.write_text(
+        "\n".join(json.dumps(item, ensure_ascii=False) for item in events) + "\n",
+        encoding="utf-8",
+    )
+    answer = result[-1]
+    assert isinstance(answer, AssistantMessage)
+    payload: dict[str, JsonValue] = {
+        "stop_reason": answer.stop_reason,
+        "text": "".join(block.text for block in answer.content if isinstance(block, TextContent)),
+        "thinking_level": answer.thinking_level,
+        "usage": {
+            "input": answer.usage.input,
+            "output": answer.usage.output,
+            "total_tokens": answer.usage.total_tokens,
+        },
+        "messages": [message_to_wire(_as_message(item)) for item in result],  # type: ignore[misc]
+    }
+    final_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+
 def _to_llm(messages: list[object]) -> list[Message]:
     return [
         message
         for message in messages
-        if isinstance(message, (SystemMessage, UserMessage, AssistantMessage))
+        if isinstance(message, (SystemMessage, UserMessage, AssistantMessage, ToolResultMessage))
     ]

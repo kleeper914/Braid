@@ -1,7 +1,7 @@
-"""回合状态机：一次 prompt 如何变成一串事件和消息。
+"""回合状态机：一次 prompt 如何变成一串事件、消息与工具结果。
 
-对应上游 `pi/packages/agent/src/agent-loop.ts`（959 行）的**无工具主干**。这个模块只做
-四件事，每件都能单独说清"删掉会怎样"：
+对应上游 `pi/packages/agent/src/agent-loop.ts`（959 行）的顺序执行主干。这个模块只做
+五件事，每件都能单独说清"删掉会怎样"：
 
 1. **开局**：``agent_start`` → ``turn_start`` → 把 prompt 依次发 ``message_start`` /
    ``message_end`` 并追加进转录。prompt 必须先落进转录再请求模型，否则模型看不到它。
@@ -10,10 +10,12 @@
    凭证钩子负责"每次请求前重新解析"（长任务里的短期 Token 会过期）。
 3. **转发流**：Provider 的每个事件 → 一条 Agent 事件；助手消息在转录里的位置**按索引**
    精确替换，从 partial 到终态只占一个槽位。
-4. **收尾**：``turn_end`` → ``agent_end``。终态是 ``error`` / ``aborted`` 时同样要走完，
-   因为"失败"本身是转录里的一条消息（PLAN §1.3 不变量 2）。
+4. **执行工具**：助手消息里的每个 ``toolCall`` 依次走"修补参数 → 校验 → 执行 → 发结果
+   消息"。任何失败都变成 ``is_error=True`` 的工具结果，不打断循环。
+5. **收尾**：``turn_end`` → 下一个 ``turn_start`` 或 ``agent_end``。终态是 ``error`` /
+   ``aborted`` 时同样要走完，因为"失败"本身是转录里的一条消息（PLAN §1.3 不变量 2）。
 
-## 两条容易写错的地方
+## 三条容易写错的地方
 
 **① 不能先 ``await response.result()`` 再发事件。**
 那会把整个流攒完才通知订阅者，流式 UI 什么增量都看不到。必须先 ``async for`` 消费事件，
@@ -26,11 +28,16 @@
 :func:`agent_loop` 的流边界被转成一条失败消息——Python 没有"未处理的 Promise 拒绝"
 告警，让流永久挂起只会变成 CI 里的静默死锁（PARITY P-19）。
 
-## S05 的范围
+**③ 工具结果必须是消息，不能只发事件。**
+工具结果进转录，下一回合的请求才带得上它。只发 ``tool_execution_end`` 的实现看起来
+"事件都齐了"，但模型看不到自己刚才调用的返回值，会反复调用同一个工具。
 
-没有工具执行、没有 steering/follow-up 队列、没有 ``finish_turn`` / ``prepare_request``。
-一圈只有"一次请求 + 一次收尾"。工具批次（S06）、并发与钩子（S07）、队列（S08）会在
-:func:`_run_turn` 里长出来，事件类型与顺序不变。
+## S06 的范围
+
+工具批次固定**顺序执行**（上游默认 ``parallel``，S07 改成默认并发，PARITY P-22）。还没有
+``before_tool_call`` / ``after_tool_call`` 钩子、没有并发、没有 steering/follow-up 队列、
+没有 ``finish_turn`` / ``prepare_request``。一圈可以是多个回合（工具结果会引出下一回合），
+但没有"回合之间插入用户消息"的通道。
 """
 
 from __future__ import annotations
@@ -42,6 +49,12 @@ from collections.abc import Awaitable, Coroutine, Sequence
 from dataclasses import replace
 from typing import Any, Literal, cast
 
+from pi_agent.tools import (
+    AgentTool,
+    AgentToolCallOutcome,
+    AgentToolResult,
+    ToolUpdateSink,
+)
 from pi_agent.types import (
     AgentContext,
     AgentEndEvent,
@@ -54,6 +67,9 @@ from pi_agent.types import (
     MessageStartEvent,
     MessageUpdateEvent,
     StreamFn,
+    ToolExecutionEndEvent,
+    ToolExecutionStartEvent,
+    ToolExecutionUpdateEvent,
     TurnEndEvent,
     TurnStartEvent,
 )
@@ -71,11 +87,15 @@ from pi_ai.types import (
     ThinkingDeltaEvent,
     ThinkingEndEvent,
     ThinkingStartEvent,
+    ToolCall,
     ToolCallDeltaEvent,
     ToolCallEndEvent,
     ToolCallStartEvent,
+    ToolResultMessage,
     TranscriptContext,
 )
+from pi_ai.utils.clock import Clock
+from pi_ai.validation import validate_tool_arguments
 
 #: 一次 run 的事件流；结果值是本次 run 产生的消息列表。
 type AgentEventStream = EventStream[AgentEvent, list[AgentMessage]]
@@ -102,7 +122,8 @@ def agent_loop(
     拿本次 run 产生的消息。终态事件是 ``agent_end``。
 
     :param prompts: 追加到上下文末尾的消息，按顺序发 ``message_start`` / ``message_end``。
-    :param context: 进入本次 run 的转录快照。内部复制顶层列表，不改写调用方的列表。
+    :param context: 进入本次 run 的转录快照与可执行工具。内部复制转录的顶层列表，
+        不改写调用方的列表；``tools`` 按原样使用（工具对象本身是共享的）。
     :raises RuntimeError: 不在事件循环内调用（后台任务需要运行中的 loop）。
     """
     _require_running_loop("agent_loop")
@@ -156,7 +177,7 @@ async def run_agent_loop(
     """
     prompt_list = list(prompts)
     new_messages: list[AgentMessage] = list(prompt_list)
-    current = AgentContext(messages=[*context.messages, *prompt_list])
+    current = AgentContext(messages=[*context.messages, *prompt_list], tools=list(context.tools))
 
     await _emit(emit, AgentStartEvent())
     await _emit(emit, TurnStartEvent())
@@ -164,7 +185,7 @@ async def run_agent_loop(
         await _emit(emit, MessageStartEvent(message=_snapshot(message)))
         await _emit(emit, MessageEndEvent(message=_snapshot(message)))
 
-    await _run_turn(current, new_messages, config, signal, emit, stream_fn)
+    await _run_loop(current, new_messages, config, signal, emit, stream_fn)
     return new_messages
 
 
@@ -179,18 +200,18 @@ async def run_agent_loop_continue(
     """从现有转录继续一次 run。返回的消息**只有**本次 run 新增的部分。"""
     _require_continuable(context)
     new_messages: list[AgentMessage] = []
-    current = AgentContext(messages=list(context.messages))
+    current = AgentContext(messages=list(context.messages), tools=list(context.tools))
 
     await _emit(emit, AgentStartEvent())
     await _emit(emit, TurnStartEvent())
-    await _run_turn(current, new_messages, config, signal, emit, stream_fn)
+    await _run_loop(current, new_messages, config, signal, emit, stream_fn)
     return new_messages
 
 
 # ------------------------------------------------------------------------ 回合
 
 
-async def _run_turn(
+async def _run_loop(
     context: AgentContext,
     new_messages: list[AgentMessage],
     config: AgentLoopConfig,
@@ -198,16 +219,52 @@ async def _run_turn(
     emit: AgentEventSink,
     stream_fn: StreamFn,
 ) -> None:
-    """一个回合：请求一次模型，收尾。
+    """回合循环：请求模型、执行它要求的工具、决定要不要再来一回合。
 
-    S05 没有工具，所以终态是 ``error`` / ``aborted`` 与正常结束走的是同一条路径：
-    发 ``turn_end`` 再发 ``agent_end``。区别要等到 S06 才有意义——那时失败回合不能
-    进入工具执行，也不能再请求下一轮。
+    出口只有两个：助手消息终态是 ``error``/``aborted``（硬退出，不执行工具、不再请求），
+    或者这一回合没有工具调用（正常停下）。
+
+    第一个回合的 ``turn_start`` 由 :func:`run_agent_loop` 发出，这里只为后续回合补——
+    与上游 ``runLoop`` 只在 ``lastCompletedTurn`` 存在时才发 ``turn_start`` 是同一条规则。
     """
-    message = await _stream_assistant_response(context, config, signal, emit, stream_fn)
-    new_messages.append(message)
-    await _emit(emit, TurnEndEvent(message=_snapshot(message)))
-    await _emit(emit, AgentEndEvent(messages=list(new_messages)))
+    first_turn = True
+    while True:
+        if not first_turn:
+            await _emit(emit, TurnStartEvent())
+        first_turn = False
+
+        message = await _stream_assistant_response(context, config, signal, emit, stream_fn)
+        new_messages.append(message)
+
+        if message.stop_reason == "error" or message.stop_reason == "aborted":
+            await _emit(emit, TurnEndEvent(message=_snapshot(message)))
+            await _emit(emit, AgentEndEvent(messages=list(new_messages)))
+            return
+
+        tool_calls = [block for block in message.content if isinstance(block, ToolCall)]
+        tool_results: list[ToolResultMessage] = []
+        if tool_calls:
+            # ``length`` 意味着输出被 token 上限截断，这批调用可能带着被截断的参数：
+            # 全部判失败，让模型重新发起，而不是拿半截参数去动文件系统。
+            tool_results = (
+                await _fail_truncated_tool_calls(tool_calls, config, emit)
+                if message.stop_reason == "length"
+                else await _execute_tool_calls(context, tool_calls, config, signal, emit)
+            )
+            context.messages.extend(tool_results)
+            new_messages.extend(tool_results)
+
+        await _emit(
+            emit,
+            TurnEndEvent(
+                message=_snapshot(message),
+                tool_results=[_snapshot(result) for result in tool_results],
+            ),
+        )
+
+        if not tool_calls:
+            await _emit(emit, AgentEndEvent(messages=list(new_messages)))
+            return
 
 
 async def _stream_assistant_response(
@@ -287,6 +344,206 @@ async def _stream_assistant_response(
         await _emit(emit, MessageStartEvent(message=_snapshot(final)))
     await _emit(emit, MessageEndEvent(message=_snapshot(final)))
     return final
+
+
+# ------------------------------------------------------------------------ 工具
+
+
+async def run_tool_call(
+    tool_call: ToolCall,
+    *,
+    tools: Sequence[AgentTool],
+    clock: Clock,
+    signal: CancelToken | None = None,
+    on_update: ToolUpdateSink | None = None,
+) -> AgentToolCallOutcome:
+    """跑一次工具调用：修补参数 → 校验 → 执行，返回最终产出。
+
+    不抛异常、不发事件、不写转录。三条失败路径各有各的处理，但出口相同（``is_error``）：
+
+    - **未知工具**：模型调用了一个没注册的名字。不执行，直接给错误结果。
+    - **参数非法**：``prepare_arguments`` 先修补（旧字段名 → 新字段名），再按 schema 校验。
+      修补或校验抛出的异常被翻译成错误结果，工具本身**不会**被调用。
+    - **工具抛异常**：捕获，翻译成错误结果。循环继续——工具崩溃不该让整次 run 崩掉。
+
+    单独抽成公开函数，是因为"跑一次工具调用"是 S07 的并发、S18/S19 的扩展工具共用的
+    同一段逻辑；把它们各自的实现散在循环里，钩子迟早会漏一条路径。
+    """
+    tool = next((candidate for candidate in tools if candidate.name == tool_call.name), None)
+    if tool is None:
+        return AgentToolCallOutcome(
+            tool_call=tool_call,
+            result=_error_result(f"Tool {tool_call.name} not found"),
+            is_error=True,
+        )
+
+    try:
+        prepared = tool_call
+        if tool.prepare_arguments is not None:
+            prepared = replace(tool_call, arguments=tool.prepare_arguments(tool_call.arguments))
+        arguments = validate_tool_arguments(tool.parameters, prepared)
+    except Exception as error:  # 参数修补与校验的失败都是"这条调用不成立"
+        return AgentToolCallOutcome(
+            tool_call=tool_call,
+            result=_error_result(_describe(error)),
+            is_error=True,
+        )
+
+    started = clock.monotonic_ms()
+    try:
+        result = await tool.execute(
+            tool_call.id, arguments, signal, on_update if on_update is not None else _ignore_update
+        )
+    except Exception as error:
+        return AgentToolCallOutcome(
+            tool_call=tool_call,
+            result=_error_result(_describe(error)),
+            is_error=True,
+            duration_ms=clock.monotonic_ms() - started,
+        )
+    return AgentToolCallOutcome(
+        tool_call=tool_call,
+        result=result,
+        is_error=result.is_error,
+        duration_ms=clock.monotonic_ms() - started,
+    )
+
+
+async def _execute_tool_calls(
+    context: AgentContext,
+    tool_calls: Sequence[ToolCall],
+    config: AgentLoopConfig,
+    signal: CancelToken | None,
+    emit: AgentEventSink,
+) -> list[ToolResultMessage]:
+    """顺序执行一批工具调用，返回与调用顺序一致的工具结果消息。
+
+    顺序执行的意思是"准备、执行、收尾、发结果"整套走完再开始下一个调用，不是"并发
+    启动后按顺序收尾"。因此第 n 个调用开始时，前 n-1 个结果消息已经在转录里了。
+    """
+    messages: list[ToolResultMessage] = []
+    for tool_call in tool_calls:
+        await _emit_tool_call_start(tool_call, emit)
+        outcome = await run_tool_call(
+            tool_call,
+            tools=context.tools,
+            clock=config.clock,
+            signal=signal,
+            on_update=_update_sink(tool_call, emit),
+        )
+        messages.append(await _finish_tool_call(outcome, config, emit))
+    return messages
+
+
+async def _fail_truncated_tool_calls(
+    tool_calls: Sequence[ToolCall],
+    config: AgentLoopConfig,
+    emit: AgentEventSink,
+) -> list[ToolResultMessage]:
+    """``stop_reason="length"``：整批调用判失败，一个都不执行。
+
+    流式工具参数用"尽力修复"的解析器收尾，截断后的参数可能**恰好**是合法 JSON，
+    甚至能过 schema 校验——然后拿着残缺的路径或命令去改文件。判断"这批参数是否完整"
+    并不比判断"输出是否被截断"更可靠，所以上游的选择是整批拒绝，Python 侧照做。
+    """
+    messages: list[ToolResultMessage] = []
+    for tool_call in tool_calls:
+        await _emit_tool_call_start(tool_call, emit)
+        outcome = AgentToolCallOutcome(
+            tool_call=tool_call,
+            result=_error_result(
+                f'Tool call "{tool_call.name}" was not executed: the response hit the '
+                "output token limit, so its arguments may be truncated. "
+                "Re-issue the tool call with complete arguments."
+            ),
+            is_error=True,
+        )
+        messages.append(await _finish_tool_call(outcome, config, emit))
+    return messages
+
+
+async def _emit_tool_call_start(tool_call: ToolCall, emit: AgentEventSink) -> None:
+    await _emit(
+        emit,
+        ToolExecutionStartEvent(
+            tool_call_id=tool_call.id,
+            tool_name=tool_call.name,
+            args=_snapshot(tool_call.arguments),
+        ),
+    )
+
+
+async def _finish_tool_call(
+    outcome: AgentToolCallOutcome,
+    config: AgentLoopConfig,
+    emit: AgentEventSink,
+) -> ToolResultMessage:
+    """发 ``tool_execution_end``，再造并发工具结果消息。返回的消息已可写进转录。
+
+    事件先于消息：订阅者看到"执行结束"时，手里已经有完整结果；随后到达的
+    ``message_start`` 只是说"它进转录了"。
+    """
+    await _emit(
+        emit,
+        ToolExecutionEndEvent(
+            tool_call_id=outcome.tool_call.id,
+            tool_name=outcome.tool_call.name,
+            result=_snapshot(outcome.result),
+            is_error=outcome.is_error,
+            duration_ms=outcome.duration_ms,
+        ),
+    )
+    message = _tool_result_message(outcome, config)
+    await _emit(emit, MessageStartEvent(message=_snapshot(message)))
+    await _emit(emit, MessageEndEvent(message=_snapshot(message)))
+    return message
+
+
+def _tool_result_message(
+    outcome: AgentToolCallOutcome,
+    config: AgentLoopConfig,
+) -> ToolResultMessage:
+    """工具产出 → 转录里的 ``toolResult`` 消息。
+
+    ``tool_call_id`` 是唯一关联依据：模型看到的是"我调了 call_1，回来一条带 call_1 的
+    结果"。这条消息缺了 id，或者 id 对不上，Provider 会拒掉整个请求。
+    """
+    return ToolResultMessage(
+        tool_call_id=outcome.tool_call.id,
+        tool_name=outcome.tool_call.name,
+        content=list(outcome.result.content),
+        details=outcome.result.details,
+        usage=outcome.result.usage,
+        is_error=outcome.is_error,
+        duration_ms=outcome.duration_ms,
+        timestamp=config.clock.now_ms(),
+    )
+
+
+def _update_sink(tool_call: ToolCall, emit: AgentEventSink) -> ToolUpdateSink:
+    """把工具上报的进度包成 ``tool_execution_update`` 事件。"""
+
+    async def sink(partial: AgentToolResult) -> None:
+        await _emit(
+            emit,
+            ToolExecutionUpdateEvent(
+                tool_call_id=tool_call.id,
+                tool_name=tool_call.name,
+                args=_snapshot(tool_call.arguments),
+                partial_result=_snapshot(partial),
+            ),
+        )
+
+    return sink
+
+
+async def _ignore_update(_result: AgentToolResult) -> None:
+    """没有订阅者时的进度回调：什么都不做，但仍然是 async（见 ``ToolUpdateSink``）。"""
+
+
+def _error_result(message: str) -> AgentToolResult:
+    """错误结果的统一形状：一段文本 + 空 ``details``（与上游一致）。"""
+    return AgentToolResult(content=[TextContent(text=message)], details={})
 
 
 # ------------------------------------------------------------------------ 失败
@@ -402,9 +659,9 @@ async def _resolve[T](value: T | Awaitable[T]) -> T:
     return value
 
 
-def _snapshot[T](message: T) -> T:
-    """事件的快照。订阅者改事件里的消息，不能改到转录。"""
-    return copy.deepcopy(message)
+def _snapshot[T](value: T) -> T:
+    """事件的快照。订阅者改事件里的消息或结果，不能改到转录。"""
+    return copy.deepcopy(value)
 
 
 def _with_thinking_level(message: AssistantMessage, config: AgentLoopConfig) -> AssistantMessage:
@@ -424,4 +681,5 @@ __all__ = [
     "agent_loop_continue",
     "run_agent_loop",
     "run_agent_loop_continue",
+    "run_tool_call",
 ]

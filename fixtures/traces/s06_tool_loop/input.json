@@ -1,0 +1,42 @@
+{
+  "description": "S06 工具闭环：模型先调用 read 工具，工具结果进转录，模型再基于它回答。工具固定耗时 7 毫秒、faux 分块固定 16 字符、调用 id 写死，整条事件流可以逐字段比对",
+  "model": { "provider": "faux", "id": "faux-1" },
+  "provider": { "chunk_size": [4, 4], "seed": 0 },
+  "clock_ms": 1760000000000,
+  "context": [
+    { "role": "system", "content": "你是 ppi 的回归测试助手，回答只用一句话。" }
+  ],
+  "prompts": [
+    { "role": "user", "content": "读一下 README.md，用一句话说明它讲什么。" }
+  ],
+  "tools": [
+    {
+      "name": "read",
+      "label": "Read",
+      "description": "读取一个文本文件",
+      "parameters": {
+        "type": "object",
+        "properties": { "path": { "type": "string", "description": "文件路径" } },
+        "required": ["path"],
+        "additionalProperties": false
+      },
+      "duration_ms": 7,
+      "result": {
+        "content": [{ "type": "text", "text": "# ppi\n\nPi Agent Harness 的 Python 重构。" }],
+        "details": { "path": "README.md", "lines": 3 }
+      }
+    }
+  ],
+  "script": [
+    {
+      "tool_calls": [
+        { "id": "call_1", "name": "read", "arguments": { "path": "README.md" } }
+      ],
+      "stop_reason": "toolUse"
+    },
+    {
+      "text": "README 说明这个仓库在做 Pi Agent Harness 的 Python 重构。",
+      "stop_reason": "stop"
+    }
+  ]
+}

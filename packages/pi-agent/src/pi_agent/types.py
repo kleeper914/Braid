@@ -12,7 +12,7 @@
 - :class:`AgentLoopConfig` —— run 期间的可替换配置：模型、两个上下文钩子、凭证钩子、
   流式选项、时钟。循环本身不读环境变量、不建 HTTP 客户端。
 - :class:`AgentEvent` —— 循环对外发出的全部事件。UI、JSON 模式、RPC、测试都消费同一套，
-  所以顺序是契约（PLAN §1.3 不变量 3）。
+  所以顺序是契约（PLAN §1.3 不变量 3）。S06 起包含工具执行的三类事件。
 
 两处刻意与上游不同，原因写在 ``docs/learning/007-minimal-agent-loop.md``：
 
@@ -29,11 +29,13 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import ClassVar, Literal, Protocol
 
+from pi_agent.tools import AgentTool, AgentToolResult
 from pi_ai.cancel import CancelToken
 from pi_ai.event_stream import AssistantMessageEventStream
 from pi_ai.types import (
     AssistantMessage,
     AssistantMessageEvent,
+    JsonValue,
     Message,
     Model,
     SimpleStreamOptions,
@@ -113,9 +115,15 @@ class AgentContext:
     ``messages`` 是**进入本次 run 时**的转录。循环会往里追加用户消息、partial 助手消息、
     工具结果，所以 :func:`agent_loop` 会先复制一份：调用方交出来的列表不会被改写，
     但消息对象本身共享（值语义相同）。
+
+    ``tools`` 是**可执行**的工具集合，与转录里声明的工具集是两件事：转录中的系统消息
+    声明"模型可以调用什么"，``tools`` 决定"我们真的能执行什么"。两者的差异要显式告知
+    模型（S11 的 ``declareToolChanges``），否则模型会调用一个不存在的工具，或者看不到
+    一个明明可以用的工具。
     """
 
     messages: list[AgentMessage] = field(default_factory=list[AgentMessage])
+    tools: list[AgentTool] = field(default_factory=list[AgentTool])
 
 
 @dataclass(slots=True, kw_only=True)
@@ -182,9 +190,9 @@ class TurnStartEvent:
 class TurnEndEvent:
     """一个回合结束：助手消息已有终态，本回合的工具结果消息也都发完了。
 
-    ``message`` 是助手消息本体。S05 还没有工具，``tool_results`` 恒为空——字段保留是
-    因为它是事件协议的一部分（S13 的 JSON 模式直接按这个形状输出），删掉会让下游在
-    S06 改一次格式。
+    ``message`` 是助手消息本体。``tool_results`` 是本回合产生的工具结果消息，顺序与助手
+    消息里的调用顺序一致；没有工具调用时为空。这批消息此时已经进过转录（先 ``message_start``
+    / ``message_end``，再 ``turn_end``），所以订阅者拿到 ``turn_end`` 时上下文是全的。
     """
 
     message: AssistantMessage
@@ -226,7 +234,61 @@ class MessageEndEvent:
     type: ClassVar[Literal["message_end"]] = "message_end"
 
 
-#: 循环对外发出的全部事件。S06 起追加 ``tool_execution_*``。
+@dataclass(slots=True, kw_only=True)
+class ToolExecutionStartEvent:
+    """一次工具调用开始执行。
+
+    ``args`` 是**模型给出的原文**，修补与校验都可能失败，这时订阅者更需要看到"模型到底说了
+    什么"。想看执行用的参数，看工具结果消息的 ``details``。
+    """
+
+    tool_call_id: str
+    tool_name: str
+    args: dict[str, JsonValue]
+
+    type: ClassVar[Literal["tool_execution_start"]] = "tool_execution_start"
+
+
+@dataclass(slots=True, kw_only=True)
+class ToolExecutionUpdateEvent:
+    """工具中途上报的进度。内容由工具决定（"已读 3 个文件"这类），转录不记录。
+
+    一条规则：``partial_result`` 只是**给 UI 看的进度**，最终结果在 ``tool_execution_end``
+    里。UI 必须用后者覆盖它，否则长任务结束时会停在最后一次进度上。
+    """
+
+    tool_call_id: str
+    tool_name: str
+    args: dict[str, JsonValue]
+    partial_result: AgentToolResult
+
+    type: ClassVar[Literal["tool_execution_update"]] = "tool_execution_update"
+
+
+@dataclass(slots=True, kw_only=True)
+class ToolExecutionEndEvent:
+    """一次工具调用结束：结果、错误标记、耗时。
+
+    它一定先于对应的 ``message_start`` / ``message_end``（工具结果消息）。顺序反了的话，
+    订阅者会先看到"结果消息进入转录"，后看到"产生这条结果的执行结束"。
+    """
+
+    tool_call_id: str
+    tool_name: str
+    result: AgentToolResult
+    is_error: bool
+    #: ``execute`` 本身耗掉的毫秒数（单调时钟）。未执行时为 ``None``。
+    duration_ms: int | None = None
+
+    type: ClassVar[Literal["tool_execution_end"]] = "tool_execution_end"
+
+
+#: 循环对外发出的全部事件。
+#:
+#: 顺序契约：``agent_start`` → 每个回合 ``turn_start`` → 消息/工具事件 → ``turn_end`` →
+#: 下一个 ``turn_start`` 或 ``agent_end``。工具批次的内部顺序（S06 顺序执行）是
+#: ``tool_execution_start`` →（0..n 个 ``tool_execution_update``）→ ``tool_execution_end``
+#: → 该调用的工具结果消息。
 type AgentEvent = (
     AgentStartEvent
     | AgentEndEvent
@@ -235,6 +297,9 @@ type AgentEvent = (
     | MessageStartEvent
     | MessageUpdateEvent
     | MessageEndEvent
+    | ToolExecutionStartEvent
+    | ToolExecutionUpdateEvent
+    | ToolExecutionEndEvent
 )
 
 __all__ = [
@@ -251,6 +316,9 @@ __all__ = [
     "MessageStartEvent",
     "MessageUpdateEvent",
     "StreamFn",
+    "ToolExecutionEndEvent",
+    "ToolExecutionStartEvent",
+    "ToolExecutionUpdateEvent",
     "TransformContext",
     "TurnEndEvent",
     "TurnStartEvent",

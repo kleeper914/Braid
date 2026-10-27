@@ -6,6 +6,9 @@
 S05 提供最小 Agent Loop：给定一段 prompt，完成一次完整的流式助手回合
 （``agent_start → turn_start → 消息 → 助手流 → turn_end → agent_end``），
 失败与取消都以消息形式收尾，不抛穿到调用方。
+
+S06 加工具闭环：助手发出 ``toolCall``，循环校验参数、顺序执行工具、把结果作为
+``toolResult`` 消息送回模型，再跑一回合。工具失败一律变成 ``is_error=True`` 的结果。
 """
 
 from __future__ import annotations
@@ -18,6 +21,15 @@ from pi_agent.loop import (
     agent_loop_continue,
     run_agent_loop,
     run_agent_loop_continue,
+    run_tool_call,
+)
+from pi_agent.tools import (
+    AgentTool,
+    AgentToolCallOutcome,
+    AgentToolResult,
+    PrepareArguments,
+    ToolExecute,
+    ToolUpdateSink,
 )
 from pi_agent.types import (
     AgentContext,
@@ -33,6 +45,9 @@ from pi_agent.types import (
     MessageStartEvent,
     MessageUpdateEvent,
     StreamFn,
+    ToolExecutionEndEvent,
+    ToolExecutionStartEvent,
+    ToolExecutionUpdateEvent,
     TransformContext,
     TurnEndEvent,
     TurnStartEvent,
@@ -49,12 +64,21 @@ __all__ = [
     "AgentLoopConfig",
     "AgentMessage",
     "AgentStartEvent",
+    "AgentTool",
+    "AgentToolCallOutcome",
+    "AgentToolResult",
     "ConvertToLlm",
     "GetApiKey",
     "MessageEndEvent",
     "MessageStartEvent",
     "MessageUpdateEvent",
+    "PrepareArguments",
     "StreamFn",
+    "ToolExecute",
+    "ToolExecutionEndEvent",
+    "ToolExecutionStartEvent",
+    "ToolExecutionUpdateEvent",
+    "ToolUpdateSink",
     "TransformContext",
     "TurnEndEvent",
     "TurnStartEvent",
@@ -63,4 +87,5 @@ __all__ = [
     "agent_loop_continue",
     "run_agent_loop",
     "run_agent_loop_continue",
+    "run_tool_call",
 ]

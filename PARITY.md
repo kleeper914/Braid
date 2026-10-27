@@ -59,6 +59,14 @@
 | P-20 | 事件里的消息是否复制 | `message_start` / `message_update` 用对象展开做浅拷贝，多个事件共享同一个 `content` 数组；`message_end` / `turn_end` 直接传消息本体 | 上述事件里的消息一律 `copy.deepcopy`；`agent_end.messages` 顶层列表复制、消息本体与 `stream.result()` 相同 | 契约要求"订阅者改事件不影响转录"（PLAN §8 的 partial 别名污染）。上游的浅拷贝让"边流边读已有事件"的订阅者看到已变化的内容。代价：每个事件一次深拷贝，单条消息的量级可忽略；长会话的 `agent_end` 每次 run 多一次 O(n) 复制 | `test_event_messages_are_snapshots` |
 | P-21 | `turn_end.message` 的类型 | `AgentMessage`（运行时永远是助手消息） | `AssistantMessage` | 事件消费方（S13 的 JSON 模式、S17 的 RPC）都要读 `stop_reason` 与 `error_message`，收窄类型省掉每处 `isinstance`。代价：如果将来 `turn_end` 需要承载非助手消息，要放宽类型 | `test_text_turn_event_order`（断言 `turn_end.message` 是 `AssistantMessage` 且带 `stop_reason`） |
 
+### S06 工具调用闭环（顺序执行）
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-22 | 工具批次执行模式 | `AgentLoopConfig.toolExecution` 默认 `"parallel"`：预检串行、允许的工具并发执行，`tool_execution_end` 按完成顺序发，结果消息按助手源顺序发 | 固定**顺序执行**（准备、执行、收尾、发结果，一个调用做完再下一个）；没有 `toolExecution` 配置项，也没有 `AgentTool.executionMode` | PLAN S06 的目标就是"顺序执行"这一条闭环；并发要处理"结果按源顺序、结束事件按完成顺序"两套顺序，属于 S07 的内容，混进来会让本切片的 golden 与事件契约同时变两次。代价：同一批里的独立工具（读三个文件）只能排队。S07 改成默认并发时删除本行 | `test_multiple_tool_calls_run_one_at_a_time` |
+| P-23 | 工具参数校验 | `validateToolArguments` 先 `Value.Convert` + `coerceWithJsonSchema` 做类型强制转换（`"5"`→`5`、`"true"`→`true`、`null`→`0`/`""`/`false`），并用 `normalizeOptionalNulls` 删掉可选字段的显式 `null` | 按 JSON Schema 严格判定，类型不符即失败；也不把可选字段的显式 `null` 删掉 | 那套转换是 40 多家 Provider 的参数口味差异（属于厂商适配），会掩盖"模型给了错类型"这个事实。严格判定把问题交回模型，错误信息里带字段路径与收到的原文，模型能自己改对。代价：模型若习惯把整数写成字符串，会多一次失败往返 | `test_string_where_integer_expected_is_rejected_not_coerced`、`test_bool_is_not_an_integer` |
+| P-24 | 工具结果的副本语义 | `tool_execution_end.result` 传对象本体；`createToolResultMessage` 直接把 `result.content` 数组放进消息（两边共享同一个数组） | 事件里的结果 `copy.deepcopy`；进消息时内容列表再复制一次 | 与 P-20 同一条规则延伸到工具事件：订阅者或工具自己留着的引用改不动转录。代价：每次工具调用多一次深拷贝；工具结果含大段文本时（S10 的 `read`）是 O(n) 复制，相对于一次模型往返可以忽略 | `test_tool_events_are_snapshots`、`test_tool_result_is_copied_into_the_transcript`、`test_async_event_sink_cannot_corrupt_the_tool_result` |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：
@@ -89,8 +97,9 @@
 | Anthropic / Google / Bedrock Provider | T1（可选轨道） |
 | Faux 的 `tokensPerSecond` 节流、`deferred` 延迟回取 | 不移植（PLAN §2.6） |
 | `AgentMessage` 的具体自定义角色（`bashExecution`/`custom`/…）与声明合并机制 | S12/S18（S05 已提供 `CustomAgentMessage` 接入点与 `convert_to_llm` 投影） |
-| 工具执行（`tool_execution_*` 事件、参数校验、结果消息） | S06 |
-| 并行工具、`beforeToolCall` / `afterToolCall` | S07 |
+| 并行工具、`beforeToolCall` / `afterToolCall`、`terminate` 早停 | S07 |
+| 工具装载声明（`declareToolChanges`，`toolsAdded` / `toolsRemoved` 的差异计算） | S11（S06 的可执行工具在 `AgentContext.tools`，声明要由调用方自己写进系统消息） |
+| 工具的 `outputSchema` 与 `structuredContent` 校验 | 没有调用方（S19 的 MCP 工具接入时才需要）；`structured_content` 字段本身已按原样保留 |
 | steering / follow-up 队列、`finishTurn` / `prepareRequest` / `prepareNextTurn` 钩子 | S08 |
 | `agent_settled`、会话级事件 | S12 |
 | 会话 entry 的 ISO 8601 时间戳、JSONL 树 | S09 |

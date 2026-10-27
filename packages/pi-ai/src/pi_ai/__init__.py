@@ -101,6 +101,7 @@ from pi_ai.types import (
 )
 from pi_ai.utils.clock import Clock, FakeClock, SystemClock
 from pi_ai.utils.json import json_text, parse_tool_call_arguments, repair_json
+from pi_ai.validation import ToolArgumentsError, validate_tool_arguments
 from pi_ai.wire import (
     WireError,
     content_text,
@@ -166,6 +167,7 @@ __all__ = [
     "ThinkingEndEvent",
     "ThinkingStartEvent",
     "Tool",
+    "ToolArgumentsError",
     "ToolCall",
     "ToolCallArgumentsStream",
     "ToolCallDeltaEvent",
@@ -199,4 +201,5 @@ __all__ = [
     "parse_tool_call_arguments",
     "repair_json",
     "system_message_text",
+    "validate_tool_arguments",
 ]

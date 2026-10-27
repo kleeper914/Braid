@@ -13,6 +13,7 @@
 | 005 | [OpenAI-compatible Provider：把一家厂商的 SSE 归一化成事件协议](./005-openai-compatible-provider.md) | S03 | 完成 |
 | 006 | [模型注册、凭证与 Stream Facade：把"用哪个模型、以谁的身份、走哪条传输"拆开](./006-models-auth-facade.md) | S04 | 完成 |
 | 007 | [最小 Agent Loop：把一次 prompt 变成一串事件和一条转录](./007-minimal-agent-loop.md) | S05 | 完成 |
+| 008 | [工具调用闭环：让模型的一次调用变成一条可重放的消息](./008-tool-call-loop.md) | S06 | 完成 |
 
 相关文档：
 
@@ -33,6 +34,9 @@
 - `007` 的 §2.2-1 记了 **Protocol 在 pyright strict 下被否掉的三次尝试**，以及最终为什么
   用 `Message | CustomAgentMessage` 联合类型。§4.3 是两次"删分支看测试变红"的真实结果，
   重构失败收尾与快照逻辑之前先读那一节。
+- `008` 的 §2.2-1 说明**参数校验为什么在 `pi-ai`**（工具的 schema 属于模型边界协议），
+  §2.3 列出 PLAN 草图里被砍掉的四个字段及其理由。§4.3 的第四个反向实验记了一次
+  "测试路径没走到，所以删掉防护也不会变红"的教训：写断言前先确认它真的能失败。
 
 ## 阅读顺序
 

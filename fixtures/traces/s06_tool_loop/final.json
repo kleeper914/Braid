@@ -1,0 +1,99 @@
+{
+  "stop_reason": "stop",
+  "text": "README 说明这个仓库在做 Pi Agent Harness 的 Python 重构。",
+  "thinking_level": "off",
+  "usage": {
+    "input": 39,
+    "output": 12,
+    "total_tokens": 51
+  },
+  "messages": [
+    {
+      "role": "user",
+      "content": "读一下 README.md，用一句话说明它讲什么。",
+      "timestamp": 1760000000000
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "toolCall",
+          "id": "call_1",
+          "name": "read",
+          "arguments": {
+            "path": "README.md"
+          }
+        }
+      ],
+      "api": "faux",
+      "provider": "faux",
+      "model": "faux-1",
+      "thinkingLevel": "off",
+      "usage": {
+        "input": 16,
+        "output": 7,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 23,
+        "cost": {
+          "input": 0.0,
+          "output": 0.0,
+          "cacheRead": 0.0,
+          "cacheWrite": 0.0,
+          "total": 0.0
+        }
+      },
+      "stopReason": "toolUse",
+      "timestamp": 1760000000000,
+      "durationMs": 0
+    },
+    {
+      "role": "toolResult",
+      "toolCallId": "call_1",
+      "toolName": "read",
+      "content": [
+        {
+          "type": "text",
+          "text": "# ppi\n\nPi Agent Harness 的 Python 重构。"
+        }
+      ],
+      "details": {
+        "path": "README.md",
+        "lines": 3
+      },
+      "isError": false,
+      "timestamp": 1760000000000,
+      "durationMs": 7
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "README 说明这个仓库在做 Pi Agent Harness 的 Python 重构。"
+        }
+      ],
+      "api": "faux",
+      "provider": "faux",
+      "model": "faux-1",
+      "thinkingLevel": "off",
+      "usage": {
+        "input": 39,
+        "output": 12,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 51,
+        "cost": {
+          "input": 0.0,
+          "output": 0.0,
+          "cacheRead": 0.0,
+          "cacheWrite": 0.0,
+          "total": 0.0
+        }
+      },
+      "stopReason": "stop",
+      "timestamp": 1760000000000,
+      "durationMs": 0
+    }
+  ]
+}
