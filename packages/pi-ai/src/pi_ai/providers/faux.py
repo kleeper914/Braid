@@ -44,6 +44,7 @@ from pi_ai.types import (
     Message,
     Model,
     ModelCost,
+    SimpleStreamOptions,
     StartEvent,
     StopReason,
     StreamOptions,
@@ -238,6 +239,24 @@ class FauxProvider:
         return self._provider
 
     @property
+    def id(self) -> str:
+        """Provider 协议的注册键（与 :attr:`provider` 同值）。
+
+        两个名字并存：``provider`` 是 S02 就有的属性，``id`` 是 S04 的
+        :class:`pi_ai.models.Provider` 协议要求（与上游 ``Provider.id`` 对齐）。
+        """
+        return self._provider
+
+    @property
+    def env_keys(self) -> tuple[str, ...]:
+        """faux 不需要凭证（keyless），声明为空（S04 的解析规则：空 = 免凭证）。"""
+        return ()
+
+    def get_models(self) -> tuple[Model, ...]:
+        """当前模型目录。满足 :class:`pi_ai.models.Provider` 协议。"""
+        return self._models
+
+    @property
     def models(self) -> tuple[Model, ...]:
         return self._models
 
@@ -298,12 +317,12 @@ class FauxProvider:
         self,
         model: Model,
         context: TranscriptContext,
-        options: StreamOptions | None = None,
+        options: SimpleStreamOptions | None = None,
     ) -> AssistantMessageEventStream:
         """与 :meth:`stream` 相同。上游 faux 的两个入口共用一条实现。
 
-        S04 引入 ``SimpleStreamOptions``（多一个 ``reasoning``）后，类型会收窄，
-        实现仍然共享。
+        ``SimpleStreamOptions`` 比 ``StreamOptions`` 多一个 ``reasoning``；faux 不模拟
+        思考强度对响应的影响，所以直接复用 :meth:`stream`。
         """
         return self.stream(model, context, options)
 

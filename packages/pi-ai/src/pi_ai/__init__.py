@@ -4,18 +4,35 @@
 契约：不得导入 pi_agent / pi_coding_agent（PLAN §3.2）。
 
 S01 提供协议类型与 wire 映射；S02 加上事件流与 Faux Provider；S03 加上真实
-OpenAI 兼容端点（SSE 解析、流式工具参数、请求/响应映射）。
+OpenAI 兼容端点（SSE 解析、流式工具参数、请求/响应映射）；S04 加上模型注册表、
+凭证解析链与 Stream Facade。
 """
 
 from __future__ import annotations
 
 from typing import Final
 
+from pi_ai.auth import (
+    AuthResolver,
+    ChainedAuthResolver,
+    ConfigFileAuthResolver,
+    EnvAuthResolver,
+    HasEnvKeys,
+)
 from pi_ai.cancel import CancelToken
 from pi_ai.event_stream import (
     AssistantMessageEventStream,
     EventStream,
     StreamEndedWithoutResult,
+)
+from pi_ai.models import (
+    EXTENDED_THINKING_LEVELS,
+    Models,
+    ModelsError,
+    ModelsErrorCode,
+    Provider,
+    clamp_thinking_level,
+    get_supported_thinking_levels,
 )
 from pi_ai.providers.faux import (
     FauxProvider,
@@ -95,14 +112,19 @@ from pi_ai.wire import (
 __version__: Final[str] = "0.1.0"
 
 __all__ = [
+    "EXTENDED_THINKING_LEVELS",
     "AssistantMessage",
     "AssistantMessageEvent",
     "AssistantMessageEventStream",
+    "AuthResolver",
     "CancelToken",
+    "ChainedAuthResolver",
     "Clock",
+    "ConfigFileAuthResolver",
     "ContentBlock",
     "Cost",
     "DoneEvent",
+    "EnvAuthResolver",
     "ErrorEvent",
     "EventStream",
     "FakeClock",
@@ -110,6 +132,7 @@ __all__ = [
     "FauxProviderState",
     "FauxResponse",
     "FauxResponseFactory",
+    "HasEnvKeys",
     "ImageContent",
     "JsonValue",
     "Message",
@@ -118,8 +141,12 @@ __all__ = [
     "ModelCost",
     "ModelInput",
     "ModelThinkingLevel",
+    "Models",
+    "ModelsError",
+    "ModelsErrorCode",
     "OpenAICompatConfig",
     "OpenAICompatProvider",
+    "Provider",
     "ProviderError",
     "SimpleStreamOptions",
     "SseDecoder",
@@ -152,6 +179,7 @@ __all__ = [
     "WireError",
     "__version__",
     "build_chat_completions_request",
+    "clamp_thinking_level",
     "collapse_system_messages",
     "content_text",
     "convert_messages",
@@ -163,6 +191,7 @@ __all__ = [
     "get_current_system_message",
     "get_current_system_text",
     "get_current_tools",
+    "get_supported_thinking_levels",
     "iter_sse_payloads",
     "json_text",
     "message_from_wire",

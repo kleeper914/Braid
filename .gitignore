@@ -19,5 +19,8 @@ htmlcov/
 pi/
 
 .workbuddy
-
+.env.example
+.env
 .DS_store
+
+graphify-out/

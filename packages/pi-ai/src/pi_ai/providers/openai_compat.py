@@ -259,16 +259,38 @@ class OpenAICompatProvider:
         *,
         client: httpx.AsyncClient | None = None,
         clock: Clock | None = None,
+        provider_id: str = "openai-compat",
+        env_keys: Sequence[str] = (),
+        models: Sequence[Model] = (),
     ) -> None:
         self._config = config
         self._client = client
         self._clock: Clock = clock if clock is not None else SystemClock()
+        # S04：注册进 Models 所需的身份与目录。默认值让 S03 的裸用法不变；
+        # 注册时由调用方给全（provider_id="deepseek"、env_keys=("DEEPSEEK_API_KEY",)…）。
+        self._id = provider_id
+        self._env_keys = tuple(env_keys)
+        self._models = tuple(models)
         # 后台任务必须有人持有引用，否则可能被 GC；结束即移除。
         self._background: set[asyncio.Task[None]] = set()
 
     @property
     def config(self) -> OpenAICompatConfig:
         return self._config
+
+    @property
+    def id(self) -> str:
+        """Provider 协议的注册键（S04 :class:`pi_ai.models.Provider`）。"""
+        return self._id
+
+    @property
+    def env_keys(self) -> tuple[str, ...]:
+        """该端点声明认识的凭证环境变量，如 ``("DEEPSEEK_API_KEY",)``。"""
+        return self._env_keys
+
+    def get_models(self) -> tuple[Model, ...]:
+        """注册时给的模型目录。适配器本身不发现模型（目录由调用方维护）。"""
+        return self._models
 
     # ------------------------------------------------------------------ 流式入口
 

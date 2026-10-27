@@ -44,6 +44,13 @@
 | P-15 | 请求映射（工具结果图片） | 工具结果含图片且 `model.input` 包含 `image` 时，追加一条 user 消息带 `image_url` | 只发占位文本 `(see attached image)`，不追加图片消息 | S03 非目标写明"图片先留接口"；完整链路要先有图片缩放/尺寸策略，而那属于 S10 的 `read` 工具产出图片块。代价：截图类工具的结果模型看不到，只能看到占位文本 | `test_convert_messages_describes_image_only_tool_results` |
 | P-16 | 流式 JSON（预览） | 增量状态机（450 行），非法代理项按 UTF-16 码元原样保留 | 每次 `snapshot()` 重扫累积文本；孤立代理项替换为 `U+FFFD` | 工具参数规模小（几十到几千字符），重扫的成本可忽略，换来"单一纯函数、可与 `json.loads` 对拍"的可验证性。孤立代理项在 Python 里能存进 `str` 却无法编码成 UTF-8，保留它会把错误推迟到写会话文件时。代价：极长参数下是 O(n²)；预览里的孤立代理项显示为 `�`（最终值由 `parse_tool_call_arguments` 决定，不受影响） | `test_snapshot_matches_json_loads_on_valid_documents`、`test_unicode_escape_and_surrogate_pair_decode` |
 
+### S04 模型注册、凭证与 Stream Facade
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-17 | `Models.stream_simple` 的错误时机 | `streamSimple` 走 `lazyStream`，未知 provider 与凭证失败**编码成 `error` 事件**（同步返回一个必然失败的流） | 可判定的检查（provider、图片能力、凭证）在**返回流之前同步抛** `ModelsError`；返回之后的失败仍编码进流 | PLAN S04 契约明确允许（"`stream_simple` 可以在返回流之前同步抛错"）。凭证解析是同步的，检查天然能在返回流前完成；应用代码在发起请求前就能发现配置错误，不用异步等一个必然报错的流。代价：调用方要在 `stream_simple` 外面 try/except；Agent Loop 用 `stream`，不受影响（两者的错误纪律见学习文档 006 §3.2） | `test_missing_credentials_raise_an_actionable_error`、`test_unknown_provider_raises_for_stream_simple` |
+| P-18 | 凭证来源层级 | 显式参数 > 存储凭证（credential store，含 OAuth 刷新与锁）> ambient（环境变量、AWS profile、ADC 文件） | 显式参数 > 环境变量 > 配置文件；没有凭证存储与 OAuth | OAuth、登录流、凭证存储锁按 PLAN §2.6 不移植；配置文件顶替"存储凭证"这一级，链的形状不变。代价：没有"登录一次、长期复用"的能力，凭证只能来自环境或手写文件；接 OAuth 厂商（Anthropic Pro/Max）时要在 S13 之前补 | `test_env_wins_over_config_file`、`test_config_file_is_used_when_env_is_missing` |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：
@@ -56,6 +63,7 @@
 | `diagnostics` | `AssistantMessage` | 进 `extra`（Provider 诊断，只给排查用） |
 | `nestedCalls` | `ToolResultMessage` | 进 `extra`（codemode 嵌套调用记录） |
 | `constrainedSampling` | `Tool` | 进 `extra` |
+| `thinkingLevelMap` | `Model` | 不建模：没有 map 时 `xhigh`/`max` 一律不可用，钳制落到 `high`（与上游"需要显式声明"的规则一致） |
 
 「保留但未建模」的代价：这些字段在 Python 里没有类型，写代码时拿不到补全和校验。
 收益：会话文件的前向兼容不会因为某个 Provider 特有字段而崩，且不需要为不用到的能力
@@ -65,13 +73,13 @@
 
 | 内容 | 归属 |
 |---|---|
-| 模型目录、凭证解析（环境变量/配置文件）、模型能力钳制、`Models` facade | S04 |
-| Provider 兼容矩阵（`thinkingFormat`、缓存控制、grammar tools、`strict`） | S04（按需，不做全量） |
+| 模型目录的网络刷新与本地持久化（`models-store.ts`） | S04 非目标 / 需要时再补 |
+| 凭证地址（`baseUrl`）与凭证派生请求头（GitHub Copilot） | 不移植：目标端点不需要 |
 | 重试、超时策略、错误分类（`status` 已经带在 `ProviderError` 上） | S14 |
 | 会话级 prompt cache（`prompt_cache_key`/`session_id`） | S14 |
 | 压缩、上下文溢出判定 | S15 |
 | Anthropic / Google / Bedrock Provider | T1（可选轨道） |
-| Faux 的多模型、`tokensPerSecond` 节流、`deferred` 延迟回取 | S04 / 不移植（PLAN §2.6） |
+| Faux 的 `tokensPerSecond` 节流、`deferred` 延迟回取 | 不移植（PLAN §2.6） |
 | `AgentMessage` 与自定义角色（`bashExecution`/`custom`/…） | S05（`pi_agent`） |
 | 会话 entry 的 ISO 8601 时间戳、JSONL 树 | S09 |
 | `DeferredHandle` / 延迟结果回取 | 不移植（PLAN §2.6） |
