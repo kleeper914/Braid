@@ -1,10 +1,14 @@
 # 008 — 工具调用闭环（S06）：让模型的一次调用变成一条可重放的消息
 
-> 对应 PLAN.md：**S06 工具调用闭环（顺序执行）**
+> 对应 PLAN.md：**S06 工具调用闭环**
 > 上游基线：Pi 1.4.0（见 [source-baseline.md](./source-baseline.md)）
 > 本次范围：`pi_ai/validation.py`、`pi_agent/tools.py`、`pi_agent/types.py` 的工具事件、
 > `pi_agent/loop.py` 的工具批次、`fixtures/traces/s06_tool_loop/`、`examples/s06_tool_loop.py`、
-> 三份测试文件、PARITY P-22 ~ P-24
+> 三份测试文件、PARITY P-23 / P-24
+>
+> 后续：S07 在本切片批次结构上加入并发执行、`before`/`after` 钩子与 `terminate`
+> （见 [009](./009-parallel-tools-hooks.md)）；本切片当时的临时差异 P-22「固定顺序执行」
+> 已随 S07 删除，默认值改为与上游一致的 `"parallel"`。
 
 ---
 
@@ -191,7 +195,8 @@ validator.Check(args) → 通过则返回 args
 **③ 顺序执行用 `for` 循环，不做"先预检全部、再逐个执行"的两段式。**
 
 两段式是为并发准备的：预检必须串行（它可能弹权限框），执行才能并发。S06 没有并发，两段式
-只会多一个中间列表。代价写进了 PARITY P-22：同一批里的独立工具只能排队。
+只会多一个中间列表。代价当时记进了 PARITY P-22（同一批里的独立工具只能排队），S07 改成
+默认并发时删除了该行。
 
 **④ 后续回合的 `turn_start` 由 `_run_loop` 补发，第一个由 `run_agent_loop` 发。**
 
@@ -227,9 +232,9 @@ UI 不需要区分两种空值形态。
 
 ### 2.4 与 Pi 的行为差异
 
-三条，已记入 [PARITY.md](../../PARITY.md)：
+两条，已记入 [PARITY.md](../../PARITY.md)（S06 当时还有第三条 P-22「固定顺序执行」，
+S07 改为默认并发时删除）：
 
-- **P-22**：工具批次固定顺序执行。上游 `toolExecution` 默认 `"parallel"`。S07 改成默认并发。
 - **P-23**：参数不做类型强制转换，也不删可选字段的显式 `null`。类型不符按校验失败处理。
 - **P-24**：`tool_execution_end.result` 与工具结果消息的内容都是副本。上游共享同一个数组。
 
@@ -449,7 +454,7 @@ uv run pytest -q               295 passed, 3 deselected in 3.10s
 | 空内容规范化成 `[]` | `test_empty_tool_content_becomes_an_empty_list` |
 | 耗时来自单调时钟、未执行时为 `None` | `test_duration_is_measured_with_the_monotonic_clock`、`test_invalid_arguments_fail_before_execution` |
 | 进度事件被转发，且不进转录 | `test_tool_progress_updates_are_forwarded` |
-| 顺序执行（第一个结束第二个才开始） | `test_multiple_tool_calls_run_one_at_a_time` |
+| 批内执行（S06 固定串行；S07 起默认并发，该用例改为断言并发） | `test_multiple_tool_calls_run_concurrently` |
 | 事件与转录隔离 | `test_tool_events_are_snapshots`、`test_tool_result_is_copied_into_the_transcript`、`test_async_event_sink_cannot_corrupt_the_tool_result` |
 | 无论 `stop` 还是 `toolUse`，有工具调用就执行 | `test_tool_calls_are_honored_regardless_of_stop_reason` |
 | 参数校验的路径格式、`root` 标签、排序、类型严格 | `packages/pi-ai/tests/test_validation.py` 全部 11 个用例 |
@@ -481,14 +486,15 @@ uv run pytest -q               295 passed, 3 deselected in 3.10s
 
 ### 4.4 尚未覆盖 / 已知限制
 
-- **没有并发**。同一批里的多个调用严格排队（P-22）。S07 处理。
-- **没有 `beforeToolCall` / `afterToolCall`**。权限拦截、结果改写都还没有接入点。
-- **没有 `terminate`**。"整批结果都为 true 才早停"这条规则属于 S07，`AgentToolResult` 现在
-  没有这个字段，工具无法表达"做完这一步就够了"。
+- **没有并发**。同一批里的多个调用严格排队。S07 已改成"预检串行、执行并发"，见
+  [009](./009-parallel-tools-hooks.md)。
+- **没有 `beforeToolCall` / `afterToolCall`**。权限拦截、结果改写都还没有接入点。S07 已补。
+- **没有 `terminate`**。"整批结果都为 true 才早停"这条规则属于 S07，`AgentToolResult` 当时
+  没有这个字段，工具无法表达"做完这一步就够了"。S07 已补。
 - **批次没有上限**。模型如果一直调用工具，循环不会停。上游的低层循环同样没有上限，这件事
   属于 `AgentSession`（S12）的职责。
-- **取消不会中断工具批次**。`CancelToken` 传给了工具，是否响应由工具自己决定；循环在一批
-  调用之间不检查取消。S07 的并发版本必须在"未开始的调用"上补这一条。
+- **取消不会中断工具批次**。`CancelToken` 传给了工具，是否响应由工具自己决定；S06 的循环在
+  一批调用之间不检查取消。S07 在"未开始的调用"上补了这一条。
 - **`structured_content` 不会进工具结果消息**，与上游一致。程序化调用方目前也拿不到它，
   要等 S19 的 MCP 工具接入才有消费者。
 - **工具声明要调用方自己写**。`AgentContext.tools` 是"能执行什么"，转录里的 `tools_added`
@@ -501,7 +507,8 @@ uv run pytest -q               295 passed, 3 deselected in 3.10s
 
 ## 5. 下一步
 
-S07 在同一处结构上长出并发与钩子，四个落点已经清楚：
+S07 在同一处结构上长出并发与钩子，四个落点当时是这样规划的（实际实现见
+[009](./009-parallel-tools-hooks.md) §2）：
 
 - `AgentLoopConfig` 加 `tool_execution`（默认 `"parallel"`）与 `before_tool_call` /
   `after_tool_call` 两个钩子；`AgentTool` 加 `execution_mode`；

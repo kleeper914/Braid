@@ -3,18 +3,22 @@
 对应上游 `pi/packages/agent/src/types.ts`。这个模块只描述"循环与外界之间的契约"，
 不含任何控制流；控制流在同目录的 :mod:`pi_agent.loop`。
 
-四组类型，职责严格分开：
+五组类型，职责严格分开：
 
 - :class:`AgentMessage` —— **转录里的一条消息**。只看 ``role``，比 LLM 能理解的四种
   角色更宽：应用可以塞自定义角色（上游用声明合并扩展，Python 用 Protocol 结构化匹配），
   由 ``convert_to_llm`` 决定哪些进模型、怎么转换。
 - :class:`AgentContext` —— 一次 run 的输入快照：此刻的转录（S06 起还有可执行工具）。
+- :class:`BeforeToolCallContext` / :class:`AfterToolCallContext` —— 工具执行前后两个
+  钩子的输入；它们的返回值 :class:`BeforeToolCallResult` / :class:`AfterToolCallResult`
+  表达"拦不拦"与"结果改成什么样"。钩子只动单次调用，不动回合边界。
 - :class:`AgentLoopConfig` —— run 期间的可替换配置：模型、两个上下文钩子、凭证钩子、
-  流式选项、时钟。循环本身不读环境变量、不建 HTTP 客户端。
+  流式选项、时钟、工具批次的执行方式与两个工具钩子。循环本身不读环境变量、不建 HTTP 客户端。
 - :class:`AgentEvent` —— 循环对外发出的全部事件。UI、JSON 模式、RPC、测试都消费同一套，
-  所以顺序是契约（PLAN §1.3 不变量 3）。S06 起包含工具执行的三类事件。
+  所以顺序是契约（PLAN §1.3 不变量 3）。S06 起包含工具执行的三类事件，S07 起并发执行
+  让"结束事件顺序"与"结果消息顺序"分离。
 
-两处刻意与上游不同，原因写在 ``docs/learning/007-minimal-agent-loop.md``：
+S05 留下的两处刻意差异，原因写在 ``docs/learning/007-minimal-agent-loop.md``：
 
 1. **``AgentLoopConfig`` 不继承流式选项**。上游让 config 直接展开进
    ``SimpleStreamOptions``；Python 用显式的 ``stream_options`` 字段，避免"把整个配置
@@ -29,18 +33,22 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import ClassVar, Literal, Protocol
 
-from pi_agent.tools import AgentTool, AgentToolResult
+from pi_agent.tools import AgentTool, AgentToolResult, ToolExecutionMode
 from pi_ai.cancel import CancelToken
 from pi_ai.event_stream import AssistantMessageEventStream
 from pi_ai.types import (
     AssistantMessage,
     AssistantMessageEvent,
+    ImageContent,
     JsonValue,
     Message,
     Model,
     SimpleStreamOptions,
+    TextContent,
+    ToolCall,
     ToolResultMessage,
     TranscriptContext,
+    Usage,
 )
 from pi_ai.utils.clock import Clock, SystemClock
 
@@ -126,6 +134,99 @@ class AgentContext:
     tools: list[AgentTool] = field(default_factory=list[AgentTool])
 
 
+# ------------------------------------------------------------------------ 钩子
+
+# 钩子是**工具执行前后**的两个观察点，与 S08 的 steering/follow-up 不是一回事：
+# 后者改的是"下一回合带哪些消息"，钩子改的是"这一次调用做不做、结果长什么样"。
+#
+# 两个钩子都在**参数已校验之后**运行。这个顺序是刻意的：拦截一条参数不合法的调用
+# 没有意义——它本来就不会执行；而权限检查需要看到真实参数（决定放行与否的正是"要动
+# 哪个文件"），所以必须先修补、先校验。
+
+
+@dataclass(slots=True, kw_only=True)
+class BeforeToolCallContext:
+    """``before_tool_call`` 能看到的全部信息。
+
+    ``assistant_message`` 是发起这批调用的那条助手消息。它让钩子能回答"这个调用是模型
+    在什么语境下发起的"（例如消息里同时有 ``rm -rf`` 与一个读文件调用时，只拦前者）。
+    """
+
+    assistant_message: AssistantMessage
+    #: 助手消息里的**原始**调用块：``arguments`` 是模型写的那份原文，未经修补。
+    tool_call: ToolCall
+    #: 已修补、已校验的参数。钩子读这份，不要读 ``tool_call.arguments``。
+    args: dict[str, JsonValue]
+    #: 此刻的上下文快照。钩子可以读，不应改动（改了也不会生效）。
+    context: AgentContext
+
+
+@dataclass(slots=True)
+class BeforeToolCallResult:
+    """``before_tool_call`` 的返回值。全部默认值表示"放行"。
+
+    ``block`` 的含义是"不要执行，但**仍然产出这条调用的结果**"——结果是一条
+    ``is_error=True`` 的消息，内容是 ``reason``。这样模型能看到"我被拦了、为什么"，
+    而不是看到一个悬空的调用。
+    """
+
+    block: bool = False
+    #: 拦截原因，进工具结果内容。省略时用 ``Tool execution was blocked``。
+    reason: str | None = None
+    #: 建议整批到此为止。与其他结果一样：只有整批都为 ``True`` 才生效。
+    terminate: bool = False
+
+
+#: 执行前钩子。同步或异步均可；返回 ``None`` 等价于放行。
+type BeforeToolCall = Callable[
+    [BeforeToolCallContext, CancelToken | None],
+    Awaitable[BeforeToolCallResult | None] | BeforeToolCallResult | None,
+]
+
+
+@dataclass(slots=True, kw_only=True)
+class AfterToolCallContext:
+    """``after_tool_call`` 能看到的全部信息，包含**覆盖之前**的原始结果。"""
+
+    assistant_message: AssistantMessage
+    tool_call: ToolCall
+    args: dict[str, JsonValue]
+    #: 工具刚刚交回的结果。钩子应把它当只读输入。
+    result: AgentToolResult
+    #: 此刻对"这次调用算不算失败"的判定。
+    is_error: bool
+    context: AgentContext
+
+
+@dataclass(slots=True)
+class AfterToolCallResult:
+    """``after_tool_call`` 的部分覆盖。**字段级替换，不做深合并。**
+
+    ``None`` 表示"这个字段不动"。Python 只有一个空值，所以"把 ``details`` 清成空"
+    没有独立的表达方式（PARITY P-26）：想清空 ``content`` 传空列表，想确认没有
+    ``structured_content`` 就同时覆盖 ``content``。
+
+    ``structured_content`` 有一条额外规则：覆盖了 ``content`` 却没给
+    ``structured_content`` 时，原来的结构化结果会被**丢弃**。两者是同一份结果的两种
+    形态，``content`` 换了而 ``structured_content`` 不换，等于交给调用方一份自相矛盾的
+    数据。
+    """
+
+    content: list[TextContent | ImageContent] | None = None
+    details: JsonValue = None
+    structured_content: JsonValue = None
+    is_error: bool | None = None
+    usage: Usage | None = None
+    terminate: bool | None = None
+
+
+#: 执行后钩子。同步或异步均可；返回 ``None`` 等价于不改。
+type AfterToolCall = Callable[
+    [AfterToolCallContext, CancelToken | None],
+    Awaitable[AfterToolCallResult | None] | AfterToolCallResult | None,
+]
+
+
 @dataclass(slots=True, kw_only=True)
 class AgentLoopConfig:
     """一次 run 的配置。
@@ -133,9 +234,10 @@ class AgentLoopConfig:
     ``model`` 只决定请求发给哪个模型；``stream_options`` 管温度、最大输出、思考强度这类
     请求参数；``get_api_key`` 在每次请求前解析凭证（解析不到就交给 ``Models`` 的解析链）。
 
-    其余钩子（``finish_turn``、``prepare_request``、``before_tool_call``…）随 S06–S08
-    逐个加入。现在留空是因为还没有第二个调用点——先加参数再去找用途，只会得到一堆
-    永远不触发的分支。
+    工具批次相关的三项（``tool_execution``、``before_tool_call``、``after_tool_call``）
+    只影响"这一批调用怎么跑、结果能不能改"，不改变事件协议。其余钩子
+    （``finish_turn``、``prepare_request``、``prepare_next_turn``）与分析队列的通道
+    属于 S08：它们改的是回合边界，混进来会把"批内并发"和"回合间调度"两件事搅在一起。
     """
 
     model: Model
@@ -147,8 +249,14 @@ class AgentLoopConfig:
     get_api_key: GetApiKey | None = None
     #: 请求参数。``signal`` 与 ``api_key`` 会被循环覆盖成运行时值。
     stream_options: SimpleStreamOptions = field(default_factory=SimpleStreamOptions)
-    #: 循环自己需要的时间来源：目前只有失败消息的时间戳用它。测试注入 ``FakeClock``。
+    #: 循环自己需要的时间来源：失败消息与工具结果的 ``timestamp``、工具耗时都查它。
     clock: Clock = field(default_factory=SystemClock)
+    #: 工具批次默认执行方式。上游默认 ``"parallel"``，这里与之对齐。
+    tool_execution: ToolExecutionMode = "parallel"
+    #: 执行前钩子（权限、审计、改写参数）。返回 ``block`` 时不执行，但仍产出结果。
+    before_tool_call: BeforeToolCall | None = None
+    #: 执行后钩子（结果改写、补用量）。字段级替换，未提供的字段保留原值。
+    after_tool_call: AfterToolCall | None = None
 
 
 # ---------------------------------------------------------------------- 事件
@@ -236,10 +344,13 @@ class MessageEndEvent:
 
 @dataclass(slots=True, kw_only=True)
 class ToolExecutionStartEvent:
-    """一次工具调用开始执行。
+    """一次工具调用开始预检。
 
     ``args`` 是**模型给出的原文**，修补与校验都可能失败，这时订阅者更需要看到"模型到底说了
     什么"。想看执行用的参数，看工具结果消息的 ``details``。
+
+    预检是串行的，所以这个事件严格按助手消息里的调用顺序发出——即使执行阶段并发，
+    "模型要求了哪几件事、按什么顺序"仍然是一条确定的线。
     """
 
     tool_call_id: str
@@ -269,6 +380,9 @@ class ToolExecutionUpdateEvent:
 class ToolExecutionEndEvent:
     """一次工具调用结束：结果、错误标记、耗时。
 
+    并发执行时它按**完成顺序**发：先跑完的先发，与调用在助手消息里的顺序无关。订阅者
+    因此不能用它来重建调用顺序，要看后续的工具结果消息。
+
     它一定先于对应的 ``message_start`` / ``message_end``（工具结果消息）。顺序反了的话，
     订阅者会先看到"结果消息进入转录"，后看到"产生这条结果的执行结束"。
     """
@@ -286,9 +400,12 @@ class ToolExecutionEndEvent:
 #: 循环对外发出的全部事件。
 #:
 #: 顺序契约：``agent_start`` → 每个回合 ``turn_start`` → 消息/工具事件 → ``turn_end`` →
-#: 下一个 ``turn_start`` 或 ``agent_end``。工具批次的内部顺序（S06 顺序执行）是
-#: ``tool_execution_start`` →（0..n 个 ``tool_execution_update``）→ ``tool_execution_end``
-#: → 该调用的工具结果消息。
+#: 下一个 ``turn_start`` 或 ``agent_end``。工具批次内部有两种可观察的顺序，别混淆：
+#:
+#: - **预检**串行：``tool_execution_start`` 按助手消息里的调用顺序；
+#: - **执行**可并发：``tool_execution_end`` 按完成顺序；随后工具结果消息按源顺序。
+#:
+#: 也就是"结束事件的顺序"与"消息的顺序"可以不一致，这是契约的一部分，不是竞态。
 type AgentEvent = (
     AgentStartEvent
     | AgentEndEvent
@@ -303,6 +420,9 @@ type AgentEvent = (
 )
 
 __all__ = [
+    "AfterToolCall",
+    "AfterToolCallContext",
+    "AfterToolCallResult",
     "AgentContext",
     "AgentEndEvent",
     "AgentEvent",
@@ -310,6 +430,9 @@ __all__ = [
     "AgentLoopConfig",
     "AgentMessage",
     "AgentStartEvent",
+    "BeforeToolCall",
+    "BeforeToolCallContext",
+    "BeforeToolCallResult",
     "ConvertToLlm",
     "GetApiKey",
     "MessageEndEvent",
@@ -317,6 +440,7 @@ __all__ = [
     "MessageUpdateEvent",
     "StreamFn",
     "ToolExecutionEndEvent",
+    "ToolExecutionMode",
     "ToolExecutionStartEvent",
     "ToolExecutionUpdateEvent",
     "TransformContext",

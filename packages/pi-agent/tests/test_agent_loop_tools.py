@@ -8,7 +8,7 @@
    顺序换了，UI 会先看到"结果进转录"再看到"执行结束"。
 3. **失败即结果**：未知工具、参数非法、工具抛异常、输出被截断，四种失败都变成
    ``is_error=True`` 的工具结果，循环继续，run 不中断。
-4. **顺序执行**：第 n 个调用结束时，第 n+1 个还没开始（S06 固定串行，PARITY P-22）。
+4. **批内并发**：默认两个独立调用会同时执行（S07 起与上游对齐），结果消息仍按源顺序。
 
 全部离线：Faux Provider + 注入时钟 + 脚本工具，不发任何网络请求。
 """
@@ -536,16 +536,24 @@ def text_of_result_of(result: AgentToolResult) -> str:
 # -------------------------------------------------------------------- 顺序与快照
 
 
-async def test_multiple_tool_calls_run_one_at_a_time() -> None:
-    order: list[str] = []
+async def test_multiple_tool_calls_run_concurrently() -> None:
+    """默认并发：两个调用互相等对方开始，任意一个被串行执行都会超时。
+
+    S06 曾固定串行（PARITY P-22 已删除），S07 起与上游对齐为 ``"parallel"``。断言用
+    "互等"而不是"看谁先结束"：完成顺序取决于调度器，真正要证明的是两个 ``execute``
+    的时间区间有重叠。
+    """
+    both_started = asyncio.Event()
+    started: list[str] = []
 
     def tool(name: str) -> AgentTool:
         async def execute(
             tool_call_id: str, args: dict[str, JsonValue], signal: object, on_update: object
         ) -> AgentToolResult:
-            order.append(f"{name}:start")
-            await asyncio.sleep(0)
-            order.append(f"{name}:end")
+            started.append(name)
+            if len(started) == 2:
+                both_started.set()
+            await asyncio.wait_for(both_started.wait(), timeout=1)
             return AgentToolResult(content=[TextContent(text=name)])
 
         return make_tool(execute, name=name)
@@ -565,8 +573,9 @@ async def test_multiple_tool_calls_run_one_at_a_time() -> None:
     )
     messages = await harness.run([user("hi")])
 
-    # 串行：第一个执行完，第二个才开始。
-    assert order == ["first:start", "first:end", "second:start", "second:end"]
+    # 两个 execute 都跑起来了，而且都等到了对方：串行执行会让第一个超时。
+    assert started == ["first", "second"]
+    # 结果消息仍按源顺序。
     assert [
         message.tool_call_id for message in messages if isinstance(message, ToolResultMessage)
     ] == [

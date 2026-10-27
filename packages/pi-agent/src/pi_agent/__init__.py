@@ -7,8 +7,12 @@ S05 提供最小 Agent Loop：给定一段 prompt，完成一次完整的流式�
 （``agent_start → turn_start → 消息 → 助手流 → turn_end → agent_end``），
 失败与取消都以消息形式收尾，不抛穿到调用方。
 
-S06 加工具闭环：助手发出 ``toolCall``，循环校验参数、顺序执行工具、把结果作为
+S06 加工具闭环：助手发出 ``toolCall``，循环校验参数、执行工具、把结果作为
 ``toolResult`` 消息送回模型，再跑一回合。工具失败一律变成 ``is_error=True`` 的结果。
+
+S07 加并发与钩子：一批调用预检串行、执行并发，``tool_execution_end`` 按完成顺序、
+结果消息按源顺序；``before_tool_call`` 可拦截，``after_tool_call`` 可字段级改写结果，
+整批都可 ``terminate`` 时提前结束。
 """
 
 from __future__ import annotations
@@ -29,9 +33,13 @@ from pi_agent.tools import (
     AgentToolResult,
     PrepareArguments,
     ToolExecute,
+    ToolExecutionMode,
     ToolUpdateSink,
 )
 from pi_agent.types import (
+    AfterToolCall,
+    AfterToolCallContext,
+    AfterToolCallResult,
     AgentContext,
     AgentEndEvent,
     AgentEvent,
@@ -39,6 +47,9 @@ from pi_agent.types import (
     AgentLoopConfig,
     AgentMessage,
     AgentStartEvent,
+    BeforeToolCall,
+    BeforeToolCallContext,
+    BeforeToolCallResult,
     ConvertToLlm,
     GetApiKey,
     MessageEndEvent,
@@ -56,6 +67,9 @@ from pi_agent.types import (
 __version__: Final[str] = "0.1.0"
 
 __all__ = [
+    "AfterToolCall",
+    "AfterToolCallContext",
+    "AfterToolCallResult",
     "AgentContext",
     "AgentEndEvent",
     "AgentEvent",
@@ -67,6 +81,9 @@ __all__ = [
     "AgentTool",
     "AgentToolCallOutcome",
     "AgentToolResult",
+    "BeforeToolCall",
+    "BeforeToolCallContext",
+    "BeforeToolCallResult",
     "ConvertToLlm",
     "GetApiKey",
     "MessageEndEvent",
@@ -76,6 +93,7 @@ __all__ = [
     "StreamFn",
     "ToolExecute",
     "ToolExecutionEndEvent",
+    "ToolExecutionMode",
     "ToolExecutionStartEvent",
     "ToolExecutionUpdateEvent",
     "ToolUpdateSink",

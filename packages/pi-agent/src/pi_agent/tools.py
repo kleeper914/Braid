@@ -2,7 +2,7 @@
 
 对应上游 `pi/packages/agent/src/types.ts` 的 ``AgentTool`` / ``AgentToolResult`` /
 ``AgentToolCallOutcome``。这里只有数据与回调类型，没有控制流；谁在什么时候调用
-``execute``、失败了怎么办，都在 :mod:`pi_agent.loop`。
+``execute``、失败了怎么办、并发还是排队，都在 :mod:`pi_agent.loop`。
 
 ## 三样东西必须分开
 
@@ -33,9 +33,19 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from typing import Literal
 
 from pi_ai.cancel import CancelToken
 from pi_ai.types import ImageContent, JsonValue, TextContent, ToolCall, Usage
+
+#: 一批工具调用的执行方式。
+#:
+#: - ``sequential``：准备、执行、收尾、发结果整套走完，再开始下一个调用。
+#: - ``parallel``：逐个准备（可能弹权限框，必须串行），然后允许的调用同时执行；
+#:   ``tool_execution_end`` 按完成顺序发，工具结果消息按助手消息里的调用顺序发。
+#:
+#: 这是``AgentLoopConfig.tool_execution`` 与 ``AgentTool.execution_mode`` 共用的取值。
+type ToolExecutionMode = Literal["sequential", "parallel"]
 
 #: 工具上报进度的回调。**必须是 async**：它内部要 ``await`` 事件投递，同步回调会让
 #: 工具作者写出"发了事件但没送到"的代码。没有订阅者时循环传一个空实现。
@@ -65,6 +75,10 @@ class AgentToolResult:
     （写文件、发通知），循环会把它原样写进转录，不做 ``None`` 兜底。
 
     ``is_error`` 表达"执行了但失败了"，与抛异常等价，区别只在保留的结构化信息。
+
+    ``terminate`` 是给循环的**建议**，不是命令：只有整批调用的最终结果都为 ``True``
+    时，循环才在这一回合之后停下来（不再请求模型）。单个工具说"我做完了"不足以
+    结束，因为同批的其他工具可能还需要模型看一眼结果。
     """
 
     content: list[TextContent | ImageContent] = field(
@@ -77,6 +91,8 @@ class AgentToolResult:
     is_error: bool = False
     #: 工具自身的用量（例如它内部又调了模型）。不进主对话的 token 统计。
     usage: Usage | None = None
+    #: "这一批到此为止"的建议。只有整批都为 ``True`` 才生效。
+    terminate: bool = False
 
 
 @dataclass(slots=True)
@@ -85,6 +101,10 @@ class AgentTool:
 
     ``parameters`` 是原始 JSON Schema（``dict``），与发给 Provider 的那份**同一对象来源**：
     声明与校验用同一份 schema，才不会有"模型按 A 声明调用、我们用 B 校验"的错位。
+
+    ``execution_mode`` 是**单工具**的执行方式覆盖，方向只有一个：把整批拉向更保守的一侧。
+    任何一个调用命中 ``"sequential"``，整批退化为串行。反过来不成立——单个工具无法把
+    批次变成并发，因为并发的前提是"这一批里没有必须独占的调用"。
     """
 
     name: str
@@ -94,6 +114,8 @@ class AgentTool:
     execute: ToolExecute
     #: 校验前的参数修补。``None`` 表示参数已经是当前格式。
     prepare_arguments: PrepareArguments | None = None
+    #: 执行方式覆盖。``None`` 表示跟随 ``AgentLoopConfig.tool_execution``。
+    execution_mode: ToolExecutionMode | None = None
 
 
 @dataclass(slots=True)
@@ -116,5 +138,6 @@ __all__ = [
     "AgentToolResult",
     "PrepareArguments",
     "ToolExecute",
+    "ToolExecutionMode",
     "ToolUpdateSink",
 ]
