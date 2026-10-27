@@ -51,6 +51,14 @@
 | P-17 | `Models.stream_simple` 的错误时机 | `streamSimple` 走 `lazyStream`，未知 provider 与凭证失败**编码成 `error` 事件**（同步返回一个必然失败的流） | 可判定的检查（provider、图片能力、凭证）在**返回流之前同步抛** `ModelsError`；返回之后的失败仍编码进流 | PLAN S04 契约明确允许（"`stream_simple` 可以在返回流之前同步抛错"）。凭证解析是同步的，检查天然能在返回流前完成；应用代码在发起请求前就能发现配置错误，不用异步等一个必然报错的流。代价：调用方要在 `stream_simple` 外面 try/except；Agent Loop 用 `stream`，不受影响（两者的错误纪律见学习文档 006 §3.2） | `test_missing_credentials_raise_an_actionable_error`、`test_unknown_provider_raises_for_stream_simple` |
 | P-18 | 凭证来源层级 | 显式参数 > 存储凭证（credential store，含 OAuth 刷新与锁）> ambient（环境变量、AWS profile、ADC 文件） | 显式参数 > 环境变量 > 配置文件；没有凭证存储与 OAuth | OAuth、登录流、凭证存储锁按 PLAN §2.6 不移植；配置文件顶替"存储凭证"这一级，链的形状不变。代价：没有"登录一次、长期复用"的能力，凭证只能来自环境或手写文件；接 OAuth 厂商（Anthropic Pro/Max）时要在 S13 之前补 | `test_env_wins_over_config_file`、`test_config_file_is_used_when_env_is_missing` |
 
+### S05 最小 Agent Loop
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-19 | run 级失败的收尾位置 | `runAgentLoop` 不捕获异常；`convertToLlm` 抛错时 Promise 拒绝，`agent_end` 不会发出，由 `Agent.runWithLifecycle` 的 catch 调用 `handleRunFailure` 补事件 | `agent_loop` 的流边界捕获异常，按同一形状补 `message_start` → `message_end` → `turn_end` → `agent_end`；S08 的 `Agent` 走 `run_agent_loop` 并保留自己的 catch，两条路径规则相同 | Python 的 `EventStream` 没有"拒绝"通道：后台任务抛了异常，消费者的 `async for` 会永远等不到 `agent_end`，表现成静默死锁（与 P-08 同一类问题）。代价：同一规则在流边界与 `Agent` 层各有一份代码；好处是"谁来接收异常，谁负责翻译成消息"这条分层在两侧都成立 | `test_convert_to_llm_failure_becomes_an_error_message`、`test_stream_without_terminal_event_is_reported_as_error` |
+| P-20 | 事件里的消息是否复制 | `message_start` / `message_update` 用对象展开做浅拷贝，多个事件共享同一个 `content` 数组；`message_end` / `turn_end` 直接传消息本体 | 上述事件里的消息一律 `copy.deepcopy`；`agent_end.messages` 顶层列表复制、消息本体与 `stream.result()` 相同 | 契约要求"订阅者改事件不影响转录"（PLAN §8 的 partial 别名污染）。上游的浅拷贝让"边流边读已有事件"的订阅者看到已变化的内容。代价：每个事件一次深拷贝，单条消息的量级可忽略；长会话的 `agent_end` 每次 run 多一次 O(n) 复制 | `test_event_messages_are_snapshots` |
+| P-21 | `turn_end.message` 的类型 | `AgentMessage`（运行时永远是助手消息） | `AssistantMessage` | 事件消费方（S13 的 JSON 模式、S17 的 RPC）都要读 `stop_reason` 与 `error_message`，收窄类型省掉每处 `isinstance`。代价：如果将来 `turn_end` 需要承载非助手消息，要放宽类型 | `test_text_turn_event_order`（断言 `turn_end.message` 是 `AssistantMessage` 且带 `stop_reason`） |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：
@@ -80,7 +88,11 @@
 | 压缩、上下文溢出判定 | S15 |
 | Anthropic / Google / Bedrock Provider | T1（可选轨道） |
 | Faux 的 `tokensPerSecond` 节流、`deferred` 延迟回取 | 不移植（PLAN §2.6） |
-| `AgentMessage` 与自定义角色（`bashExecution`/`custom`/…） | S05（`pi_agent`） |
+| `AgentMessage` 的具体自定义角色（`bashExecution`/`custom`/…）与声明合并机制 | S12/S18（S05 已提供 `CustomAgentMessage` 接入点与 `convert_to_llm` 投影） |
+| 工具执行（`tool_execution_*` 事件、参数校验、结果消息） | S06 |
+| 并行工具、`beforeToolCall` / `afterToolCall` | S07 |
+| steering / follow-up 队列、`finishTurn` / `prepareRequest` / `prepareNextTurn` 钩子 | S08 |
+| `agent_settled`、会话级事件 | S12 |
 | 会话 entry 的 ISO 8601 时间戳、JSONL 树 | S09 |
 | `DeferredHandle` / 延迟结果回取 | 不移植（PLAN §2.6） |
 

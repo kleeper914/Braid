@@ -40,17 +40,50 @@ pi_ai  ←  pi_agent  ←  pi_coding_agent
 
 ## 注意
 
-当前进度：S00 骨架、S01 协议类型与 JSON 往返、S02 事件流与 Faux Provider、
-S03 OpenAI-compatible Provider。可用的是 `pi_ai.types` / `pi_ai.wire`（消息读写与
-提示词重放）、`pi_ai.event_stream`（异步事件流）、`pi_ai.providers.faux`（脚本化 Provider）
-与 `pi_ai.providers.openai_compat`（真实 SSE 端点：DeepSeek/Qwen/Moonshot/vLLM）；
-模型注册、凭证解析（S04）与 Agent 循环（S05）尚未实现。
+进度（PLAN §10.3）：
+
+- [x] S00 工程骨架
+- [x] S01 协议类型
+- [x] S02 事件流 + Faux
+- [x] S03 OpenAI-compatible
+- [x] S04 模型/凭证
+- [x] S05 最小 Loop
+- [ ] S06 工具闭环
+- [ ] S07 并行/钩子
+- [ ] S08 有状态 Agent
+- [ ] S09 会话树
+- [ ] S10 编码工具
+- [ ] S11 提示词/装载
+- [ ] S12 AgentSession
+- [ ] S13 CLI
+- [ ] S14 重试/溢出
+- [ ] S15 压缩
+- [ ] S16 REPL
+- [ ] S17 RPC
+- [ ] S18 扩展
+- [ ] S19 MCP
+- [ ] S20 TUI（可选）
+
+现在已经可用的是 `pi_ai.types` / `pi_ai.wire`（消息读写与提示词重放）、
+`pi_ai.event_stream`（异步事件流）、`pi_ai.providers.faux`（脚本化 Provider）、
+`pi_ai.providers.openai_compat`（真实 SSE 端点：DeepSeek/Qwen/Moonshot/vLLM）、
+`pi_ai.models` + `pi_ai.auth`（模型注册、凭证解析、两种流入口）与 `pi_agent`
+（最小 Agent Loop：一次 prompt 的完整事件序列，失败与取消都以消息收尾）。
+工具执行要到 S06。
 
 ```bash
 uv run python examples/s01_wire.py      # 13 份消息 fixture 的往返演示（离线）
 uv run python examples/s02_stream.py    # 脚本化流式响应：事件序列 + 取消 + golden 对拍（离线）
 uv run python examples/s03_stream.py --fixture fixtures/sse/tool_single.sse
                                         # 用录制的 SSE 驱动真实 Provider：请求体 + 事件 + golden 对拍（离线）
+uv run python examples/s04_models.py    # 注册表、凭证优先级、能力钳制（离线）
+uv run python examples/s05_text.py      # 最小 Agent Loop：事件序列 + golden 对拍 + 失败/取消（离线）
+```
+
+真实端点的冒烟测试需要显式开启（默认离线，见 `pyproject.toml` 的 `addopts`）：
+
+```bash
+uv run --env-file .env pytest packages/pi-agent/tests/test_agent_loop_live.py -m network -q
 ```
 
 `bash` 类工具一旦实现，将以当前用户权限直接执行命令；本项目不内置沙箱。

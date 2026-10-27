@@ -12,6 +12,7 @@
 | 004 | [EventStream 逐方法拆解：一个 135 行的原语如何定义"一次响应"](./004-event-stream-design.md) | S02 专题 | 完成（含待修缺陷 D-01） |
 | 005 | [OpenAI-compatible Provider：把一家厂商的 SSE 归一化成事件协议](./005-openai-compatible-provider.md) | S03 | 完成 |
 | 006 | [模型注册、凭证与 Stream Facade：把"用哪个模型、以谁的身份、走哪条传输"拆开](./006-models-auth-facade.md) | S04 | 完成 |
+| 007 | [最小 Agent Loop：把一次 prompt 变成一串事件和一条转录](./007-minimal-agent-loop.md) | S05 | 完成 |
 
 相关文档：
 
@@ -29,6 +30,9 @@
   Provider 协议多两个成员、`Models` 多一个时钟、`list_models` 可按 provider 过滤）。
   §3.2 的"失败时机是 API 契约"是 `stream` 与 `stream_simple` 错误纪律不同的依据，
   改这两处之前先读那一节。
+- `007` 的 §2.2-1 记了 **Protocol 在 pyright strict 下被否掉的三次尝试**，以及最终为什么
+  用 `Message | CustomAgentMessage` 联合类型。§4.3 是两次"删分支看测试变红"的真实结果，
+  重构失败收尾与快照逻辑之前先读那一节。
 
 ## 阅读顺序
 

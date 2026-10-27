@@ -1,0 +1,18 @@
+{
+  "description": "S05 最小 loop：系统消息与用户消息各一条，faux 返回一句固定文本。FakeClock 固定时间戳、分块固定 16 字符，因此整条事件流可以逐字段比对",
+  "model": { "provider": "faux", "id": "faux-1" },
+  "provider": { "chunk_size": [4, 4], "seed": 0 },
+  "clock_ms": 1760000000000,
+  "context": [
+    { "role": "system", "content": "你是 ppi 的回归测试助手，回答只用一句话。" }
+  ],
+  "prompts": [
+    { "role": "user", "content": "用一句话说明回合状态机管什么。" }
+  ],
+  "script": [
+    {
+      "text": "回合状态机决定一轮何时结束、下一轮何时开始。",
+      "stop_reason": "stop"
+    }
+  ]
+}

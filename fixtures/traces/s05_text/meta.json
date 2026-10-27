@@ -1,0 +1,18 @@
+{
+  "slice": "S05",
+  "scenario": "text",
+  "origin": "手写并回放确认（faux provider 脚本化响应，全程无网络）",
+  "pi_version": "1.4.0",
+  "recorded_at": "2026-10-27",
+  "upstream": [
+    "pi/packages/agent/src/agent-loop.ts",
+    "pi/packages/agent/src/types.ts",
+    "pi/packages/agent/README.md（Event Flow / prompt() Event Sequence）"
+  ],
+  "files": {
+    "input.json": "模型、时钟、初始上下文、prompt、faux 脚本",
+    "events.jsonl": "本次 run 的全部 agent 事件，一行一条，已按 message_update 精简（去掉累计快照）",
+    "final.json": "run 结束时的转录与最终助手文本"
+  },
+  "normalization": "没有归一化步骤：时钟固定为 clock_ms、faux 分块固定、工具调用 id 在 S05 不出现，所以 golden 与运行结果应当逐字段相等"
+}
