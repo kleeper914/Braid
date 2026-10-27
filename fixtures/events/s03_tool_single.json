@@ -1,0 +1,65 @@
+{
+  "fixture": "fixtures/sse/tool_single.sse",
+  "note": "工具参数快照逐步增长：每个 delta 的 partial.arguments 是当时能解析出的对象",
+  "expected": [
+    {
+      "event": "start"
+    },
+    {
+      "event": "text_start",
+      "content_index": 0
+    },
+    {
+      "event": "text_delta",
+      "content_index": 0,
+      "delta": "我来读一下"
+    },
+    {
+      "event": "toolcall_start",
+      "content_index": 1,
+      "arguments": {}
+    },
+    {
+      "event": "toolcall_delta",
+      "content_index": 1,
+      "delta": "{\"path\"",
+      "arguments": {}
+    },
+    {
+      "event": "toolcall_delta",
+      "content_index": 1,
+      "delta": ": \"a.tx",
+      "arguments": {
+        "path": "a.tx"
+      }
+    },
+    {
+      "event": "toolcall_delta",
+      "content_index": 1,
+      "delta": "t\", \"limit\": 10}",
+      "arguments": {
+        "path": "a.txt",
+        "limit": 10
+      }
+    },
+    {
+      "event": "text_end",
+      "content_index": 0,
+      "content": "我来读一下"
+    },
+    {
+      "event": "toolcall_end",
+      "content_index": 1,
+      "name": "read",
+      "arguments": {
+        "path": "a.txt",
+        "limit": 10
+      },
+      "arguments_error": null
+    },
+    {
+      "event": "done",
+      "reason": "toolUse"
+    }
+  ]
+}

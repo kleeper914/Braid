@@ -10,6 +10,7 @@
 | 002 | [协议类型与 JSON 往返：让消息无损穿过 Python](./002-protocol-types-wire.md) | S01 | 完成 |
 | 003 | [事件流与 Faux Provider：把不确定性关进协议](./003-event-stream-faux.md) | S02 | 完成 |
 | 004 | [EventStream 逐方法拆解：一个 135 行的原语如何定义"一次响应"](./004-event-stream-design.md) | S02 专题 | 完成（含待修缺陷 D-01） |
+| 005 | [OpenAI-compatible Provider：把一家厂商的 SSE 归一化成事件协议](./005-openai-compatible-provider.md) | S03 | 完成 |
 
 相关文档：
 
@@ -21,6 +22,8 @@
 - `004` 是同一契约的**实现层**拆解（逐方法 + 时序 + 与上游对账）。其中 **D-01**
   （`result()` 在"只推终态事件、不调 `end()`"时不醒）是已复现的待修缺陷，
   修它时必须同时补测试并回填 `004 §7`。
+- `005` 的 §2.3 记了一处**与 PLAN 措辞的差异**（完成判定以 `finish_reason` 为准，
+  不以 `[DONE]` 为准）。改 PROVIDER 行为前先读那一节。
 
 ## 阅读顺序
 

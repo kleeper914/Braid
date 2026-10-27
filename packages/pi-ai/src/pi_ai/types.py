@@ -364,13 +364,44 @@ class TranscriptContext:
 
 @dataclass(slots=True, kw_only=True)
 class StreamOptions:
-    """一次流式请求的可选项。S03/S04 会往上加采样参数、凭证、headers。
+    """一次流式请求的可选项：控制流一条，请求参数若干。
 
-    现在只有 ``signal``，因为它是**唯一影响控制流**的选项：取消必须能在流内部被观察到
-    （每个 delta 之间检查一次），否则"取消后不再产生事件"这条契约无从实现。
+    字段按"是否影响控制流"分成两组，这个区分不是洁癖：
+
+    - ``signal`` 是**唯一影响控制流**的选项。取消必须能在流内部被观察到（每读到一个
+      SSE 帧检查一次），否则"取消后不再产生事件"这条契约无从实现。
+    - 其余字段（``api_key``/``headers``/``temperature``/``max_tokens``/``tool_choice``/
+      ``reasoning_effort``）只进请求体或请求头，不参与任何分支判断。把它们和 ``signal``
+      混在一起读，是"重试逻辑误判取消"这类 bug 的来源（S14 会踩）。
+
+    ``None`` 一律表示"没设置"，而不是"设成空值"：Provider 构造请求时省略该键，
+    让服务端的默认值生效。想显式关闭某个能力，请用 Provider 的配置项，不要用 ``None``。
     """
 
     signal: CancelToken | None = None
+    #: 显式凭证。优先级：这里 > Provider 配置 > 环境变量（S04 统一解析）。
+    api_key: str | None = None
+    #: 额外请求头，覆盖 Provider 配置里的同名项。
+    headers: dict[str, str] | None = None
+    temperature: float | None = None
+    max_tokens: int | None = None
+    #: 原样透传：``"auto"``/``"none"``/``"required"`` 或 ``{"type": "function", ...}``。
+    tool_choice: JsonValue = None
+    #: OpenAI 风格的思考强度（``minimal``…``max``）。不支持的模型上 Provider 应忽略。
+    reasoning_effort: str | None = None
+
+
+@dataclass(slots=True, kw_only=True)
+class SimpleStreamOptions(StreamOptions):
+    """面向调用方的"简单"选项：只表达"我要多强的思考"，不表达厂商私有参数。
+
+    ``Models.stream_simple``（S04）用它，Provider 负责把 ``reasoning`` 翻译成自己的
+    字段（OpenAI 兼容端点是 ``reasoning_effort``）。这样上层不需要知道 "qwen 用
+    ``enable_thinking``、zai 用 ``thinking.type``" 这类矩阵。
+    """
+
+    #: 期望的思考级别。``None``/``"off"`` 都表示不开启；``"off"`` 是显式声明。
+    reasoning: ModelThinkingLevel | None = None
 
 
 # -------------------------------------------------------------------- 事件协议
@@ -542,6 +573,7 @@ __all__ = [
     "ModelCost",
     "ModelInput",
     "ModelThinkingLevel",
+    "SimpleStreamOptions",
     "StartEvent",
     "StopReason",
     "StreamOptions",

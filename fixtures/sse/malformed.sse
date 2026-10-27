@@ -1,0 +1,9 @@
+: malformed: 坏 JSON 行被跳过，注释行被忽略，最后一帧缺空行且没有 [DONE]
+
+data: {this is not json}
+
+: keep-alive
+
+data: {"id":"chatcmpl-9f2c","object":"chat.completion.chunk","created":1761494400,"model":"deepseek-chat","choices":[{"index":0,"delta":{"role":"assistant","content":"还能用"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-9f2c","object":"chat.completion.chunk","created":1761494400,"model":"deepseek-chat","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}

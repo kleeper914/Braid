@@ -1,0 +1,8 @@
+: length: finish_reason=length（输出被 max_tokens 截断）
+
+data: {"id":"chatcmpl-9f2c","object":"chat.completion.chunk","created":1761494400,"model":"deepseek-chat","choices":[{"index":0,"delta":{"role":"assistant","content":"被截断的回答"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-9f2c","object":"chat.completion.chunk","created":1761494400,"model":"deepseek-chat","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+
+data: [DONE]
+

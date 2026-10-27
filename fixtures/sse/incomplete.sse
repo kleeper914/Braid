@@ -1,0 +1,4 @@
+: incomplete: 有内容但没有 finish_reason，也没有 [DONE]
+
+data: {"id":"chatcmpl-9f2c","object":"chat.completion.chunk","created":1761494400,"model":"deepseek-chat","choices":[{"index":0,"delta":{"role":"assistant","content":"说到一半"},"finish_reason":null}]}
+

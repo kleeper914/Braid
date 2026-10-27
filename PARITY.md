@@ -34,6 +34,16 @@
 | P-10 | Faux 用量估算 | 支持 `sessionId` + `cacheRetention` 的 prompt cache 模拟（`cacheRead`/`cacheWrite` 非 0） | 只估算 `input`/`output`，缓存两项恒为 0 | 缓存模拟依赖会话级缓存保留策略，属 S14 能力，且目前没有调用方读这两个字段。代价：想用 faux 构造"缓存命中"场景要等 S14 | `test_usage_estimate_uses_the_whole_prompt_and_output_text` |
 | P-11 | 事件协议 | `partial` 用对象展开做**浅拷贝**：所有事件共享同一个 `content` 数组与内容块对象，后到的 delta 会改到先前事件里的 partial | 每次 emit 前 `copy.deepcopy`，partial 是真正的快照 | 契约要求 partial 是"到目前为止的副本"（PLAN S02）。上游的共享引用会让"边流边读已有事件"的 UI 看到已变化的内容，也让测试无法断言中间态。代价：每个 delta 一次深拷贝，总量 O(n²)；faux 的消息规模可忽略，S03 的真实流若成瓶颈，可改为不可变内容块 + 结构共享 | `test_partial_is_a_snapshot_not_a_shared_reference` |
 
+### S03 OpenAI-compatible Provider
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-12 | 请求映射（thinking） | 按 `compat.thinkingFormat` 把 thinking 回传成 `reasoning_content`/`reasoning`/`reasoning_text`，或把 `thinkingSignature` 里的 `reasoning_details` 原样回传 | **一律不回传** thinking 块 | 目标端点（DeepSeek/Qwen/Moonshot/vLLM）要求互不相同：DeepSeek 文档明确说输入不要带 `reasoning_content`，llama.cpp 反而要求带上。上游靠 40+ provider 的 compat 矩阵分别处理，属于"厂商适配"而非 Provider 机制。代价：多轮推理对话少了上一轮思考（思考不是对话内容，对结果影响很小）；想恢复需先实现 compat 探测 | `test_convert_messages_does_not_replay_thinking_blocks` |
+| P-13 | 请求映射（system 角色） | 仅当 `compat.supportsMidConvoSystemMessages` 为真时保留中间系统消息；`compat.supportsDeveloperRole` 为真时用 `developer` 角色，并用 `renderSystemMessageUpdate` 给补丁加"第 X 节已更新"的框架文本 | **总是折叠**成开头一条，角色固定 `system` | 目标端点的共同子集就是"开头一条 system"。`developer` 只有 OpenAI 新模型认识，中间系统消息的补丁框架文本是为兼容层准备的。代价：接 OpenAI 原生端点时少了 developer 语义；中间系统消息只能以"追加文本"的形式被模型看到 | `test_build_request_collapses_mid_conversation_system_messages`、`test_request_body_for_a_tool_round_trip` |
+| P-14 | 请求映射（兼容矩阵） | 按 `provider`/`baseUrl` 自动探测：`max_tokens` vs `max_completion_tokens`、`strict`、`store`、`prompt_cache_key`、`cache_control`、`enable_thinking`/`thinking.type`/`chat_template_kwargs`、grammar tools、`reasoning_details` | 只发必要字段。`max_tokens` 字段名由 `OpenAICompatConfig.max_tokens_field` **显式配置**；不发 `strict`/`store`/缓存控制/各家思考开关 | 探测表是"支持哪些厂商"，不是"Provider 怎么工作"；显式配置比按 URL 猜更可预测，也避免"服务端拒绝未知字段"这类只能靠线上试出来的失败。代价：换端点时要手动设一次字段名；Qwen 的 `enable_thinking` 等开关要等 S04 的 compat 层 | `test_max_tokens_field_is_configurable`、`test_request_omits_unset_options_and_uses_option_overrides` |
+| P-15 | 请求映射（工具结果图片） | 工具结果含图片且 `model.input` 包含 `image` 时，追加一条 user 消息带 `image_url` | 只发占位文本 `(see attached image)`，不追加图片消息 | S03 非目标写明"图片先留接口"；完整链路要先有图片缩放/尺寸策略，而那属于 S10 的 `read` 工具产出图片块。代价：截图类工具的结果模型看不到，只能看到占位文本 | `test_convert_messages_describes_image_only_tool_results` |
+| P-16 | 流式 JSON（预览） | 增量状态机（450 行），非法代理项按 UTF-16 码元原样保留 | 每次 `snapshot()` 重扫累积文本；孤立代理项替换为 `U+FFFD` | 工具参数规模小（几十到几千字符），重扫的成本可忽略，换来"单一纯函数、可与 `json.loads` 对拍"的可验证性。孤立代理项在 Python 里能存进 `str` 却无法编码成 UTF-8，保留它会把错误推迟到写会话文件时。代价：极长参数下是 O(n²)；预览里的孤立代理项显示为 `�`（最终值由 `parse_tool_call_arguments` 决定，不受影响） | `test_snapshot_matches_json_loads_on_valid_documents`、`test_unicode_escape_and_surrogate_pair_decode` |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：
@@ -55,9 +65,12 @@
 
 | 内容 | 归属 |
 |---|---|
-| 真实 SSE 解析、`finish_reason` 映射、HTTP 错误 | S03 |
-| 工具参数的**增量** JSON 容错解析（S02 的 `toolcall_delta` 期间 `partial.arguments` 恒为 `{}`，完整参数在 `toolcall_end` 给出；PLAN S02 明确把解析器留给 S03） | S03 |
-| `Model` 的目录项细节（`inputLimits` / `samplingParams` / `thinkingLevelMap` / `compat`）与模型注册、凭证 | S04 |
+| 模型目录、凭证解析（环境变量/配置文件）、模型能力钳制、`Models` facade | S04 |
+| Provider 兼容矩阵（`thinkingFormat`、缓存控制、grammar tools、`strict`） | S04（按需，不做全量） |
+| 重试、超时策略、错误分类（`status` 已经带在 `ProviderError` 上） | S14 |
+| 会话级 prompt cache（`prompt_cache_key`/`session_id`） | S14 |
+| 压缩、上下文溢出判定 | S15 |
+| Anthropic / Google / Bedrock Provider | T1（可选轨道） |
 | Faux 的多模型、`tokensPerSecond` 节流、`deferred` 延迟回取 | S04 / 不移植（PLAN §2.6） |
 | `AgentMessage` 与自定义角色（`bashExecution`/`custom`/…） | S05（`pi_agent`） |
 | 会话 entry 的 ISO 8601 时间戳、JSONL 树 | S09 |
