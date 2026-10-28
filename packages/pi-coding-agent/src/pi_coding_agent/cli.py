@@ -1,0 +1,546 @@
+"""pi-py 命令行入口：print 与 JSON 两种模式（S13）。
+
+对应上游 ``pi/packages/coding-agent/src/cli/args.ts``（参数解析）与
+``main.ts`` 的模式分发。上游的参数面覆盖扩展、技能、主题、TUI、MCP 等三十余个
+flag；本切片只实现核心进程契约（PLAN S13 交付物清单）：
+
+```text
+pi-py [options] [--] [@files...] [message...]
+  -p, --print                  单发模式：处理完提示就退出
+  --mode text|json             输出模式（text 默认；json 输出事件流）
+  --model provider/model       模型（"provider/id" 或裸 id）
+  --provider NAME              提供商（与 --model 裸 id 搭配）
+  --thinking LEVEL             思考级别：off/minimal/low/medium/high/xhigh/max
+  --session PATH               恢复指定会话文件
+  --no-session                 不落盘（内存会话）
+  --session-dir DIR            会话目录（默认 ~/.pi/agent/sessions/--cwd编码--）
+  --tools LIST                 逗号分隔的工具白名单（默认全部七个）
+  --cwd PATH                   工作目录（工具与 @file 的基准）
+  --script PATH                testing-only：faux 响应脚本（非 faux 模型报错）
+```
+
+## 参数解析为什么不用 argparse
+
+上游 ``parseArgs`` 是手写单遍扫描，有三条 argparse 给不了的行为：
+
+- ``-p`` 后面的位置参数直接吞作提示（``-p "hello"`` 一条搞定）；
+- ``--`` 之后全部按位置参数处理，支持以 ``-`` 开头的提示文本；
+- ``@`` 前缀收集文件参数，其余按提示。
+
+Python 侧手写同样形状的单遍扫描，保持与上游逐分支对齐。
+
+## 进程契约（PLAN S13）
+
+- stdout 是协议通道：text 模式只有最终文本，json 模式是头 + 事件 JSONL；
+- 一切诊断（解析错误、请求失败、工具异常）走 stderr，退出码 1；
+- SIGINT：取消当前 run、输出已产生的事件后退出，退出码 130；再按一次强退；
+- 管道 stdin：内容前置到第一条提示；``@file`` 读文本文件（图片后置）。
+
+## 真实模式与离线模式
+
+真实端点目前注册 DeepSeek（``--model deepseek/deepseek-chat``），凭证由
+``EnvAuthResolver`` 从进程环境读取（``uv run --env-file .env``）。离线模式用
+``--model faux/faux-1 --script <脚本>`` 走 FauxProvider，脚本格式见
+``fixtures/scripts/hello.json``。默认模型是 faux，不给 ``--script`` 会得到
+一条指引用法的错误——离线回归与真实实测因此都不会误发请求。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import signal
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from pi_agent import Agent
+from pi_ai import (
+    EnvAuthResolver,
+    FakeClock,
+    FauxProvider,
+    Model,
+    ModelCost,
+    Models,
+    OpenAICompatConfig,
+    OpenAICompatProvider,
+    SimpleStreamOptions,
+    SystemClock,
+    faux_message,
+    faux_tool_call,
+)
+from pi_ai.types import (
+    AssistantMessage,
+    ImageContent,
+    JsonValue,
+    ModelThinkingLevel,
+    TextContent,
+    ToolCall,
+)
+from pi_ai.utils.clock import Clock
+from pi_coding_agent.messages import convert_to_llm
+from pi_coding_agent.modes import PrintModeOptions, run_print_mode
+from pi_coding_agent.session import AgentSession, PromptBuilder, SessionManager
+from pi_coding_agent.tools import (
+    PROMPT_GUIDELINES,
+    PROMPT_SNIPPETS,
+    create_encoding_tools,
+)
+
+APP_NAME = "pi-py"
+USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问与 JSON 事件流
+
+用法:
+  python -m pi_coding_agent.cli [options] [--] [@files...] [message...]
+
+选项:
+  -p, --print              单发模式：处理完提示后退出
+  --mode text|json         输出模式：text 只输出最终回答（默认）；json 输出事件流
+  --model provider/model   模型；裸 id 需搭配 --provider
+  --provider NAME          提供商名
+  --thinking LEVEL         思考级别: off, minimal, low, medium, high, xhigh, max
+  --session PATH           恢复指定会话文件并继续
+  --no-session             不写会话文件
+  --session-dir DIR        会话存储目录
+  --tools LIST             逗号分隔的工具白名单（默认 read,write,edit,bash,grep,find,ls）
+  --cwd PATH               工作目录（默认当前目录）
+  --script PATH            testing-only: faux 响应脚本，只对 faux/* 模型有效
+  --help, -h               显示本帮助
+  --version, -v            显示版本
+
+示例:
+  # 离线（faux）单发
+  python -m pi_coding_agent.cli -p "hello" --model faux/faux-1 \\
+      --script fixtures/scripts/hello.json --no-session
+
+  # 离线 JSON 事件流
+  python -m pi_coding_agent.cli --mode json "hello" --model faux/faux-1 \\
+      --script fixtures/scripts/hello.json --no-session
+
+  # 真实端点（需要 DEEPSEEK_API_KEY）
+  python -m pi_coding_agent.cli -p "用一句话介绍会话树。" \\
+      --model deepseek/deepseek-chat
+"""
+
+THINKING_LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+
+#: 真实端点的输出预算（.env 模板第 5 条：实测必须压低 max_tokens，避免跑满目录值）。
+MAX_OUTPUT_TOKENS = 200
+
+#: DeepSeek 模型目录条目。真实实测走这个端点；离线回归用 --script 的 faux。
+DEEPSEEK_MODEL = Model(
+    id="deepseek-chat",
+    name="DeepSeek Chat",
+    api="openai-completions",
+    provider="deepseek",
+    base_url="https://api.deepseek.com/v1",
+    reasoning=False,
+    input=["text"],
+    cost=ModelCost(input=0.27, output=1.1),
+    context_window=64_000,
+    max_tokens=8192,
+)
+
+SIGINT_EXIT_CODE = 130
+_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+
+
+class CliError(Exception):
+    """用户可修正的错误（参数、模型名、脚本路径）。打印到 stderr，退出码 1。"""
+
+
+@dataclass(slots=True)
+class CliArgs:
+    """解析结果。``diagnostics`` 里的 error 让入口在装配前失败退出。"""
+
+    print_mode: bool = False
+    mode: str = "text"
+    model: str | None = None
+    provider: str | None = None
+    thinking: ModelThinkingLevel = "off"
+    session: str | None = None
+    no_session: bool = False
+    session_dir: str | None = None
+    tools: str | None = None
+    cwd: str | None = None
+    script: str | None = None
+    help: bool = False
+    version: bool = False
+    messages: list[str] = field(default_factory=list[str])
+    file_args: list[str] = field(default_factory=list[str])
+    diagnostics: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
+
+    def error(self, message: str) -> None:
+        self.diagnostics.append(("error", message))
+
+
+def parse_args(argv: Sequence[str]) -> CliArgs:
+    """单遍扫描，形状对齐上游 ``parseArgs``：``-p`` 吞提示、``--`` 停解析、``@`` 收文件。"""
+    args = CliArgs()
+    values = list(argv)
+    i = 0
+    while i < len(values):
+        arg = values[i]
+        if arg == "--":
+            for rest in values[i + 1 :]:
+                if rest.startswith("@"):
+                    args.file_args.append(rest[1:])
+                else:
+                    args.messages.append(rest)
+            break
+        if arg in ("-h", "--help"):
+            args.help = True
+        elif arg in ("-v", "--version"):
+            args.version = True
+        elif arg in ("-p", "--print"):
+            args.print_mode = True
+            nxt = values[i + 1] if i + 1 < len(values) else None
+            if (
+                nxt is not None
+                and not nxt.startswith("@")
+                and (not nxt.startswith("-") or nxt.startswith("---"))
+            ):
+                args.messages.append(nxt)
+                i += 1
+        elif arg == "--mode":
+            mode = values[i + 1] if i + 1 < len(values) else None
+            if mode is None or mode.startswith("-"):
+                args.error("--mode requires text or json")
+            elif mode not in ("text", "json"):
+                args.error(f'Invalid mode "{mode}". Valid values: text, json')
+            else:
+                args.mode = mode
+                i += 1
+        elif arg == "--model":
+            if i + 1 >= len(values):
+                args.error("--model requires a value")
+            else:
+                args.model = values[i + 1]
+                i += 1
+        elif arg == "--provider":
+            if i + 1 >= len(values):
+                args.error("--provider requires a value")
+            else:
+                args.provider = values[i + 1]
+                i += 1
+        elif arg == "--thinking":
+            level = values[i + 1] if i + 1 < len(values) else ""
+            if level in THINKING_LEVELS:
+                args.thinking = level  # type: ignore[assignment]
+                i += 1
+            else:
+                args.error(
+                    f'Invalid thinking level "{level}". Valid values: {", ".join(THINKING_LEVELS)}'
+                )
+        elif arg == "--session":
+            if i + 1 >= len(values):
+                args.error("--session requires a value")
+            else:
+                args.session = values[i + 1]
+                i += 1
+        elif arg == "--no-session":
+            args.no_session = True
+        elif arg == "--session-dir":
+            if i + 1 >= len(values):
+                args.error("--session-dir requires a value")
+            else:
+                args.session_dir = values[i + 1]
+                i += 1
+        elif arg == "--tools":
+            if i + 1 >= len(values):
+                args.error("--tools requires a value")
+            else:
+                args.tools = values[i + 1]
+                i += 1
+        elif arg == "--cwd":
+            if i + 1 >= len(values):
+                args.error("--cwd requires a value")
+            else:
+                args.cwd = values[i + 1]
+                i += 1
+        elif arg == "--script":
+            if i + 1 >= len(values):
+                args.error("--script requires a value")
+            else:
+                args.script = values[i + 1]
+                i += 1
+        elif arg.startswith("@"):
+            args.file_args.append(arg[1:])
+        elif arg.startswith("-"):
+            args.error(f"Unknown option: {arg}")
+        else:
+            args.messages.append(arg)
+        i += 1
+    return args
+
+
+# ---------------------------------------------------------------------- 装配
+
+
+def _faux_models(script_path: str, clock: FakeClock) -> Models:
+    """读 faux 脚本并注册 provider（脚本格式见 fixtures/scripts/hello.json）。
+
+    测试专用入口：只在这里把 JSON 翻译成 ``FauxProvider`` 的响应队列，
+    不渗进 Provider 或 Agent（PLAN S13 契约）。
+    """
+    try:
+        data: dict[str, JsonValue] = json.loads(Path(script_path).read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise CliError(f"无法读取脚本 {script_path}: {exc}") from exc
+    provider_spec = data.get("provider") or {}
+    assert isinstance(provider_spec, dict)
+    chunk = provider_spec.get("chunk_size", [4, 4])
+    assert isinstance(chunk, list) and len(chunk) == 2
+    faux = FauxProvider(
+        seed=int(provider_spec.get("seed", 0)),  # type: ignore[arg-type]
+        chunk_size=(int(chunk[0]), int(chunk[1])),  # type: ignore[index]
+        chunk_delay_ms=float(provider_spec.get("delay_ms", 0)),  # type: ignore[arg-type]
+        clock=clock,
+    )
+    responses: list[AssistantMessage] = []
+    script_steps = data.get("script", [])
+    assert isinstance(script_steps, list)
+    for step in script_steps:
+        assert isinstance(step, dict)
+        # 脚本步骤只有两种内容：工具调用与文本（faux 助手消息的全部形态）。
+        blocks: list[TextContent | ToolCall] = []
+        tool_calls = step.get("tool_calls") or []
+        assert isinstance(tool_calls, list)
+        for raw_call in tool_calls:
+            assert isinstance(raw_call, dict)
+            arguments = raw_call.get("arguments") or {}
+            assert isinstance(arguments, dict)
+            blocks.append(faux_tool_call(str(raw_call["name"]), arguments, id=str(raw_call["id"])))
+        text = step.get("text")
+        if isinstance(text, str) and text:
+            blocks.append(TextContent(text=text))
+        error_message = step.get("error_message")
+        stop_reason = str(step.get("stop_reason", "stop"))
+        if error_message is not None and stop_reason in ("error", "aborted"):
+            responses.append(
+                faux_message(blocks, stop_reason=stop_reason, error_message=str(error_message))  # type: ignore[arg-type]
+            )
+        else:
+            responses.append(faux_message(blocks, stop_reason=stop_reason))  # type: ignore[arg-type]
+    faux.set_responses(responses)
+    models = Models(auth=EnvAuthResolver({}))
+    models.set_provider(faux)
+    return models
+
+
+def _deepseek_models() -> Models:
+    """真实端点的模型目录。凭证由 ``EnvAuthResolver`` 从进程环境读取。"""
+    provider = OpenAICompatProvider(
+        OpenAICompatConfig(base_url=DEEPSEEK_MODEL.base_url),
+        provider_id="deepseek",
+        env_keys=("DEEPSEEK_API_KEY",),
+        models=(DEEPSEEK_MODEL,),
+    )
+    models = Models()
+    models.set_provider(provider)
+    return models
+
+
+def _resolve_model(models: Models, provider: str, model_id: str) -> Model:
+    model = models.get_model(provider, model_id)
+    if model is None:
+        known = ", ".join(f"{m.provider}/{m.id}" for m in models.list_models())
+        raise CliError(f"未知模型: {provider}/{model_id}（可用: {known}）")
+    return model
+
+
+def _load_file_args(paths: Sequence[str], cwd: str) -> tuple[str, list[ImageContent]]:
+    """``@file`` → 文本拼进首条提示；图片转 base64 附件（相对 --cwd 解析）。"""
+    texts: list[str] = []
+    images: list[ImageContent] = []
+    for raw in paths:
+        path = Path(raw)
+        if not path.is_absolute():
+            path = Path(cwd) / path
+        if not path.exists():
+            raise CliError(f"文件不存在: {raw}")
+        if path.suffix.lower() in _IMAGE_SUFFIXES:
+            images.append(
+                ImageContent(
+                    data=base64.b64encode(path.read_bytes()).decode("ascii"),
+                    mime_type=f"image/{path.suffix.lstrip('.').lower()}",
+                )
+            )
+        else:
+            texts.append(path.read_text(encoding="utf-8"))
+    return "\n\n".join(texts), images
+
+
+def _stdin_text() -> str | None:
+    """管道 stdin：不是 tty 且有内容时读入，前置到第一条提示。"""
+    if sys.stdin.isatty():
+        return None
+    try:
+        data = sys.stdin.read()
+    except OSError:
+        return None
+    return data if data.strip() else None
+
+
+# ---------------------------------------------------------------------- 运行
+
+
+async def run_cli(argv: Sequence[str]) -> int:
+    """解析 → 装配 → 跑 print/json 模式。返回进程退出码。"""
+    args = parse_args(argv)
+    if args.help:
+        print(USAGE)
+        return 0
+    if args.version:
+        from pi_coding_agent import __version__
+
+        print(f"{APP_NAME} {__version__}")
+        return 0
+    for _, message in args.diagnostics:
+        print(message, file=sys.stderr)
+        return 1
+
+    cwd = os.path.abspath(args.cwd) if args.cwd else os.getcwd()
+
+    # ---- provider / model：faux 脚本或 DeepSeek 真实端点
+    spec = args.model or "faux/faux-1"
+    if "/" in spec:
+        provider_name, model_id = spec.split("/", 1)
+    else:
+        provider_name, model_id = args.provider or "faux", spec
+
+    if provider_name == "faux":
+        if args.script is None:
+            raise CliError(
+                "faux 模型需要 --script 提供响应脚本；真实端点请用 --model deepseek/deepseek-chat"
+            )
+        clock: Clock = FakeClock(now=1760000000000, monotonic=0)
+        models = _faux_models(args.script, clock)  # type: ignore[arg-type]
+    else:
+        if provider_name != "deepseek":
+            raise CliError(f"未知 provider: {provider_name}（当前注册: faux, deepseek）")
+        if args.script is not None:
+            raise CliError(f"--script 只对 faux/* 模型有效，收到了 {provider_name}/{model_id}")
+        clock = SystemClock()
+        models = _deepseek_models()
+    agent_model = _resolve_model(models, provider_name, model_id)
+
+    # ---- 会话：--session 恢复；--no-session 内存；默认按 cwd 编码目录新建。
+    # clock 与 Agent 同源：faux 模式下 header 时间戳也可复现。
+    if args.session is not None:
+        try:
+            manager = SessionManager.open(args.session)
+        except (OSError, ValueError) as exc:
+            raise CliError(f"无法打开会话 {args.session}: {exc}") from exc
+    elif args.no_session:
+        manager = SessionManager.in_memory(cwd, clock=clock)
+    else:
+        manager = SessionManager.create(cwd, args.session_dir, clock=clock)
+
+    # ---- 工具白名单
+    all_tools = create_encoding_tools(cwd)
+    if args.tools is not None:
+        wanted = {name.strip() for name in args.tools.split(",") if name.strip()}
+        known = {tool.name for tool in all_tools}
+        unknown = wanted - known
+        if unknown:
+            raise CliError(
+                f"未知工具: {', '.join(sorted(unknown))}（可用: {', '.join(sorted(known))}）"
+            )
+        tools = [tool for tool in all_tools if tool.name in wanted]
+    else:
+        tools = all_tools
+    names = [tool.name for tool in tools]
+    builder = PromptBuilder(
+        cwd=cwd,
+        tools=tools,
+        tool_snippets={name: PROMPT_SNIPPETS[name] for name in names},
+        tool_guidelines={
+            name: PROMPT_GUIDELINES[name] for name in names if name in PROMPT_GUIDELINES
+        },
+        clock=clock,
+    )
+    agent = Agent(
+        stream_fn=models.stream,
+        model=agent_model,
+        thinking_level=args.thinking,
+        clock=clock,
+        convert_to_llm=convert_to_llm,
+        stream_options=SimpleStreamOptions(max_tokens=MAX_OUTPUT_TOKENS),
+    )
+    session = AgentSession(
+        agent=agent, session=manager, models=models, prompt_builder=builder, clock=clock
+    )
+
+    # ---- SIGINT：第一次取消当前 run（退出码 130）；第二次强制退出。
+    # abort 任务保存在列表里：asyncio 只持弱引用，无人引用的任务可能被 GC。
+    loop = asyncio.get_running_loop()
+    interrupted = [0]
+    abort_task: list[asyncio.Task[None]] = []
+
+    def on_sigint() -> None:
+        interrupted[0] += 1
+        if interrupted[0] >= 2:
+            os._exit(SIGINT_EXIT_CODE)
+        abort_task.append(loop.create_task(session.abort()))
+
+    loop.add_signal_handler(signal.SIGINT, on_sigint)
+
+    # ---- 提示组装：stdin 前置、@file 拼接、位置参数按序
+    initial: str | None = None
+    images: list[ImageContent] = []
+    file_text, file_images = _load_file_args(args.file_args, cwd)
+    images.extend(file_images)
+    stdin_text = _stdin_text()
+    prompts = list(args.messages)
+    head_parts = [part for part in (stdin_text, file_text) if part]
+    if prompts:
+        initial = "\n\n".join([*head_parts, prompts[0]]) if head_parts else prompts[0]
+        prompts = prompts[1:]
+    elif head_parts:
+        initial = "\n\n".join(head_parts)
+
+    if initial is None and not prompts:
+        print(
+            '没有提供提示。用法: python -m pi_coding_agent.cli -p "问题" [选项]',
+            file=sys.stderr,
+        )
+        await session.dispose()
+        return 1
+
+    try:
+        options = PrintModeOptions(
+            mode=args.mode, messages=prompts, initial_message=initial, initial_images=images
+        )
+        exit_code = await run_print_mode(session, options)
+        if interrupted[0]:
+            exit_code = SIGINT_EXIT_CODE
+        return exit_code
+    finally:
+        loop.remove_signal_handler(signal.SIGINT)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """进程入口：CLI 错误打印 stderr 返回 1；Ctrl+C 返回 130。"""
+    values = list(sys.argv[1:]) if argv is None else list(argv)
+
+    async def guarded() -> int:
+        try:
+            return await run_cli(values)
+        except CliError as exc:
+            print(f"{APP_NAME}: {exc}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            return SIGINT_EXIT_CODE
+
+    try:
+        return asyncio.run(guarded())
+    except KeyboardInterrupt:
+        return SIGINT_EXIT_CODE
+
+
+if __name__ == "__main__":
+    sys.exit(main())

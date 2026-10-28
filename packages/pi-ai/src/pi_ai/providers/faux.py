@@ -210,6 +210,7 @@ class FauxProvider:
         *,
         seed: int = 0,
         chunk_size: tuple[int, int] = (DEFAULT_MIN_TOKEN_SIZE, DEFAULT_MAX_TOKEN_SIZE),
+        chunk_delay_ms: float = 0,
         models: Sequence[Model] | None = None,
         clock: Clock | None = None,
         api: str = DEFAULT_API,
@@ -218,6 +219,10 @@ class FauxProvider:
         low, high = chunk_size
         self._min_token_size = max(1, min(low, high))
         self._max_token_size = max(self._min_token_size, high)
+        # 每块之间的停顿（秒）。上游没有这个参数——Python 侧加它是为了 S13 的
+        # SIGINT 测试：需要一个**确定慢**的流才能可靠地"在流中途"发信号。
+        # 默认 0 等价于上游的 ``await Promise.resolve()``（只让出事件循环）。
+        self._chunk_delay = max(0.0, chunk_delay_ms) / 1000
         self._rng = random.Random(seed)
         self._clock: Clock = clock if clock is not None else SystemClock()
         self._api = api
@@ -404,7 +409,7 @@ class FauxProvider:
                 partial.content.append(current)
                 stream.push(ThinkingStartEvent(content_index=index, partial=copy.deepcopy(partial)))
                 for chunk in self._chunks(block.thinking):
-                    await asyncio.sleep(0)
+                    await asyncio.sleep(self._chunk_delay)
                     if _cancelled(signal):
                         self._abort(stream, partial)
                         return
@@ -428,7 +433,7 @@ class FauxProvider:
                 partial.content.append(text_block)
                 stream.push(TextStartEvent(content_index=index, partial=copy.deepcopy(partial)))
                 for chunk in self._chunks(block.text):
-                    await asyncio.sleep(0)
+                    await asyncio.sleep(self._chunk_delay)
                     if _cancelled(signal):
                         self._abort(stream, partial)
                         return
@@ -451,7 +456,7 @@ class FauxProvider:
             # 参数增量是 JSON 文本，但 S02 还没有 streaming JSON 解析器（S03 才做），
             # 所以 partial 里的 arguments 在整个增量期间保持 {}；完整参数在 *_end 事件给出。
             for chunk in self._chunks(_json_text(block.arguments)):
-                await asyncio.sleep(0)
+                await asyncio.sleep(self._chunk_delay)
                 if _cancelled(signal):
                     self._abort(stream, partial)
                     return

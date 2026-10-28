@@ -1,0 +1,7 @@
+{
+  "description": "S13 错误路径测试：faux 直接产出 error 终态，验证 text 模式退出码 1 且诊断走 stderr",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    { "text": "", "stop_reason": "error", "error_message": "配额不足，请求被拒绝。" }
+  ]
+}

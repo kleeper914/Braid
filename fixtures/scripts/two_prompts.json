@@ -1,0 +1,8 @@
+{
+  "description": "S13 会话恢复测试：两条固定回答，验证 --session-dir 落盘后 --session 继续问",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    { "text": "第一条回答。", "stop_reason": "stop" },
+    { "text": "第二条回答。", "stop_reason": "stop" }
+  ]
+}

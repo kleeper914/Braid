@@ -1,0 +1,7 @@
+{
+  "description": "S13 SIGINT 测试：每块之间停顿 60ms，流的中途有确定的时间窗发信号",
+  "provider": { "seed": 0, "chunk_size": [4, 4], "delay_ms": 60 },
+  "script": [
+    { "text": "这段文本足够长，长到在第一个信号到达时还没有流完。", "stop_reason": "stop" }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "description": "S13 JSON 模式工具事件脚本：一次 read 工具往返后回答，验证 toolcall_start 的 id/toolName 与 tool_execution_* 序列",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        { "id": "call_1", "name": "read", "arguments": { "path": "notes.txt" } }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "notes.txt 讲的是 CLI 的进程契约。", "stop_reason": "stop" }
+  ]
+}

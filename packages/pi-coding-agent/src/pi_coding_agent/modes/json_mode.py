@@ -1,0 +1,281 @@
+"""JSON 模式的事件序列化：``SessionEvent`` → wire dict。
+
+对应上游 ``pi/packages/coding-agent/src/modes/json-event.ts``（协议规范见
+``pi/packages/coding-agent/docs/json.md``）。JSON 与 RPC 共用同一套事件形状，
+这里只做形状转换，不碰 I/O：写不写 stdout、什么时候 flush，是
+:mod:`pi_coding_agent.modes.print_mode` 的事。
+
+## 为什么只有 ``message_update`` 被改写
+
+SDK 事件为**进程内**消费者保留了两个体积随流增长的字段：
+
+- ``message_update.message``：截至目前的完整消息快照；
+- 每个 provider 事件的 ``partial``：同样的累积快照。
+
+进程内 UI 直接持有引用，读快照零成本；可 stdout 一旦原样转发，每个 delta
+都要携带一份越来越大的消息，流的体积随轮数平方增长。协议因此在边界上裁掉
+这两处，只保留体积恒定的部分：
+
+- 顶层 ``usage``：最新累计用量，字段数固定；
+- delta 事件本体（``contentIndex``/``delta``/``content``）：增量；
+- ``toolcall_start`` 特判：它没有 delta 内容可看，从 ``partial`` 里把
+  ``id`` 与 ``toolName`` 摘到顶层，消费方才能在流里关联工具生命周期。
+
+消费方按契约重建：缓冲 ``delta`` 做活显示，用 ``text_end``/``thinking_end``/
+``toolcall_end`` 的权威内容覆盖，最终以 ``message_end.message`` 为准。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from pi_agent.tools import AgentToolResult
+from pi_agent.types import (
+    AgentEndEvent,
+    AgentStartEvent,
+    MessageEndEvent,
+    MessageStartEvent,
+    MessageUpdateEvent,
+    ToolExecutionEndEvent,
+    ToolExecutionStartEvent,
+    ToolExecutionUpdateEvent,
+    TurnEndEvent,
+    TurnStartEvent,
+)
+from pi_ai.types import (
+    AssistantMessage,
+    DoneEvent,
+    ErrorEvent,
+    StartEvent,
+    SystemMessage,
+    TextDeltaEvent,
+    TextEndEvent,
+    TextStartEvent,
+    ThinkingDeltaEvent,
+    ThinkingEndEvent,
+    ThinkingStartEvent,
+    ToolCall,
+    ToolCallDeltaEvent,
+    ToolCallEndEvent,
+    ToolCallStartEvent,
+    ToolResultMessage,
+    UserMessage,
+)
+from pi_ai.wire import content_to_wire, message_to_wire, usage_to_wire
+from pi_coding_agent.session.agent_session import (
+    AgentSettledEvent,
+    ModelChangedEvent,
+    QueueUpdateEvent,
+    SessionEvent,
+    SessionManager,
+    ThinkingLevelChangedEvent,
+)
+from pi_coding_agent.session.entries import agent_message_to_wire
+
+__all__ = ["session_event_to_wire", "session_header_to_wire"]
+
+
+def session_header_to_wire(manager: SessionManager) -> dict[str, Any] | None:
+    """JSON 模式的第一行：会话头；没有头（旧文件缺失、异常装配）时一行都不发。
+
+    头字段的形状与会话文件第一行完全一致（``getHeader()`` 取的就是内存里
+    ``fileEntries`` 的第一条），消费方可以用同一个解析器读两种流。内存会话
+    （``--no-session``）同样有头——上游 ``inMemory()`` 走 ``newSession()``，
+    头只是不落盘。
+    """
+    header = manager.get_header()
+    if header is None:
+        return None
+    wire: dict[str, Any] = {
+        "type": "session",
+        "id": header.id,
+        "timestamp": header.timestamp,
+        "cwd": header.cwd,
+    }
+    if header.version is not None:
+        wire["version"] = header.version
+    if header.parent_session is not None:
+        wire["parentSession"] = header.parent_session
+    wire.update(header.extra)
+    return wire
+
+
+def session_event_to_wire(event: SessionEvent) -> dict[str, Any]:
+    """一条会话事件 → 一个 wire dict（调用方负责 ``json.dumps`` 与换行）。
+
+    :raises ValueError: ``message_update`` 的消息不是助手消息、assistant 事件缺
+        ``partial``，或 ``toolcall_start`` 对应的内容块不是工具调用。上游在同样
+        的情形抛异常；序列化层遇到结构不合法的事件就地失败，不输出形状错的一行。
+    """
+    match event:
+        case AgentStartEvent():
+            return {"type": "agent_start"}
+        case AgentEndEvent():
+            return {"type": "agent_end", "messages": [_message(m) for m in event.messages]}
+        case AgentSettledEvent():
+            return {"type": "agent_settled", "aborted": event.aborted}
+        case TurnStartEvent():
+            return {"type": "turn_start"}
+        case TurnEndEvent():
+            return {
+                "type": "turn_end",
+                "message": _message(event.message),
+                "toolResults": [_message(r) for r in event.tool_results],
+            }
+        case MessageStartEvent():
+            return {"type": "message_start", "message": _message(event.message)}
+        case MessageEndEvent():
+            return {"type": "message_end", "message": _message(event.message)}
+        case MessageUpdateEvent():
+            if not isinstance(event.message, AssistantMessage):
+                raise ValueError("message_update message is not an assistant message")
+            return {
+                "type": "message_update",
+                "usage": usage_to_wire(event.message.usage),
+                "assistantMessageEvent": _assistant_event_to_wire(event),
+            }
+        case ToolExecutionStartEvent():
+            return {
+                "type": "tool_execution_start",
+                "toolCallId": event.tool_call_id,
+                "toolName": event.tool_name,
+                "args": event.args,
+            }
+        case ToolExecutionUpdateEvent():
+            return {
+                "type": "tool_execution_update",
+                "toolCallId": event.tool_call_id,
+                "toolName": event.tool_name,
+                "args": event.args,
+                "partialResult": _tool_result_to_wire(event.partial_result),
+            }
+        case ToolExecutionEndEvent():
+            wire: dict[str, Any] = {
+                "type": "tool_execution_end",
+                "toolCallId": event.tool_call_id,
+                "toolName": event.tool_name,
+                "result": _tool_result_to_wire(event.result),
+                "isError": event.is_error,
+            }
+            if event.duration_ms is not None:
+                wire["durationMs"] = event.duration_ms
+            return wire
+        case QueueUpdateEvent():
+            return {
+                "type": "queue_update",
+                "steering": list(event.steering),
+                "followUp": list(event.follow_up),
+            }
+        case ModelChangedEvent():
+            return {
+                "type": "model_changed",
+                "model": f"{event.model.provider}/{event.model.id}",
+                "previous": (
+                    f"{event.previous.provider}/{event.previous.id}"
+                    if event.previous is not None
+                    else None
+                ),
+            }
+        case ThinkingLevelChangedEvent():
+            return {"type": "thinking_level_changed", "level": event.level}
+    raise ValueError(f"未知的会话事件类型: {type(event).__name__}")
+
+
+def _message(message: object) -> Any:
+    """转录消息 → wire。四种 LLM 角色交给 ``pi_ai.wire``，custom 走存储层映射。"""
+    if isinstance(message, (UserMessage, AssistantMessage, ToolResultMessage, SystemMessage)):
+        return message_to_wire(message)
+    return agent_message_to_wire(message)  # type: ignore[arg-type]
+
+
+def _assistant_event_to_wire(event: MessageUpdateEvent) -> dict[str, Any]:
+    """provider 事件 → wire：剥 ``partial``；``toolcall_start`` 摘出 ``id``/``toolName``。"""
+    if not isinstance(event.message, AssistantMessage):
+        raise ValueError("message_update message is not an assistant message")
+    inner = event.assistant_message_event
+    match inner:
+        case StartEvent():
+            return {"type": "start"}
+        case TextStartEvent():
+            return {"type": "text_start", "contentIndex": inner.content_index}
+        case TextDeltaEvent():
+            return {"type": "text_delta", "contentIndex": inner.content_index, "delta": inner.delta}
+        case TextEndEvent():
+            return {
+                "type": "text_end",
+                "contentIndex": inner.content_index,
+                "content": inner.content,
+            }
+        case ThinkingStartEvent():
+            return {"type": "thinking_start", "contentIndex": inner.content_index}
+        case ThinkingDeltaEvent():
+            return {
+                "type": "thinking_delta",
+                "contentIndex": inner.content_index,
+                "delta": inner.delta,
+            }
+        case ThinkingEndEvent():
+            return {
+                "type": "thinking_end",
+                "contentIndex": inner.content_index,
+                "content": inner.content,
+            }
+        case ToolCallStartEvent():
+            tool_call = inner.partial.content[inner.content_index]
+            if not isinstance(tool_call, ToolCall):
+                raise ValueError(
+                    f"toolcall_start content at index {inner.content_index} is not a tool call"
+                )
+            return {
+                "type": "toolcall_start",
+                "contentIndex": inner.content_index,
+                "id": tool_call.id,
+                "toolName": tool_call.name,
+            }
+        case ToolCallDeltaEvent():
+            return {
+                "type": "toolcall_delta",
+                "contentIndex": inner.content_index,
+                "delta": inner.delta,
+            }
+        case ToolCallEndEvent():
+            return {
+                "type": "toolcall_end",
+                "contentIndex": inner.content_index,
+                "toolCall": _tool_call_to_wire(inner.tool_call),
+            }
+        case DoneEvent():
+            return {"type": "done", "reason": inner.reason, "message": _message(inner.message)}
+        case ErrorEvent():
+            return {"type": "error", "reason": inner.reason, "error": _message(inner.error)}
+    raise ValueError(f"未知的 assistant 事件类型: {type(inner).__name__}")
+
+
+def _tool_call_to_wire(tool_call: ToolCall) -> dict[str, Any]:
+    """单个 ToolCall 块 → wire，与它在助手消息里的序列化形状一致。
+
+    ``pi_ai.wire`` 只暴露"整条消息"的序列化，没有单块入口；借一条只含该块的
+    助手消息走同一条路径，保证 JSON 模式与会话文件对同一调用的编码永远一致。
+    """
+    wire = message_to_wire(AssistantMessage(timestamp=0, content=[tool_call], stop_reason="stop"))
+    blocks = wire["content"]
+    assert isinstance(blocks, list) and len(blocks) == 1
+    block = blocks[0]
+    assert isinstance(block, dict)
+    return block
+
+
+def _tool_result_to_wire(result: AgentToolResult) -> dict[str, Any]:
+    """``AgentToolResult`` → wire：模型可见内容 + 给 UI 的细节。
+
+    ``isError`` 在事件顶层（``tool_execution_end.isError``），不重复放进 result。
+    """
+    wire: dict[str, Any] = {
+        "content": content_to_wire(result.content),
+        "details": result.details if result.details is not None else {},
+    }
+    if result.structured_content is not None:
+        wire["structuredContent"] = result.structured_content
+    if result.usage is not None:
+        wire["usage"] = usage_to_wire(result.usage)
+    return wire
