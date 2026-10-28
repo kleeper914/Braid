@@ -315,14 +315,13 @@ class Models:
         provider = self._require_provider(model)
         _assert_input_supported(model, context)
         api_key = self._resolve_api_key(model, provider, options)
-
-        requested = options.reasoning if options is not None else None
-        clamped = clamp_thinking_level(model, requested) if requested is not None else None
-        merged = (
-            SimpleStreamOptions(api_key=api_key, reasoning=clamped)
+        base: SimpleStreamOptions = (
+            SimpleStreamOptions(api_key=api_key)
             if options is None
-            else replace(options, api_key=api_key, reasoning=clamped)
+            else replace(options, api_key=api_key)
         )
+        merged = _apply_reasoning(model, base)
+        assert isinstance(merged, SimpleStreamOptions)  # 收窄：base 一定是 simple 选项
         return provider.stream_simple(model, context, merged)
 
     # -------------------------------------------------------------------- 内部
@@ -387,7 +386,9 @@ class Models:
             # 调用方没给 options 时也要把解析出的凭证送到 Provider：
             # "用了环境变量里的 Key"这条路径不能要求调用方先造一个空选项对象。
             if options is not None:
-                merged: StreamOptions | None = replace(options, api_key=api_key)
+                merged: StreamOptions | None = _apply_reasoning(
+                    model, replace(options, api_key=api_key)
+                )
             elif api_key is not None:
                 merged = StreamOptions(api_key=api_key)
             else:
@@ -407,6 +408,25 @@ class Models:
             error = _setup_error_message(model, exc, self._clock)
             stream.push(ErrorEvent(reason="error", error=error))
             stream.end(error)
+
+
+def _apply_reasoning(model: Model, options: StreamOptions) -> StreamOptions:
+    """把 ``SimpleStreamOptions.reasoning`` 钳制后翻译成 Provider 认的请求参数。
+
+    ``reasoning`` 是"我要多强的思考"，``reasoning_effort`` 是 Provider 的字段名。翻译
+    发生在这一层（而不是 Provider 里），是因为两者之间的映射要查模型能力：不支持
+    reasoning 的模型上 ``high`` 必须退成"不传"。
+
+    ``stream`` 与 ``stream_simple`` 共用这一段：调用方把 ``SimpleStreamOptions`` 交给
+    哪个入口，请求体都应当一样，差别只在失败时机（PLAN S04）。少了这一步，走
+    ``stream`` 的调用方（Agent Loop）设置的思考级别会被悄悄丢掉。
+    """
+    if not isinstance(options, SimpleStreamOptions):
+        return options
+    requested = options.reasoning
+    clamped = clamp_thinking_level(model, requested) if requested is not None else None
+    effort = None if clamped in (None, "off") else clamped
+    return replace(options, reasoning=clamped, reasoning_effort=effort)
 
 
 def _safe_models(provider: Provider) -> Sequence[Model]:

@@ -491,6 +491,47 @@ async def test_stream_simple_keeps_a_supported_level() -> None:
     assert options.reasoning == "high"
 
 
+async def test_stream_translates_reasoning_for_simple_options() -> None:
+    """``stream`` 也认 ``SimpleStreamOptions``：思考级别不能因为换了入口就被丢掉。
+
+    Agent Loop 走的就是 ``stream``（它必须拿到一条永不抛异常的流），如果这里不翻译，
+    ``set_thinking_level`` 写进会话的档位对真实请求毫无影响。
+    """
+    models = Models()
+    provider = RecordingProvider("fake", models=[fake_model("fake", reasoning=True)])
+    models.set_provider(provider)
+
+    stream = models.stream(
+        models.get_model("fake", "fake-1"),
+        user_context(),
+        SimpleStreamOptions(reasoning="high"),
+    )
+    await drain(stream)
+
+    options = provider.calls[0][2]
+    assert isinstance(options, SimpleStreamOptions)
+    assert options.reasoning == "high"
+    assert options.reasoning_effort == "high"
+
+
+async def test_stream_drops_reasoning_effort_for_models_without_it() -> None:
+    models = Models()
+    provider = RecordingProvider("fake", models=[fake_model("fake", reasoning=False)])
+    models.set_provider(provider)
+
+    stream = models.stream(
+        models.get_model("fake", "fake-1"),
+        user_context(),
+        SimpleStreamOptions(reasoning="high"),
+    )
+    await drain(stream)
+
+    options = provider.calls[0][2]
+    assert isinstance(options, SimpleStreamOptions)
+    assert options.reasoning == "off"
+    assert options.reasoning_effort is None
+
+
 # ---------------------------------------------------------------------- 图片输入
 
 

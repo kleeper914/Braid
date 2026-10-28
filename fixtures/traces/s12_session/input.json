@@ -1,0 +1,43 @@
+{
+  "description": "S12 会话编排：一次工具往返 + 换模型 + 换目录，全部经 AgentSession 落盘。Faux 分块固定 4 字符、时钟固定，golden 可以逐行比对事件类型与关键载荷",
+  "clock_ms": 1760000000000,
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "models": [
+    { "id": "faux-1", "reasoning": false },
+    { "id": "faux-2", "reasoning": true }
+  ],
+  "system_prompt": { "cwd": "/proj", "append": "回答只用一句话。" },
+  "moved_cwd": "/proj-moved",
+  "tools": [
+    {
+      "name": "read",
+      "label": "Read",
+      "description": "读取一个文本文件",
+      "snippet": "读取文件内容",
+      "guidelines": ["相对路径基于工作目录"],
+      "parameters": {
+        "type": "object",
+        "properties": { "path": { "type": "string" } },
+        "required": ["path"],
+        "additionalProperties": false
+      },
+      "result": { "text": "notes.txt 讲的是会话编排" }
+    }
+  ],
+  "prompts": [
+    "读一下 notes.txt，用一句话概括。",
+    "换模型之后再说一句。",
+    "换个目录之后再说一句。"
+  ],
+  "script": [
+    {
+      "tool_calls": [
+        { "id": "call_1", "name": "read", "arguments": { "path": "notes.txt" } }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "notes.txt 讲的是会话编排。" },
+    { "text": "换模型后再说：消息都写进了 JSONL。" },
+    { "text": "换目录后仍在同一个会话里。" }
+  ]
+}

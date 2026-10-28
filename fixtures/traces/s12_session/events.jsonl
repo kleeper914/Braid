@@ -1,0 +1,54 @@
+{"type": "agent_start"}
+{"type": "turn_start"}
+{"type": "message_start", "role": "user", "text": "读一下 notes.txt，用一句话概括。"}
+{"type": "message_end", "role": "user", "text": "读一下 notes.txt，用一句话概括。"}
+{"type": "message_start", "role": "assistant", "text": ""}
+{"type": "message_update", "role": "assistant", "text": "", "event": "toolcall_start"}
+{"type": "message_update", "role": "assistant", "text": "", "event": "toolcall_delta"}
+{"type": "message_update", "role": "assistant", "text": "", "event": "toolcall_delta"}
+{"type": "message_update", "role": "assistant", "text": "", "event": "toolcall_end"}
+{"type": "message_end", "role": "assistant", "text": ""}
+{"type": "tool_execution_start", "tool": "read"}
+{"type": "tool_execution_end", "tool": "read"}
+{"type": "message_start", "role": "toolResult", "text": "notes.txt 讲的是会话编排（notes.txt）"}
+{"type": "message_end", "role": "toolResult", "text": "notes.txt 讲的是会话编排（notes.txt）"}
+{"type": "turn_end", "role": "assistant", "text": ""}
+{"type": "turn_start"}
+{"type": "message_start", "role": "assistant", "text": ""}
+{"type": "message_update", "role": "assistant", "text": "", "event": "text_start"}
+{"type": "message_update", "role": "assistant", "text": "notes.txt 讲的是会话编", "event": "text_delta"}
+{"type": "message_update", "role": "assistant", "text": "notes.txt 讲的是会话编排。", "event": "text_delta"}
+{"type": "message_update", "role": "assistant", "text": "notes.txt 讲的是会话编排。", "event": "text_end"}
+{"type": "message_end", "role": "assistant", "text": "notes.txt 讲的是会话编排。"}
+{"type": "turn_end", "role": "assistant", "text": "notes.txt 讲的是会话编排。"}
+{"type": "agent_end"}
+{"type": "agent_settled", "aborted": false}
+{"type": "model_changed", "model": "faux/faux-2"}
+{"type": "thinking_level_changed", "level": "high"}
+{"type": "agent_start"}
+{"type": "turn_start"}
+{"type": "message_start", "role": "user", "text": "换模型之后再说一句。"}
+{"type": "message_end", "role": "user", "text": "换模型之后再说一句。"}
+{"type": "message_start", "role": "assistant", "text": ""}
+{"type": "message_update", "role": "assistant", "text": "", "event": "text_start"}
+{"type": "message_update", "role": "assistant", "text": "换模型后再说：消息都写进了 JS", "event": "text_delta"}
+{"type": "message_update", "role": "assistant", "text": "换模型后再说：消息都写进了 JSONL。", "event": "text_delta"}
+{"type": "message_update", "role": "assistant", "text": "换模型后再说：消息都写进了 JSONL。", "event": "text_end"}
+{"type": "message_end", "role": "assistant", "text": "换模型后再说：消息都写进了 JSONL。"}
+{"type": "turn_end", "role": "assistant", "text": "换模型后再说：消息都写进了 JSONL。"}
+{"type": "agent_end"}
+{"type": "agent_settled", "aborted": false}
+{"type": "agent_start"}
+{"type": "turn_start"}
+{"type": "message_start", "role": "system", "text": ""}
+{"type": "message_end", "role": "system", "text": ""}
+{"type": "message_start", "role": "user", "text": "换个目录之后再说一句。"}
+{"type": "message_end", "role": "user", "text": "换个目录之后再说一句。"}
+{"type": "message_start", "role": "assistant", "text": ""}
+{"type": "message_update", "role": "assistant", "text": "", "event": "text_start"}
+{"type": "message_update", "role": "assistant", "text": "换目录后仍在同一个会话里。", "event": "text_delta"}
+{"type": "message_update", "role": "assistant", "text": "换目录后仍在同一个会话里。", "event": "text_end"}
+{"type": "message_end", "role": "assistant", "text": "换目录后仍在同一个会话里。"}
+{"type": "turn_end", "role": "assistant", "text": "换目录后仍在同一个会话里。"}
+{"type": "agent_end"}
+{"type": "agent_settled", "aborted": false}

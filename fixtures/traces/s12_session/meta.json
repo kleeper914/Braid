@@ -1,0 +1,20 @@
+{
+  "slice": "S12",
+  "scenario": "agent_session",
+  "origin": "手写并回放确认（faux provider 脚本化响应，全程无网络）",
+  "pi_version": "1.4.0",
+  "recorded_at": "2026-10-28",
+  "upstream": [
+    "pi/packages/coding-agent/src/core/agent-session.ts（构造、prompt、_handleAgentEvent 的落盘、setModel/setThinkingLevel、_emitAgentSettled）",
+    "pi/packages/coding-agent/src/core/sdk.ts（createAgentSession：从会话恢复模型与思考级别）",
+    "pi/packages/coding-agent/src/core/messages.ts（convertToLlm：custom/branchSummary/compactionSummary → user）",
+    "pi/packages/coding-agent/src/core/session-manager.ts（buildSessionContext / appendModelChange / appendThinkingLevelChange）"
+  ],
+  "files": {
+    "input.json": "时钟、faux 分块、两个模型、提示词配置、工具脚本、faux 脚本、三段 prompt",
+    "events.jsonl": "四段演示的全部会话事件（Agent 事件 + 四类会话事件），一行一条，message_update 只留事件类型与文本",
+    "final.json": "结束时转录的角色序列、当前模型与思考级别、条目类型序列、事件类型序列"
+  },
+  "normalization": "没有归一化步骤：时钟固定为 clock_ms、faux 分块固定为 4 字符、工具结果与调用 id 都写在 input.json 里；会话目录在临时目录中，不进入 golden",
+  "notes": "events.jsonl 的 message_update 行只保留 assistantMessageEvent 的类型，不保留累计快照（累计快照与 message_end 内容重复，逐条比对只会放大噪音）"
+}

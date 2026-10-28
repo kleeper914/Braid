@@ -113,6 +113,15 @@
 | P-45 | 上下文文件长度 | 无上限：找到几份塞几份 | 合计上限 32k 字符（`max_total_chars`，`0` 表示不限），超限时从**优先级最低**的一端截断，截断处写 `[... truncated N characters ...]` | PLAN S11 交付物要求"限制总大小"。一个几万字的 `AGENTS.md` 会把上下文预算吃光，而离 `cwd` 最近的规则最不可替代，所以先牺牲全局与仓库根的那份。代价：被截断的规则模型看不到，需要人把长文件拆到更靠近 `cwd` 的层级 | `test_budget_truncates_the_outermost_file_first`、`test_budget_drops_files_that_get_no_share` |
 | P-46 | 提示词的 `docs` 节 | 总是渲染，路径指向随包分发的 `README.md` / `docs/` / `examples/`（`config.ts` 的 `getReadmePath` 等） | 只有显式传入 `PromptDocs` 才渲染 | ppi 不是随包分发的产品，没有那份文档。指向不存在的路径比不指更糟：模型会去读、然后失败。代价：接真实产品时要由组装点传一次三类路径 | `test_docs_section_is_absent_without_paths`、`test_docs_section_uses_given_paths` |
 
+### S12 AgentSession 编排
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-47 | 落盘时机的实现位置 | `_handleAgentEvent` 在 `message_end` 里逐角色写盘；用户消息没有预写盘 | 同样只挂在 `message_end`，收进独立的 `SessionRecorder`（类型过滤 + 用量累计） | 同一机制。单独成类是因为"哪些消息能存储"与"用量统计"是两条会独立演化的规则。代价：多一个对象。PLAN 草图里的"用户消息在进入 Agent 前写盘"不需要额外代码——循环在第一次请求前就把 prompt 消息走完 `message_end`（见 014 §4.4 实验 2） | `test_user_message_reaches_the_file_before_the_request`、`test_prompt_persists_system_user_and_assistant` |
+| P-48 | 恢复时解析不了的模型 | `modelFallbackMessage` 字符串返回给调用方（CLI 显示） | `logger.warning` 并保留构造 Agent 时给的模型 | S12 没有调用方能展示这条消息；print 到 stdout 会污染以后 RPC 模式的输出（S17 只写协议记录）。代价：程序化调用方看不到警告文本，只能开日志 | `test_model_switch_is_restored_from_the_session`（正路径）；负路径靠日志 |
+| P-49 | 提示词补丁的计算时机 | `before_agent_start` 扩展钩子里（`_prepareRun`） | `prompt()` 开头（`PromptBuilder.patch_for`） | S12 没有扩展机制，钩子只会有零个订阅者；时机差异不影响结果——补丁都是"本次 run 的第一条消息"。代价：S18 接入扩展时要挪一次调用点 | `test_changed_prompt_is_written_as_a_patch_before_the_user_message` |
+| P-50 | `stream` 入口的思考级别 | 上游 Agent 默认 `streamFn = streamSimple`（会做 reasoning → `reasoning_effort` 的翻译） | `Agent` 用 `Models.stream`（永不抛异常的流入口），原先这里会把 `SimpleStreamOptions.reasoning` 悄悄丢掉；S12 起两个入口共用 `_apply_reasoning` | 走 `stream` 的调用方（Agent Loop）设置的思考级别对请求毫无影响，`set_thinking_level` 写的条目就成了摆设——实测发现的缺陷，属于 S04 边界行为的补全，S12 是第一个真实调用方。代价：`stream` 与 `stream_simple` 多共享一段翻译代码 | `test_stream_translates_reasoning_for_simple_options`、`test_stream_drops_reasoning_effort_for_models_without_it`、`test_thinking_level_switch_is_clamped_and_recorded` |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：
@@ -141,20 +150,20 @@
 | 会话级 prompt cache（`prompt_cache_key`/`session_id`） | S14 |
 | 压缩、上下文溢出判定 | S15 |
 | 会话发现（`continueRecent`/`findById`/`list`/`forkFrom`） | S13 / S16（CLI resume） |
-| 编码层 `convert_to_llm`（`bashExecution`/`custom`/两类摘要 → LLM 消息） | S12（AgentSession 接线） |
+| 编码层 `convert_to_llm`（`bashExecution`/`custom`/两类摘要 → LLM 消息） | **已完成（S12）**：`pi_coding_agent.messages.convert_to_llm`；`bashExecution` 留给 S16 |
 | `BashExecutionMessage`（`!` 命令产物） | S16（REPL） |
 | Anthropic / Google / Bedrock Provider | T1（可选轨道） |
 | Faux 的 `tokensPerSecond` 节流、`deferred` 延迟回取 | 不移植（PLAN §2.6） |
-| `AgentMessage` 的具体自定义角色（`bashExecution`/`custom`/…）与声明合并机制 | S12/S18（S05 已提供 `CustomAgentMessage` 接入点与 `convert_to_llm` 投影） |
+| `AgentMessage` 的具体自定义角色（`bashExecution`/`custom`/…）与声明合并机制 | S18（S12 已提供 `convert_to_llm` 投影；`custom`/两类摘要可进转录与模型上下文） |
 | 工具的 `outputSchema` 与 `structuredContent` 校验 | 没有调用方（S19 的 MCP 工具接入时才需要）；`structured_content` 字段本身已按原样保留 |
-| `prepareRequest` / `prepareNextTurn` 两个"run 中间换上下文/换模型"的钩子 | S12（会话恢复）/ S15（压缩） |
-| `agent_settled`、会话级事件 | S12 |
+| `prepareRequest` / `prepareNextTurn` 两个"run 中间换上下文/换模型"的钩子 | S15（压缩）；S12 的会话恢复与提示词补丁不需要它们：补丁在 `prompt()` 开头算好、作为普通消息进转录（见 P-49） |
+| `agent_settled`、会话级事件 | **已完成（S12）**：`agent_settled` / `queue_update` / `model_changed` / `thinking_level_changed` |
 | 会话 entry 的 ISO 8601 时间戳、JSONL 树 | S09 |
 | `DeferredHandle` / 延迟结果回取 | 不移植（PLAN §2.6） |
 | `read` 的图片解码、缩放与 `ImageContent` 下发 | 可选轨道（S10 只返回占位文本，见 P-41） |
 | PowerShell 工具 | 不移植（PLAN S10 非目标）；`ShellOperations` 换 shell 路径即可承载 |
 | 远端 `Operations`（SSH / 容器） | 协议已留好，实现等 T2 轨道；当前遍历依赖本地目录 |
-| `bash` 注入的 `PI_*` 环境变量 | S12（需要会话 id、模型、思考级别） |
+| `bash` 注入的 `PI_*` 环境变量 | S16（bash 执行接线到 REPL/会话上下文时；S12 的编排不直接执行命令） |
 | 工具分组（`createCodingTools` / `createReadOnlyTools`，对应权限模式） | S18（扩展与信任）；S10 只有一个 `create_encoding_tools` |
 | git worktree 的上下文文件遮蔽（`findShadowedContextFile`） | 不做：它处理"`git worktree add` 出来的目录重复套用主仓库规则"，需要在提示词组装前解析 `.git` 文件并比对 realpath。当前每个目录只取一份文件、按路径去重，重复的只影响预算不影响正确性 |
 

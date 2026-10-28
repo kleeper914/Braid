@@ -53,8 +53,8 @@ pi_ai  ←  pi_agent  ←  pi_coding_agent
 - [x] S08 有状态 Agent
 - [x] S09 会话树
 - [x] S10 编码工具
-- [ ] S11 提示词/装载
-- [ ] S12 AgentSession
+- [x] S11 提示词/装载
+- [x] S12 AgentSession
 - [ ] S13 CLI
 - [ ] S14 重试/溢出
 - [ ] S15 压缩
@@ -75,7 +75,10 @@ pi_ai  ←  pi_agent  ←  pi_coding_agent
 `abort` 取消、`wait_for_idle` 等到 `agent_end` 的订阅者全部完成）；
 `pi_coding_agent.session`（追加式 JSONL 会话树：分支、压缩、context_edit、fork/clone、v1→v3 迁移）；
 `pi_coding_agent.tools`（七个编码工具：`read` / `write` / `edit` / `bash` / `grep` / `find` / `ls`，
-依赖 `FileOperations` / `ShellOperations` 协议，遵守 `.gitignore`，同一路径的修改串行执行）。
+依赖 `FileOperations` / `ShellOperations` 协议，遵守 `.gitignore`，同一路径的修改串行执行）；
+`pi_coding_agent.messages`（编码层 `convert_to_llm`：custom / 两类摘要 → user 消息）；
+`pi_coding_agent.session.AgentSession`（会话编排：用户消息先落盘、助手消息在 `message_end` 落盘、
+恢复时从投影重建转录、模型与思考级别写成可重放的条目、`agent_settled` 等会话级事件）。
 
 ```bash
 uv run python examples/s01_wire.py      # 13 份消息 fixture 的往返演示（离线）
@@ -89,6 +92,7 @@ uv run python examples/s07_parallel.py  # 并发执行、两个钩子、terminat
 uv run python examples/s08_steering.py  # 有状态 Agent：steering / follow-up 的注入时机、空闲点、取消（离线）
 uv run python examples/s09_session.py   # 会话树：懒落盘、分支、压缩投影、fork/clone、重载（离线）
 uv run python examples/s10_tools.py     # 七个编码工具：截断提示、diff/patch、进程组、忽略规则（离线）
+uv run python examples/s12_session.py   # AgentSession：落盘、恢复、换模型、提示词补丁 + golden 对拍（离线）
 ```
 
 真实端点的冒烟测试需要显式开启（默认离线，见 `pyproject.toml` 的 `addopts`）：

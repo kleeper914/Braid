@@ -1,11 +1,25 @@
-"""会话树与持久化（S09）。
+"""会话树与持久化（S09）、会话编排（S12）。
 
 条目与 wire 映射在 :mod:`.entries`，上下文投影在 :mod:`.projection`，
-管理器在 :mod:`.manager`。对外只暴露稳定面：条目类型、SessionManager、投影类型。
+管理器在 :mod:`.manager`，编排对象在 :mod:`.agent_session`。对外只暴露稳定面：
+条目类型、SessionManager、投影类型、AgentSession 与它的事件。
 """
 
 from __future__ import annotations
 
+from pi_coding_agent.session.agent_session import (
+    AgentSession,
+    AgentSettledEvent,
+    ModelChangedEvent,
+    PromptBuilder,
+    QueuedDisposition,
+    QueueUpdateEvent,
+    SessionEvent,
+    SessionListener,
+    SessionRecorder,
+    SessionUsage,
+    ThinkingLevelChangedEvent,
+)
 from pi_coding_agent.session.entries import (
     CURRENT_SESSION_VERSION,
     BranchSummaryEntry,
@@ -58,6 +72,8 @@ from pi_coding_agent.session.projection import (
 
 __all__ = [
     "CURRENT_SESSION_VERSION",
+    "AgentSession",
+    "AgentSettledEvent",
     "BranchSummaryEntry",
     "BranchSummaryMessage",
     "CompactionEntry",
@@ -70,20 +86,29 @@ __all__ = [
     "FileEntry",
     "LabelEntry",
     "ModelChangeEntry",
+    "ModelChangedEvent",
     "ModelRef",
     "ProjectedMessage",
     "ProjectedSessionEntry",
+    "PromptBuilder",
+    "QueueUpdateEvent",
+    "QueuedDisposition",
     "SessionContext",
     "SessionEntry",
+    "SessionEvent",
     "SessionFormatError",
     "SessionHeader",
     "SessionInfoEntry",
+    "SessionListener",
     "SessionManager",
     "SessionMessageEntry",
     "SessionProjection",
+    "SessionRecorder",
     "SessionTreeNode",
+    "SessionUsage",
     "StorableMessage",
     "ThinkingLevelChangeEntry",
+    "ThinkingLevelChangedEvent",
     "UnknownEntry",
     "UsageEntry",
     "agent_message_from_wire",
