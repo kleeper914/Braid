@@ -436,6 +436,38 @@ def _assistant_to_wire(message: AssistantMessage) -> dict[str, JsonValue]:
     return wire
 
 
+def content_to_wire(content: str | Sequence[ContentBlock]) -> JsonValue:
+    """内容（字符串或内容块数组）→ wire JSON。
+
+    消息映射内部用；S09 的会话条目（``custom_message``、``context_edit``）携带
+    同一种内容形状，公开出来避免会话层复制块序列化逻辑。
+    """
+    return _content_to_wire(content)
+
+
+def user_content_from_wire(raw: JsonValue, where: str) -> str | list[TextContent | ImageContent]:
+    """读取 ``str | (TextContent | ImageContent)[]`` 两种形态的内容。
+
+    user 消息与 S09 的 ``custom_message``/``context_edit`` 条目共用这个形状：
+    字符串保持字符串（不归一化），数组只允许 text/image 块。
+    """
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, list):
+        return _text_or_image_blocks(_content_blocks(raw, where), where)
+    raise WireError(f"{where} 必须是字符串或内容块数组，实际是 {type(raw).__name__}")
+
+
+def usage_to_wire(usage: Usage) -> dict[str, JsonValue]:
+    """Usage → wire JSON。S09 的 ``usage``/``compaction`` 条目要单独携带用量。"""
+    return _usage_to_wire(usage)
+
+
+def usage_from_wire(raw: JsonValue) -> Usage:
+    """从 wire JSON 读 Usage。缺字段按 0 处理，与消息内 usage 的读取一致。"""
+    return _usage_from_wire(raw)
+
+
 def _tool_result_to_wire(message: ToolResultMessage) -> dict[str, JsonValue]:
     blocks: list[JsonValue] = [_block_to_wire(block) for block in message.content]
     wire: dict[str, JsonValue] = {
@@ -669,7 +701,11 @@ def _opt_bool(data: Mapping[str, JsonValue], key: str) -> bool | None:
 __all__ = [
     "WireError",
     "content_text",
+    "content_to_wire",
     "message_from_wire",
     "message_to_wire",
     "system_message_text",
+    "usage_from_wire",
+    "usage_to_wire",
+    "user_content_from_wire",
 ]

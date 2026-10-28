@@ -18,6 +18,9 @@ htmlcov/
 # 上游 TypeScript 参考实现：只读，不纳入版本控制
 pi/
 
+# 示例与实测的中间产物（会话文件、临时工作区）
+.scratch/
+
 .workbuddy
 .env.example
 .env

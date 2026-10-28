@@ -83,6 +83,17 @@
 | P-30 | `abort()` 的实现 | `AbortController.abort()`，`AbortSignal` 同步通知监听者 | `CancelToken.cancel()`，只置标志；Provider 在两帧之间、工具在自己的检查点轮询 | 取消是协作式的（见 `pi_ai.cancel` 的模块注释）：Python 没有同步 abort 通知，用 `Task.cancel()` 会让异常穿透清理路径。代价：取消的生效延迟取决于被取消方的检查点密度；真实 SSE 上实测在下一帧就停住 | `test_abort_produces_an_aborted_message_and_the_agent_goes_idle`、`test_agent_state_live.py::test_live_abort_mid_stream_leaves_an_aborted_message` |
 | P-31 | 订阅者异常 | `processEvents` 里直接 `await listener`，异常冒到 `runWithLifecycle` 的 catch，转成失败消息 | 同一条规则；区别是 Python 把"监听器在失败消息上再次抛错"也照实传播给 `prompt()` 的调用方，因此那种情况下转录里没有失败消息 | 事件通道是同一个：失败消息也要经过监听器，监听器坏了就没有"能送达的失败消息"这回事。把异常吞掉会让调用方以为 run 正常结束。代价：一个总在抛错的监听器会让每次 `prompt()` 都抛异常，且看不到错误消息 | `test_listener_that_keeps_failing_resets_state_and_raises`、`test_listener_error_is_turned_into_an_error_message` |
 
+### S09 会话树与持久化
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-32 | fork / clone | `createBranchedSession` **原地替换**当前对象（`this.fileEntries = ...`），返回新文件路径 | 返回**新的** `SessionManager`，原会话完全不动 | PLAN S09 的签名就是 `fork(entry_id) -> SessionManager`。"追加式"的不变量用不可变语义表达更干净：调用方不必担心 fork 会把手里这个对象换血。代价：上游调用点（`/fork`、`/clone`）少一次 `setSessionFile` 的间接，ppi 侧 S12 组装时要自己持有新对象 | `test_fork_writes_new_file_with_parent_pointer`（断言原文件行数与叶子不变） |
+| P-33 | 坏行策略 | `loadEntriesFromFile` 对**所有**解析失败的行静默跳过（`parseSessionEntryLine` 返回 null 就丢）；只有"无换行符结尾的尾巴"会补 `\n` 修复 | 只忽略**没有换行符结尾的坏尾行**（真正的写入中断，照样补 `\n`）；**已终止的坏行抛 `SessionFormatError`** | 能写出完整一行再换行，说明不是截断而是真实损坏；静默跳过等于悄悄丢历史，而丢掉的可能是唯一一条工具结果，恢复后模型上下文就缺一段。代价：手工编辑坏的会话文件（哪怕只坏一行）整个打不开，必须先手工修复 | `test_terminated_bad_line_in_the_middle_raises`、`test_truncated_tail_is_ignored_and_repaired` |
+| P-34 | 落盘时机 | `appendFileSync` 只保证进 OS 缓冲，不 fsync | 每次追加/重写后 `flush + os.fsync`（构造参数 `fsync=True` 默认开，可关） | PLAN S09 契约："追加只写一行，写完 flush + fsync（可配置）"。会话是崩溃后唯一的事实来源，掉电丢最后几行等于丢一次工具调用。代价：每条目一次 fsync 的耗时（交互频率下无感，批量导入大会话时可传 `fsync=False`） | `test_file_created_only_once_a_user_message_exists` |
+| P-35 | 会话 id | `uuidv7()`（时间有序） | `uuid4()` | Python 3.12 标准库没有 uuid7（3.14 才有），自己实现属于"造轮子绕过依赖"。PLAN §2.4 明确会话文件"ID 生成器"允许不同；文件名前缀是 ISO 时间戳，目录排序不受影响 | `test_in_memory_stays_off_the_filesystem`（间接），实现见 `manager.py` 的默认 `session_id_factory` |
+| P-36 | `appendCompaction` 的签名 | `appendCompaction(summary, firstKeptEntryId, tokensBefore, details?, fromHook?, usage?)`，检查点系统消息**总是**内部计算（`getCurrentSystemMessage(buildSessionProjection())`） | 关键字参数 `append_compaction(*, summary, tokens_before, first_kept_entry_id=None, system_message=None, usage=None, details=None)`；`system_message` 不传时同样从当前投影计算；`first_kept_entry_id=None` 保留"存自己 id"的语义；暂不收 `from_hook` 参数 | `from_hook` 属于扩展机制（S18），没有调用方先不加参数（§2.3-2）；`system_message` 覆盖位是 PLAN 签名的要求，S15 压缩重放时需要能显式给检查点。代价：想写 `fromHook=true` 的条目目前只能直接构造 entry 对象 | `test_compaction_checkpoint_computed_from_projection`、`test_retain_none_compaction_keeps_only_summary_and_after` |
+| P-37 | `message` 条目里的角色 | 无运行时校验：任何 role 原样透传（`JSON.parse` 出来什么存什么）；`appendMessage` 的 docstring 说"不允许写 compactionSummary/branchSummary"但不拦 | 写入侧：`append_message` 拒收这两种投影角色；读取侧：`message` 条目里出现未知 role 或这两种投影角色抛 `SessionFormatError`；`custom` 缺 `customType` 宽松为空串（v2 hookMessage 迁移兼容） | 摘要消息只能由对应条目生成（单一来源），混进 `message` 条目会让"摘要从哪来"出现第二个答案；未知 role 静默透传等于让一段无法解释的上下文悄悄进模型。代价：Pi 未来新增存储角色时，旧版 ppi 读新会话会失败（与 P-04 同一取舍） | `test_append_summary_roles_as_messages_is_rejected`、`test_unknown_message_role_is_rejected`、`test_projection_roles_are_rejected_in_message_entries`、`test_custom_message_with_missing_custom_type_is_lenient` |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：
@@ -110,6 +121,9 @@
 | 重试、超时策略、错误分类（`status` 已经带在 `ProviderError` 上） | S14 |
 | 会话级 prompt cache（`prompt_cache_key`/`session_id`） | S14 |
 | 压缩、上下文溢出判定 | S15 |
+| 会话发现（`continueRecent`/`findById`/`list`/`forkFrom`） | S13 / S16（CLI resume） |
+| 编码层 `convert_to_llm`（`bashExecution`/`custom`/两类摘要 → LLM 消息） | S12（AgentSession 接线） |
+| `BashExecutionMessage`（`!` 命令产物） | S16（REPL） |
 | Anthropic / Google / Bedrock Provider | T1（可选轨道） |
 | Faux 的 `tokensPerSecond` 节流、`deferred` 延迟回取 | 不移植（PLAN §2.6） |
 | `AgentMessage` 的具体自定义角色（`bashExecution`/`custom`/…）与声明合并机制 | S12/S18（S05 已提供 `CustomAgentMessage` 接入点与 `convert_to_llm` 投影） |
