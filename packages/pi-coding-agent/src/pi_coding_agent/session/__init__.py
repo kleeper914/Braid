@@ -8,9 +8,14 @@
 from __future__ import annotations
 
 from pi_coding_agent.session.agent_session import (
+    AgentEndWithRetryEvent,
     AgentSession,
     AgentSettledEvent,
+    AutoRetryEndEvent,
+    AutoRetryStartEvent,
     ModelChangedEvent,
+    OverflowRecoveryHook,
+    OverflowRecoveryRequest,
     PromptBuilder,
     QueuedDisposition,
     QueueUpdateEvent,
@@ -72,8 +77,11 @@ from pi_coding_agent.session.projection import (
 
 __all__ = [
     "CURRENT_SESSION_VERSION",
+    "AgentEndWithRetryEvent",
     "AgentSession",
     "AgentSettledEvent",
+    "AutoRetryEndEvent",
+    "AutoRetryStartEvent",
     "BranchSummaryEntry",
     "BranchSummaryMessage",
     "CompactionEntry",
@@ -88,6 +96,8 @@ __all__ = [
     "ModelChangeEntry",
     "ModelChangedEvent",
     "ModelRef",
+    "OverflowRecoveryHook",
+    "OverflowRecoveryRequest",
     "ProjectedMessage",
     "ProjectedSessionEntry",
     "PromptBuilder",

@@ -34,6 +34,11 @@ from pi_ai.models import (
     clamp_thinking_level,
     get_supported_thinking_levels,
 )
+from pi_ai.overflow import (
+    get_overflow_patterns,
+    is_context_overflow,
+    is_recoverable_length,
+)
 from pi_ai.providers.faux import (
     FauxProvider,
     FauxProviderState,
@@ -52,6 +57,17 @@ from pi_ai.providers.openai_compat import (
     build_chat_completions_request,
     convert_messages,
     convert_tools,
+)
+from pi_ai.retry import (
+    DEFAULT_MAX_AGENT_RETRY_DELAY_MS,
+    RetryBackoffCancelled,
+    RetryCallbacks,
+    RetryPolicy,
+    RetrySleepFn,
+    backoff_sleep,
+    is_retryable_assistant_error,
+    retry_assistant_call,
+    retry_delay_ms,
 )
 from pi_ai.sse import SseDecoder, iter_sse_payloads
 from pi_ai.streaming_json import StreamingJsonParser, ToolCallArgumentsStream
@@ -118,6 +134,7 @@ from pi_ai.wire import (
 __version__: Final[str] = "0.1.0"
 
 __all__ = [
+    "DEFAULT_MAX_AGENT_RETRY_DELAY_MS",
     "EXTENDED_THINKING_LEVELS",
     "AssistantMessage",
     "AssistantMessageEvent",
@@ -154,6 +171,10 @@ __all__ = [
     "OpenAICompatProvider",
     "Provider",
     "ProviderError",
+    "RetryBackoffCancelled",
+    "RetryCallbacks",
+    "RetryPolicy",
+    "RetrySleepFn",
     "SimpleStreamOptions",
     "SseDecoder",
     "StartEvent",
@@ -186,6 +207,7 @@ __all__ = [
     "UserMessage",
     "WireError",
     "__version__",
+    "backoff_sleep",
     "build_chat_completions_request",
     "clamp_thinking_level",
     "collapse_system_messages",
@@ -201,14 +223,20 @@ __all__ = [
     "get_current_system_text",
     "get_current_tools",
     "get_declared_tools",
+    "get_overflow_patterns",
     "get_supported_thinking_levels",
     "get_tool_state_changes",
+    "is_context_overflow",
+    "is_recoverable_length",
+    "is_retryable_assistant_error",
     "iter_sse_payloads",
     "json_text",
     "message_from_wire",
     "message_to_wire",
     "parse_tool_call_arguments",
     "repair_json",
+    "retry_assistant_call",
+    "retry_delay_ms",
     "system_message_text",
     "to_tool_declaration",
     "validate_tool_arguments",

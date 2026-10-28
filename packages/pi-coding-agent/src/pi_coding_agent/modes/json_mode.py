@@ -63,7 +63,10 @@ from pi_ai.types import (
 )
 from pi_ai.wire import content_to_wire, message_to_wire, usage_to_wire
 from pi_coding_agent.session.agent_session import (
+    AgentEndWithRetryEvent,
     AgentSettledEvent,
+    AutoRetryEndEvent,
+    AutoRetryStartEvent,
     ModelChangedEvent,
     QueueUpdateEvent,
     SessionEvent,
@@ -110,8 +113,34 @@ def session_event_to_wire(event: SessionEvent) -> dict[str, Any]:
     match event:
         case AgentStartEvent():
             return {"type": "agent_start"}
+        case AgentEndWithRetryEvent():
+            # 会话层发出的 agent_end 总是带 willRetry：低层 run 结束不等于会话
+            # 空闲，紧随其后可能有一次自动重试（上游 docs/json.md 的契约）。
+            return {
+                "type": "agent_end",
+                "messages": [_message(m) for m in event.messages],
+                "willRetry": event.will_retry,
+            }
         case AgentEndEvent():
+            # 直连 Agent（不经会话）的事件没有重试语义，不带 willRetry。
             return {"type": "agent_end", "messages": [_message(m) for m in event.messages]}
+        case AutoRetryStartEvent():
+            return {
+                "type": "auto_retry_start",
+                "attempt": event.attempt,
+                "maxAttempts": event.max_attempts,
+                "delayMs": event.delay_ms,
+                "errorMessage": event.error_message,
+            }
+        case AutoRetryEndEvent():
+            wire: dict[str, Any] = {
+                "type": "auto_retry_end",
+                "success": event.success,
+                "attempt": event.attempt,
+            }
+            if event.final_error is not None:
+                wire["finalError"] = event.final_error
+            return wire
         case AgentSettledEvent():
             return {"type": "agent_settled", "aborted": event.aborted}
         case TurnStartEvent():

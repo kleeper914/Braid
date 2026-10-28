@@ -122,6 +122,16 @@
 | P-49 | 提示词补丁的计算时机 | `before_agent_start` 扩展钩子里（`_prepareRun`） | `prompt()` 开头（`PromptBuilder.patch_for`） | S12 没有扩展机制，钩子只会有零个订阅者；时机差异不影响结果——补丁都是"本次 run 的第一条消息"。代价：S18 接入扩展时要挪一次调用点 | `test_changed_prompt_is_written_as_a_patch_before_the_user_message` |
 | P-50 | `stream` 入口的思考级别 | 上游 Agent 默认 `streamFn = streamSimple`（会做 reasoning → `reasoning_effort` 的翻译） | `Agent` 用 `Models.stream`（永不抛异常的流入口），原先这里会把 `SimpleStreamOptions.reasoning` 悄悄丢掉；S12 起两个入口共用 `_apply_reasoning` | 走 `stream` 的调用方（Agent Loop）设置的思考级别对请求毫无影响，`set_thinking_level` 写的条目就成了摆设——实测发现的缺陷，属于 S04 边界行为的补全，S12 是第一个真实调用方。代价：`stream` 与 `stream_simple` 多共享一段翻译代码 | `test_stream_translates_reasoning_for_simple_options`、`test_stream_drops_reasoning_effort_for_models_without_it`、`test_thinking_level_switch_is_clamped_and_recorded` |
 
+### S14 重试与溢出恢复
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-51 | 自动重试的默认值 | `settings.retry` 默认开启（`maxRetries=3`、`baseDelayMs=2000`），由 SettingsManager 提供 | `AgentSession` 的 `retry_policy` 显式传入才启用；缺省 `None` 等于关闭 | Python 侧没有 settings 管理器，库的默认行为必须可预测：真实退避（2s/4s/8s）出现在不知情的调用方与离线测试里就是事故。代价：产品面（CLI/REPL）要在装配点显式传一次策略 | `test_default_session_does_not_retry` |
+| P-52 | 退避等待的取消方式 | `AbortSignal` 事件式唤醒：`sleep()` 挂 abort 监听，取消即刻打断 | `CancelToken` 是纯标志位（`pi_ai.cancel` 的设计取舍），退避按 50ms 间隔轮询取消标志 | 给令牌加回调/事件是内核级改动，S14 不该为退避单独扩内核 API；轮询的代价上限是一个间隔（对秒级退避可忽略）。语义一致：退避中取消同样归一化成 `aborted` | `test_cancel_during_backoff_normalizes_to_aborted`、`test_abort_during_backoff_cancels_the_retry` |
+| P-53 | 溢出恢复的执行者 | `AgentSession._checkCompaction` 内建自动压缩（`prepareCompaction` + `compact()`） | 检测与编排同构，"执行压缩"抽成注入的 `overflow_recovery` 钩子；真实压缩在 S15 接入 | S14 只交付恢复的骨架：识别（错误文本/静默/截断）、一次性预算、省略失败尝试、续跑。钩子让 S14 可以离线测试全部编排分支。代价：S15 之前没有真正能缩小上下文的实现 | `test_explicit_overflow_triggers_hook_and_retry`、`test_overflow_recovery_failure_keeps_the_error` |
+| P-54 | 恢复耗尽的事件 | 发 `compaction_end`（reason=overflow，result 缺省）+ `session_compact_failed` 扩展事件 | 静默返回（不重试、保留原始错误）；`compaction_end`/`session_compact_failed` 属于 S15 的事件面 | 会话还没有压缩事件类型，先引入会迫使 S15 重定义形状。代价：恢复失败的 UI 提示要等 S15；错误本身仍通过 `agent_end`/`agent_settled` 可见 | `test_overflow_recovery_is_only_attempted_once` |
+| P-55 | 发送前的压缩检查 | `_prepareRun` 先对上一条助手消息跑 `_checkCompaction`（阈值 + 溢出），`prepareRequest` 里还有一道阈值检查 | 不做：溢出恢复只挂在 run 结束后，阈值压缩整体属 S15 | 发送前检查的主要价值是阈值压缩（长会话的下一次请求前先压缩），溢出恢复的主路径（run 结束后的错误消息）已覆盖。代价：上一次 run 以溢出错误结束后直接发新 prompt，不会先恢复——错误仍会原样发生一次，S15 补上 | 范围差异，无负路径测试 |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：
@@ -146,9 +156,9 @@
 |---|---|
 | 模型目录的网络刷新与本地持久化（`models-store.ts`） | S04 非目标 / 需要时再补 |
 | 凭证地址（`baseUrl`）与凭证派生请求头（GitHub Copilot） | 不移植：目标端点不需要 |
-| 重试、超时策略、错误分类（`status` 已经带在 `ProviderError` 上） | S14 |
-| 会话级 prompt cache（`prompt_cache_key`/`session_id`） | S14 |
-| 压缩、上下文溢出判定 | S15 |
+| 重试策略、错误分类 | **已完成（S14）**：`pi_ai.retry`（策略、退避、分类）+ `AgentSession` 接入；Provider 级 HTTP 超时与重试不移植（PLAN S14 非目标） |
+| 会话级 prompt cache（`prompt_cache_key`/`session_id`） | 不移植：faux 的缓存模拟需要 session 级缓存保留策略，真实 Provider 的缓存行为由服务端决定；S14 的溢出判定不需要它 |
+| 压缩 | S15（溢出**判定**与恢复编排已完成（S14），见 P-53/P-55） |
 | 会话发现（`continueRecent`/`findById`/`list`/`forkFrom`） | S13 / S16（CLI resume） |
 | 编码层 `convert_to_llm`（`bashExecution`/`custom`/两类摘要 → LLM 消息） | **已完成（S12）**：`pi_coding_agent.messages.convert_to_llm`；`bashExecution` 留给 S16 |
 | `BashExecutionMessage`（`!` 命令产物） | S16（REPL） |
