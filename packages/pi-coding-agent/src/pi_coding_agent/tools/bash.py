@@ -1,0 +1,286 @@
+"""``bash``：在本机执行一条命令，把 stdout 与 stderr 合成一段输出。
+
+对应上游 ``core/tools/bash.ts``（上游同时用它拼出 PowerShell 变体，ppi 只做 bash，
+见 PLAN S10 非目标）。这个工具是整套工具里唯一能产生**任意副作用**的一个，
+所以它的边界条件比其他六个都多：
+
+1. **stdout 与 stderr 合并**。模型不关心一段报错走的是哪个文件描述符，分两段发给它
+   反而要它自己拼时间顺序。合并后按到达顺序排列——这也是人看终端时的顺序。
+2. **超时与取消都要杀进程组**。只 ``kill`` shell 不够：``bash -c 'sleep 100 &'`` 的
+   后台进程会继续持有管道，读端等不到 EOF，工具就永远不返回（PLAN S10 坑）。
+3. **非 0 退出码是错误结果，但输出必须完整保留**。模型需要看到命令打印了什么才能
+   判断为什么失败；``is_error=True`` 只影响下一回合的措辞，不影响内容。
+4. **截断保留尾部**。命令输出"结尾最重要"：最后的报错、最后的统计。完整输出落盘，
+   结果里给出路径，模型可以接着 ``read`` 或 ``grep`` 它。
+
+超时单位是**秒**（与上游一致），不设默认超时：一条编译命令跑十分钟是正常的，替用户
+决定"太久"只会把正常工作打断。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from collections.abc import Mapping
+
+from pi_agent.tools import AgentTool, AgentToolResult, ToolUpdateSink
+from pi_ai.cancel import CancelToken
+from pi_ai.types import JsonValue, TextContent
+from pi_coding_agent.tools.args import optional_number_arg, string_arg
+from pi_coding_agent.tools.operations import (
+    CommandTimedOut,
+    LocalShellOperations,
+    OperationAborted,
+    ShellOperations,
+)
+from pi_coding_agent.tools.output_accumulator import OutputAccumulator, OutputSnapshot
+from pi_coding_agent.tools.truncate import DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, format_size
+
+#: 流式更新的最小间隔（毫秒）。与上游 ``BASH_UPDATE_THROTTLE_MS`` 一致。
+BASH_UPDATE_THROTTLE_MS = 100
+
+#: 超时上限（秒）。上游用 32 位毫秒上限，这里换算成秒并按浮点比较。
+MAX_TIMEOUT_SECONDS = 2_147_483.647
+
+#: 更新循环的检查间隔（秒）。50ms 的粒度意味着"停止更新"最多晚 50ms，可忽略。
+_TICK_SECONDS = 0.05
+
+BASH_PARAMETERS: dict[str, JsonValue] = {
+    "type": "object",
+    "properties": {
+        "command": {"type": "string", "description": "Shell command to execute"},
+        "timeout": {
+            "type": "number",
+            "description": "Timeout in seconds (optional, no default timeout)",
+        },
+    },
+    "required": ["command"],
+    "additionalProperties": False,
+}
+
+
+def create_bash_tool(
+    cwd: str,
+    *,
+    operations: ShellOperations | None = None,
+    shell: str = "bash",
+    command_prefix: str | None = None,
+    env: Mapping[str, str] | None = None,
+    max_lines: int = DEFAULT_MAX_LINES,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    temp_dir: str | None = None,
+) -> AgentTool:
+    """构造 ``bash`` 工具。
+
+    :param command_prefix: 每条命令前先执行的一段脚本（例如 ``source .venv/bin/activate``）。
+    :param env: 额外环境变量；``None`` 表示继承当前进程环境。
+    """
+    ops: ShellOperations = (
+        operations if operations is not None else LocalShellOperations(shell=shell)
+    )
+
+    async def execute(
+        tool_call_id: str,
+        args: dict[str, JsonValue],
+        signal: CancelToken | None,
+        on_update: ToolUpdateSink,
+    ) -> AgentToolResult:
+        command = string_arg(args, "command")
+        timeout = optional_number_arg(args, "timeout")
+        if timeout is not None and not 0 < timeout <= MAX_TIMEOUT_SECONDS:
+            raise ValueError(
+                f"Invalid timeout: must be a positive number of seconds, maximum is "
+                f"{MAX_TIMEOUT_SECONDS:g}"
+            )
+        resolved_command = f"{command_prefix}\n{command}" if command_prefix else command
+        output = OutputAccumulator(
+            max_lines=max_lines, max_bytes=max_bytes, temp_prefix="pi-bash", temp_dir=temp_dir
+        )
+        started = time.monotonic()
+        reporter = _Reporter(output, on_update)
+
+        def on_data(data: bytes) -> None:
+            output.append(data)
+            reporter.mark_dirty()
+
+        await on_update(AgentToolResult())
+        await reporter.start()
+        try:
+            exit_code = await ops.exec(
+                resolved_command,
+                os.path.abspath(cwd),
+                on_data=on_data,
+                timeout=timeout,
+                signal=signal,
+                env=env,
+            )
+        except CommandTimedOut as error:
+            raise RuntimeError(
+                _failure_text(output, f"Command timed out after {error.seconds:g} seconds")
+            ) from error
+        except OperationAborted as error:
+            raise RuntimeError(_failure_text(output, "Command aborted")) from error
+        finally:
+            await reporter.stop()
+
+        snapshot = _finish(output)
+        wall_time = round((time.monotonic() - started) * 10) / 10
+        # 先关再读：临时文件是缓冲写，不 close 就读只能读到一半。
+        output.close()
+        full_output = output.read_full_output()
+
+        formatted = _format_output(snapshot)
+        structured: dict[str, JsonValue] = {
+            "output": full_output.content,
+            "truncated": full_output.truncated,
+            "exit_code": exit_code,
+            "wall_time_seconds": wall_time,
+        }
+        if full_output.truncated and snapshot.full_output_path is not None:
+            structured["full_output_path"] = snapshot.full_output_path
+
+        if exit_code != 0:
+            return AgentToolResult(
+                content=[
+                    TextContent(
+                        text=_append_status(formatted.text, f"Command exited with code {exit_code}")
+                    )
+                ],
+                details=formatted.details,
+                structured_content=structured,
+                is_error=True,
+            )
+        return AgentToolResult(
+            content=[TextContent(text=formatted.text)],
+            details=formatted.details,
+            structured_content=structured,
+        )
+
+    return AgentTool(
+        name="bash",
+        label="bash",
+        description=(
+            "Execute a bash command in the current working directory. Returns stdout and "
+            f"stderr. Output is truncated to last {max_lines} lines or {max_bytes // 1024}KB "
+            "(whichever is hit first). If truncated, full output is saved to a temp file. "
+            "Optionally provide a timeout in seconds."
+        ),
+        parameters=BASH_PARAMETERS,
+        execute=execute,
+    )
+
+
+class _FormattedOutput:
+    """模型可见文本 + ``details``。两者必须同时产出，否则截断信息会丢一处。"""
+
+    __slots__ = ("details", "text")
+
+    def __init__(self, text: str, details: JsonValue) -> None:
+        self.text = text
+        self.details = details
+
+
+def _finish(output: OutputAccumulator) -> OutputSnapshot:
+    """结束累积并取快照。超时/取消/正常退出三条路径都要走它。"""
+    output.finish()
+    return output.snapshot(persist_if_truncated=True)
+
+
+def _failure_text(output: OutputAccumulator, status: str) -> str:
+    """失败时的错误文本：已产生的输出 + 失败原因。
+
+    只抛一句 ``Command timed out`` 会让模型丢掉"超时前打印了什么"——而那通常是
+    判断"要不要缩小范围重试"的唯一线索。
+    """
+    snapshot = _finish(output)
+    output.close()
+    return _append_status(_format_output(snapshot, empty_text="").text, status)
+
+
+def _format_output(
+    snapshot: OutputSnapshot, *, empty_text: str = "(no output)"
+) -> _FormattedOutput:
+    truncation = snapshot.truncation
+    text = snapshot.content or empty_text
+    details: JsonValue = None
+    if truncation.truncated:
+        details = {
+            "truncation": truncation.to_details(),
+            "full_output_path": snapshot.full_output_path,
+        }
+        start_line = truncation.total_lines - truncation.output_lines + 1
+        end_line = truncation.total_lines
+        if truncation.last_line_partial:
+            text += (
+                f"\n\n[Showing last {format_size(truncation.output_bytes)} of line {end_line}. "
+                f"Full output: {snapshot.full_output_path}]"
+            )
+        elif truncation.truncated_by == "lines":
+            text += (
+                f"\n\n[Showing lines {start_line}-{end_line} of {truncation.total_lines}. "
+                f"Full output: {snapshot.full_output_path}]"
+            )
+        else:
+            text += (
+                f"\n\n[Showing lines {start_line}-{end_line} of {truncation.total_lines} "
+                f"({format_size(truncation.max_bytes)} limit). "
+                f"Full output: {snapshot.full_output_path}]"
+            )
+    return _FormattedOutput(text, details)
+
+
+def _append_status(text: str, status: str) -> str:
+    return f"{text}\n\n{status}" if text else status
+
+
+class _Reporter:
+    """把累积中的输出按固定间隔推给 UI。
+
+    用"轮询 + 脏标记"：命令可能每秒产出几千块，逐块推会把事件流塞满；固定间隔则
+    无论多快都只推 10 次/秒。停止也不用取消任务——循环自己看标志退出，避免
+    ``Task.cancel()`` 穿透到 ``on_update`` 里的 await。
+    """
+
+    __slots__ = ("_dirty", "_on_update", "_output", "_stopped", "_task")
+
+    def __init__(self, output: OutputAccumulator, on_update: ToolUpdateSink) -> None:
+        self._output = output
+        self._on_update = on_update
+        self._dirty = False
+        self._stopped = False
+        self._task: asyncio.Task[None] | None = None
+
+    async def start(self) -> None:
+        self._task = asyncio.create_task(self._run())
+
+    def mark_dirty(self) -> None:
+        self._dirty = True
+
+    async def stop(self) -> None:
+        self._stopped = True
+        task = self._task
+        self._task = None
+        if task is not None:
+            await task
+
+    async def _run(self) -> None:
+        last_emit = time.monotonic()
+        while not self._stopped:
+            await asyncio.sleep(_TICK_SECONDS)
+            if not self._dirty:
+                continue
+            if time.monotonic() - last_emit < BASH_UPDATE_THROTTLE_MS / 1000:
+                continue
+            self._dirty = False
+            last_emit = time.monotonic()
+            snapshot = self._output.snapshot(persist_if_truncated=True)
+            await self._on_update(
+                AgentToolResult(
+                    content=[TextContent(text=snapshot.content)],
+                    details={"full_output_path": snapshot.full_output_path},
+                )
+            )
+
+
+__all__ = ["BASH_PARAMETERS", "BASH_UPDATE_THROTTLE_MS", "MAX_TIMEOUT_SECONDS", "create_bash_tool"]

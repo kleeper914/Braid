@@ -94,6 +94,16 @@
 | P-36 | `appendCompaction` 的签名 | `appendCompaction(summary, firstKeptEntryId, tokensBefore, details?, fromHook?, usage?)`，检查点系统消息**总是**内部计算（`getCurrentSystemMessage(buildSessionProjection())`） | 关键字参数 `append_compaction(*, summary, tokens_before, first_kept_entry_id=None, system_message=None, usage=None, details=None)`；`system_message` 不传时同样从当前投影计算；`first_kept_entry_id=None` 保留"存自己 id"的语义；暂不收 `from_hook` 参数 | `from_hook` 属于扩展机制（S18），没有调用方先不加参数（§2.3-2）；`system_message` 覆盖位是 PLAN 签名的要求，S15 压缩重放时需要能显式给检查点。代价：想写 `fromHook=true` 的条目目前只能直接构造 entry 对象 | `test_compaction_checkpoint_computed_from_projection`、`test_retain_none_compaction_keeps_only_summary_and_after` |
 | P-37 | `message` 条目里的角色 | 无运行时校验：任何 role 原样透传（`JSON.parse` 出来什么存什么）；`appendMessage` 的 docstring 说"不允许写 compactionSummary/branchSummary"但不拦 | 写入侧：`append_message` 拒收这两种投影角色；读取侧：`message` 条目里出现未知 role 或这两种投影角色抛 `SessionFormatError`；`custom` 缺 `customType` 宽松为空串（v2 hookMessage 迁移兼容） | 摘要消息只能由对应条目生成（单一来源），混进 `message` 条目会让"摘要从哪来"出现第二个答案；未知 role 静默透传等于让一段无法解释的上下文悄悄进模型。代价：Pi 未来新增存储角色时，旧版 ppi 读新会话会失败（与 P-04 同一取舍） | `test_append_summary_roles_as_messages_is_rejected`、`test_unknown_message_role_is_rejected`、`test_projection_roles_are_rejected_in_message_entries`、`test_custom_message_with_missing_custom_type_is_lenient` |
 
+### S10 编码工具集
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-38 | `edit` 的文本匹配 | 精确匹配失败后退到**模糊匹配**：两边做 NFKC、去行尾空白、弯引号换 ASCII、长短破折号换 `-`，命中后按行把改动叠回原文（`edit-diff.ts:207-362`） | **只做精确匹配**；找不到、不唯一、重叠都直接报错，错误里说明"必须逐字匹配" | 模糊匹配会写入模型没有逐字给出的内容，而 `details.diff` 是给人确认"要改什么"的；两者不一致时确认失去意义。代价：模型写错空白时多一次失败往返（实测 DeepSeek 读完文件后一次通过） | `test_missing_text_is_reported_and_file_untouched`、`test_tools_live.py::test_live_read_edit_bash_workflow` |
+| P-39 | 工具 `details` 的键名 | camelCase（`truncatedBy`、`fullOutputPath`、`firstChangedLine`、`matchLimitReached`…） | snake_case（`truncated_by`、`full_output_path`、`first_changed_line`、`match_limit_reached`） | `details` 不进 wire、只给 UI 与程序化调用方（PLAN §2.4 允许不同）。Python 侧统一一种命名，避免"外层 snake、内层 camel"的混搭。代价：从 TS 侧迁移 UI/脚本时要逐字段改名 | `test_details_are_json_ready`、`test_diff_and_patch_are_reported_in_details` |
+| P-40 | `grep` / `find` 的实现 | 调 `rg --json` / `fd --glob` 子进程（`ensureTool` 必要时下载二进制），`.gitignore`、隐藏文件、二进制跳过都由它们处理 | 自己遍历目录（`iter_files`）+ `pathspec` 解释逐层 `.gitignore`；固定剪枝 `.git` 与 `node_modules`；NUL 字节判定二进制 | 依赖外部二进制的工具在干净环境里不可用，测试也无法离线。`.gitignore` 是成熟格式，交给 `pathspec`；手写通配符翻译迟早死在 `**`、否定模式、目录尾斜杠三处。代价：大仓库明显更慢；glob 语义"接近但不逐字相同"（`**` 可跨层且可匹配零层，`*` 不跨 `/`） | `test_gitignore_node_modules_and_git_are_skipped`、`test_negated_gitignore_pattern_restores_a_file`、`test_double_star_matches_nested_paths`、`test_binary_files_are_skipped` |
+| P-41 | `read` 的图片 | 按 MIME 解码，按模型限制缩放后返回 `TextContent + ImageContent` | 只返回一段占位文本（类型、大小、"本构建不发送图片"） | PLAN S10 非目标写明"不做图片缩放（先返回占位文本）"：完整链路需要尺寸策略与模型能力矩阵。代价：看截图的编码任务不可用，模型只能改用 `bash` 检查文件 | `test_image_returns_a_placeholder_instead_of_bytes` |
+| P-42 | `Operations` 接口形状 | 七个按工具拆分的部分接口（`ReadOperations`、`WriteOperations`、`EditOperations`、`BashOperations`、`GrepOperations`、`FindOperations`、`LsOperations`），每个只声明该工具用到的方法 | 一个 `FileOperations`（exists / is_dir / is_symlink / read_bytes / write_text / mkdir / readdir / check_access）+ 一个 `ShellOperations`（exec） | 七个接口是同一个对象的七份部分视图：接一个远端实现要填七遍重复方法，其中五个完全一样。代价：单个工具无法只替换"读文件"这一个动作；真出现细粒度替换需求时再拆 | `test_operations.py`（内存实现只实现 8 个方法，六个文件工具照常工作） |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：
@@ -133,6 +143,12 @@
 | `agent_settled`、会话级事件 | S12 |
 | 会话 entry 的 ISO 8601 时间戳、JSONL 树 | S09 |
 | `DeferredHandle` / 延迟结果回取 | 不移植（PLAN §2.6） |
+| `read` 的图片解码、缩放与 `ImageContent` 下发 | 可选轨道（S10 只返回占位文本，见 P-41） |
+| PowerShell 工具 | 不移植（PLAN S10 非目标）；`ShellOperations` 换 shell 路径即可承载 |
+| 远端 `Operations`（SSH / 容器） | 协议已留好，实现等 T2 轨道；当前遍历依赖本地目录 |
+| 工具的 `promptSnippet` / `promptGuidelines` | S11（拼系统提示词的素材，现在加进来没有调用方） |
+| `bash` 注入的 `PI_*` 环境变量 | S12（需要会话 id、模型、思考级别） |
+| 工具分组（`createCodingTools` / `createReadOnlyTools`，对应权限模式） | S18（扩展与信任）；S10 只有一个 `create_encoding_tools` |
 
 ## 4. 变更流程
 

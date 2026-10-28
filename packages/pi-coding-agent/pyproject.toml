@@ -6,6 +6,7 @@ requires-python = ">=3.12"
 dependencies = [
     "pi-ai",
     "pi-agent",
+    "pathspec>=0.12",
 ]
 
 [tool.uv.sources]
