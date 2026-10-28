@@ -37,6 +37,7 @@ from pi_agent import (
     PendingMessageQueue,
     ToolExecutionEndEvent,
     ToolExecutionStartEvent,
+    tool_declarations,
 )
 from pi_ai import (
     AssistantMessage,
@@ -199,7 +200,13 @@ class Harness:
             stream_fn=models.stream,
             model=faux.get_model(),
             clock=clock,
-            messages=[SystemMessage(timestamp=T0, content=system)],
+            messages=[
+                SystemMessage(
+                    timestamp=T0,
+                    content=system,
+                    tools_added=tool_declarations(tools) if tools else None,
+                )
+            ],
             tools=tools or [],
             stream_options=stream_options,
         )

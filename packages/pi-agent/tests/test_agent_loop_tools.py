@@ -35,6 +35,7 @@ from pi_agent import (
     TurnEndEvent,
     agent_loop,
     run_agent_loop,
+    tool_declarations,
 )
 from pi_ai import (
     AssistantMessage,
@@ -119,6 +120,11 @@ def returns(text: str, **extra: object) -> Execute:
     return execute
 
 
+def _declaring_system(tools: Sequence[AgentTool]) -> SystemMessage:
+    """首条系统消息：声明这些工具可用。"""
+    return SystemMessage(timestamp=T0, content="", tools_added=tool_declarations(tools))
+
+
 class Harness:
     def __init__(
         self,
@@ -133,7 +139,10 @@ class Harness:
         self.faux.set_responses(list(responses))  # type: ignore[arg-type]
         self.models = Models(auth=EnvAuthResolver({}))
         self.models.set_provider(self.faux)
-        self.context = AgentContext(messages=list(messages), tools=list(tools))
+        # 工具声明写在转录里（PLAN §1.6-6）：真实的组装点总是先落一条系统消息再跑循环，
+        # 否则循环会在每次 run 开头补一条"这些工具现在可用了"，把消息序列的断言搅乱。
+        prelude = [_declaring_system(tools)] if tools else []
+        self.context = AgentContext(messages=[*prelude, *messages], tools=list(tools))
         self.events: list[AgentEvent] = []
 
     def config(self, **overrides: object) -> AgentLoopConfig:
@@ -256,10 +265,11 @@ async def test_second_request_carries_the_tool_result() -> None:
     )
     await harness.run([user("hi")])
 
+    # 首条是声明工具的系统消息：模型能看到"read 可用"，才可能调用它。
     assert [[message.role for message in batch] for batch in seen] == [
-        ["user", "assistant", "toolResult"],
+        ["system", "user", "assistant", "toolResult"],
     ]
-    assert tool_result(seen[0], 2).tool_call_id == "call_1"
+    assert tool_result(seen[0], 3).tool_call_id == "call_1"
 
 
 # ---------------------------------------------------------------------- 失败路径

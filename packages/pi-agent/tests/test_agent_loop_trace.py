@@ -26,7 +26,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
@@ -50,6 +50,7 @@ from pi_agent import (
     TurnEndEvent,
     TurnStartEvent,
     agent_loop,
+    tool_declarations,
 )
 from pi_ai import (
     AssistantMessage,
@@ -106,13 +107,16 @@ def load_trace(directory: Path) -> Trace:
     )
     provider.set_responses([_response(step) for step in spec["script"]])
     stamp = clock.now_ms()
+    tools = [_tool(item, clock) for item in spec.get("tools", [])]
+    context = [_message(item, stamp) for item in spec["context"]]
+    # ``declare_tools`` 让 fixture 自带"首条系统消息声明了这些工具"这句事实。少了它，
+    # 循环会在 run 开头补一条工具补丁消息，golden 里就会凭空多出两个事件。
+    if tools and isinstance(context[0], SystemMessage) and spec["context"][0].get("declare_tools"):
+        context[0] = replace(context[0], tools_added=tool_declarations(tools))
     return Trace(
         clock=clock,
         provider=provider,
-        context=AgentContext(
-            messages=[_message(item, stamp) for item in spec["context"]],
-            tools=[_tool(item, clock) for item in spec.get("tools", [])],
-        ),
+        context=AgentContext(messages=context, tools=tools),
         prompts=[_message(item, stamp) for item in spec["prompts"]],
     )
 

@@ -41,6 +41,8 @@ from pi_agent.tools import (
     ToolExecute,
     ToolExecutionMode,
     ToolUpdateSink,
+    tool_declaration,
+    tool_declarations,
 )
 from pi_agent.types import (
     AfterToolCall,
@@ -127,4 +129,6 @@ __all__ = [
     "run_agent_loop",
     "run_agent_loop_continue",
     "run_tool_call",
+    "tool_declaration",
+    "tool_declarations",
 ]

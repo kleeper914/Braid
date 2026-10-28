@@ -207,4 +207,17 @@ def _read_text(
     return AgentToolResult(content=[TextContent(text=truncation.content)])
 
 
-__all__ = ["READ_PARAMETERS", "create_read_tool", "detect_image_mime_type"]
+#: 系统提示词里这一行怎么介绍 ``read``。空字符串表示不出现在工具清单里。
+PROMPT_SNIPPET = "Read file contents"
+
+#: 只有在 ``read`` 可执行时才出现的规则条目。
+PROMPT_GUIDELINES: tuple[str, ...] = ("Use read to examine files instead of cat or sed.",)
+
+
+__all__ = [
+    "PROMPT_GUIDELINES",
+    "PROMPT_SNIPPET",
+    "READ_PARAMETERS",
+    "create_read_tool",
+    "detect_image_mime_type",
+]

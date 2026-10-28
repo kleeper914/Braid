@@ -4,7 +4,11 @@
   "provider": { "chunk_size": [4, 4], "seed": 0 },
   "clock_ms": 1760000000000,
   "context": [
-    { "role": "system", "content": "你是 ppi 的回归测试助手，回答只用一句话。" }
+    {
+      "role": "system",
+      "content": "你是 ppi 的回归测试助手，回答只用一句话。",
+      "declare_tools": true
+    }
   ],
   "prompts": [
     { "role": "user", "content": "读一下 README.md，用一句话说明它讲什么。" }

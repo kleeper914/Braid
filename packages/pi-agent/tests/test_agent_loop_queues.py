@@ -36,6 +36,7 @@ from pi_agent import (
     PendingMessageQueue,
     TurnAction,
     agent_loop,
+    tool_declarations,
 )
 from pi_ai import (
     AssistantMessage,
@@ -115,7 +116,13 @@ class Harness:
             faux=faux,
             models=models,
             context=AgentContext(
-                messages=[SystemMessage(timestamp=T0, content="回答简短。")],
+                messages=[
+                    SystemMessage(
+                        timestamp=T0,
+                        content="回答简短。",
+                        tools_added=tool_declarations(tools) if tools else None,
+                    )
+                ],
                 tools=tools or [],
             ),
         )

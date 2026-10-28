@@ -31,12 +31,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
 from pi_ai.cancel import CancelToken
-from pi_ai.types import ImageContent, JsonValue, TextContent, ToolCall, Usage
+from pi_ai.types import ImageContent, JsonValue, TextContent, Tool, ToolCall, Usage
 
 #: 一批工具调用的执行方式。
 #:
@@ -132,6 +132,21 @@ class AgentToolCallOutcome:
     duration_ms: int | None = None
 
 
+def tool_declaration(tool: AgentTool) -> Tool:
+    """把一个可执行工具折成模型可见的声明。
+
+    只取三个字段，是刻意的：``label`` 给人看，``execute`` 是运行时行为，两个都不该进
+    请求体。声明与执行共享同一份 ``parameters``（同一对象来源），所以模型按什么调用、
+    我们就按什么校验。
+    """
+    return Tool(name=tool.name, description=tool.description, parameters=tool.parameters)
+
+
+def tool_declarations(tools: Sequence[AgentTool]) -> list[Tool]:
+    """按给定顺序折叠成声明列表。顺序即模型看到的顺序。"""
+    return [tool_declaration(tool) for tool in tools]
+
+
 __all__ = [
     "AgentTool",
     "AgentToolCallOutcome",
@@ -140,4 +155,6 @@ __all__ = [
     "ToolExecute",
     "ToolExecutionMode",
     "ToolUpdateSink",
+    "tool_declaration",
+    "tool_declarations",
 ]

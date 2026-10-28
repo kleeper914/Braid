@@ -283,4 +283,18 @@ class _Reporter:
             )
 
 
-__all__ = ["BASH_PARAMETERS", "BASH_UPDATE_THROTTLE_MS", "MAX_TIMEOUT_SECONDS", "create_bash_tool"]
+PROMPT_SNIPPET = "Execute bash commands (ls, grep, find, etc.)"
+
+PROMPT_GUIDELINES: tuple[str, ...] = (
+    "You can inspect PI_* environment variables for current model and session details.",
+)
+
+
+__all__ = [
+    "BASH_PARAMETERS",
+    "BASH_UPDATE_THROTTLE_MS",
+    "MAX_TIMEOUT_SECONDS",
+    "PROMPT_GUIDELINES",
+    "PROMPT_SNIPPET",
+    "create_bash_tool",
+]

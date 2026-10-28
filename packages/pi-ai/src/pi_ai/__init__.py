@@ -56,10 +56,15 @@ from pi_ai.providers.openai_compat import (
 from pi_ai.sse import SseDecoder, iter_sse_payloads
 from pi_ai.streaming_json import StreamingJsonParser, ToolCallArgumentsStream
 from pi_ai.transcript import (
+    ToolStateChanges,
     collapse_system_messages,
+    declarations_equal,
     get_current_system_message,
     get_current_system_text,
     get_current_tools,
+    get_declared_tools,
+    get_tool_state_changes,
+    to_tool_declaration,
 )
 from pi_ai.types import (
     AssistantMessage,
@@ -175,6 +180,7 @@ __all__ = [
     "ToolCallStartEvent",
     "ToolReference",
     "ToolResultMessage",
+    "ToolStateChanges",
     "TranscriptContext",
     "Usage",
     "UserMessage",
@@ -186,6 +192,7 @@ __all__ = [
     "content_text",
     "convert_messages",
     "convert_tools",
+    "declarations_equal",
     "faux_message",
     "faux_text",
     "faux_thinking",
@@ -193,7 +200,9 @@ __all__ = [
     "get_current_system_message",
     "get_current_system_text",
     "get_current_tools",
+    "get_declared_tools",
     "get_supported_thinking_levels",
+    "get_tool_state_changes",
     "iter_sse_payloads",
     "json_text",
     "message_from_wire",
@@ -201,5 +210,6 @@ __all__ = [
     "parse_tool_call_arguments",
     "repair_json",
     "system_message_text",
+    "to_tool_declaration",
     "validate_tool_arguments",
 ]

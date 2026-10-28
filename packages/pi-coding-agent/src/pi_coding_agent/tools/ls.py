@@ -114,4 +114,15 @@ def create_ls_tool(
     )
 
 
-__all__ = ["DEFAULT_LIMIT", "LS_PARAMETERS", "create_ls_tool"]
+PROMPT_SNIPPET = "List directory contents"
+
+PROMPT_GUIDELINES: tuple[str, ...] = ()
+
+
+__all__ = [
+    "DEFAULT_LIMIT",
+    "LS_PARAMETERS",
+    "PROMPT_GUIDELINES",
+    "PROMPT_SNIPPET",
+    "create_ls_tool",
+]

@@ -35,6 +35,7 @@ from pi_agent import (
     TurnEndEvent,
     agent_loop,
     run_tool_call,
+    tool_declarations,
 )
 from pi_ai import (
     AssistantMessage,
@@ -139,11 +140,17 @@ class Harness:
         faux.set_responses(list(responses))  # type: ignore[arg-type]
         models = Models(auth=EnvAuthResolver({}))
         models.set_provider(faux)
+        # 工具声明先落进转录，循环才不会在 run 开头补一条（PLAN §1.6-6）。
+        prelude = (
+            [SystemMessage(timestamp=T0, content="", tools_added=tool_declarations(tools))]
+            if tools
+            else []
+        )
         return cls(
             clock=clock,
             faux=faux,
             models=models,
-            context=AgentContext(messages=list(messages), tools=list(tools)),
+            context=AgentContext(messages=[*prelude, *messages], tools=list(tools)),
         )
 
     def config(self, **overrides: object) -> AgentLoopConfig:

@@ -118,4 +118,15 @@ def create_find_tool(
     )
 
 
-__all__ = ["DEFAULT_LIMIT", "FIND_PARAMETERS", "create_find_tool"]
+PROMPT_SNIPPET = "Find files by glob pattern (respects .gitignore)"
+
+PROMPT_GUIDELINES: tuple[str, ...] = ()
+
+
+__all__ = [
+    "DEFAULT_LIMIT",
+    "FIND_PARAMETERS",
+    "PROMPT_GUIDELINES",
+    "PROMPT_SNIPPET",
+    "create_find_tool",
+]

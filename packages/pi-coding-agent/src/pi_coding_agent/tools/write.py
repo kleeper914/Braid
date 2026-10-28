@@ -92,4 +92,9 @@ def create_write_tool(
     )
 
 
-__all__ = ["WRITE_PARAMETERS", "create_write_tool"]
+PROMPT_SNIPPET = "Create or overwrite files"
+
+PROMPT_GUIDELINES: tuple[str, ...] = ("Use write only for new files or complete rewrites.",)
+
+
+__all__ = ["PROMPT_GUIDELINES", "PROMPT_SNIPPET", "WRITE_PARAMETERS", "create_write_tool"]

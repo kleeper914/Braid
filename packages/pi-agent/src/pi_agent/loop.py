@@ -5,6 +5,8 @@
 
 1. **开局**：``agent_start`` → ``turn_start`` → 把 prompt 依次发 ``message_start`` /
    ``message_end`` 并追加进转录。prompt 必须先落进转录再请求模型，否则模型看不到它。
+   同一处还要处理工具装载（S11）：可执行集合与转录里已声明的集合不一致时，差异变成
+   一条系统消息插在 prompt 前面（:func:`declare_tool_changes`）。
 2. **请求**：``transform_context`` → ``convert_to_llm`` → 解析凭证 → 调 ``stream_fn``。
    三道投影各有分工：前者在 ``AgentMessage`` 层裁剪/注入，后者决定哪些消息能进模型，
    凭证钩子负责"每次请求前重新解析"（长任务里的短期 Token 会过期）。
@@ -43,8 +45,9 @@
 ## 本切片的范围
 
 S08 引入回合边界的调度：``finish_turn`` 决策（``end`` / ``continue``）、steering 与
-follow-up 两条队列的注入点、以及有状态的 :class:`pi_agent.agent.Agent` 封装。仍然没有
-持久化、重试、压缩（S09/S14/S15），也没有"在一轮 run 中间换模型或换上下文"的两个钩子
+follow-up 两条队列的注入点、以及有状态的 :class:`pi_agent.agent.Agent` 封装。S11 在同一
+层补上工具装载声明，于是"模型能调用什么"也由转录承载。仍然没有持久化、重试、压缩
+（S09/S14/S15），也没有"在一轮 run 中间换模型或换上下文"的两个钩子
 （``prepare_request`` / ``prepare_next_turn``，S12/S15 需要时再加）。
 """
 
@@ -62,6 +65,7 @@ from pi_agent.tools import (
     AgentToolCallOutcome,
     AgentToolResult,
     ToolUpdateSink,
+    tool_declarations,
 )
 from pi_agent.types import (
     AfterToolCall,
@@ -91,12 +95,19 @@ from pi_agent.types import (
 )
 from pi_ai.cancel import CancelToken
 from pi_ai.event_stream import EventStream
+from pi_ai.transcript import (
+    ToolStateChanges,
+    get_current_tools,
+    get_tool_state_changes,
+    to_tool_declaration,
+)
 from pi_ai.types import (
     AssistantMessage,
     DoneEvent,
     ErrorEvent,
     JsonValue,
     StartEvent,
+    SystemMessage,
     TextContent,
     TextDeltaEvent,
     TextEndEvent,
@@ -192,13 +203,13 @@ async def run_agent_loop(
     这是低层实现，不给调用方留"半途接管"的余地：失败一律以异常形式抛出，由上层决定
     怎么变成消息（:func:`agent_loop` 转成失败消息；S08 的 ``Agent`` 用同样的规则收尾）。
     """
-    prompt_list = list(prompts)
-    new_messages: list[AgentMessage] = list(prompt_list)
-    current = AgentContext(messages=[*context.messages, *prompt_list], tools=list(context.tools))
+    initial = declare_tool_changes(context, prompts, now_ms=config.clock.now_ms())
+    new_messages: list[AgentMessage] = list(initial)
+    current = AgentContext(messages=[*context.messages, *initial], tools=list(context.tools))
 
     await _emit(emit, AgentStartEvent())
     await _emit(emit, TurnStartEvent())
-    for message in prompt_list:
+    for message in initial:
         await _emit(emit, MessageStartEvent(message=_snapshot(message)))
         await _emit(emit, MessageEndEvent(message=_snapshot(message)))
 
@@ -223,6 +234,86 @@ async def run_agent_loop_continue(
     await _emit(emit, TurnStartEvent())
     await _run_loop(current, new_messages, config, signal, emit, stream_fn)
     return new_messages
+
+
+# ---------------------------------------------------------------------- 工具装载
+
+
+def declare_tool_changes(
+    context: AgentContext,
+    pending_messages: Sequence[AgentMessage],
+    *,
+    now_ms: int,
+) -> list[AgentMessage]:
+    """把工具装载的差异变成一条系统消息，插在待发消息里。
+
+    ``context.tools`` 是**能执行**的集合，转录里的系统消息才是**已声明**给模型的集合
+    （PLAN §1.6-6）。两者不一致时，模型要么调用一个不存在的工具，要么不知道某个工具
+    已经可用。差异必须显式告知，而且必须作为消息写进转录——否则下一回合、恢复、分支
+    之后都不再成立。
+
+    三档行为：
+
+    - **已有待发系统消息**：它的工具字段被视为"调用方的意图"，计算基线时先清空，
+      再把算出来的差异写回去。合并而不是追加，避免同一回合出现两条工具补丁。
+    - **没有待发系统消息，但有差异**：新建一条空内容系统消息，插在第一条非系统消息
+      之前。系统消息的 ``content`` 可以为空——它的作用就是携带工具补丁。
+    - **没有差异**：原样返回，不产生任何消息。
+
+    :param context: 提供 ``messages``（转录事实）与 ``tools``（可执行集合）。
+    :param pending_messages: 即将追加的消息，可能为空。
+    :param now_ms: 新建系统消息的时间戳。显式传入以保证测试可复现。
+    """
+    pending = list(pending_messages)
+    # 用倒序索引而不是 ``list.index``：消息是值相等的 dataclass，两条内容相同的系统消息
+    # 会让 ``index`` 找到前面那条，补丁就写到了已经发过的地方。
+    existing: SystemMessage | None = None
+    system_index = -1
+    for index in range(len(pending) - 1, -1, -1):
+        candidate = pending[index]
+        if isinstance(candidate, SystemMessage):
+            existing = candidate
+            system_index = index
+            break
+
+    # 基线 = 待发消息把"工具字段"清空后的样子。这些字段是调用方想说的话，
+    # 不是转录里已经发生过的事实；拿它们当基线会让差异反复重算错。
+    baseline: list[AgentMessage] = list(pending)
+    if existing is not None:
+        baseline[system_index] = _with_tool_changes(existing, ToolStateChanges())
+
+    changes = get_tool_state_changes(
+        get_current_tools(_system_messages([*context.messages, *baseline])),
+        [to_tool_declaration(declaration) for declaration in tool_declarations(context.tools)],
+    )
+
+    if existing is not None:
+        if changes.is_empty and not existing.tools_added and not existing.tools_removed:
+            return pending
+        baseline[system_index] = _with_tool_changes(existing, changes)
+        return baseline
+    if changes.is_empty:
+        return pending
+    update = _with_tool_changes(SystemMessage(timestamp=now_ms, content=""), changes)
+    insert_at = next(
+        (index for index, message in enumerate(pending) if not isinstance(message, SystemMessage)),
+        len(pending),
+    )
+    return [*pending[:insert_at], update, *pending[insert_at:]]
+
+
+def _system_messages(messages: Sequence[AgentMessage]) -> list[SystemMessage]:
+    """只留系统消息。工具声明只存在于系统消息里，其余角色查了也没有。"""
+    return [message for message in messages if isinstance(message, SystemMessage)]
+
+
+def _with_tool_changes(message: SystemMessage, changes: ToolStateChanges) -> SystemMessage:
+    """复制一条系统消息，把工具字段换成 ``changes``。空列表表示"删掉该字段"。"""
+    return replace(
+        message,
+        tools_added=changes.tools_added or None,
+        tools_removed=changes.tools_removed or None,
+    )
 
 
 # ------------------------------------------------------------------------ 回合
@@ -268,7 +359,7 @@ async def _run_loop(
             if last_turn is not None:
                 await _emit(emit, TurnStartEvent())
 
-            for message in pending:
+            for message in declare_tool_changes(context, pending, now_ms=config.clock.now_ms()):
                 await _emit(emit, MessageStartEvent(message=_snapshot(message)))
                 await _emit(emit, MessageEndEvent(message=_snapshot(message)))
                 context.messages.append(message)

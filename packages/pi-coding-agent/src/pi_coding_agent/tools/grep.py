@@ -217,4 +217,15 @@ def _context_block(
     return block, truncated_any
 
 
-__all__ = ["DEFAULT_LIMIT", "GREP_PARAMETERS", "create_grep_tool"]
+PROMPT_SNIPPET = "Search file contents for patterns (respects .gitignore)"
+
+PROMPT_GUIDELINES: tuple[str, ...] = ()
+
+
+__all__ = [
+    "DEFAULT_LIMIT",
+    "GREP_PARAMETERS",
+    "PROMPT_GUIDELINES",
+    "PROMPT_SNIPPET",
+    "create_grep_tool",
+]

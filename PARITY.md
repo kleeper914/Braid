@@ -104,6 +104,15 @@
 | P-41 | `read` 的图片 | 按 MIME 解码，按模型限制缩放后返回 `TextContent + ImageContent` | 只返回一段占位文本（类型、大小、"本构建不发送图片"） | PLAN S10 非目标写明"不做图片缩放（先返回占位文本）"：完整链路需要尺寸策略与模型能力矩阵。代价：看截图的编码任务不可用，模型只能改用 `bash` 检查文件 | `test_image_returns_a_placeholder_instead_of_bytes` |
 | P-42 | `Operations` 接口形状 | 七个按工具拆分的部分接口（`ReadOperations`、`WriteOperations`、`EditOperations`、`BashOperations`、`GrepOperations`、`FindOperations`、`LsOperations`），每个只声明该工具用到的方法 | 一个 `FileOperations`（exists / is_dir / is_symlink / read_bytes / write_text / mkdir / readdir / check_access）+ 一个 `ShellOperations`（exec） | 七个接口是同一个对象的七份部分视图：接一个远端实现要填七遍重复方法，其中五个完全一样。代价：单个工具无法只替换"读文件"这一个动作；真出现细粒度替换需求时再拆 | `test_operations.py`（内存实现只实现 8 个方法，六个文件工具照常工作） |
 
+### S11 系统提示词与工具装载
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-43 | 提示词分节（自定义 prompt） | 传了 `customPrompt` 就**整块替换**开头部分：`tools` 与 `rules` 两节一并跳过 | 只替换 `preamble`，`tools` / `rules` 照旧生成 | PLAN S11 契约写明"`custom_prompt` 替换 `preamble`，但仍保留工具/规则等 section"。丢掉工具清单等于让模型不知道自己有什么工具，用户只是换了一段开场白，没有要求它失去能力。代价：想彻底接管提示词的用户拿不到"空壳"版本，得自己写 `append_system_prompt` 覆盖 | `test_custom_prompt_replaces_only_the_preamble` |
+| P-44 | 声明比较 | `JSON.stringify(toToolDeclaration(x))` 逐个比字符串，参数键顺序不同就判成"定义变了"，于是白发一遍移除+添加 | 按键排序后的规范 JSON 比较，键顺序不影响判定 | 键顺序不改变模型对这个接口的理解；Pi 的字符串比较是"省一个深比较依赖"的副作用（其注释也这么说）。用 JSON 文本而不是 Python `==`，是为了避开 `True == 1`、`1.0 == 1` 这三者在 JSON 里本不等价的情形。代价：真正只改了键顺序的重声明不会通知模型（模型本来也不受影响） | `test_declarations_equal_ignores_key_order`、`test_declarations_equal_distinguishes_boolean_from_number` |
+| P-45 | 上下文文件长度 | 无上限：找到几份塞几份 | 合计上限 32k 字符（`max_total_chars`，`0` 表示不限），超限时从**优先级最低**的一端截断，截断处写 `[... truncated N characters ...]` | PLAN S11 交付物要求"限制总大小"。一个几万字的 `AGENTS.md` 会把上下文预算吃光，而离 `cwd` 最近的规则最不可替代，所以先牺牲全局与仓库根的那份。代价：被截断的规则模型看不到，需要人把长文件拆到更靠近 `cwd` 的层级 | `test_budget_truncates_the_outermost_file_first`、`test_budget_drops_files_that_get_no_share` |
+| P-46 | 提示词的 `docs` 节 | 总是渲染，路径指向随包分发的 `README.md` / `docs/` / `examples/`（`config.ts` 的 `getReadmePath` 等） | 只有显式传入 `PromptDocs` 才渲染 | ppi 不是随包分发的产品，没有那份文档。指向不存在的路径比不指更糟：模型会去读、然后失败。代价：接真实产品时要由组装点传一次三类路径 | `test_docs_section_is_absent_without_paths`、`test_docs_section_uses_given_paths` |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：
@@ -137,7 +146,6 @@
 | Anthropic / Google / Bedrock Provider | T1（可选轨道） |
 | Faux 的 `tokensPerSecond` 节流、`deferred` 延迟回取 | 不移植（PLAN §2.6） |
 | `AgentMessage` 的具体自定义角色（`bashExecution`/`custom`/…）与声明合并机制 | S12/S18（S05 已提供 `CustomAgentMessage` 接入点与 `convert_to_llm` 投影） |
-| 工具装载声明（`declareToolChanges`，`toolsAdded` / `toolsRemoved` 的差异计算） | S11（S06 的可执行工具在 `AgentContext.tools`，声明要由调用方自己写进系统消息） |
 | 工具的 `outputSchema` 与 `structuredContent` 校验 | 没有调用方（S19 的 MCP 工具接入时才需要）；`structured_content` 字段本身已按原样保留 |
 | `prepareRequest` / `prepareNextTurn` 两个"run 中间换上下文/换模型"的钩子 | S12（会话恢复）/ S15（压缩） |
 | `agent_settled`、会话级事件 | S12 |
@@ -146,9 +154,9 @@
 | `read` 的图片解码、缩放与 `ImageContent` 下发 | 可选轨道（S10 只返回占位文本，见 P-41） |
 | PowerShell 工具 | 不移植（PLAN S10 非目标）；`ShellOperations` 换 shell 路径即可承载 |
 | 远端 `Operations`（SSH / 容器） | 协议已留好，实现等 T2 轨道；当前遍历依赖本地目录 |
-| 工具的 `promptSnippet` / `promptGuidelines` | S11（拼系统提示词的素材，现在加进来没有调用方） |
 | `bash` 注入的 `PI_*` 环境变量 | S12（需要会话 id、模型、思考级别） |
 | 工具分组（`createCodingTools` / `createReadOnlyTools`，对应权限模式） | S18（扩展与信任）；S10 只有一个 `create_encoding_tools` |
+| git worktree 的上下文文件遮蔽（`findShadowedContextFile`） | 不做：它处理"`git worktree add` 出来的目录重复套用主仓库规则"，需要在提示词组装前解析 `.git` 文件并比对 realpath。当前每个目录只取一份文件、按路径去重，重复的只影响预算不影响正确性 |
 
 ## 4. 变更流程
 

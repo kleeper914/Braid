@@ -3,9 +3,9 @@
   "text": "README 说明这个仓库在做 Pi Agent Harness 的 Python 重构。",
   "thinking_level": "off",
   "usage": {
-    "input": 39,
+    "input": 86,
     "output": 12,
-    "total_tokens": 51
+    "total_tokens": 98
   },
   "messages": [
     {
@@ -30,11 +30,11 @@
       "model": "faux-1",
       "thinkingLevel": "off",
       "usage": {
-        "input": 16,
+        "input": 63,
         "output": 7,
         "cacheRead": 0,
         "cacheWrite": 0,
-        "totalTokens": 23,
+        "totalTokens": 70,
         "cost": {
           "input": 0.0,
           "output": 0.0,
@@ -78,11 +78,11 @@
       "model": "faux-1",
       "thinkingLevel": "off",
       "usage": {
-        "input": 39,
+        "input": 86,
         "output": 12,
         "cacheRead": 0,
         "cacheWrite": 0,
-        "totalTokens": 51,
+        "totalTokens": 98,
         "cost": {
           "input": 0.0,
           "output": 0.0,

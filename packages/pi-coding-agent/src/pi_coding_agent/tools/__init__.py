@@ -23,17 +23,29 @@ Python 侧保持同样的形状：**工具是工厂函数，不是一个全局�
 
 ## ``tool_declarations``
 
-模型能调用什么，由转录里的系统消息声明（S11 的 ``declareToolChanges``）；``AgentContext.tools``
+模型能调用什么，由转录里的系统消息声明（S11 的 ``declare_tool_changes``）；``AgentContext.tools``
 决定我们真的能执行什么。两者必须一致，因此需要一个"可执行工具 → 模型声明"的折叠函数。
-它现在放在这里，是因为示例与实测都需要它，而 S11 的提示词组装也将复用同一份。
+它在 S11 移到了 :mod:`pi_agent.tools`——那是 ``AgentTool`` 的定义处，循环自己也要用它把
+可执行集合折成声明去做差异计算；留一份在这里会让两张表跟着两份代码走。这里保留导入，
+是因为示例、测试与提示词组装都按这个路径取用。
+
+## ``PROMPT_SNIPPETS`` 与 ``PROMPT_GUIDELINES``
+
+系统提示词里"能用哪些工具"与"用它们时的规矩"两节，内容来自工具自身而不是提示词模块。
+理由：工具的作者最清楚这一行该怎么写，而提示词模块只管**排序与去重**。每个工具模块
+各自导出 ``PROMPT_SNIPPET`` / ``PROMPT_GUIDELINES``，这里是唯一汇总点。
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-
-from pi_agent.tools import AgentTool
-from pi_ai.types import Tool
+from pi_agent.tools import AgentTool, tool_declaration, tool_declarations
+from pi_coding_agent.tools import bash as _bash
+from pi_coding_agent.tools import edit as _edit
+from pi_coding_agent.tools import find as _find
+from pi_coding_agent.tools import grep as _grep
+from pi_coding_agent.tools import ls as _ls
+from pi_coding_agent.tools import read as _read
+from pi_coding_agent.tools import write as _write
 from pi_coding_agent.tools.bash import BASH_PARAMETERS, create_bash_tool
 from pi_coding_agent.tools.edit import EDIT_PARAMETERS, create_edit_tool
 from pi_coding_agent.tools.find import FIND_PARAMETERS, create_find_tool
@@ -44,6 +56,28 @@ from pi_coding_agent.tools.write import WRITE_PARAMETERS, create_write_tool
 
 #: 七个工具的名字，按"先看再改、最后执行"的顺序排列（提示词里的呈现顺序）。
 ENCODING_TOOL_NAMES: tuple[str, ...] = ("read", "write", "edit", "bash", "grep", "find", "ls")
+
+#: 工具名 → 系统提示词里的一行介绍。缺某个工具就是不把它列进 ``tools`` 节。
+PROMPT_SNIPPETS: dict[str, str] = {
+    "read": _read.PROMPT_SNIPPET,
+    "write": _write.PROMPT_SNIPPET,
+    "edit": _edit.PROMPT_SNIPPET,
+    "bash": _bash.PROMPT_SNIPPET,
+    "grep": _grep.PROMPT_SNIPPET,
+    "find": _find.PROMPT_SNIPPET,
+    "ls": _ls.PROMPT_SNIPPET,
+}
+
+#: 工具名 → 该工具贡献的规则条目。顺序即最终 ``rules`` 节里的顺序。
+PROMPT_GUIDELINES: dict[str, tuple[str, ...]] = {
+    "read": _read.PROMPT_GUIDELINES,
+    "write": _write.PROMPT_GUIDELINES,
+    "edit": _edit.PROMPT_GUIDELINES,
+    "bash": _bash.PROMPT_GUIDELINES,
+    "grep": _grep.PROMPT_GUIDELINES,
+    "find": _find.PROMPT_GUIDELINES,
+    "ls": _ls.PROMPT_GUIDELINES,
+}
 
 
 def create_encoding_tools(cwd: str) -> list[AgentTool]:
@@ -59,16 +93,6 @@ def create_encoding_tools(cwd: str) -> list[AgentTool]:
     ]
 
 
-def tool_declaration(tool: AgentTool) -> Tool:
-    """把一个可执行工具折成模型可见的声明。"""
-    return Tool(name=tool.name, description=tool.description, parameters=tool.parameters)
-
-
-def tool_declarations(tools: Sequence[AgentTool]) -> list[Tool]:
-    """按给定顺序折叠成声明列表。顺序即模型看到的顺序。"""
-    return [tool_declaration(tool) for tool in tools]
-
-
 __all__ = [
     "BASH_PARAMETERS",
     "EDIT_PARAMETERS",
@@ -76,6 +100,8 @@ __all__ = [
     "FIND_PARAMETERS",
     "GREP_PARAMETERS",
     "LS_PARAMETERS",
+    "PROMPT_GUIDELINES",
+    "PROMPT_SNIPPETS",
     "READ_PARAMETERS",
     "WRITE_PARAMETERS",
     "create_bash_tool",
