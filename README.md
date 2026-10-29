@@ -59,7 +59,7 @@ pi_ai  ←  pi_agent  ←  pi_coding_agent
 - [x] S14 重试/溢出
 - [x] S15 压缩
 - [x] S16 REPL
-- [ ] S17 RPC
+- [x] S17 RPC
 - [ ] S18 扩展
 - [ ] S19 MCP
 - [ ] S20 TUI（可选）
@@ -82,7 +82,9 @@ pi_ai  ←  pi_agent  ←  pi_coding_agent
 `pi_coding_agent.render`（行式渲染：按显示宽度折行、流式追加、思考折叠、工具状态行与摘要、
 `message_end` 权威校正）；
 `pi_coding_agent.modes.repl`（交互式 REPL：`prompt_toolkit` 行编辑/历史/补全、slash 命令、
-两级 Ctrl+C、`/resume` / `/clear` 换会话）。
+两级 Ctrl+C、`/resume` / `/clear` 换会话）；
+`pi_coding_agent.modes.rpc`（RPC 模式：stdin/stdout 的 JSONL 命令-响应-事件协议，
+10 个命令覆盖提示、排队、取消、状态、模型、思考级别、压缩与换会话）。
 
 ```bash
 uv run python examples/s01_wire.py      # 13 份消息 fixture 的往返演示（离线）
@@ -100,6 +102,11 @@ uv run python examples/s12_session.py   # AgentSession：落盘、恢复、换�
 uv run python -m pi_coding_agent.cli --repl --model faux/faux-1 \
     --script fixtures/scripts/repl.json --no-session
                                         # 交互式 REPL：stdin 是管道时逐行驱动；真实终端里可直接对话
+
+printf '%s\n' '{"id":"1","type":"get_state"}' '{"id":"2","type":"prompt","message":"你好"}' \
+  | uv run python -m pi_coding_agent.cli --mode rpc --model faux/faux-1 \
+      --script fixtures/scripts/hello.json --no-session
+                                        # RPC：一行一条 JSON 命令；关掉 stdin 即退出
 ```
 
 真实端点的冒烟测试需要显式开启（默认离线，见 `pyproject.toml` 的 `addopts`）：
@@ -111,6 +118,7 @@ uv run --env-file .env pytest packages/pi-agent/tests/test_agent_loop_parallel_l
 uv run --env-file .env pytest packages/pi-agent/tests/test_agent_state_live.py -m network -q -s
 uv run --env-file .env pytest packages/pi-coding-agent/tests/session/test_session_live.py -m network -q -s
 uv run --env-file .env pytest packages/pi-coding-agent/tests/tools/test_tools_live.py -m network -q -s
+uv run --env-file .env pytest tests/cli/test_rpc_live.py -m network -q -s
 ```
 
 `bash` 类工具一旦实现，将以当前用户权限直接执行命令；本项目不内置沙箱。

@@ -2158,9 +2158,16 @@ class RpcServer:
 **验证命令**
 
 ```bash
-uv run pytest tests/cli/test_rpc.py -q
-printf '%s\n' '{"id":"1","type":"get_state"}' | uv run python -m pi_coding_agent.cli --mode rpc --model faux/faux-1
+uv run pytest tests/cli/test_rpc_mode.py -q
+uv run pytest packages/pi-coding-agent/tests/modes/test_rpc.py -q
+printf '%s\n' '{"id":"1","type":"get_state"}' \
+  | uv run python -m pi_coding_agent.cli --mode rpc --model faux/faux-1 \
+      --script fixtures/scripts/hello.json --no-session
 ```
+
+> 落地时的两处修正（S17）：进程级用例文件名为 `test_rpc_mode.py`（避免与包内
+> `test_rpc.py` 的模块名冲突）；离线演示必须带 `--script` 与 `--no-session`——
+> S13 的约定是"faux 模型不给脚本就报错"，而原命令缺这两个参数。
 
 **非目标**
 

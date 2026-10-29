@@ -150,6 +150,15 @@
 | P-62 | Ctrl+C 语义与退出码 | 三级：流式中 Ctrl+C 中止（并清空队列、可编辑）、空闲时退出、第二次 Ctrl+C 强退；`/quit` 与 Ctrl+D 同样退出 | 两级：运行中取消当前 run（REPL 继续）、空闲时退出。退出码：空闲 Ctrl+C 走 `prompt_toolkit` 的 `KeyboardInterrupt` → 0；非 TTY 下信号在提示符之外到达 → 130 | "取消当前动作"与"离开"必须分开，否则用户按一次 Ctrl+C 就丢掉会话；第三级（强退）在行式渲染下没有可卡住的界面，YAGNI。代价：运行中连按两次 Ctrl+C 不会强退，第二次仍只是取消；排队消息不会被还原到输入行（上游 `restoreQueuedMessagesToEditor`） | `test_interrupt.py`（状态机，含嵌套与不平衡 `end`）、`test_repl_loop.py::test_interrupt_during_a_run_cancels_it_and_keeps_the_repl_alive` |
 | P-63 | 折行宽度的来源 | 每次渲染读终端宽度，`resize` 事件触发重排 | 启动时算一次（TTY 取真实列数并夹到 40–120，非 TTY 固定 80） | 重排要求"记住每行来自哪段文本"，属于差分渲染的配套能力；行式输出一旦写出就无法回收。代价：会话中途改窗口宽度，后续行仍按旧宽度折；40 列下限在极窄终端里会溢出 | `test_display_width_counts_columns_not_characters`、`tests/cli/test_repl.py`（非 TTY 固定 80） |
 
+### S17 RPC 模式
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-64 | RPC 命令集合 | 30+ 条：`bash`/`abort_bash`、`export_html`、`switch_session`、`fork`/`clone`/`get_tree`/`get_entries`/`get_fork_messages`、`cycle_model`、`get_available_models`、`cycle_thinking_level`、`set_steering_mode`/`set_follow_up_mode`、`set_auto_compaction`/`set_auto_retry`/`abort_retry`、`set_session_name`、`get_commands`、`clear_queue` 等 | 10 条：`prompt`、`steer`、`follow_up`、`abort`、`get_state`、`get_messages`、`set_model`、`set_thinking_level`、`compact`、`new_session` | PLAN S17 的交付物清单就是这 10 条（"命令子集（先 10 个）"）。其余命令各有前置条件：`bash` 要 BashExecutionMessage（P-61）、`get_commands` 要扩展/模板/技能（S18）、`export_html` 要 HTML 导出（不移植）、树导航与 `switch_session` 要 runtime host 的多会话管理。代价：客户端无法通过 RPC 读树、切会话文件、跑 shell；这些能力要么等后续切片，要么由客户端自己发起新进程 | `packages/pi-coding-agent/tests/modes/test_rpc.py`（10 条命令各有用例）、`tests/cli/test_rpc_mode.py::test_bad_json_and_unknown_commands_do_not_kill_the_process`（未知命令回 `Unknown command: X`） |
+| P-65 | 扩展 UI 子协议 | `extension_ui_request` / `extension_ui_response` 八种方法（select/confirm/input/editor/notify/setStatus/setWidget/setTitle/set_editor_text），外加 `extension_error` 事件 | 都没有：协议里只有命令、响应、会话事件三类记录 | 没有扩展机制就没有 UI 请求的生产者（S18）。写出"永远不会有实例的记录类型"只会让客户端实现空的处理分支。代价：S18 做出扩展机制后要补这一族记录，且 `get_commands` 也要一起补 | `test_unknown_command_and_malformed_json_keep_the_loop_alive`（这里没有 `extension_ui_request` 分支可走） |
+| P-66 | 关闭与信号 | 注册 SIGTERM/SIGHUP：杀掉 detach 的子进程、`dispose` 运行时、flush stdout，退出码 143/129；stdin `end` 也走同一条 `shutdown()` | 只有 stdin EOF 一条路径：退订 → `dispose`（里面会 abort 在跑的 run）→ 等后台任务 → 退出码 0。SIGTERM/SIGHUP 用默认行为（进程立即结束，不做清理） | 杀掉 detach 子进程是 bash 工具的配套能力（P-64 没有 `bash` 命令）；显式处理 SIGTERM 需要把"退出码 143"这条契约一路传出去，而当前没有调用方依赖它。代价：SIGTERM 到达时在跑的 run 不会写会话收尾；客户端拿不到 `agent_settled` | `tests/cli/test_rpc_mode.py`（全部用例都靠关 stdin 退出并断言退出码 0） |
+| P-67 | `prompt` 响应的发出位置 | 响应由 `AgentSession.prompt` 的 `preflightResult` 回调发出，因此能区分 `handled`（扩展命令/输入处理器消费）与 `started`；拒绝发生在回调之前时不发响应 | 响应由 RPC 层在**自己的**预检之后发出（已释放 / 正在压缩 / 正在流式都在这里判），`disposition` 只有 `started` 与 `queued` 两种 | 没有扩展就没有 `handled` 这条路（P-65）；把预检放在 RPC 层让 `handle()` 保持"输入即输出"的形状，不必为一条命令引入回调。代价：预检与 `AgentSession.prompt` 内部的检查重复了一次（两处都判 `is_streaming`），且 `handled` 这个值永远不会出现 | `test_prompt_responds_before_the_run_it_started`、`test_prompt_while_streaming_requires_a_streaming_behavior` |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：
@@ -194,6 +203,7 @@
 | `bash` 注入的 `PI_*` 环境变量 | 未做：S16 没有 bash 模式，`bash` 工具仍以继承环境执行（S10 的行为） |
 | 工具分组（`createCodingTools` / `createReadOnlyTools`，对应权限模式） | S18（扩展与信任）；S10 只有一个 `create_encoding_tools` |
 | git worktree 的上下文文件遮蔽（`findShadowedContextFile`） | 不做：它处理"`git worktree add` 出来的目录重复套用主仓库规则"，需要在提示词组装前解析 `.git` 文件并比对 realpath。当前每个目录只取一份文件、按路径去重，重复的只影响预算不影响正确性 |
+| RPC 的树导航、`switch_session`、`bash`、`export_html`、`get_commands`、扩展 UI | RPC 只做了 10 条命令（P-64 / P-65）；树导航要 runtime host 的多会话管理，`bash`/`get_commands` 分别等 P-61 与 S18 |
 
 ## 4. 变更流程
 

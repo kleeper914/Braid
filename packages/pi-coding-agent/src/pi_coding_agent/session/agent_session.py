@@ -636,6 +636,20 @@ class AgentSession:
         """是否正处于退避等待。"""
         return self._retry_token is not None
 
+    @property
+    def is_compacting(self) -> bool:
+        """是否有一次压缩正在进行（手动或自动）。
+
+        RPC 的 ``get_state`` 与 ``prompt`` 预检都要读它：压缩期间提交提示会被拒绝，
+        客户端得先知道"现在是不是压着"。
+        """
+        return self._compaction_token is not None
+
+    @property
+    def compaction_settings(self) -> CompactionSettings | None:
+        """压缩设置。``None`` 表示整个压缩系统不参与本会话（自动压缩因此为关）。"""
+        return self._compaction_settings
+
     def get_steering_messages(self) -> list[str]:
         """待注入的 steering 文本，按入队顺序。"""
         return list(self._steering_texts)
@@ -704,18 +718,22 @@ class AgentSession:
 
         await self._run(prompts)
 
-    async def steer(self, text: str) -> QueuedDisposition:
+    async def steer(
+        self, text: str, images: Sequence[ImageContent] | None = None
+    ) -> QueuedDisposition:
         """排队一条消息：当前回合与工具执行完之后、下一次请求之前注入。"""
         self._require_active()
-        self._agent.steer(self._user_message(text, None))
+        self._agent.steer(self._user_message(text, images))
         self._steering_texts.append(text)
         await self._emit_queue_update()
         return "queued"
 
-    async def follow_up(self, text: str) -> QueuedDisposition:
+    async def follow_up(
+        self, text: str, images: Sequence[ImageContent] | None = None
+    ) -> QueuedDisposition:
         """排队一条消息：Agent 本来要停下来时才注入。"""
         self._require_active()
-        self._agent.follow_up(self._user_message(text, None))
+        self._agent.follow_up(self._user_message(text, images))
         self._follow_up_texts.append(text)
         await self._emit_queue_update()
         return "queued"

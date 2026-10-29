@@ -81,7 +81,12 @@ from pi_coding_agent.session.agent_session import (
 )
 from pi_coding_agent.session.entries import agent_message_to_wire
 
-__all__ = ["session_event_to_wire", "session_header_to_wire"]
+__all__ = [
+    "compaction_result_to_wire",
+    "session_event_to_wire",
+    "session_header_to_wire",
+    "transcript_message_to_wire",
+]
 
 
 def session_header_to_wire(manager: SessionManager) -> dict[str, Any] | None:
@@ -124,12 +129,15 @@ def session_event_to_wire(event: SessionEvent) -> dict[str, Any]:
             # 空闲，紧随其后可能有一次自动重试（上游 docs/json.md 的契约）。
             return {
                 "type": "agent_end",
-                "messages": [_message(m) for m in event.messages],
+                "messages": [transcript_message_to_wire(m) for m in event.messages],
                 "willRetry": event.will_retry,
             }
         case AgentEndEvent():
             # 直连 Agent（不经会话）的事件没有重试语义，不带 willRetry。
-            return {"type": "agent_end", "messages": [_message(m) for m in event.messages]}
+            return {
+                "type": "agent_end",
+                "messages": [transcript_message_to_wire(m) for m in event.messages],
+            }
         case AutoRetryStartEvent():
             return {
                 "type": "auto_retry_start",
@@ -157,7 +165,7 @@ def session_event_to_wire(event: SessionEvent) -> dict[str, Any]:
                 "willRetry": event.will_retry,
             }
             if event.result is not None:
-                wire["result"] = _compaction_result_to_wire(event.result)
+                wire["result"] = compaction_result_to_wire(event.result)
             if event.error_message is not None:
                 wire["errorMessage"] = event.error_message
             return wire
@@ -186,13 +194,13 @@ def session_event_to_wire(event: SessionEvent) -> dict[str, Any]:
         case TurnEndEvent():
             return {
                 "type": "turn_end",
-                "message": _message(event.message),
-                "toolResults": [_message(r) for r in event.tool_results],
+                "message": transcript_message_to_wire(event.message),
+                "toolResults": [transcript_message_to_wire(r) for r in event.tool_results],
             }
         case MessageStartEvent():
-            return {"type": "message_start", "message": _message(event.message)}
+            return {"type": "message_start", "message": transcript_message_to_wire(event.message)}
         case MessageEndEvent():
-            return {"type": "message_end", "message": _message(event.message)}
+            return {"type": "message_end", "message": transcript_message_to_wire(event.message)}
         case MessageUpdateEvent():
             if not isinstance(event.message, AssistantMessage):
                 raise ValueError("message_update message is not an assistant message")
@@ -248,8 +256,12 @@ def session_event_to_wire(event: SessionEvent) -> dict[str, Any]:
     raise ValueError(f"未知的会话事件类型: {type(event).__name__}")
 
 
-def _message(message: object) -> Any:
-    """转录消息 → wire。四种 LLM 角色交给 ``pi_ai.wire``，custom 走存储层映射。"""
+def transcript_message_to_wire(message: object) -> Any:
+    """转录消息 → wire。四种 LLM 角色交给 ``pi_ai.wire``，custom 走存储层映射。
+
+    RPC 的 ``get_messages`` 用同一个入口：一条消息在事件流、RPC 响应与会话文件里
+    必须是同一种形状，否则客户端要写三套解析器。
+    """
     if isinstance(message, (UserMessage, AssistantMessage, ToolResultMessage, SystemMessage)):
         return message_to_wire(message)
     return agent_message_to_wire(message)  # type: ignore[arg-type]
@@ -312,9 +324,17 @@ def _assistant_event_to_wire(event: MessageUpdateEvent) -> dict[str, Any]:
                 "toolCall": _tool_call_to_wire(inner.tool_call),
             }
         case DoneEvent():
-            return {"type": "done", "reason": inner.reason, "message": _message(inner.message)}
+            return {
+                "type": "done",
+                "reason": inner.reason,
+                "message": transcript_message_to_wire(inner.message),
+            }
         case ErrorEvent():
-            return {"type": "error", "reason": inner.reason, "error": _message(inner.error)}
+            return {
+                "type": "error",
+                "reason": inner.reason,
+                "error": transcript_message_to_wire(inner.error),
+            }
     raise ValueError(f"未知的 assistant 事件类型: {type(inner).__name__}")
 
 
@@ -332,7 +352,7 @@ def _tool_call_to_wire(tool_call: ToolCall) -> dict[str, Any]:
     return block
 
 
-def _compaction_result_to_wire(result: CompactionResult) -> dict[str, Any]:
+def compaction_result_to_wire(result: CompactionResult) -> dict[str, Any]:
     """``CompactionResult`` → wire（上游 docs/json.md 的 ``compaction_end.result``）。"""
     wire: dict[str, Any] = {
         "summary": result.summary,

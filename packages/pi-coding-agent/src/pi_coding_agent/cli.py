@@ -1,4 +1,4 @@
-"""pi-py 命令行入口：print 与 JSON 两种模式（S13）。
+"""pi-py 命令行入口：print、JSON 与 RPC 三种模式（S13/S17）。
 
 对应上游 ``pi/packages/coding-agent/src/cli/args.ts``（参数解析）与
 ``main.ts`` 的模式分发。上游的参数面覆盖扩展、技能、主题、TUI、MCP 等三十余个
@@ -8,7 +8,7 @@ flag；本切片只实现核心进程契约（PLAN S13 交付物清单）：
 pi-py [options] [--] [@files...] [message...]
   -p, --print                  单发模式：处理完提示就退出
   --repl                       交互模式：读一行问一句，slash 命令，Ctrl+C 取消（S16）
-  --mode text|json             输出模式（text 默认；json 输出事件流）
+  --mode text|json|rpc         输出模式（text 默认；json 输出事件流；rpc 长驻协议）
   --model provider/model       模型（"provider/id" 或裸 id）
   --provider NAME              提供商（与 --model 裸 id 搭配）
   --thinking LEVEL             思考级别：off/minimal/low/medium/high/xhigh/max
@@ -35,10 +35,13 @@ Python 侧手写同样形状的单遍扫描，保持与上游逐分支对齐。
 ``-p`` 与 ``--mode json`` 走 :mod:`pi_coding_agent.modes.print_mode`：一次进程一条
 （或几条）提示，stdout 是协议通道。``--repl`` 走 :mod:`pi_coding_agent.modes.repl`：
 进程常驻，stdout 是给人看的画面，因此两者互斥（同时给会直接报错，而不是猜用户想要哪个）。
+``--mode rpc`` 走 :mod:`pi_coding_agent.modes.rpc`：同样常驻，但 stdout 换回协议通道，
+由 stdin 上的 JSON 命令驱动。三种模式两两互斥。
 
 ## 进程契约（PLAN S13）
 
-- stdout 是协议通道：text 模式只有最终文本，json 模式是头 + 事件 JSONL；
+- stdout 是协议通道：text 模式只有最终文本，json 模式是头 + 事件 JSONL，
+  rpc 模式只有命令响应与事件；
 - 一切诊断（解析错误、请求失败、工具异常）走 stderr，退出码 1；
 - SIGINT：取消当前 run、输出已产生的事件后退出，退出码 130；再按一次强退；
 - 管道 stdin：内容前置到第一条提示；``@file`` 读文本文件（图片后置）。
@@ -56,14 +59,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+import io
 import json
 import os
 import shutil
 import signal
 import sys
-from collections.abc import Sequence
+import threading
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Protocol, TextIO, cast
 
 from pi_agent import Agent
 from pi_ai import (
@@ -91,7 +98,13 @@ from pi_ai.types import (
 from pi_ai.utils.clock import Clock
 from pi_coding_agent.compaction.prepare import DEFAULT_COMPACTION_SETTINGS
 from pi_coding_agent.messages import convert_to_llm
-from pi_coding_agent.modes import PrintModeOptions, run_print_mode
+from pi_coding_agent.modes import (
+    NewSessionFn,
+    PrintModeOptions,
+    RpcServer,
+    Stdout,
+    run_print_mode,
+)
 from pi_coding_agent.modes.repl import (
     PromptToolkitInput,
     Repl,
@@ -109,7 +122,7 @@ from pi_coding_agent.tools import (
 )
 
 APP_NAME = "pi-py"
-USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问、JSON 事件流与交互式 REPL
+USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问、JSON 事件流、交互式 REPL 与 RPC
 
 用法:
   python -m pi_coding_agent.cli [options] [--] [@files...] [message...]
@@ -117,7 +130,8 @@ USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问、JSON 事件流与
 选项:
   -p, --print              单发模式：处理完提示后退出
   --repl                   交互模式：连续对话 + slash 命令（/help 查看）
-  --mode text|json         输出模式：text 只输出最终回答（默认）；json 输出事件流
+  --mode text|json|rpc     输出模式：text 只输出最终回答（默认）；json 输出事件流；
+                           rpc 长驻，用 stdin/stdout 的 JSONL 协议驱动
   --model provider/model   模型；裸 id 需搭配 --provider
   --provider NAME          提供商名
   --thinking LEVEL         思考级别: off, minimal, low, medium, high, xhigh, max
@@ -149,6 +163,11 @@ USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问、JSON 事件流与
 
   # 交互式 REPL（真实端点）
   python -m pi_coding_agent.cli --repl --model deepseek/deepseek-chat
+
+  # RPC（长驻；每条命令一行 JSON）
+  printf '%s\\n' '{{"id":"1","type":"get_state"}}' | \\
+      python -m pi_coding_agent.cli --mode rpc --model faux/faux-1 \\
+      --script fixtures/scripts/hello.json --no-session
 """
 
 THINKING_LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -237,9 +256,9 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
         elif arg == "--mode":
             mode = values[i + 1] if i + 1 < len(values) else None
             if mode is None or mode.startswith("-"):
-                args.error("--mode requires text or json")
-            elif mode not in ("text", "json"):
-                args.error(f'Invalid mode "{mode}". Valid values: text, json')
+                args.error("--mode requires text, json or rpc")
+            elif mode not in ("text", "json", "rpc"):
+                args.error(f'Invalid mode "{mode}". Valid values: text, json, rpc')
             else:
                 args.mode = mode
                 i += 1
@@ -443,8 +462,106 @@ def _history_path() -> Path | None:
 # ---------------------------------------------------------------------- 运行
 
 
+class SessionBuilder(Protocol):
+    """用给定会话树造一个 ``AgentSession``。
+
+    REPL 的 ``/clear`` 与 RPC 的 ``new_session`` 都要"换一个树、其余照旧"，
+    所以装配写成这个形状传下去，而不是让两个模式各自复制一份 provider/工具装配。
+    """
+
+    def __call__(self, target: SessionManager, *, compaction: bool = False) -> AgentSession: ...
+
+
+#: 一次从 stdin 读多少字节。管道上 ``read1`` 有多少给多少，这个值只是上限。
+_STDIN_CHUNK = 65536
+
+
+async def _stdin_chunks() -> AsyncIterator[bytes]:
+    """stdin 的字节块，供 RPC 的行切分消费。
+
+    读放在守护线程里：``read1`` 在管道上会一直阻塞到有数据，丢进默认线程池会让
+    进程退出卡在 ``shutdown_default_executor``（Python 3.12 等 300 秒）。守护线程
+    随进程消失，事件循环关掉之后它发不出东西也不影响退出。
+    """
+    loop = asyncio.get_running_loop()
+    stream = cast(io.BufferedReader, sys.stdin.buffer)
+    queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+    closed = threading.Event()
+
+    def put(chunk: bytes | None) -> None:
+        if closed.is_set():
+            return
+        queue.put_nowait(chunk)
+
+    def pump() -> None:
+        while True:
+            chunk = stream.read1(_STDIN_CHUNK)
+            if closed.is_set():
+                return
+            try:
+                loop.call_soon_threadsafe(put, chunk or None)
+            except RuntimeError:  # 循环已关闭：没有消费者了，安静退出
+                closed.set()
+                return
+            if not chunk:
+                return
+
+    threading.Thread(target=pump, name="pi-rpc-stdin", daemon=True).start()
+    try:
+        while (chunk := await queue.get()) is not None:
+            yield chunk
+    finally:
+        closed.set()
+
+
+def _rpc_new_session(
+    build_session: SessionBuilder, current: AgentSession, parent: str | None, clock: Clock
+) -> AgentSession:
+    """为 RPC 的 ``new_session`` 造一个空会话：同 cwd、同落盘策略、头记住父会话。"""
+    manager = current.session
+    if manager.is_persisted():
+        target = SessionManager.create(
+            manager.get_cwd(), manager.get_session_dir(), parent_session=parent, clock=clock
+        )
+    else:
+        target = SessionManager.in_memory(manager.get_cwd(), clock=clock)
+    return build_session(target, compaction=True)
+
+
+def _record_writer(stream: TextIO) -> Stdout:
+    """把"写一条记录"绑到一个具体的流上。
+
+    绑流而不是用 ``sys.stdout``：RPC 期间 ``sys.stdout`` 会被指向 stderr（见
+    :func:`_run_rpc`），协议写出不能跟着一起被重定向。
+    """
+
+    async def write(record: dict[str, Any]) -> None:
+        line = json.dumps(record, ensure_ascii=False)
+        await asyncio.to_thread(_write_line, stream, line)
+
+    return write
+
+
+def _write_line(stream: TextIO, line: str) -> None:
+    print(line, file=stream, flush=True)
+
+
+async def _run_rpc(*, session: AgentSession, new_session: NewSessionFn) -> int:
+    """跑到 stdin 关闭。退出码恒 0：协议内的失败都是响应，不是进程失败。
+
+    ``redirect_stdout`` 对应上游 ``takeOverStdout()``：任何"顺手 print 一句"的代码
+    （将来的扩展、某个依赖的调试输出）会写到 stderr，而不是把一行非 JSON 混进
+    协议流。协议自己的写出绑定在进入重定向之前抓到的 ``sys.stdout`` 上。
+    """
+    stdout = sys.stdout
+    with contextlib.redirect_stdout(sys.stderr):
+        server = RpcServer(session=session, new_session=new_session)
+        await server.run(_stdin_chunks(), _record_writer(stdout))
+    return 0
+
+
 async def run_cli(argv: Sequence[str]) -> int:
-    """解析 → 装配 → 跑 print/json 模式。返回进程退出码。"""
+    """解析 → 装配 → 按模式跑。返回进程退出码。"""
     args = parse_args(argv)
     if args.help:
         print(USAGE)
@@ -457,11 +574,16 @@ async def run_cli(argv: Sequence[str]) -> int:
     for _, message in args.diagnostics:
         print(message, file=sys.stderr)
         return 1
-    # 模式互斥在装配之前判定：这两个组合都不该先建出一个会话文件再报错。
+    # 模式互斥在装配之前判定：这几种组合都不该先建出一个会话文件再报错。
     if args.repl and args.print_mode:
         raise CliError("--repl 与 -p/--print 互斥：交互模式不做「发完即退」")
     if args.repl and args.mode != "text":
-        raise CliError("--repl 不支持 --mode json：交互画面不是协议流")
+        raise CliError(f"--repl 不支持 --mode {args.mode}：交互画面不是协议流")
+    if args.mode == "rpc":
+        if args.print_mode:
+            raise CliError("--mode rpc 与 -p/--print 互斥：RPC 是长驻进程，不由命令行给提示")
+        if args.messages or args.file_args:
+            raise CliError("--mode rpc 不接受位置参数与 @file：提示要通过 prompt 命令从 stdin 发送")
 
     cwd = os.path.abspath(args.cwd) if args.cwd else os.getcwd()
 
@@ -550,9 +672,19 @@ async def run_cli(argv: Sequence[str]) -> int:
     else:
         manager = SessionManager.create(cwd, args.session_dir, clock=clock)
 
-    session = build_session(manager)
+    # REPL 与 RPC 的会话活得更久，需要 compact 与自动压缩（S15）；print 模式一次性
+    # 往返用不上，保持 S13 的行为不变。
+    session = build_session(manager, compaction=args.repl or args.mode == "rpc")
 
-    # ---- 交互式 REPL（S16）：与 -p / --mode json 互斥，且这里不能碰 stdin 的
+    # ---- RPC（S17）：长驻进程，stdin 是命令通道，不能走下面的"管道内容前置"。
+    if args.mode == "rpc":
+
+        async def new_session(current: AgentSession, parent: str | None) -> AgentSession:
+            return _rpc_new_session(build_session, current, parent, clock)
+
+        return await _run_rpc(session=session, new_session=new_session)
+
+    # ---- 交互式 REPL（S16）：与 -p / --repl 之外的模式互斥，且这里不能碰 stdin 的
     # "管道内容前置"逻辑——stdin 是 REPL 的输入源，读走一行就少一行。
     if args.repl:
         style = RenderStyle(width=_terminal_width(), color=sys.stdout.isatty())
@@ -566,7 +698,7 @@ async def run_cli(argv: Sequence[str]) -> int:
         else:
             repl_input = StdinInput(sys.stdin, renderer)
         repl = Repl(
-            session=build_session(manager, compaction=True),
+            session=session,
             build_session=lambda target: build_session(target, compaction=True),
             models=models,
             input=repl_input,
