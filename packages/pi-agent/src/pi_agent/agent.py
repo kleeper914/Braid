@@ -209,6 +209,22 @@ class Agent:
     def follow_up_mode(self, mode: QueueMode) -> None:
         self._follow_up.mode = mode
 
+    @property
+    def stream_fn(self) -> StreamFn:
+        """模型边界。压缩摘要、分支摘要这类"会话自己发的请求"走同一个入口，
+        而不是另开一条绕过模型目录与凭证解析的路径（上游 ``agent.streamFunction``）。"""
+        return self._stream_fn
+
+    @property
+    def transform_context(self) -> TransformContext | None:
+        """当前的请求前转录变换。会话层读取它以**包装**而不是替换：
+        调用方自己传的变换必须继续生效。"""
+        return self._transform_context
+
+    @transform_context.setter
+    def transform_context(self, value: TransformContext | None) -> None:
+        self._transform_context = value
+
     # ------------------------------------------------------------------ 订阅
 
     def subscribe(self, listener: Listener) -> Callable[[], None]:

@@ -78,6 +78,11 @@ ignore = [
 [tool.ruff.lint.isort]
 known-first-party = ["pi_ai", "pi_agent", "pi_coding_agent"]
 
+# 压缩摘要的三段提示词必须逐字对齐上游（SUMMARIZATION_PROMPT 等），
+# 单行超长是上游原文的形状，不允许为了 lint 改写内容。
+[tool.ruff.lint.per-file-ignores]
+"packages/pi-coding-agent/src/pi_coding_agent/compaction/summarize.py" = ["E501"]
+
 # ---------------------------------------------------------------- type checking
 
 [tool.pyright]

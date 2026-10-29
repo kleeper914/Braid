@@ -1,0 +1,14 @@
+{
+  "description": "S15 压缩：阈值自动压缩（threshold）、手动 /compact（manual）、溢出恢复（overflow）三个场景。Faux 分块固定 4 字符、时钟固定，摘要文本由脚本给出，输出可复现",
+  "clock_ms": 1760000000000,
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "model": { "id": "faux-1", "name": "faux-1", "context_window": 3000, "max_tokens": 4096 },
+  "compaction": { "reserve_tokens": 1000, "keep_recent_tokens": 200 },
+  "big_prompt_chars": 4000,
+  "overflow_error": "prompt is too long: 90000 tokens > 8192 maximum",
+  "summary_texts": {
+    "threshold": "## Goal\n把两轮长输入的问答概括成检查点。\n\n## Next Steps\n1. 继续任务。",
+    "manual": "## Goal\n手动检查点：重点记录压缩机制本身。\n\n## Next Steps\n1. 继续任务。",
+    "overflow": "## Goal\n溢出恢复检查点：记录溢出前的进度。\n\n## Next Steps\n1. 重发被打断的问题。"
+  }
+}

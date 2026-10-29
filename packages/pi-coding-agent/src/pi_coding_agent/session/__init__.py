@@ -1,30 +1,18 @@
-"""会话树与持久化（S09）、会话编排（S12）。
+"""会话树与持久化（S09）、会话编排（S12）。条目与 wire 映射在 :mod:`.entries`，
+上下文投影在 :mod:`.projection`，管理器在 :mod:`.manager`，编排对象在
+:mod:`.agent_session`。对外只暴露稳定面：条目类型、SessionManager、投影类型、
+AgentSession 与它的事件。
 
-条目与 wire 映射在 :mod:`.entries`，上下文投影在 :mod:`.projection`，
-管理器在 :mod:`.manager`，编排对象在 :mod:`.agent_session`。对外只暴露稳定面：
-条目类型、SessionManager、投影类型、AgentSession 与它的事件。
+``agent_session`` 通过模块级 ``__getattr__``（PEP 562）惰性加载：它依赖
+:mod:`pi_coding_agent.compaction`，而压缩的准备模块又依赖本包的投影模块，
+两侧的模块级引用会在"先导入 compaction"时形成包初始化循环。除它之外的
+子模块都没有这个问题，保持急切导入（导入即完整可用）。
 """
 
 from __future__ import annotations
 
-from pi_coding_agent.session.agent_session import (
-    AgentEndWithRetryEvent,
-    AgentSession,
-    AgentSettledEvent,
-    AutoRetryEndEvent,
-    AutoRetryStartEvent,
-    ModelChangedEvent,
-    OverflowRecoveryHook,
-    OverflowRecoveryRequest,
-    PromptBuilder,
-    QueuedDisposition,
-    QueueUpdateEvent,
-    SessionEvent,
-    SessionListener,
-    SessionRecorder,
-    SessionUsage,
-    ThinkingLevelChangedEvent,
-)
+from typing import TYPE_CHECKING
+
 from pi_coding_agent.session.entries import (
     CURRENT_SESSION_VERSION,
     BranchSummaryEntry,
@@ -75,6 +63,73 @@ from pi_coding_agent.session.projection import (
     build_session_projection,
 )
 
+if TYPE_CHECKING:
+    from pi_coding_agent.session.agent_session import (
+        AgentEndWithRetryEvent,
+        AgentSession,
+        AgentSettledEvent,
+        AutoRetryEndEvent,
+        AutoRetryStartEvent,
+        CompactionEndEvent,
+        CompactionReason,
+        CompactionStartEvent,
+        ModelChangedEvent,
+        OverflowRecoveryHook,
+        OverflowRecoveryRequest,
+        PromptBuilder,
+        QueuedDisposition,
+        QueueUpdateEvent,
+        SessionEvent,
+        SessionListener,
+        SessionRecorder,
+        SessionUsage,
+        SummarizationRetryAttemptStartEvent,
+        SummarizationRetryFinishedEvent,
+        SummarizationRetryScheduledEvent,
+        ThinkingLevelChangedEvent,
+    )
+
+#: 惰性名字 → 所在模块。首次访问时才导入 ``agent_session``。
+_LAZY_AGENT_SESSION: dict[str, str] = {
+    name: "pi_coding_agent.session.agent_session"
+    for name in (
+        "AgentEndWithRetryEvent",
+        "AgentSession",
+        "AgentSettledEvent",
+        "AutoRetryEndEvent",
+        "AutoRetryStartEvent",
+        "CompactionEndEvent",
+        "CompactionReason",
+        "CompactionStartEvent",
+        "ModelChangedEvent",
+        "OverflowRecoveryHook",
+        "OverflowRecoveryRequest",
+        "PromptBuilder",
+        "QueuedDisposition",
+        "QueueUpdateEvent",
+        "SessionEvent",
+        "SessionListener",
+        "SessionRecorder",
+        "SessionUsage",
+        "SummarizationRetryAttemptStartEvent",
+        "SummarizationRetryFinishedEvent",
+        "SummarizationRetryScheduledEvent",
+        "ThinkingLevelChangedEvent",
+    )
+}
+
+
+def __getattr__(name: str) -> object:
+    module = _LAZY_AGENT_SESSION.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    value = getattr(importlib.import_module(module), name)
+    globals()[name] = value  # 缓存：后续访问直接命中模块属性。
+    return value
+
+
 __all__ = [
     "CURRENT_SESSION_VERSION",
     "AgentEndWithRetryEvent",
@@ -84,7 +139,10 @@ __all__ = [
     "AutoRetryStartEvent",
     "BranchSummaryEntry",
     "BranchSummaryMessage",
+    "CompactionEndEvent",
     "CompactionEntry",
+    "CompactionReason",
+    "CompactionStartEvent",
     "CompactionSummaryMessage",
     "ContextEditEntry",
     "ContextReplacement",
@@ -117,6 +175,9 @@ __all__ = [
     "SessionTreeNode",
     "SessionUsage",
     "StorableMessage",
+    "SummarizationRetryAttemptStartEvent",
+    "SummarizationRetryFinishedEvent",
+    "SummarizationRetryScheduledEvent",
     "ThinkingLevelChangeEntry",
     "ThinkingLevelChangedEvent",
     "UnknownEntry",

@@ -132,6 +132,14 @@
 | P-54 | 恢复耗尽的事件 | 发 `compaction_end`（reason=overflow，result 缺省）+ `session_compact_failed` 扩展事件 | 静默返回（不重试、保留原始错误）；`compaction_end`/`session_compact_failed` 属于 S15 的事件面 | 会话还没有压缩事件类型，先引入会迫使 S15 重定义形状。代价：恢复失败的 UI 提示要等 S15；错误本身仍通过 `agent_end`/`agent_settled` 可见 | `test_overflow_recovery_is_only_attempted_once` |
 | P-55 | 发送前的压缩检查 | `_prepareRun` 先对上一条助手消息跑 `_checkCompaction`（阈值 + 溢出），`prepareRequest` 里还有一道阈值检查 | 不做：溢出恢复只挂在 run 结束后，阈值压缩整体属 S15 | 发送前检查的主要价值是阈值压缩（长会话的下一次请求前先压缩），溢出恢复的主路径（run 结束后的错误消息）已覆盖。代价：上一次 run 以溢出错误结束后直接发新 prompt，不会先恢复——错误仍会原样发生一次，S15 补上 | 范围差异，无负路径测试 |
 
+### S15 压缩
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-56 | 请求上下文的注入点 | `_installAgentRequestProjection` 覆盖 `agent.prepareRequest`（每次请求都从会话投影取上下文）+ `_compactBeforeNextAssistantResponse` 挂在 `prepareNextTurnWithContext`（回合间阈值检查），两个钩子无条件安装 | 融合进循环已有的 `transform_context`：提供 `compaction_settings` 时安装"投影 + 阈值检查"包装（串联调用方已有的变换）；未提供时不安装，请求上下文仍来自循环快照 | Python 循环没有 prepareRequest/prepareNextTurn（AgentLoopConfig 自 S05 注明它们服务于 S15）；`transform_context` 的语义（每次请求前调用、返回值即请求消息）恰好覆盖两者，一个钩子免去给内核加两个签名。代价：未启用压缩的会话，请求上下文来自循环快照而非投影——行为变更被限定在启用压缩的会话里，S14 及更早调用方零影响 | `test_threshold_compaction_runs_after_a_run`（第二轮请求前压缩生效）、`tests/test_import_boundary.py`（S14 行为不变的回归由既有测试覆盖） |
+| P-57 | 摘要请求的缓存与路由 | `completeSummarization` 强制 `cacheRetention: "none"`（一次性请求不写 prompt cache）并带 `sessionId` 路由 | 不建模：`StreamOptions` 没有缓存保留字段，摘要请求用独立构造的上下文（系统提示词 + 单条用户消息） | 缓存模拟属 S14 的可选能力（P-10），faux 与目标端点都不消费它；"摘要与主对话无关"的实质由独立上下文承接。代价：接支持缓存的端点时，摘要请求可能写一次缓存（多一笔缓存写费用） | `test_summary_request_carries_conversation_previous_summary_and_focus`（断言独立上下文形状） |
+| P-58 | 摘要调用的参数面 | `completeSummarization` / `compact` 收 `env`（云 Provider 临时凭证）与 `_reserveTokens`（保留但未用，#9512） | 不收 `env`；`_reserveTokens` 删除；`max_tokens` 同上游一样不设（用模型输出上限） | 凭证解析在 `Models` 的认证链（显式 `api_key` 参数保留）；没有调用方的参数不该出现在签名里（§2.3-2）。代价：无（目标端点用环境变量凭证） | `test_summary_of_a_tool_calling_response_is_rejected`（签名面回归） |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：
@@ -158,7 +166,7 @@
 | 凭证地址（`baseUrl`）与凭证派生请求头（GitHub Copilot） | 不移植：目标端点不需要 |
 | 重试策略、错误分类 | **已完成（S14）**：`pi_ai.retry`（策略、退避、分类）+ `AgentSession` 接入；Provider 级 HTTP 超时与重试不移植（PLAN S14 非目标） |
 | 会话级 prompt cache（`prompt_cache_key`/`session_id`） | 不移植：faux 的缓存模拟需要 session 级缓存保留策略，真实 Provider 的缓存行为由服务端决定；S14 的溢出判定不需要它 |
-| 压缩 | S15（溢出**判定**与恢复编排已完成（S14），见 P-53/P-55） |
+| 压缩 | **已完成（S15）**：`pi_coding_agent.compaction`（tokens/utils/prepare/summarize）+ `AgentSession`（阈值检查、内建溢出恢复、手动 `compact()`、压缩事件），见 P-56/P-57/P-58 |
 | 会话发现（`continueRecent`/`findById`/`list`/`forkFrom`） | S13 / S16（CLI resume） |
 | 编码层 `convert_to_llm`（`bashExecution`/`custom`/两类摘要 → LLM 消息） | **已完成（S12）**：`pi_coding_agent.messages.convert_to_llm`；`bashExecution` 留给 S16 |
 | `BashExecutionMessage`（`!` 命令产物） | S16（REPL） |
@@ -166,7 +174,7 @@
 | Faux 的 `tokensPerSecond` 节流、`deferred` 延迟回取 | 不移植（PLAN §2.6） |
 | `AgentMessage` 的具体自定义角色（`bashExecution`/`custom`/…）与声明合并机制 | S18（S12 已提供 `convert_to_llm` 投影；`custom`/两类摘要可进转录与模型上下文） |
 | 工具的 `outputSchema` 与 `structuredContent` 校验 | 没有调用方（S19 的 MCP 工具接入时才需要）；`structured_content` 字段本身已按原样保留 |
-| `prepareRequest` / `prepareNextTurn` 两个"run 中间换上下文/换模型"的钩子 | S15（压缩）；S12 的会话恢复与提示词补丁不需要它们：补丁在 `prompt()` 开头算好、作为普通消息进转录（见 P-49） |
+| `prepareRequest` / `prepareNextTurn` 两个"run 中间换上下文/换模型"的钩子 | **已完成（S15）**：以循环已有的 `transform_context` 融合两个注入点的语义（投影 + 阈值检查），见 P-56；S12 的会话恢复与提示词补丁不需要它们：补丁在 `prompt()` 开头算好、作为普通消息进转录（见 P-49） |
 | `agent_settled`、会话级事件 | **已完成（S12）**：`agent_settled` / `queue_update` / `model_changed` / `thinking_level_changed` |
 | 会话 entry 的 ISO 8601 时间戳、JSONL 树 | S09 |
 | `DeferredHandle` / 延迟结果回取 | 不移植（PLAN §2.6） |

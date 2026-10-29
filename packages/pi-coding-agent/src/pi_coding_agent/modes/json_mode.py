@@ -62,15 +62,21 @@ from pi_ai.types import (
     UserMessage,
 )
 from pi_ai.wire import content_to_wire, message_to_wire, usage_to_wire
+from pi_coding_agent.compaction.summarize import CompactionResult
 from pi_coding_agent.session.agent_session import (
     AgentEndWithRetryEvent,
     AgentSettledEvent,
     AutoRetryEndEvent,
     AutoRetryStartEvent,
+    CompactionEndEvent,
+    CompactionStartEvent,
     ModelChangedEvent,
     QueueUpdateEvent,
     SessionEvent,
     SessionManager,
+    SummarizationRetryAttemptStartEvent,
+    SummarizationRetryFinishedEvent,
+    SummarizationRetryScheduledEvent,
     ThinkingLevelChangedEvent,
 )
 from pi_coding_agent.session.entries import agent_message_to_wire
@@ -141,6 +147,38 @@ def session_event_to_wire(event: SessionEvent) -> dict[str, Any]:
             if event.final_error is not None:
                 wire["finalError"] = event.final_error
             return wire
+        case CompactionStartEvent():
+            return {"type": "compaction_start", "reason": event.reason}
+        case CompactionEndEvent():
+            wire = {
+                "type": "compaction_end",
+                "reason": event.reason,
+                "aborted": event.aborted,
+                "willRetry": event.will_retry,
+            }
+            if event.result is not None:
+                wire["result"] = _compaction_result_to_wire(event.result)
+            if event.error_message is not None:
+                wire["errorMessage"] = event.error_message
+            return wire
+        case SummarizationRetryScheduledEvent():
+            return {
+                "type": "summarization_retry_scheduled",
+                "attempt": event.attempt,
+                "maxAttempts": event.max_attempts,
+                "delayMs": event.delay_ms,
+                "errorMessage": event.error_message,
+            }
+        case SummarizationRetryAttemptStartEvent():
+            wire = {
+                "type": "summarization_retry_attempt_start",
+                "source": event.source,
+            }
+            if event.reason is not None:
+                wire["reason"] = event.reason
+            return wire
+        case SummarizationRetryFinishedEvent():
+            return {"type": "summarization_retry_finished"}
         case AgentSettledEvent():
             return {"type": "agent_settled", "aborted": event.aborted}
         case TurnStartEvent():
@@ -292,6 +330,22 @@ def _tool_call_to_wire(tool_call: ToolCall) -> dict[str, Any]:
     block = blocks[0]
     assert isinstance(block, dict)
     return block
+
+
+def _compaction_result_to_wire(result: CompactionResult) -> dict[str, Any]:
+    """``CompactionResult`` → wire（上游 docs/json.md 的 ``compaction_end.result``）。"""
+    wire: dict[str, Any] = {
+        "summary": result.summary,
+        "firstKeptEntryId": result.first_kept_entry_id,
+        "tokensBefore": result.tokens_before,
+    }
+    if result.estimated_tokens_after is not None:
+        wire["estimatedTokensAfter"] = result.estimated_tokens_after
+    if result.usage is not None:
+        wire["usage"] = usage_to_wire(result.usage)
+    if result.details is not None:
+        wire["details"] = result.details
+    return wire
 
 
 def _tool_result_to_wire(result: AgentToolResult) -> dict[str, Any]:
