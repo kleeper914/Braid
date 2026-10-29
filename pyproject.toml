@@ -20,12 +20,14 @@ dependencies = [
     "pi-ai",
     "pi-agent",
     "pi-coding-agent",
+    "pi-mcp",
 ]
 
 [tool.uv.sources]
 pi-ai = { workspace = true }
 pi-agent = { workspace = true }
 pi-coding-agent = { workspace = true }
+pi-mcp = { workspace = true }
 
 # 开发工具链集中放根，成员包不重复声明，避免版本漂移。
 [dependency-groups]
@@ -49,7 +51,13 @@ members = ["packages/*"]
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-src = ["packages/pi-ai/src", "packages/pi-agent/src", "packages/pi-coding-agent/src", "tests"]
+src = [
+    "packages/pi-ai/src",
+    "packages/pi-agent/src",
+    "packages/pi-coding-agent/src",
+    "packages/pi-mcp/src",
+    "tests",
+]
 # pi/ 是只读的 TypeScript 参考实现，任何检查都不应进入。
 # Markdown 里是给人读的代码草图与图示，交给 ruff 重排只会破坏文档可读性。
 extend-exclude = ["pi", "**/*.md"]
@@ -76,7 +84,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["pi_ai", "pi_agent", "pi_coding_agent"]
+known-first-party = ["pi_ai", "pi_agent", "pi_coding_agent", "pi_mcp"]
 
 # 压缩摘要的三段提示词必须逐字对齐上游（SUMMARIZATION_PROMPT 等），
 # 单行超长是上游原文的形状，不允许为了 lint 改写内容。
@@ -87,7 +95,12 @@ known-first-party = ["pi_ai", "pi_agent", "pi_coding_agent"]
 
 [tool.pyright]
 # 只对 src 做 strict：测试大量依赖 fixture 与动态构造，strict 收益低、噪音高。
-include = ["packages/pi-ai/src", "packages/pi-agent/src", "packages/pi-coding-agent/src"]
+include = [
+    "packages/pi-ai/src",
+    "packages/pi-agent/src",
+    "packages/pi-coding-agent/src",
+    "packages/pi-mcp/src",
+]
 exclude = ["**/__pycache__", "pi"]
 typeCheckingMode = "strict"
 pythonVersion = "3.12"
@@ -96,7 +109,12 @@ venv = ".venv"
 # uv 的可编辑安装只在 site-packages 里放一个 .pth，pyright 不读 .pth，
 # 于是 `import pi_ai.types` 会被当成"没有 stub 的第三方库"。显式给出源码目录，
 # 跨模块导入才会被当作第一方代码解析（S01 引入第一个跨模块导入时暴露的问题）。
-extraPaths = ["packages/pi-ai/src", "packages/pi-agent/src", "packages/pi-coding-agent/src"]
+extraPaths = [
+    "packages/pi-ai/src",
+    "packages/pi-agent/src",
+    "packages/pi-coding-agent/src",
+    "packages/pi-mcp/src",
+]
 
 # ---------------------------------------------------------------- pytest
 

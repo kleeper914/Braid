@@ -170,6 +170,9 @@
 | P-72 | 命令重名 | `resolveRegisteredCommands`（`runner.ts:814`）生成 `name:2` 这样的消歧调用名，两个都可用 | 先到先得；后来者记一条 `extension_error`（`register_command` 事件），不可用 | 少一层"命令名与调用名不同"的间接。代价：重名时用户看不到第二个扩展的命令 | `test_api.py::test_same_tool_name_across_extensions_keeps_the_first_and_reports`（工具与命令同一规则，各有断言） |
 | P-73 | `context` 的两相 | `context`（只见对话）+ `context_with_system`（接管整条转录，首条系统消息丢失会记错误） | 只有 `context` 一相；系统消息由内核保管（`_restore_system_messages`），处理器丢不掉提示词 | `context_with_system` 服务于"请求级重写整条转录"的扩展（如把完整历史换形态发送），当前没有这样的扩展，写出来无人验证。代价：这类扩展将来必须补第二相 | `test_hooks.py::test_context_handler_cannot_drop_the_prompt`（剪掉对话后提示词仍在）；020 §4.2 反向实验确认删掉还原逻辑后提示词为空 |
 | P-74 | 扩展 UI / `get_commands` / RPC `extension_ui_request` | 扩展可注册渲染器、`ctx.ui` 有对话框族；RPC 有 `get_commands` 与扩展 UI 子协议 | 扩展命令只接进 REPL（解析表 + `/help` + 冲突提示）；RPC 的 `get_commands` 与 UI 子协议仍未做 | 命令的消费面先选 REPL（S16 已有命令框架），RPC 命令集合见 P-64；UI 对话框族依赖未做的 TUI。代价：RPC 客户端看不到扩展命令，扩展也不能弹框 | `test_repl_loop.py` 既有命令用例 + `test_api.py::test_register_command_validates_name_and_rejects_duplicates`；`json_mode.session_event_to_wire` 新增 `extension_error` 分支 |
+| P-75 | 请求取消的事件监听 | `AbortSignal.addEventListener("abort")` 被动感知取消，取消即时生效 | `CancelToken` 无回调，每个带令牌的请求挂 20ms 间隔的轮询观察任务，置位后走与超时相同的取消路径 | Harness 的取消语义是"取消是数据"（S08），`CancelToken` 全仓库统一；为 MCP 单独引入事件机制会多一条取消路径。代价：取消延迟最高 20ms、每请求多一个任务 | `test_client.py::TestTimeoutAndCancel::test_abort_cancels_request_and_notifies_server`（服务端收到 `notifications/cancelled` 且 reason 透传） |
+| P-76 | 错误监听器的异常防护 | `emitError` 直接调用监听器，监听器抛错会顺着调用栈传播 | 每个监听器调用包 try/except，异常记日志（`logger.exception`）后继续 | 一次监听器抛错会杀死 stdio 的读取任务，连接无声卡死；asyncio 后台任务里没有同步传播的出口。代价：与上游"监听器异常立即抛给调用方"的行为不同 | `test_client.py` 全部用例在挂了 `on_error` 收集器的情况下运行，连接生命周期不受影响 |
+| P-77 | 服务端请求处理器的签名 | `(params, { signal }) => unknown \| Promise<unknown>`，同步与 Promise 混合可接受 | `(params, RequestContext) -> Awaitable[JsonValue \| None]`，必须 async，返回 `None` 按 `{}` 回 | 统一 async 少一条隐式分派路径，与仓库其余回调（工具 `execute`、监听器）的形态一致。代价：写同步小处理器要多两个键击 | `test_client.py::TestServerRequestsAndNotifications::test_answers_roots_list_and_dispatches_notifications`（内建 roots/list 异步应答） |
 
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
@@ -204,7 +207,8 @@
 | Anthropic / Google / Bedrock Provider | T1（可选轨道） |
 | Faux 的 `tokensPerSecond` 节流、`deferred` 延迟回取 | 不移植（PLAN §2.6） |
 | `AgentMessage` 的具体自定义角色（`bashExecution`/`custom`/…）与声明合并机制 | S18（S12 已提供 `convert_to_llm` 投影；`custom`/两类摘要可进转录与模型上下文） |
-| 工具的 `outputSchema` 与 `structuredContent` 校验 | 没有调用方（S19 的 MCP 工具接入时才需要）；`structured_content` 字段本身已按原样保留 |
+| 工具的 `outputSchema` 与 `structuredContent` 校验 | MCP 侧已按原样保留（`CallToolResult.structured_content` 任意 JSON 值，S19）；对工具声明的 `outputSchema` 做结果校验仍无调用方，需要时在 AgentTool 层补 |
+| MCP 的 resources / prompts API、Streamable HTTP 传输 | S19 非目标（PLAN）；`pi_mcp.transports.base.McpTransport` 已留传输接口，`ServerCapabilities` 保留原始对象，后续补资源 API 不需要改握手 |
 | `prepareRequest` / `prepareNextTurn` 两个"run 中间换上下文/换模型"的钩子 | **已完成（S15）**：以循环已有的 `transform_context` 融合两个注入点的语义（投影 + 阈值检查），见 P-56；S12 的会话恢复与提示词补丁不需要它们：补丁在 `prompt()` 开头算好、作为普通消息进转录（见 P-49） |
 | `agent_settled`、会话级事件 | **已完成（S12）**：`agent_settled` / `queue_update` / `model_changed` / `thinking_level_changed` |
 | 会话 entry 的 ISO 8601 时间戳、JSONL 树 | S09 |

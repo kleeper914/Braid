@@ -7,6 +7,7 @@ members = [
     "pi-agent",
     "pi-ai",
     "pi-coding-agent",
+    "pi-mcp",
     "ppi",
 ]
 
@@ -207,6 +208,21 @@ requires-dist = [
 ]
 
 [[package]]
+name = "pi-mcp"
+version = "0.1.0"
+source = { editable = "packages/pi-mcp" }
+dependencies = [
+    { name = "pi-ai" },
+    { name = "typing-extensions" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "pi-ai", editable = "packages/pi-ai" },
+    { name = "typing-extensions", specifier = ">=4.10" },
+]
+
+[[package]]
 name = "pluggy"
 version = "1.7.0"
 source = { registry = "https://pypi.org/simple" }
@@ -223,6 +239,7 @@ dependencies = [
     { name = "pi-agent" },
     { name = "pi-ai" },
     { name = "pi-coding-agent" },
+    { name = "pi-mcp" },
 ]
 
 [package.dev-dependencies]
@@ -238,6 +255,7 @@ requires-dist = [
     { name = "pi-agent", editable = "packages/pi-agent" },
     { name = "pi-ai", editable = "packages/pi-ai" },
     { name = "pi-coding-agent", editable = "packages/pi-coding-agent" },
+    { name = "pi-mcp", editable = "packages/pi-mcp" },
 ]
 
 [package.metadata.requires-dev]
