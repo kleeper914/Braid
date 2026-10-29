@@ -6,13 +6,16 @@
 
 from __future__ import annotations
 
+import json
 import math
 
 from pi_ai.types import (
     AssistantMessage,
     ImageContent,
+    JsonValue,
     SystemMessage,
     TextContent,
+    Tool,
     ToolCall,
     ToolResultMessage,
     Usage,
@@ -72,6 +75,32 @@ def test_system_message_counts_sections_and_tool_declarations() -> None:
     message = SystemMessage(timestamp=0, content="", sections={"tools": "x" * 40})
     # content 0 + section 40 → ceil(40/4) = 10；tools_added 缺省不计。
     assert estimate_tokens(message) == 10
+
+
+def test_tool_declarations_are_measured_through_the_wire_shape() -> None:
+    """``tools_added`` 存的是 ``Tool`` 数据类，必须按 wire 形状计数（S16 修）。
+
+    直接 ``json.dumps(message.tools_added)`` 会抛
+    “Object of type Tool is not JSON serializable”；而估算路径只在 usage 缺失或
+    错误响应时才走到，S15 的测试因此没暴露它，直到 REPL 给会话接上带工具声明的
+    提示词基线才踩到。
+    """
+    parameters: dict[str, JsonValue] = {
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+    }
+    message = SystemMessage(
+        timestamp=0,
+        content="",
+        tools_added=[Tool(name="read", description="读取文件", parameters=parameters)],
+    )
+    expected = len(
+        json.dumps(
+            {"name": "read", "description": "读取文件", "parameters": parameters},
+            ensure_ascii=False,
+        )
+    )
+    assert estimate_tokens(message) == math.ceil(expected / 4)
 
 
 def test_tool_call_counts_name_and_argument_json() -> None:

@@ -140,6 +140,16 @@
 | P-57 | 摘要请求的缓存与路由 | `completeSummarization` 强制 `cacheRetention: "none"`（一次性请求不写 prompt cache）并带 `sessionId` 路由 | 不建模：`StreamOptions` 没有缓存保留字段，摘要请求用独立构造的上下文（系统提示词 + 单条用户消息） | 缓存模拟属 S14 的可选能力（P-10），faux 与目标端点都不消费它；"摘要与主对话无关"的实质由独立上下文承接。代价：接支持缓存的端点时，摘要请求可能写一次缓存（多一笔缓存写费用） | `test_summary_request_carries_conversation_previous_summary_and_focus`（断言独立上下文形状） |
 | P-58 | 摘要调用的参数面 | `completeSummarization` / `compact` 收 `env`（云 Provider 临时凭证）与 `_reserveTokens`（保留但未用，#9512） | 不收 `env`；`_reserveTokens` 删除；`max_tokens` 同上游一样不设（用模型输出上限） | 凭证解析在 `Models` 的认证链（显式 `api_key` 参数保留）；没有调用方的参数不该出现在签名里（§2.3-2）。代价：无（目标端点用环境变量凭证） | `test_summary_of_a_tool_calling_response_is_rejected`（签名面回归） |
 
+### S16 交互式 REPL
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-59 | 渲染方式 | 组件树 + `packages/tui` 差分渲染器：alt screen、光标上移重画、主题、鼠标、图片协议 | **只追加**的行式渲染；唯一的"原地更新"是工具状态行（`\r` + `\x1b[K`），且只在 TTY 下启用 | PLAN S16 的非目标写明"不做全屏 TUI"。差分渲染要维护"每个组件占几行"，一旦估算错就整屏错位；行式渲染在管道、日志、CI 里同样可读（非 TTY 时连控制字符都不写）。代价：长输出会把提问行顶出屏幕；没有滚动区、主题、鼠标；终端中途改宽度不重排（见 P-63） | `test_snapshot_text_and_tool_at_eighty_columns`、`test_live_mode_overwrites_the_status_line`、`tests/cli/test_repl.py::test_piped_stdin_drives_turns_and_exits_cleanly`（断言非 TTY 输出无 `\x1b`/`\r`） |
+| P-60 | 命令集合与交互形态 | 40+ 条命令：`/settings`、`/login`、`/tree`、`/fork`、`/share`、`/bug`… 多数打开可选列表/弹窗 | 6 条命令：`/help`、`/model`、`/compact`、`/resume`、`/clear`、`/quit`（含 `/h`、`/?`、`/q`、`/exit`、`/new` 别名）；全部是"打印清单 + 命令行传参" | 选择器 UI 要光标导航与重画，属 S20；命令的参数语义（`/model provider/id`、`/resume 路径`）本身是会话操作，不依赖列表也能用脚本驱动。代价：切换模型/会话要手打标识符；没有 OAuth 登录、树导航、分享、bug 上报 | `packages/pi-coding-agent/tests/repl/test_commands.py`（别名/参数/错误）、`test_repl_loop.py::test_model_command_lists_catalog_and_reports_unknown` |
+| P-61 | bash 模式与附件 | 行首 `!cmd` / `!!cmd` 直接执行 shell，产物作为 `BashExecutionMessage` 进转录；支持剪贴板图片粘贴 | 都没有：shell 只能通过模型的 `bash` 工具执行（需要模型决定）；没有图片粘贴 | `BashExecutionMessage` 是 S12 的 `convert_to_llm` 里唯一还空着的角色，它需要"用户命令也进上下文"的语义设计，属另一条切片；图片粘贴要图片解码与缩放（S10 只做了占位文本，见 P-41）。代价：想跑一条命令得先问模型，或者另开终端 | `test_help_lists_every_command_and_never_reaches_the_model`（命令表就是全部入口） |
+| P-62 | Ctrl+C 语义与退出码 | 三级：流式中 Ctrl+C 中止（并清空队列、可编辑）、空闲时退出、第二次 Ctrl+C 强退；`/quit` 与 Ctrl+D 同样退出 | 两级：运行中取消当前 run（REPL 继续）、空闲时退出。退出码：空闲 Ctrl+C 走 `prompt_toolkit` 的 `KeyboardInterrupt` → 0；非 TTY 下信号在提示符之外到达 → 130 | "取消当前动作"与"离开"必须分开，否则用户按一次 Ctrl+C 就丢掉会话；第三级（强退）在行式渲染下没有可卡住的界面，YAGNI。代价：运行中连按两次 Ctrl+C 不会强退，第二次仍只是取消；排队消息不会被还原到输入行（上游 `restoreQueuedMessagesToEditor`） | `test_interrupt.py`（状态机，含嵌套与不平衡 `end`）、`test_repl_loop.py::test_interrupt_during_a_run_cancels_it_and_keeps_the_repl_alive` |
+| P-63 | 折行宽度的来源 | 每次渲染读终端宽度，`resize` 事件触发重排 | 启动时算一次（TTY 取真实列数并夹到 40–120，非 TTY 固定 80） | 重排要求"记住每行来自哪段文本"，属于差分渲染的配套能力；行式输出一旦写出就无法回收。代价：会话中途改窗口宽度，后续行仍按旧宽度折；40 列下限在极窄终端里会溢出 | `test_display_width_counts_columns_not_characters`、`tests/cli/test_repl.py`（非 TTY 固定 80） |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：
@@ -167,9 +177,9 @@
 | 重试策略、错误分类 | **已完成（S14）**：`pi_ai.retry`（策略、退避、分类）+ `AgentSession` 接入；Provider 级 HTTP 超时与重试不移植（PLAN S14 非目标） |
 | 会话级 prompt cache（`prompt_cache_key`/`session_id`） | 不移植：faux 的缓存模拟需要 session 级缓存保留策略，真实 Provider 的缓存行为由服务端决定；S14 的溢出判定不需要它 |
 | 压缩 | **已完成（S15）**：`pi_coding_agent.compaction`（tokens/utils/prepare/summarize）+ `AgentSession`（阈值检查、内建溢出恢复、手动 `compact()`、压缩事件），见 P-56/P-57/P-58 |
-| 会话发现（`continueRecent`/`findById`/`list`/`forkFrom`） | S13 / S16（CLI resume） |
-| 编码层 `convert_to_llm`（`bashExecution`/`custom`/两类摘要 → LLM 消息） | **已完成（S12）**：`pi_coding_agent.messages.convert_to_llm`；`bashExecution` 留给 S16 |
-| `BashExecutionMessage`（`!` 命令产物） | S16（REPL） |
+| 会话发现（`continueRecent`/`findById`/`list`/`forkFrom`） | S13 / S16 部分完成：`--session PATH` 与 `/resume PATH` 能按路径恢复，**没有**列表/最近会话发现（选择器属 S20） |
+| 编码层 `convert_to_llm`（`bashExecution`/`custom`/两类摘要 → LLM 消息） | **已完成（S12）**：`pi_coding_agent.messages.convert_to_llm`；`bashExecution` 仍未实现（没有生产者，见 P-61） |
+| `BashExecutionMessage`（`!` 命令产物） | 未做：S16 不做 bash 模式（P-61）。要补则需同时定义"用户命令进上下文"的投影与序列化 |
 | Anthropic / Google / Bedrock Provider | T1（可选轨道） |
 | Faux 的 `tokensPerSecond` 节流、`deferred` 延迟回取 | 不移植（PLAN §2.6） |
 | `AgentMessage` 的具体自定义角色（`bashExecution`/`custom`/…）与声明合并机制 | S18（S12 已提供 `convert_to_llm` 投影；`custom`/两类摘要可进转录与模型上下文） |
@@ -181,7 +191,7 @@
 | `read` 的图片解码、缩放与 `ImageContent` 下发 | 可选轨道（S10 只返回占位文本，见 P-41） |
 | PowerShell 工具 | 不移植（PLAN S10 非目标）；`ShellOperations` 换 shell 路径即可承载 |
 | 远端 `Operations`（SSH / 容器） | 协议已留好，实现等 T2 轨道；当前遍历依赖本地目录 |
-| `bash` 注入的 `PI_*` 环境变量 | S16（bash 执行接线到 REPL/会话上下文时；S12 的编排不直接执行命令） |
+| `bash` 注入的 `PI_*` 环境变量 | 未做：S16 没有 bash 模式，`bash` 工具仍以继承环境执行（S10 的行为） |
 | 工具分组（`createCodingTools` / `createReadOnlyTools`，对应权限模式） | S18（扩展与信任）；S10 只有一个 `create_encoding_tools` |
 | git worktree 的上下文文件遮蔽（`findShadowedContextFile`） | 不做：它处理"`git worktree add` 出来的目录重复套用主仓库规则"，需要在提示词组装前解析 `.git` 文件并比对 realpath。当前每个目录只取一份文件、按路径去重，重复的只影响预算不影响正确性 |
 

@@ -1,0 +1,15 @@
+{
+  "description": "S16 REPL 脚本：一次工具往返 + 三次纯文本，够驱动 3 轮交互（含 /clear 之后继续问）",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        { "id": "call_1", "name": "read", "arguments": { "path": "notes.txt" } }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "notes.txt 第一行是：REPL 会话笔记。", "stop_reason": "stop" },
+    { "text": "交互模式把输入、渲染、命令分成了三层。", "stop_reason": "stop" },
+    { "text": "这是一条给新会话的回答。", "stop_reason": "stop" }
+  ]
+}

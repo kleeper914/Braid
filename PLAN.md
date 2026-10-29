@@ -2861,7 +2861,10 @@ docs/learning/NNN-tool-call-loop.md
 | `coding-agent/src/core/tools/*.ts` | `pi_coding_agent/tools/*.py` | S10 |
 | `coding-agent/src/core/compaction/*.ts` | `pi_coding_agent/compaction/*.py` | S15 |
 | `coding-agent/src/core/agent-session.ts` | `pi_coding_agent/session/agent_session.py` | S12 |
-| `coding-agent/src/modes/print-mode.ts` | `pi_coding_agent/modes/print.py` | S13 |
+| `coding-agent/src/modes/print-mode.ts` | `pi_coding_agent/modes/print_mode.py` | S13 |
+| `coding-agent/src/modes/interactive/interactive-mode.ts`（输入循环 + 命令分发） | `pi_coding_agent/modes/repl.py` + `modes/repl_commands.py` | S16 |
+| `coding-agent/src/modes/interactive/interactive-mode.ts`（消息/工具组件） | `pi_coding_agent/render/stream.py` | S16 |
+| `tui/src/components/{editor,markdown,loader}.ts` | 行式渲染（不做组件树） | S16 / S20 |
 | `coding-agent/src/modes/rpc/rpc-mode.ts` | `pi_coding_agent/modes/rpc.py` | S17 |
 | `coding-agent/src/core/extensions/*` | `pi_coding_agent/extensions/*` | S18 |
 | `mcp/src/client.ts` | `pi_mcp/client.py` | S19 |

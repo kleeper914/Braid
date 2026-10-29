@@ -7,6 +7,7 @@ flag；本切片只实现核心进程契约（PLAN S13 交付物清单）：
 ```text
 pi-py [options] [--] [@files...] [message...]
   -p, --print                  单发模式：处理完提示就退出
+  --repl                       交互模式：读一行问一句，slash 命令，Ctrl+C 取消（S16）
   --mode text|json             输出模式（text 默认；json 输出事件流）
   --model provider/model       模型（"provider/id" 或裸 id）
   --provider NAME              提供商（与 --model 裸 id 搭配）
@@ -28,6 +29,12 @@ pi-py [options] [--] [@files...] [message...]
 - ``@`` 前缀收集文件参数，其余按提示。
 
 Python 侧手写同样形状的单遍扫描，保持与上游逐分支对齐。
+
+## 三种模式的关系
+
+``-p`` 与 ``--mode json`` 走 :mod:`pi_coding_agent.modes.print_mode`：一次进程一条
+（或几条）提示，stdout 是协议通道。``--repl`` 走 :mod:`pi_coding_agent.modes.repl`：
+进程常驻，stdout 是给人看的画面，因此两者互斥（同时给会直接报错，而不是猜用户想要哪个）。
 
 ## 进程契约（PLAN S13）
 
@@ -51,6 +58,7 @@ import asyncio
 import base64
 import json
 import os
+import shutil
 import signal
 import sys
 from collections.abc import Sequence
@@ -81,8 +89,18 @@ from pi_ai.types import (
     ToolCall,
 )
 from pi_ai.utils.clock import Clock
+from pi_coding_agent.compaction.prepare import DEFAULT_COMPACTION_SETTINGS
 from pi_coding_agent.messages import convert_to_llm
 from pi_coding_agent.modes import PrintModeOptions, run_print_mode
+from pi_coding_agent.modes.repl import (
+    PromptToolkitInput,
+    Repl,
+    ReplInput,
+    ReplOptions,
+    StdinInput,
+)
+from pi_coding_agent.modes.repl_commands import SPECS
+from pi_coding_agent.render.stream import RenderStyle, StreamRenderer
 from pi_coding_agent.session import AgentSession, PromptBuilder, SessionManager
 from pi_coding_agent.tools import (
     PROMPT_GUIDELINES,
@@ -91,13 +109,14 @@ from pi_coding_agent.tools import (
 )
 
 APP_NAME = "pi-py"
-USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问与 JSON 事件流
+USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问、JSON 事件流与交互式 REPL
 
 用法:
   python -m pi_coding_agent.cli [options] [--] [@files...] [message...]
 
 选项:
   -p, --print              单发模式：处理完提示后退出
+  --repl                   交互模式：连续对话 + slash 命令（/help 查看）
   --mode text|json         输出模式：text 只输出最终回答（默认）；json 输出事件流
   --model provider/model   模型；裸 id 需搭配 --provider
   --provider NAME          提供商名
@@ -123,6 +142,13 @@ USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问与 JSON 事件流
   # 真实端点（需要 DEEPSEEK_API_KEY）
   python -m pi_coding_agent.cli -p "用一句话介绍会话树。" \\
       --model deepseek/deepseek-chat
+
+  # 交互式 REPL（离线 faux；stdin 是管道时逐行驱动）
+  python -m pi_coding_agent.cli --repl --model faux/faux-1 \\
+      --script fixtures/scripts/repl.json
+
+  # 交互式 REPL（真实端点）
+  python -m pi_coding_agent.cli --repl --model deepseek/deepseek-chat
 """
 
 THINKING_LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -157,6 +183,7 @@ class CliArgs:
     """解析结果。``diagnostics`` 里的 error 让入口在装配前失败退出。"""
 
     print_mode: bool = False
+    repl: bool = False
     mode: str = "text"
     model: str | None = None
     provider: str | None = None
@@ -205,6 +232,8 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
             ):
                 args.messages.append(nxt)
                 i += 1
+        elif arg == "--repl":
+            args.repl = True
         elif arg == "--mode":
             mode = values[i + 1] if i + 1 < len(values) else None
             if mode is None or mode.startswith("-"):
@@ -385,6 +414,32 @@ def _stdin_text() -> str | None:
     return data if data.strip() else None
 
 
+def _terminal_width() -> int:
+    """REPL 的折行列数：TTY 取真实宽度并夹到 40–120，非 TTY 固定 80。
+
+    夹上界是因为超过 120 列的行没人读得舒服；夹下界是因为 30 列的终端里
+    折出来的碎片比读原文还累。
+    """
+    if not sys.stdout.isatty():
+        return 80
+    columns = shutil.get_terminal_size((80, 24)).columns
+    return max(40, min(columns, 120))
+
+
+def _history_path() -> Path | None:
+    """REPL 历史文件。目录建不出来时返回 ``None``（退回内存历史）。
+
+    交互入口不该因为一个历史文件起不来——只读的 HOME、容器里的临时用户都会
+    让 ``mkdir`` 失败。
+    """
+    path = Path.home() / ".pi" / "agent" / "repl_history.txt"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    return path
+
+
 # ---------------------------------------------------------------------- 运行
 
 
@@ -402,6 +457,11 @@ async def run_cli(argv: Sequence[str]) -> int:
     for _, message in args.diagnostics:
         print(message, file=sys.stderr)
         return 1
+    # 模式互斥在装配之前判定：这两个组合都不该先建出一个会话文件再报错。
+    if args.repl and args.print_mode:
+        raise CliError("--repl 与 -p/--print 互斥：交互模式不做「发完即退」")
+    if args.repl and args.mode != "text":
+        raise CliError("--repl 不支持 --mode json：交互画面不是协议流")
 
     cwd = os.path.abspath(args.cwd) if args.cwd else os.getcwd()
 
@@ -428,18 +488,6 @@ async def run_cli(argv: Sequence[str]) -> int:
         models = _deepseek_models()
     agent_model = _resolve_model(models, provider_name, model_id)
 
-    # ---- 会话：--session 恢复；--no-session 内存；默认按 cwd 编码目录新建。
-    # clock 与 Agent 同源：faux 模式下 header 时间戳也可复现。
-    if args.session is not None:
-        try:
-            manager = SessionManager.open(args.session)
-        except (OSError, ValueError) as exc:
-            raise CliError(f"无法打开会话 {args.session}: {exc}") from exc
-    elif args.no_session:
-        manager = SessionManager.in_memory(cwd, clock=clock)
-    else:
-        manager = SessionManager.create(cwd, args.session_dir, clock=clock)
-
     # ---- 工具白名单
     all_tools = create_encoding_tools(cwd)
     if args.tools is not None:
@@ -463,17 +511,72 @@ async def run_cli(argv: Sequence[str]) -> int:
         },
         clock=clock,
     )
-    agent = Agent(
-        stream_fn=models.stream,
-        model=agent_model,
-        thinking_level=args.thinking,
-        clock=clock,
-        convert_to_llm=convert_to_llm,
-        stream_options=SimpleStreamOptions(max_tokens=MAX_OUTPUT_TOKENS),
-    )
-    session = AgentSession(
-        agent=agent, session=manager, models=models, prompt_builder=builder, clock=clock
-    )
+
+    def build_session(target: SessionManager, *, compaction: bool = False) -> AgentSession:
+        """按当前装配参数为新会话造一个 Agent。
+
+        ``/resume`` 与 ``/clear`` 会换掉 ``SessionManager``，但 Provider、工具、
+        提示词、时钟都是同一套——所以装配写成一个闭包，而不是复制一份。REPL 只拿到
+        "给一个 manager，还我一个 session" 的契约（见 ``modes/repl.py``）。
+        """
+        agent = Agent(
+            stream_fn=models.stream,
+            model=agent_model,
+            thinking_level=args.thinking,
+            clock=clock,
+            convert_to_llm=convert_to_llm,
+            stream_options=SimpleStreamOptions(max_tokens=MAX_OUTPUT_TOKENS),
+        )
+        return AgentSession(
+            agent=agent,
+            session=target,
+            models=models,
+            prompt_builder=builder,
+            clock=clock,
+            # REPL 的会话活得更久，需要 /compact 与自动压缩（S15）；print 模式一次性
+            # 往返用不上，保持 S13 的行为不变。
+            compaction_settings=DEFAULT_COMPACTION_SETTINGS if compaction else None,
+        )
+
+    # ---- 会话：--session 恢复；--no-session 内存；默认按 cwd 编码目录新建。
+    # clock 与 Agent 同源：faux 模式下 header 时间戳也可复现。
+    if args.session is not None:
+        try:
+            manager = SessionManager.open(args.session)
+        except (OSError, ValueError) as exc:
+            raise CliError(f"无法打开会话 {args.session}: {exc}") from exc
+    elif args.no_session:
+        manager = SessionManager.in_memory(cwd, clock=clock)
+    else:
+        manager = SessionManager.create(cwd, args.session_dir, clock=clock)
+
+    session = build_session(manager)
+
+    # ---- 交互式 REPL（S16）：与 -p / --mode json 互斥，且这里不能碰 stdin 的
+    # "管道内容前置"逻辑——stdin 是 REPL 的输入源，读走一行就少一行。
+    if args.repl:
+        style = RenderStyle(width=_terminal_width(), color=sys.stdout.isatty())
+        renderer = StreamRenderer(style=style, live=style.color)
+        repl_input: ReplInput
+        if sys.stdin.isatty():
+            repl_input = PromptToolkitInput(
+                commands=[f"/{spec.name}" for spec in SPECS],
+                history_path=_history_path(),
+            )
+        else:
+            repl_input = StdinInput(sys.stdin, renderer)
+        repl = Repl(
+            session=build_session(manager, compaction=True),
+            build_session=lambda target: build_session(target, compaction=True),
+            models=models,
+            input=repl_input,
+            renderer=renderer,
+            options=ReplOptions(width=style.width, color=style.color),
+            clock=clock,
+        )
+        file_text, _ = _load_file_args(args.file_args, cwd)
+        parts = [part for part in (file_text, *args.messages) if part]
+        return await repl.run("\n\n".join(parts) if parts else None)
 
     # ---- SIGINT：第一次取消当前 run（退出码 130）；第二次强制退出。
     # abort 任务保存在列表里：asyncio 只持弱引用，无人引用的任务可能被 GC。

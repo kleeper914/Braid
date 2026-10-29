@@ -55,10 +55,10 @@ pi_ai  ←  pi_agent  ←  pi_coding_agent
 - [x] S10 编码工具
 - [x] S11 提示词/装载
 - [x] S12 AgentSession
-- [ ] S13 CLI
-- [ ] S14 重试/溢出
-- [ ] S15 压缩
-- [ ] S16 REPL
+- [x] S13 CLI
+- [x] S14 重试/溢出
+- [x] S15 压缩
+- [x] S16 REPL
 - [ ] S17 RPC
 - [ ] S18 扩展
 - [ ] S19 MCP
@@ -78,7 +78,11 @@ pi_ai  ←  pi_agent  ←  pi_coding_agent
 依赖 `FileOperations` / `ShellOperations` 协议，遵守 `.gitignore`，同一路径的修改串行执行）；
 `pi_coding_agent.messages`（编码层 `convert_to_llm`：custom / 两类摘要 → user 消息）；
 `pi_coding_agent.session.AgentSession`（会话编排：用户消息先落盘、助手消息在 `message_end` 落盘、
-恢复时从投影重建转录、模型与思考级别写成可重放的条目、`agent_settled` 等会话级事件）。
+恢复时从投影重建转录、模型与思考级别写成可重放的条目、`agent_settled` 等会话级事件）；
+`pi_coding_agent.render`（行式渲染：按显示宽度折行、流式追加、思考折叠、工具状态行与摘要、
+`message_end` 权威校正）；
+`pi_coding_agent.modes.repl`（交互式 REPL：`prompt_toolkit` 行编辑/历史/补全、slash 命令、
+两级 Ctrl+C、`/resume` / `/clear` 换会话）。
 
 ```bash
 uv run python examples/s01_wire.py      # 13 份消息 fixture 的往返演示（离线）
@@ -93,6 +97,9 @@ uv run python examples/s08_steering.py  # 有状态 Agent：steering / follow-up
 uv run python examples/s09_session.py   # 会话树：懒落盘、分支、压缩投影、fork/clone、重载（离线）
 uv run python examples/s10_tools.py     # 七个编码工具：截断提示、diff/patch、进程组、忽略规则（离线）
 uv run python examples/s12_session.py   # AgentSession：落盘、恢复、换模型、提示词补丁 + golden 对拍（离线）
+uv run python -m pi_coding_agent.cli --repl --model faux/faux-1 \
+    --script fixtures/scripts/repl.json --no-session
+                                        # 交互式 REPL：stdin 是管道时逐行驱动；真实终端里可直接对话
 ```
 
 真实端点的冒烟测试需要显式开启（默认离线，见 `pyproject.toml` 的 `addopts`）：

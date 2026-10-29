@@ -1,0 +1,574 @@
+"""交互式 REPL：输入循环、流式渲染、slash 命令、两级 Ctrl+C（S16）。
+
+对应上游 ``pi/packages/coding-agent/src/modes/interactive/interactive-mode.ts``
+（7105 行）。那个文件把四件事揉在一起：TUI 组件树、会话绑定、命令分发、终端能力
+探测。Python 侧按 PLAN S16 的"学到什么"把它拆成三层：
+
+```text
+   输入           REPL（本模块）                  输出
+┌────────┐   ┌──────────────────────┐   ┌────────────────────┐
+│prompt_ │──►│ run 循环              │──►│ StreamRenderer      │
+│toolkit /│   │  ├ parse_slash_command│   │  （render/stream.py）│
+│ stdin   │◄──│  ├ session.prompt     │◄──│  订阅 SessionEvent   │
+└────────┘   │  └ session.compact/…  │   └────────────────────┘
+             └──────────┬───────────┘
+                        │ 只调这三个公开动作
+                   AgentSession（prompt / abort / compact / set_model）
+```
+
+这条边界的意义：**REPL 不实现循环，只订阅事件、渲染、转发输入**（PLAN S16 第一条）。
+它拿不到转录，也不判断"要不要再来一轮"——那是 :class:`~pi_agent.Agent` 与
+:class:`~pi_coding_agent.session.agent_session.AgentSession` 的事。一旦在 REPL 里
+写第二套回合判断，两处状态机就会慢慢分叉。
+
+## Ctrl+C 的两级语义
+
+- **有 run 在进行**：取消这次 run，REPL 继续（这条回答不要了，但会话还在）；
+- **空闲**：退出。
+
+实现上分两个入口，因为这两种情形下"谁在监听键盘"本来就不同：
+
+- 空闲时 ``prompt_toolkit`` 正在等输入，它把 Ctrl+C 转成 ``KeyboardInterrupt``
+  （Ctrl+D 转成 ``EOFError``），REPL 捕获后退出；
+- 运行中没有 prompt 在等输入，信号直接到达进程。所以每次 run 前后临时装一个
+  ``loop.add_signal_handler(SIGINT, ...)``（与 S13 的 ``cli.py`` 同一手法），
+  它只做一件事：``session.abort()``。
+
+状态判定集中在 :class:`InterruptRouter`——它不碰终端，因此可以被假键事件直接测试。
+
+## 会话切换（``/resume``、``/clear``）
+
+REPL 不负责装配 ``AgentSession``（那是组合根的职责，见 ``cli.py``）：它拿一个
+``build_session(manager) -> AgentSession`` 的回调，需要换会话时就用新的
+``SessionManager`` 造一个新的。这样 "REPL 怎么用会话" 与 "会话怎么被装出来"
+互不知道对方，测试也能塞一个只用 faux 的表单。
+
+## 与上游的差异
+
+- 没有全屏 TUI、主题、鼠标、会话选择器（PLAN S16 非目标）：``/model`` 与
+  ``/resume`` 都是"打印清单 + 接受参数"，不是一个可选列表。
+- ``/resume`` 收路径参数直接切换，而不是弹出会话列表（列表 UI 属 S20）。
+- ``/clear`` 对应上游的 ``/new``（别名也保留 ``/new``）。
+- bash 模式（``!`` 前缀）与图片粘贴不做：前者要 ``BashExecutionMessage`` 进转录，
+  后者要图片解码，都不在本切片。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import signal
+import sys
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal, Protocol, TextIO
+
+from prompt_toolkit import PromptSession
+from prompt_toolkit.completion import Completer, Completion
+from prompt_toolkit.document import Document
+from prompt_toolkit.history import FileHistory, InMemoryHistory
+
+from pi_ai.models import Models
+from pi_ai.types import Model
+from pi_ai.utils.clock import Clock, SystemClock
+from pi_coding_agent import __version__
+from pi_coding_agent.render.stream import RenderStyle, StreamRenderer
+from pi_coding_agent.session.agent_session import AgentSession, SessionEvent
+from pi_coding_agent.session.manager import SessionManager
+
+from .repl_commands import SPECS, CommandError, SlashCommand, parse_slash_command
+
+__all__ = [
+    "InterruptAction",
+    "InterruptRouter",
+    "PromptToolkitInput",
+    "Repl",
+    "ReplInput",
+    "ReplOptions",
+    "SessionFactory",
+    "StdinInput",
+]
+
+APP_NAME = "pi-py"
+
+#: ``Ctrl+C`` 的两种结果：取消当前 run，或退出 REPL。
+type InterruptAction = Literal["abort", "exit"]
+
+#: 用一个新的 :class:`SessionManager` 造出会话。REPL 只依赖这个形状，
+#: 不关心 Agent 是怎么接上 Provider 与提示词的。
+type SessionFactory = Callable[[SessionManager], AgentSession]
+
+
+# ------------------------------------------------------------------ 中断状态机
+
+
+class InterruptRouter:
+    """Ctrl+C / Ctrl+D 的两级语义状态机。
+
+    "运行中取消、空闲时退出"看似一个 ``if``，但它依赖一个并不显然的状态：
+    **REPL 是不是正在跑一次 run**。这个状态由 :meth:`begin` / :meth:`end` 维护，
+    由键盘事件查询——所以它必须能脱离终端被测（见 ``tests/repl/test_interrupt.py``）。
+
+    计数的写法（而不是布尔）是为了容忍嵌套：命令内部若也要跑一次 prompt，
+    内层的 ``end`` 不会把外层误标成空闲。
+    """
+
+    def __init__(self) -> None:
+        self._running = 0
+        self.aborts = 0
+        self.exits = 0
+
+    @property
+    def running(self) -> bool:
+        """是否有 run 正在进行。"""
+        return self._running > 0
+
+    def begin(self) -> None:
+        """一次 run 开始。"""
+        self._running += 1
+
+    def end(self) -> None:
+        """一次 run 结束（配对调用，多余的 ``end`` 不会把计数压成负数）。"""
+        if self._running > 0:
+            self._running -= 1
+
+    def on_key(self, key: str) -> InterruptAction | None:
+        """处理一个键事件。``"c-c"`` / ``"c-d"`` 之外的键返回 ``None``。
+
+        键名沿用 ``prompt_toolkit`` 的写法，将来接它的 key binding 时不用翻译。
+        """
+        if key == "c-d":
+            self.exits += 1
+            return "exit"
+        if key != "c-c":
+            return None
+        if self.running:
+            self.aborts += 1
+            return "abort"
+        self.exits += 1
+        return "exit"
+
+
+# ---------------------------------------------------------------------- 输入
+
+
+class ReplInput(Protocol):
+    """一行输入的来源。EOF 用 ``None`` 表示（不抛异常，调用方少一层 try）。"""
+
+    async def read_line(self, prompt: str) -> str | None: ...
+
+    def close(self) -> None: ...
+
+
+class StdinInput:
+    """非交互输入：逐行读 stdin，读到 EOF 返回 ``None``。
+
+    用 ``asyncio.to_thread`` 而不是 ``input()``/同步 ``readline``：REPL 活在事件
+    循环里，同步读会把循环钉死，信号的处理器永远排不上队。
+
+    管道没有终端回显，所以这里自己补一行 ``pi> ...``——否则重定向文件里只剩
+    回答、看不出问了什么。
+    """
+
+    def __init__(self, stream: TextIO, renderer: StreamRenderer) -> None:
+        self._stream = stream
+        self._renderer = renderer
+
+    async def read_line(self, prompt: str) -> str | None:
+        del prompt  # 非交互输入没有提示符
+        line = await asyncio.to_thread(self._stream.readline)
+        if not line:
+            return None
+        text = line.rstrip("\n")
+        self._renderer.write_user(text)
+        return text
+
+    def close(self) -> None:
+        """stdin 不归我们关闭。"""
+
+
+class _CommandCompleter(Completer):
+    """只在**行首**补全 slash 命令。
+
+    用 ``WordCompleter`` 的话，提示词正文里随便一个 "/" 都会弹出命令菜单
+    （"读一下 src/main.py 这行" 会立刻弹补全）。这里的规则更简单：整行以 ``/``
+    开头且还没出现空格时，才把命令名作为候选。
+    """
+
+    def __init__(self, commands: Sequence[str]) -> None:
+        self._commands = list(commands)
+
+    def get_completions(self, document: Document, complete_event: object) -> Iterator[Completion]:
+        del complete_event
+        text = document.text_before_cursor
+        if not text.startswith("/") or " " in text:
+            return
+        for name in self._commands:
+            if name.startswith(text):
+                yield Completion(name, start_position=-len(text))
+
+
+class PromptToolkitInput:
+    """交互终端输入：行编辑、历史、命令补全。
+
+    :param history_path: 历史文件路径。``None`` 表示只在内存里记（测试用）。
+    :param commands: 补全候选（slash 命令）。只在**行首**补全，提示词里的 ``/``
+        不该被当成命令。
+    """
+
+    def __init__(
+        self,
+        *,
+        commands: Sequence[str],
+        history_path: Path | None = None,
+    ) -> None:
+        history = FileHistory(str(history_path)) if history_path is not None else InMemoryHistory()
+        self._session: PromptSession[str] = PromptSession(
+            history=history, completer=_CommandCompleter(commands)
+        )
+
+    async def read_line(self, prompt: str) -> str | None:
+        try:
+            return await self._session.prompt_async(prompt)
+        except EOFError:
+            return None
+
+    def close(self) -> None:
+        """``PromptSession`` 没有需要显式释放的资源。"""
+
+
+# ---------------------------------------------------------------------- 选项
+
+
+@dataclass(slots=True)
+class ReplOptions:
+    """REPL 的显示选项。测试固定 ``width=80``、``color=False`` 逐字比对。
+
+    ``color`` 同时决定状态行是否原地更新：非 TTY（``color=False``）时既不染色，
+    也不写 ``\r``/``\x1b[K``——重定向到文件时那会变成乱码般的控制字符。
+    """
+
+    prompt: str = "pi> "
+    width: int = 80
+    color: bool = True
+    banner: bool = True
+
+
+# ----------------------------------------------------------------------- REPL
+
+
+class Repl:
+    """一次交互会话的输入循环。
+
+    :param session: 初始会话。REPL 不持有它的构造参数，只调公开动作。
+    :param build_session: 换会话（``/resume``、``/clear``）时的装配回调。
+    :param models: 模型目录，``/model`` 用它列清单与解析名字。
+    :param input: 行输入来源。
+    :param output: 输出流（渲染器默认写这里）。REPL 没有"协议通道"要保护，
+        提示、回答、错误都走同一个流——用户看的是一个连续的画面。
+    :param renderer: 外部准备好的渲染器。给了它就用它（组合根要把同一个渲染器
+        同时交给 "非交互输入的回显"），否则按 ``options`` 现场造一个。
+    :param options: 提示符与显示选项。
+    :param clock: 新建会话（``/clear``）时的时间戳来源。与会话同一个时钟，faux 下
+        新会话的 header 才能复现。
+    """
+
+    def __init__(
+        self,
+        *,
+        session: AgentSession,
+        build_session: SessionFactory,
+        models: Models,
+        input: ReplInput,
+        output: TextIO | None = None,
+        renderer: StreamRenderer | None = None,
+        options: ReplOptions | None = None,
+        clock: Clock | None = None,
+    ) -> None:
+        self._session = session
+        self._build_session = build_session
+        self._models = models
+        self._input = input
+        self._out: TextIO = output if output is not None else sys.stdout
+        self._options = options if options is not None else ReplOptions()
+        self._renderer = (
+            renderer
+            if renderer is not None
+            else StreamRenderer(
+                self._out,
+                style=RenderStyle(width=self._options.width, color=self._options.color),
+                live=self._options.color,
+            )
+        )
+        self._clock: Clock = clock if clock is not None else SystemClock()
+        self._router = InterruptRouter()
+        self._unsubscribe = session.subscribe(self._on_event)
+        self._abort_tasks: list[asyncio.Task[None]] = []
+        self._exit_requested = False
+        self._sigint_installed = False
+
+    # ------------------------------------------------------------ 只读状态
+
+    @property
+    def session(self) -> AgentSession:
+        """当前会话。换会话后指向新的那个。"""
+        return self._session
+
+    @property
+    def renderer(self) -> StreamRenderer:
+        """唯一的输出出口。测试用它读渲染结果。"""
+        return self._renderer
+
+    @property
+    def interrupt_router(self) -> InterruptRouter:
+        """Ctrl+C 状态机，供测试与将来的键绑定使用。"""
+        return self._router
+
+    # ---------------------------------------------------------------- 主循环
+
+    async def run(self, initial: str | None = None) -> int:
+        """跑到 EOF / ``/quit`` / 空闲 Ctrl+C。返回进程退出码（恒 0）。
+
+        :param initial: 启动时先发的一句话（``--repl "问题"`` 用）。
+        """
+        self._show_banner()
+        try:
+            if initial:
+                await self._turn(initial)
+            while not self._exit_requested:
+                try:
+                    line = await self._input.read_line(self._options.prompt)
+                except KeyboardInterrupt:
+                    # 空闲 Ctrl+C：prompt_toolkit 把键转成 KeyboardInterrupt。
+                    self._renderer.notice("再见")
+                    break
+                if line is None:
+                    break
+                text = line.strip()
+                if not text:
+                    continue
+                if text.startswith("/"):
+                    try:
+                        command = parse_slash_command(text)
+                    except CommandError as exc:
+                        # 认不出的命令不能退化成"把 /xxx 当提问发给模型"。
+                        self._renderer.error(str(exc))
+                        continue
+                    assert command is not None
+                    if not await self._handle_command(command):
+                        break
+                    continue
+                await self._turn(text)
+        finally:
+            await self._shutdown()
+        return 0
+
+    async def _turn(self, text: str) -> None:
+        """跑一次 prompt。异常在这里收口，绝不让 traceback 冲出 REPL。"""
+        self._router.begin()
+        self._install_interrupt()
+        try:
+            await self._session.prompt(text)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # 交互界面必须把失败变成一行提示，不能吐 traceback
+            self._renderer.error(str(exc) or type(exc).__name__)
+        finally:
+            self._remove_interrupt()
+            self._router.end()
+            await self._drain_aborts()
+
+    # ------------------------------------------------------------ 事件转发
+
+    def _on_event(self, event: SessionEvent) -> None:
+        """会话事件 → 渲染器。REPL 不解释事件，只转交。"""
+        self._renderer.handle(event)
+
+    # -------------------------------------------------------------- 命令
+
+    async def _handle_command(self, command: SlashCommand) -> bool:
+        """执行一条命令。返回是否继续循环（``/quit`` 返回 ``False``）。"""
+        match command.name:
+            case "help":
+                self._cmd_help()
+            case "model":
+                await self._cmd_model(command.args)
+            case "compact":
+                await self._cmd_compact(command.args)
+            case "resume":
+                await self._cmd_resume(command.args)
+            case "clear":
+                await self._cmd_clear()
+            case "quit":
+                self._renderer.notice("再见")
+                return False
+            case _:  # 命令表是白名单，解析阶段已经挡住了别的名字
+                return True
+        return True
+
+    def _cmd_help(self) -> None:
+        self._renderer.write_line("可用命令：")
+        for spec in SPECS:
+            self._renderer.notice(f"{spec.usage:<26} {spec.summary}")
+
+    async def _cmd_model(self, args: str) -> None:
+        if not args:
+            self._renderer.write_line("模型目录：")
+            current = self._session.model
+            for model in self._models.list_models():
+                mark = "*" if _same_model(model, current) else " "
+                self._renderer.notice(f"{mark} {_model_label(model)}")
+            self._renderer.notice("用 /model <provider/id> 切换")
+            return
+        model = self._resolve_model(args)
+        if model is None:
+            known = "、".join(_model_label(item) for item in self._models.list_models())
+            self._renderer.error(f"未知模型：{args}（可用：{known}）")
+            return
+        try:
+            await self._session.set_model(model.provider, model.id)
+        except ValueError as exc:
+            self._renderer.error(str(exc))
+
+    def _resolve_model(self, spec: str) -> Model | None:
+        """``provider/id`` 或裸 id（在当前 provider 里找）。"""
+        if "/" in spec:
+            provider, _, model_id = spec.partition("/")
+            return self._models.get_model(provider, model_id)
+        current = self._session.model
+        return self._models.get_model(current.provider, spec)
+
+    async def _cmd_compact(self, args: str) -> None:
+        """手动压缩。成功与失败的输出都归 ``compaction_end`` 事件，这里不重复打印。"""
+        try:
+            await self._session.compact(args or None)
+        except Exception:
+            # compact() 失败时已经发过 CompactionEndEvent（带 errorMessage/aborted），
+            # 渲染器把它打出来了；命令侧再打一遍就是同一句话出现两次。
+            return
+
+    async def _cmd_resume(self, args: str) -> None:
+        if not args:
+            self._renderer.write_line(self._session_line())
+            self._renderer.notice("用 /resume <会话文件> 切换到另一个会话")
+            return
+        path = os.path.expanduser(args)
+        if not Path(path).exists():
+            self._renderer.error(f"会话文件不存在：{args}")
+            return
+        try:
+            manager = SessionManager.open(path)
+        except (OSError, ValueError) as exc:
+            self._renderer.error(f"无法打开会话 {args}：{exc}")
+            return
+        await self._switch_session(manager)
+
+    async def _cmd_clear(self) -> None:
+        current = self._session.session
+        # 时钟与会话同源：faux 下 header 时间戳仍然可复现（S13 的同一约定）。
+        if current.is_persisted():
+            manager = SessionManager.create(
+                current.get_cwd(), current.get_session_dir(), clock=self._clock
+            )
+        else:
+            manager = SessionManager.in_memory(current.get_cwd(), clock=self._clock)
+        await self._switch_session(manager)
+
+    async def _switch_session(self, manager: SessionManager) -> None:
+        """换掉当前会话：退订 → 释放旧的 → 造新的 → 重新订阅。"""
+        self._unsubscribe()
+        await self._session.dispose()
+        self._session = self._build_session(manager)
+        self._unsubscribe = self._session.subscribe(self._on_event)
+        self._renderer.write_line(self._session_line())
+        self._renderer.notice(f"当前模型：{_model_label(self._session.model)}")
+
+    # -------------------------------------------------------------- 生命周期
+
+    def _install_interrupt(self) -> None:
+        """run 期间接管 SIGINT。空闲时不接管——那时由 prompt_toolkit 处理。"""
+        try:
+            asyncio.get_running_loop().add_signal_handler(signal.SIGINT, self._on_sigint)
+            self._sigint_installed = True
+        except (NotImplementedError, RuntimeError):
+            # Windows 与非主线程没有 add_signal_handler：退回默认语义
+            # （Ctrl+C 变成 KeyboardInterrupt，run 被取消，REPL 存活）。
+            self._sigint_installed = False
+
+    def _remove_interrupt(self) -> None:
+        if not self._sigint_installed:
+            return
+        self._sigint_installed = False
+        try:
+            asyncio.get_running_loop().remove_signal_handler(signal.SIGINT)
+        except (NotImplementedError, RuntimeError):
+            return
+
+    def interrupt(self) -> None:
+        """一次 Ctrl+C。运行中取消当前 run，空闲时请求退出。
+
+        抽成公开方法有两个理由：信号处理器只是它的无参回调形态（见
+        :meth:`_on_sigint`），而测试要能在没有真实终端信号的情况下触发同一条路径。
+        这里不 ``await``——信号处理器里不能等协程，所以只排一个 abort 任务。
+
+        ``asyncio`` 只持任务的弱引用，任务必须留在列表里，否则可能在等待期间被
+        GC 掉（S13 的 SIGINT 处理器踩过同一个坑）。
+
+        "空闲时请求退出"只是在下次循环检查时生效：真正终端里按下 Ctrl+C 时，
+        ``prompt_toolkit`` 会先把它转成 ``KeyboardInterrupt``，``run()`` 直接退出，
+        走不到这里；这条分支服务于"信号在提示符之外到达"（非 TTY 输入、或 run
+        刚结束的那一瞬间）。
+        """
+        action = self._router.on_key("c-c")
+        if action == "abort":
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:  # 事件循环已关：run 已经结束，无事可做
+                return
+            self._abort_tasks.append(loop.create_task(self._session.abort()))
+            return
+        self._exit_requested = True
+
+    def _on_sigint(self) -> None:
+        """SIGINT 回调（``loop.add_signal_handler`` 要求无参）。"""
+        self.interrupt()
+
+    async def _drain_aborts(self) -> None:
+        if not self._abort_tasks:
+            return
+        pending = list(self._abort_tasks)
+        self._abort_tasks.clear()
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _shutdown(self) -> None:
+        """退出前退订并释放会话：``dispose`` 会取消在跑的动作并让会话落盘收尾。"""
+        self._unsubscribe()
+        self._input.close()
+        await self._drain_aborts()
+        await self._session.dispose()
+
+    # ---------------------------------------------------------------- 输出
+
+    def _show_banner(self) -> None:
+        if not self._options.banner:
+            return
+        self._renderer.write_line(f"{APP_NAME} {__version__} · {_model_label(self._session.model)}")
+        self._renderer.write_line(self._session_line())
+        self._renderer.notice(
+            "输入 /help 查看命令；Ctrl+C 取消当前回答，空闲时 Ctrl+C 或 Ctrl+D 退出"
+        )
+
+    def _session_line(self) -> str:
+        manager = self._session.session
+        path = manager.get_session_file()
+        where = path if path is not None else "内存（不落盘）"
+        return f"会话：{where} · cwd {manager.get_cwd()}"
+
+
+def _model_label(model: Model) -> str:
+    return f"{model.provider}/{model.id}"
+
+
+def _same_model(left: Model, right: Model) -> bool:
+    return left.provider == right.provider and left.id == right.id

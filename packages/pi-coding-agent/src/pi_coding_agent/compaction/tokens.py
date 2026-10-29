@@ -34,6 +34,7 @@ from pi_ai.types import (
     Usage,
     UserMessage,
 )
+from pi_ai.wire import message_to_wire
 from pi_coding_agent.session.entries import (
     BranchSummaryMessage,
     CompactionSummaryMessage,
@@ -119,7 +120,7 @@ def estimate_tokens(message: object) -> int:
                     if section:
                         chars += len(section)
             if message.tools_added:
-                chars += len(json.dumps(message.tools_added, ensure_ascii=False))
+                chars += len(json.dumps(_tools_added_wire(message), ensure_ascii=False))
         case UserMessage() | CustomMessage():
             chars = _content_chars(message.content)  # type: ignore[arg-type]
         case AssistantMessage():
@@ -135,6 +136,18 @@ def estimate_tokens(message: object) -> int:
         case _:
             return 0
     return -(-chars // 4)  # ceil(chars / 4)，不引入浮点
+
+
+def _tools_added_wire(message: SystemMessage) -> object:
+    """工具声明按 **wire** 形状计数。
+
+    不能直接 ``json.dumps(message.tools_added)``：那是 :class:`pi_ai.types.Tool`
+    数据类，不是 JSON（S16 接上带工具声明的会话时踩到：``TypeError: Object of type
+    Tool is not JSON serializable``，而估算路径只在 usage 缺失或错误响应时才走到，
+    所以 S15 的测试没暴露它）。走 ``message_to_wire`` 让"算进预算的字节"与
+    "真正发给模型的字节"是同一份编码。
+    """
+    return message_to_wire(message).get("toolsAdded", [])
 
 
 def get_last_assistant_usage(messages: Sequence[object]) -> tuple[Usage, int] | None:

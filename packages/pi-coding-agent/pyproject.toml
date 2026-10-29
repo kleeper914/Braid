@@ -7,6 +7,8 @@ dependencies = [
     "pi-ai",
     "pi-agent",
     "pathspec>=0.12",
+    "prompt-toolkit>=3.0",
+    "wcwidth>=0.2",
 ]
 
 [tool.uv.sources]
