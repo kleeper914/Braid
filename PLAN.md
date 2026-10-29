@@ -2875,7 +2875,9 @@ docs/learning/NNN-tool-call-loop.md
 | `coding-agent/src/modes/rpc/rpc-mode.ts` | `pi_coding_agent/modes/rpc.py` | S17 |
 | `coding-agent/src/core/extensions/*` | `pi_coding_agent/extensions/*` | S18 |
 | `mcp/src/client.ts` | `pi_mcp/client.py` | S19 |
-| `tui/src/tui.ts` | `pi_tui/renderer.py` | S20 |
+| `tui/src/utils.ts`（宽度/换行/截断） | `pi_tui/layout.py` | S20 |
+| `tui/src/tui.ts` + `tui-main-screen.ts`（渲染循环、diff） | `pi_tui/renderer.py` | S20 |
+| `tui/src/components/{text,input,loader,scroll-view}.ts`、`tui.ts` 的 `Container` | `pi_tui/components/*.py` | S20 |
 
 ## 附录 B：事件协议速查
 

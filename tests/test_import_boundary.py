@@ -1,10 +1,11 @@
 """跨包契约：依赖方向（PLAN §3.2）。
 
-规则只有三条：
+规则只有四条：
 
     pi_ai            不得导入 pi_agent / pi_coding_agent
     pi_agent         不得导入 pi_coding_agent
     pi_coding_agent  可以导入前两者
+    pi_tui           不得导入任何 pi_* 包（S20：渲染库独立发布，上游同款）
 
 为什么必须用子进程而不是 ``import`` 后查 ``sys.modules``？因为 pytest 进程里
 其他测试已经导入过所有包，``sys.modules`` 里什么都有，断言永远通过。
@@ -52,3 +53,17 @@ def test_pi_agent_does_not_pull_in_coding_agent() -> None:
     outcome = _probe("pi_agent", ("pi_coding_agent",), ("pi_agent",))
     assert outcome["loaded"] == ["pi_agent"], "探针本身没生效：pi_agent 未被导入"
     assert outcome["leaked"] == [], f"pi_agent 反向依赖了 {outcome['leaked']}"
+
+
+def test_pi_tui_imports_no_other_pi_package() -> None:
+    outcome = _probe(
+        "pi_tui",
+        ("pi_ai", "pi_agent", "pi_coding_agent", "pi_mcp"),
+        ("pi_tui.layout", "pi_tui.renderer", "pi_tui.components"),
+    )
+    assert outcome["loaded"] == [
+        "pi_tui.components",
+        "pi_tui.layout",
+        "pi_tui.renderer",
+    ], "探针本身没生效：pi_tui 子模块未被导入"
+    assert outcome["leaked"] == [], f"pi_tui 反向依赖了 {outcome['leaked']}"

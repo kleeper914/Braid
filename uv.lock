@@ -8,6 +8,7 @@ members = [
     "pi-ai",
     "pi-coding-agent",
     "pi-mcp",
+    "pi-tui",
     "ppi",
 ]
 
@@ -223,6 +224,11 @@ requires-dist = [
 ]
 
 [[package]]
+name = "pi-tui"
+version = "0.1.0"
+source = { editable = "packages/pi-tui" }
+
+[[package]]
 name = "pluggy"
 version = "1.7.0"
 source = { registry = "https://pypi.org/simple" }
@@ -240,6 +246,7 @@ dependencies = [
     { name = "pi-ai" },
     { name = "pi-coding-agent" },
     { name = "pi-mcp" },
+    { name = "pi-tui" },
 ]
 
 [package.dev-dependencies]
@@ -256,6 +263,7 @@ requires-dist = [
     { name = "pi-ai", editable = "packages/pi-ai" },
     { name = "pi-coding-agent", editable = "packages/pi-coding-agent" },
     { name = "pi-mcp", editable = "packages/pi-mcp" },
+    { name = "pi-tui", editable = "packages/pi-tui" },
 ]
 
 [package.metadata.requires-dev]

@@ -174,6 +174,16 @@
 | P-76 | 错误监听器的异常防护 | `emitError` 直接调用监听器，监听器抛错会顺着调用栈传播 | 每个监听器调用包 try/except，异常记日志（`logger.exception`）后继续 | 一次监听器抛错会杀死 stdio 的读取任务，连接无声卡死；asyncio 后台任务里没有同步传播的出口。代价：与上游"监听器异常立即抛给调用方"的行为不同 | `test_client.py` 全部用例在挂了 `on_error` 收集器的情况下运行，连接生命周期不受影响 |
 | P-77 | 服务端请求处理器的签名 | `(params, { signal }) => unknown \| Promise<unknown>`，同步与 Promise 混合可接受 | `(params, RequestContext) -> Awaitable[JsonValue \| None]`，必须 async，返回 `None` 按 `{}` 回 | 统一 async 少一条隐式分派路径，与仓库其余回调（工具 `execute`、监听器）的形态一致。代价：写同步小处理器要多两个键击 | `test_client.py::TestServerRequestsAndNotifications::test_answers_roots_list_and_dispatches_notifications`（内建 roots/list 异步应答） |
 
+### S20 TUI（方案 A：最小差分渲染器；PLAN §2.4 允许该层全部不同）
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-78 | 字符宽度测量 | `Intl.Segmenter`（grapheme 聚类）+ RGI emoji 正则 + spacing-mark 例外表（`utils.ts`） | 按 codepoint 测宽：组合附标（Mn/Me）与格式字符（Cf）0 列、ZWJ emoji 序列折叠 2 列、区域指示符保守 2 列、East Asian W/F 2 列 | Python 标准库没有 grapheme 分段器，自建 ICU 级聚类会引入一个不可验证的大表；codepoint 模型对中文/emoji/ANSI 场景与上游一致（有测试钉住）。代价：泰文/天城文等"附标占格"复杂序列宽度可能有 ±1 偏差 | `test_layout.py::test_visible_width_wide_chars/emoji/zero_width` |
+| P-79 | 超宽行的处理 | 写 crash log 后 `throw`，渲染器 `stop()`（`tui-main-screen.ts:517-544`） | 归一化阶段防御性截断 + `logger.warning` | 渲染器崩溃会把终端留在 raw 状态、差分历史作废，且组件违反契约是"可恢复的数据问题"不是"不可恢复的程序错误"。代价：契约违规从 fail-loud 变成 fail-soft，调试时要靠日志 | `test_renderer.py::test_oversized_line_is_clipped_not_crashed` |
+| P-80 | Loader 动画驱动 | 组件内 `setInterval` 自转，UI 类提供节流渲染 | `advance()` 由调用方驱动，渲染器是纯"帧进字节出"的同步函数 | 渲染库不拥有定时器——帧率归交互层（事件循环/测试），确定性与可测试性优先（62 项离线测试全部毫秒级）。代价：接入 S16 REPL 时要在事件循环里自己排 `call_later` | `test_components.py::test_loader_advances_frames_and_wraps` |
+| P-81 | Input 的编辑能力 | kill-ring、undo 栈、bracketed paste、词导航、多行 Editor（合计 ~1.4k 行） | 插入/退格/前向删除/左右/Home/End/回车提交/转义，光标用 APC marker 定位硬件光标 | PLAN S20 交付物只要求 Input 存在并演示光标机制；编辑增强属 S16 REPL 的行编辑器（`prompt` 读行）与未来 Editor 移植。代价：没有 Ctrl+U/Ctrl+W/多行输入 | `test_components.py::test_input_*`（键位、滚动、占位符、marker） |
+| P-82 | ScrollView 的滚动条与视口协商 | 滚动条（hidden/auto/always + 瞬态隐藏）、overscroll 链、鼠标滚轮、视口高度由布局引擎（`layout.ts`）计算注入 | 视口高度是构造参数（`update_layout` 保留给 resize），无滚动条/鼠标；render 恒定输出 viewport_height 行 | 没有布局引擎就没有"视口高度的计算方"——固定高度让"恒定行数 → 滚动走纯行 diff"成为可测试的契约。代价：没有自适应高度的滚动容器 | `test_renderer.py::test_scrollview_scroll_does_not_full_redraw`、`test_components.py::test_scrollview_*` |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：
@@ -220,6 +230,8 @@
 | 工具分组（`createCodingTools` / `createReadOnlyTools`，对应权限模式） | S18（扩展与信任）；S10 只有一个 `create_encoding_tools` |
 | git worktree 的上下文文件遮蔽（`findShadowedContextFile`） | 不做：它处理"`git worktree add` 出来的目录重复套用主仓库规则"，需要在提示词组装前解析 `.git` 文件并比对 realpath。当前每个目录只取一份文件、按路径去重，重复的只影响预算不影响正确性 |
 | RPC 的树导航、`switch_session`、`bash`、`export_html`、`get_commands`、扩展 UI | RPC 只做了 10 条命令（P-64 / P-65）；树导航要 runtime host 的多会话管理，`bash`/`get_commands` 分别等 P-61 与 S18 |
+| TUI 的 alt-screen / 鼠标 / 图片协议 / 主题 / overlay / 完整布局引擎 / 3D 彩蛋 | **S20 有意不做**（PLAN 非目标）；最小差分渲染器（方案 A）见 P-78 至 P-82，REPL（S16）仍用行式渲染，接入 pi-tui 属后续工作 |
+| TUI 的 `tui-alt-screen`、`autocomplete`、`fuzzy`、`wheel-scroll`、`kill-ring` 等增强模块 | S20 非目标（P-81）；`layout.ts` 布局引擎未移植（P-82），视口高度显式传参 |
 
 ## 4. 变更流程
 

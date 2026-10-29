@@ -20,6 +20,8 @@ pyproject.toml            uv workspace 根（非包）+ 全部工具配置
 packages/pi-ai/           模型边界：消息协议、事件流、Provider
 packages/pi-agent/        Agent 内核：回合状态机、工具执行、有状态 Agent
 packages/pi-coding-agent/ 产品组装：会话、编码工具、提示词、CLI
+packages/pi-mcp/          MCP 客户端：JSON-RPC、握手、tools/call
+packages/pi-tui/          最小差分渲染终端 UI（S20 方案 A）
 tests/                    跨包契约（冒烟、导入边界、CLI 端到端）
 fixtures/                 离线 golden：消息 wire 样本、事件序列、SSE 录制
 examples/                 每个切片一条可离线运行的演示命令
@@ -60,9 +62,9 @@ pi_ai  ←  pi_agent  ←  pi_coding_agent
 - [x] S15 压缩
 - [x] S16 REPL
 - [x] S17 RPC
-- [ ] S18 扩展
-- [ ] S19 MCP
-- [ ] S20 TUI（可选）
+- [x] S18 扩展
+- [x] S19 MCP
+- [x] S20 TUI（可选）
 
 现在已经可用的是 `pi_ai.types` / `pi_ai.wire`（消息读写与提示词重放）、
 `pi_ai.event_stream`（异步事件流）、`pi_ai.providers.faux`（脚本化 Provider）、
@@ -84,7 +86,10 @@ pi_ai  ←  pi_agent  ←  pi_coding_agent
 `pi_coding_agent.modes.repl`（交互式 REPL：`prompt_toolkit` 行编辑/历史/补全、slash 命令、
 两级 Ctrl+C、`/resume` / `/clear` 换会话）；
 `pi_coding_agent.modes.rpc`（RPC 模式：stdin/stdout 的 JSONL 命令-响应-事件协议，
-10 个命令覆盖提示、排队、取消、状态、模型、思考级别、压缩与换会话）。
+10 个命令覆盖提示、排队、取消、状态、模型、思考级别、压缩与换会话）；
+`pi_tui`（最小差分渲染终端 UI：ANSI 感知的宽度/换行/截断、行 diff + 光标定位 +
+CSI 2026 同步输出 + resize 重排，Text/Input/Loader/ScrollView/Container 五个组件，
+零第三方依赖）。
 
 ```bash
 uv run python examples/s01_wire.py      # 13 份消息 fixture 的往返演示（离线）
@@ -107,6 +112,8 @@ printf '%s\n' '{"id":"1","type":"get_state"}' '{"id":"2","type":"prompt","messag
   | uv run python -m pi_coding_agent.cli --mode rpc --model faux/faux-1 \
       --script fixtures/scripts/hello.json --no-session
                                         # RPC：一行一条 JSON 命令；关掉 stdin 即退出
+
+uv run python examples/s20_tui.py       # 差分渲染六幕：流式差分/幂等/resize/宽字符/光标/滚动（离线）
 ```
 
 真实端点的冒烟测试需要显式开启（默认离线，见 `pyproject.toml` 的 `addopts`）：

@@ -21,6 +21,7 @@ dependencies = [
     "pi-agent",
     "pi-coding-agent",
     "pi-mcp",
+    "pi-tui",
 ]
 
 [tool.uv.sources]
@@ -28,6 +29,7 @@ pi-ai = { workspace = true }
 pi-agent = { workspace = true }
 pi-coding-agent = { workspace = true }
 pi-mcp = { workspace = true }
+pi-tui = { workspace = true }
 
 # 开发工具链集中放根，成员包不重复声明，避免版本漂移。
 [dependency-groups]
@@ -56,6 +58,7 @@ src = [
     "packages/pi-agent/src",
     "packages/pi-coding-agent/src",
     "packages/pi-mcp/src",
+    "packages/pi-tui/src",
     "tests",
 ]
 # pi/ 是只读的 TypeScript 参考实现，任何检查都不应进入。
@@ -84,7 +87,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["pi_ai", "pi_agent", "pi_coding_agent", "pi_mcp"]
+known-first-party = ["pi_ai", "pi_agent", "pi_coding_agent", "pi_mcp", "pi_tui"]
 
 # 压缩摘要的三段提示词必须逐字对齐上游（SUMMARIZATION_PROMPT 等），
 # 单行超长是上游原文的形状，不允许为了 lint 改写内容。
@@ -100,6 +103,7 @@ include = [
     "packages/pi-agent/src",
     "packages/pi-coding-agent/src",
     "packages/pi-mcp/src",
+    "packages/pi-tui/src",
 ]
 exclude = ["**/__pycache__", "pi"]
 typeCheckingMode = "strict"
@@ -114,6 +118,7 @@ extraPaths = [
     "packages/pi-agent/src",
     "packages/pi-coding-agent/src",
     "packages/pi-mcp/src",
+    "packages/pi-tui/src",
 ]
 
 # ---------------------------------------------------------------- pytest
