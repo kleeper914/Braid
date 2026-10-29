@@ -56,6 +56,7 @@ REPL 不负责装配 ``AgentSession``（那是组合根的职责，见 ``cli.py`
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import signal
 import sys
@@ -77,7 +78,14 @@ from pi_coding_agent.render.stream import RenderStyle, StreamRenderer
 from pi_coding_agent.session.agent_session import AgentSession, SessionEvent
 from pi_coding_agent.session.manager import SessionManager
 
-from .repl_commands import SPECS, CommandError, SlashCommand, parse_slash_command
+from .repl_commands import (
+    ALIASES,
+    SPECS,
+    CommandError,
+    CommandSpec,
+    SlashCommand,
+    parse_slash_command,
+)
 
 __all__ = [
     "InterruptAction",
@@ -307,6 +315,8 @@ class Repl:
         self._abort_tasks: list[asyncio.Task[None]] = []
         self._exit_requested = False
         self._sigint_installed = False
+        #: 已报过冲突的扩展命令名。冲突只提示一次（见 :meth:`_extension_specs`）。
+        self._reported_command_conflicts: set[str] = set()
 
     # ------------------------------------------------------------ 只读状态
 
@@ -350,7 +360,7 @@ class Repl:
                     continue
                 if text.startswith("/"):
                     try:
-                        command = parse_slash_command(text)
+                        command = parse_slash_command(text, self._extension_specs())
                     except CommandError as exc:
                         # 认不出的命令不能退化成"把 /xxx 当提问发给模型"。
                         self._renderer.error(str(exc))
@@ -403,13 +413,57 @@ class Repl:
             case "quit":
                 self._renderer.notice("再见")
                 return False
-            case _:  # 命令表是白名单，解析阶段已经挡住了别的名字
-                return True
+            case _:
+                # 内建命令是白名单，其余只可能是扩展注册的命令。命令表在解析时
+                # 已经确认过存在，这里查不到说明扩展在解析与分发之间被卸载了。
+                await self._run_extension_command(command)
         return True
+
+    async def _run_extension_command(self, command: SlashCommand) -> None:
+        """跑一条扩展命令。异常收成一行提示：命令失败不该中断 REPL。"""
+        extensions = self._session.extensions
+        registered = None if extensions is None else extensions.commands().get(command.name)
+        if registered is None:
+            self._renderer.error(f"命令 /{command.name} 已不可用（扩展可能已卸载）")
+            return
+        try:
+            result = registered.handler(command.args)
+            if inspect.isawaitable(result):
+                await result
+        except Exception as exc:  # 交互界面必须把失败变成一行提示，不能吐 traceback
+            self._renderer.error(f"/{command.name} 失败：{exc}")
+
+    def _extension_specs(self) -> dict[str, CommandSpec]:
+        """扩展注册的命令，转成解析表需要的形状。
+
+        内建命令与别名优先：扩展不能遮蔽 ``/help``。冲突只报一次——每次敲命令都
+        提醒一遍会把终端刷满。
+        """
+        extensions = self._session.extensions
+        if extensions is None:
+            return {}
+        taken = {spec.name for spec in SPECS} | set(ALIASES)
+        specs: dict[str, CommandSpec] = {}
+        for name, registered in extensions.commands().items():
+            if name in taken:
+                if name not in self._reported_command_conflicts:
+                    self._reported_command_conflicts.add(name)
+                    self._renderer.error(f"扩展命令 /{name} 与内建命令同名，已忽略")
+                continue
+            specs[name] = CommandSpec(
+                name=name,
+                usage=registered.usage,
+                summary=registered.description or "（扩展命令）",
+                takes_args=True,
+            )
+        return specs
 
     def _cmd_help(self) -> None:
         self._renderer.write_line("可用命令：")
         for spec in SPECS:
+            self._renderer.notice(f"{spec.usage:<26} {spec.summary}")
+        extension_specs = self._extension_specs()
+        for spec in extension_specs.values():
             self._renderer.notice(f"{spec.usage:<26} {spec.summary}")
 
     async def _cmd_model(self, args: str) -> None:

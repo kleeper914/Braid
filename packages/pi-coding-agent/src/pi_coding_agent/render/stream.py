@@ -67,6 +67,7 @@ from pi_coding_agent.session.agent_session import (
     AutoRetryStartEvent,
     CompactionEndEvent,
     CompactionStartEvent,
+    ExtensionErrorEvent,
     ModelChangedEvent,
     QueueUpdateEvent,
     SessionEvent,
@@ -355,6 +356,10 @@ class StreamRenderer:
             return
         if isinstance(event, ModelChangedEvent):
             self.notice(f"模型切换为 {event.model.provider}/{event.model.id}")
+            return
+        if isinstance(event, ExtensionErrorEvent):
+            # 隔离不等于静默：扩展失败了要说出来，否则用户以为那条规则还生效。
+            self.notice(f"扩展 {event.extension} 在 {event.event} 上失败：{_clip(event.error, 80)}")
             return
 
     # ------------------------------------------------------------ 普通输出

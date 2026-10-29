@@ -54,10 +54,17 @@ HTML 导出全在里面。Python 侧只保留"一个会话对象必须回答的�
   ``overflow_recovery`` 钩子是 S18 扩展的占位。压缩（S15）提供 ``compaction_settings``
   后，内建压缩成为标准溢出恢复实现，并接管请求上下文的来源（见
   :meth:`AgentSession._install_request_projection`）。``bash`` 与扩展绑定分别属于 S16、S18。
+- 扩展（S18）：``extensions`` 传入 :class:`~pi_coding_agent.extensions.ExtensionRunner`
+  后才启用。会话在这里把三类钩子挂到内核上——工具执行前后的两个钩子直接写进
+  :class:`pi_agent.Agent`（与上游 ``_installAgentToolHooks`` 同形），``context`` 以
+  **包装** ``transform_context`` 的方式接入（调用方自己的变换继续生效），
+  ``before_agent_start`` 在 :meth:`prompt` 开头跑。没有扩展时这些接入点一律不安装：
+  多一层空转发只会让"请求为什么长这样"更难追。
 - 提示词差分在 ``prompt()`` 开头算，而不是上游的 ``before_agent_start`` 钩子：
-  本切片没有扩展机制，钩子只会有零个订阅者。
+  本切片的 ``before_agent_start`` 只服务于扩展，扩展的返回值直接并进这次差分。
 - 工具声明的差异**不在这里算**：:func:`pi_agent.loop.declare_tool_changes` 在每次
   请求前按"可执行集合 vs 转录里的声明"自己算，重复一遍会让同一回合出现两条工具补丁。
+  扩展加/删工具因此只需要更新 ``agent.state.tools``（:meth:`AgentSession._refresh_tools`）。
 """
 
 from __future__ import annotations
@@ -65,15 +72,19 @@ from __future__ import annotations
 import inspect
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import ClassVar, Literal, cast
 
 from pi_agent.agent import Agent, default_convert_to_llm
 from pi_agent.tools import AgentTool, tool_declarations
 from pi_agent.types import (
+    AfterToolCallContext,
+    AfterToolCallResult,
     AgentEndEvent,
     AgentEvent,
     AgentMessage,
+    BeforeToolCallContext,
+    BeforeToolCallResult,
     MessageEndEvent,
     MessageStartEvent,
 )
@@ -107,6 +118,7 @@ from pi_ai.utils.clock import Clock, SystemClock
 from pi_ai.wire import content_text
 from pi_coding_agent.compaction.prepare import (
     DEFAULT_COMPACTION_SETTINGS,
+    CompactionPreparation,
     CompactionSettings,
     estimate_projected_context_tokens,
     prepare_compaction,
@@ -123,6 +135,14 @@ from pi_coding_agent.compaction.tokens import (
     estimate_context_tokens,
     estimate_tokens,
     should_compact,
+)
+from pi_coding_agent.extensions import (
+    BeforeAgentStartEvent,
+    ExtensionError,
+    ExtensionRunner,
+    SessionBeforeCompactEvent,
+    SessionShutdownEvent,
+    render_prompt_sections,
 )
 from pi_coding_agent.prompt.context_files import ContextFile
 from pi_coding_agent.prompt.system_prompt import (
@@ -271,12 +291,29 @@ class PromptBuilder:
         return build_system_prompt_sections(
             cwd=self.cwd,
             selected_tools=[tool.name for tool in self.tools],
-            tool_snippets=self.tool_snippets,
+            tool_snippets=self.snippets(),
             tool_guidelines=self.tool_guidelines,
             context_files=self.context_files,
             custom_prompt=self.custom_prompt,
             append_system_prompt=self.append_system_prompt,
         )
+
+    def snippets(self) -> dict[str, str]:
+        """工具名 → 一句话介绍。没登记介绍的工具用描述首行兜底。
+
+        兜底是为扩展注册的工具准备的（S18）：它们的声明里有 ``description``，但没人
+        会给它们写 ``tool_snippets``。没有兜底时，模型看得到工具声明却看不到提示词里
+        的工具清单，两处对不上。
+        """
+        snippets = dict(self.tool_snippets)
+        for tool in self.tools:
+            if tool.name in snippets:
+                continue
+            description = tool.description.strip()
+            first_line = description.splitlines()[0] if description else ""
+            if first_line:
+                snippets[tool.name] = first_line
+        return snippets
 
     def baseline(self) -> SystemMessage:
         """空会话的第一条系统消息：全部分节 + 全部工具声明。"""
@@ -288,14 +325,22 @@ class PromptBuilder:
             tools_added=tool_declarations(self.tools) or None,
         )
 
-    def patch_for(self, messages: Sequence[AgentMessage]) -> SystemMessage | None:
+    def patch_for(
+        self,
+        messages: Sequence[AgentMessage],
+        sections: Mapping[str, str] | None = None,
+    ) -> SystemMessage | None:
         """算出要追加的系统消息补丁；没有变化时返回 ``None``。
 
         ``previous`` 从**转录重放**得到，不是"上一轮我们算出来的那版"：中间可能经过
         压缩、分支、另一条写入路径，只有转录是事实（S11 契约）。
+
+        :param sections: 本次要发的分节。``None`` 表示用 :meth:`sections` 自己算；
+            扩展改过提示词时由调用方传入合并后的结果。
         """
         previous = _current_sections(messages)
-        patch = diff_system_prompt_sections(previous, self.sections())
+        current = self.sections() if sections is None else dict(sections)
+        patch = diff_system_prompt_sections(previous, current)
         if patch is None:
             return None
         return SystemMessage(timestamp=self.clock.now_ms(), content="", sections=patch)
@@ -487,6 +532,29 @@ class SummarizationRetryFinishedEvent:
     type: ClassVar[Literal["summarization_retry_finished"]] = "summarization_retry_finished"
 
 
+@dataclass(slots=True, kw_only=True)
+class ExtensionErrorEvent:
+    """一个扩展在某个钩子上失败了，失败已被隔离。
+
+    它不是错误路径的替代品：主流程继续，事件只是让 UI / RPC 客户端知道"你以为生效
+    的那条规则可能没生效"。``extension`` 是扩展名，``event`` 是钩子名。
+    """
+
+    extension: str
+    event: str
+    error: str
+
+    type: ClassVar[Literal["extension_error"]] = "extension_error"
+
+
+class CompactionCancelledByExtension(SummarizationError):
+    """扩展取消了这次压缩。
+
+    它不是失败：与用户取消走同一条收尾路径（``CompactionEndEvent(aborted=True)``），
+    区别只在谁按的停止键。会话层据此决定事件字段，调用方据此决定要不要重试。
+    """
+
+
 #: 会话对外发出的事件：Agent 事件原样转发，外加会话级事件、重试事件与压缩事件。
 type SessionEvent = (
     AgentEvent
@@ -496,6 +564,7 @@ type SessionEvent = (
     | AutoRetryEndEvent
     | CompactionEndEvent
     | CompactionStartEvent
+    | ExtensionErrorEvent
     | QueueUpdateEvent
     | ModelChangedEvent
     | SummarizationRetryAttemptStartEvent
@@ -534,6 +603,10 @@ class AgentSession:
     :param compaction_settings: 压缩设置。提供后启用三件事：请求前/run 后的
         阈值检查（自动压缩）、溢出时的内建压缩恢复、请求上下文改由会话投影
         提供。``None``（缺省）表示整个压缩系统不参与本会话。
+    :param extensions: 扩展运行时。提供后启用四件事：扩展注册的工具进入可执行集合、
+        ``before_agent_start`` 改提示词、``context`` 改对话、工具执行前后两个钩子
+        （阻断/改写）、``session_before_compact`` 取消或接管压缩。``None``（缺省）
+        表示本会话不认识扩展机制。
     :param retry_sleep: 退避睡眠实现，测试注入假时钟用；缺省用可取消的真实睡眠。
     """
 
@@ -548,12 +621,17 @@ class AgentSession:
         retry_policy: RetryPolicy | None = None,
         overflow_recovery: OverflowRecoveryHook | None = None,
         compaction_settings: CompactionSettings | None = None,
+        extensions: ExtensionRunner | None = None,
         retry_sleep: RetrySleepFn | None = None,
     ) -> None:
         self._agent = agent
         self._session = session
         self._models = models
+        #: 调用方给的提示词来源。``_prompt`` 是"算上扩展工具之后"的那份：
+        #: 工具集是唯一会随扩展变化的部分，其余字段（分节文本、上下文文件）不动。
+        self._base_prompt = prompt_builder
         self._prompt = prompt_builder
+        self._extensions = extensions
         self._clock: Clock = clock if clock is not None else SystemClock()
         self._recorder = SessionRecorder(session)
         self._listeners: list[SessionListener] = []
@@ -584,9 +662,16 @@ class AgentSession:
         # 会话条目里的对象是同一个引用，对象活着期间 id 不会变。
         self._entry_ids: dict[int, str] = {}
 
+        self._refresh_tools()
         self._restore_or_initialize()
         if compaction_settings is not None:
             self._install_request_projection()
+        self._unsubscribe_extension_errors: Callable[[], None] = lambda: None
+        if extensions is not None:
+            extensions.bind_append_entry(self._session.append_custom)
+            self._install_tool_hooks()
+            self._install_extension_context()
+            self._unsubscribe_extension_errors = extensions.on_error(self._on_extension_error)
         self._unsubscribe = agent.subscribe(self._on_agent_event)
 
     # -------------------------------------------------------------- 只读状态
@@ -600,6 +685,14 @@ class AgentSession:
     def session(self) -> SessionManager:
         """会话树。测试与 UI 需要它来读条目、算投影。"""
         return self._session
+
+    @property
+    def extensions(self) -> ExtensionRunner | None:
+        """扩展运行时。``None`` 表示本会话不认识扩展机制。
+
+        REPL 用它列出扩展注册的命令；测试用它断言加载/卸载的结果。
+        """
+        return self._extensions
 
     @property
     def model(self) -> Model:
@@ -682,10 +775,12 @@ class AgentSession:
 
         顺序是契约：
 
-        1. 提示词补丁（有变化才算）插在用户消息前面——模型要先知道新规则；
-        2. 两条消息一起交给 ``agent.prompt``，循环在第一次请求之前就把它们走完
+        1. 扩展的工具集合更新一次（可能被加载或卸载过）；
+        2. ``before_agent_start`` 让扩展改提示词分节、追加消息；
+        3. 提示词补丁（有变化才算）插在用户消息前面——模型要先知道新规则；
+        4. 这些消息一起交给 ``agent.prompt``，循环在第一次请求之前就把它们走完
            ``message_end``，所以请求发出时会话文件里已经有用户消息与补丁；
-        3. 助手消息与工具结果在各自的 ``message_end`` 落盘。
+        5. 助手消息与工具结果在各自的 ``message_end`` 落盘。
 
         :raises RuntimeError: 会话已释放，已有一次 run 在进行（要插话请用
             :meth:`steer` / :meth:`follow_up`），或压缩正在进行。
@@ -710,13 +805,7 @@ class AgentSession:
             if last_assistant is not None:
                 await self._check_compaction(last_assistant, skip_aborted_check=False)
 
-        prompts: list[AgentMessage] = []
-        patch = self._prompt.patch_for(self._agent.state.messages)
-        if patch is not None:
-            prompts.append(patch)
-        prompts.append(self._user_message(text, images))
-
-        await self._run(prompts)
+        await self._run(await self._prepare_prompts(text, images))
 
     async def steer(
         self, text: str, images: Sequence[ImageContent] | None = None
@@ -838,27 +927,35 @@ class AgentSession:
                 if isinstance(last, CompactionEntry):
                     raise SummarizationError("Already compacted")
                 raise SummarizationError("Nothing to compact (session too small)")
-            result = await generate_compaction(
-                preparation,
-                self.model,
-                stream_fn=self._agent.stream_fn,
-                custom_instructions=custom_instructions,
-                signal=token,
-                thinking_level=self._agent.state.thinking_level,
-                retry=self._retry_policy,
-                callbacks=self._summarization_callbacks("manual"),
-                clock=self._clock,
-                sleep_fn=self._retry_sleep,
+            # 扩展先发言：它可以取消这次压缩，也可以直接给出摘要（跳过模型调用）。
+            from_extension = False
+            result = await self._request_extension_compaction(
+                preparation, custom_instructions, "manual", False
             )
+            if result is not None:
+                from_extension = True
+            else:
+                result = await generate_compaction(
+                    preparation,
+                    self.model,
+                    stream_fn=self._agent.stream_fn,
+                    custom_instructions=custom_instructions,
+                    signal=token,
+                    thinking_level=self._agent.state.thinking_level,
+                    retry=self._retry_policy,
+                    callbacks=self._summarization_callbacks("manual"),
+                    clock=self._clock,
+                    sleep_fn=self._retry_sleep,
+                )
             if token.cancelled:
                 raise SummarizationError("Compaction cancelled")
-            self._persist_compaction(result)
+            self._persist_compaction(result, from_extension=from_extension)
             await self._dispatch(
                 CompactionEndEvent(reason="manual", result=result, aborted=False, will_retry=False)
             )
             return result
         except Exception as exc:
-            aborted = token.cancelled
+            aborted = token.cancelled or isinstance(exc, CompactionCancelledByExtension)
             await self._dispatch(
                 CompactionEndEvent(
                     reason="manual",
@@ -876,7 +973,7 @@ class AgentSession:
     # ---------------------------------------------------------------- 释放
 
     async def dispose(self) -> None:
-        """取消运行、取消退避、取消压缩、取消订阅、丢掉监听器。可重复调用。"""
+        """取消运行、取消退避、取消压缩、取消订阅、通知扩展、丢掉监听器。可重复调用。"""
         if self._disposed:
             return
         self._disposed = True
@@ -885,6 +982,10 @@ class AgentSession:
         self.abort_compaction()
         self._agent.abort()
         await self._agent.wait_for_idle()
+        if self._extensions is not None:
+            # 扩展在这里关掉自己开的资源。放在退订之前：处理器里可能还会读会话状态。
+            await self._extensions.emit(SessionShutdownEvent(reason="quit"))
+        self._unsubscribe_extension_errors()
         self._unsubscribe()
         self._listeners.clear()
         self._steering_texts.clear()
@@ -982,6 +1083,9 @@ class AgentSession:
             self._overflow_recovery_attempted = False
             await self._deliver_queued_text(event.message)
         if isinstance(event, AgentEndEvent):
+            # 扩展先看：它们属于这次 run（上游 _emitExtensionEvent 也排在会话事件之前）。
+            if self._extensions is not None:
+                await self._extensions.emit(event)
             await self._dispatch(
                 AgentEndWithRetryEvent(
                     messages=list(event.messages),
@@ -1356,20 +1460,26 @@ class AgentSession:
         try:
             await self._dispatch(CompactionStartEvent(reason=reason))
             started = True
-            result = await generate_compaction(
-                preparation,
-                self.model,
-                stream_fn=self._agent.stream_fn,
-                signal=token,
-                thinking_level=self._agent.state.thinking_level,
-                retry=self._retry_policy,
-                callbacks=self._summarization_callbacks(reason),
-                clock=self._clock,
-                sleep_fn=self._retry_sleep,
-            )
+            # 扩展先发言：取消或自带摘要都跳过模型调用（与手动压缩同一套顺序）。
+            from_extension = False
+            result = await self._request_extension_compaction(preparation, None, reason, will_retry)
+            if result is not None:
+                from_extension = True
+            else:
+                result = await generate_compaction(
+                    preparation,
+                    self.model,
+                    stream_fn=self._agent.stream_fn,
+                    signal=token,
+                    thinking_level=self._agent.state.thinking_level,
+                    retry=self._retry_policy,
+                    callbacks=self._summarization_callbacks(reason),
+                    clock=self._clock,
+                    sleep_fn=self._retry_sleep,
+                )
             if token.cancelled:
                 raise SummarizationError("Compaction cancelled")
-            self._persist_compaction(result)
+            self._persist_compaction(result, from_extension=from_extension)
             await self._dispatch(
                 CompactionEndEvent(
                     reason=reason, result=result, aborted=False, will_retry=will_retry
@@ -1380,7 +1490,7 @@ class AgentSession:
             # 压缩完成时可能已有 steering/follow-up 在等：继续一次把队列送达。
             return self._agent.has_queued_messages()
         except Exception as exc:
-            aborted = token.cancelled
+            aborted = token.cancelled or isinstance(exc, CompactionCancelledByExtension)
             if started:
                 prefix = (
                     "Context overflow recovery failed"
@@ -1401,7 +1511,9 @@ class AgentSession:
             if self._compaction_token is token:
                 self._compaction_token = None
 
-    def _persist_compaction(self, result: CompactionResult) -> None:
+    def _persist_compaction(
+        self, result: CompactionResult, *, from_extension: bool = False
+    ) -> None:
         """把压缩结果写成条目并重建转录投影。摘要成功之后才允许失败——
         这里的任何异常都属于"磁盘/格式坏了"这一类，向上传播是正确行为。"""
         self._session.append_compaction(
@@ -1410,6 +1522,8 @@ class AgentSession:
             first_kept_entry_id=result.first_kept_entry_id,
             usage=result.usage,
             details=result.details,
+            # 扩展提供的摘要在会话文件里留痕：恢复时能看出它不是模型生成的（S18）。
+            from_hook=from_extension,
         )
         self._refresh_finalized_context()
         projection = self._session.build_projection()
@@ -1458,6 +1572,147 @@ class AgentSession:
                 await self._run_auto_compaction("threshold", False)
                 projection = self._session.build_projection()
         return _as_agent_messages(projection.messages)
+
+    # --------------------------------------------------------- 扩展（S18）
+
+    def _refresh_tools(self) -> None:
+        """把扩展注册的工具并进可执行集合。
+
+        只在 ``prompt()`` 开始时调用，不在事件里调用：工具集变化必须发生在**两次请求
+        之间**。若在执行途中改，本回合已发出的调用可能指向一个刚被卸载的工具，
+        而模型手里的声明还是旧的。
+
+        工具声明差异不在这里发消息——:func:`pi_agent.loop.declare_tool_changes` 会在
+        下一次请求前按"可执行 vs 已声明"自己算，两处都算会得到两条互相覆盖的补丁。
+        """
+        tools = self._effective_tools()
+        if list(self._prompt.tools) == tools and list(self._agent.state.tools) == tools:
+            return
+        # 用 ``replace`` 造新对象而不是改 ``_base_prompt``：那份对象是调用方传进来的，
+        # 会话不应该在别人的对象上留下自己的工具集。
+        self._prompt = replace(self._base_prompt, tools=tools)
+        self._agent.state.tools = tools
+
+    def _effective_tools(self) -> list[AgentTool]:
+        """可以执行的工具：内置的全留，扩展的追加在后面（同名以内置为准）。"""
+        tools = list(self._base_prompt.tools)
+        if self._extensions is not None:
+            known = {tool.name for tool in tools}
+            tools.extend(tool for tool in self._extensions.tools() if tool.name not in known)
+        return tools
+
+    def _install_tool_hooks(self) -> None:
+        """把两个工具钩子接到扩展运行时上。
+
+        直接**替换** ``Agent`` 上的钩子（与上游 ``_installAgentToolHooks`` 一致）：会话
+        是这两个钩子的所有者。构造 ``Agent`` 时传进来的钩子会被覆盖——想让两段逻辑
+        共存，把它写成扩展。
+        """
+        extensions = self._extensions
+        assert extensions is not None
+
+        async def before(
+            context: BeforeToolCallContext, signal: CancelToken | None
+        ) -> BeforeToolCallResult | None:
+            del signal  # 取消由循环在钩子前后各查一次，钩子自己不必再判。
+            return await extensions.emit_before_tool_call(context)
+
+        async def after(
+            context: AfterToolCallContext, signal: CancelToken | None
+        ) -> AfterToolCallResult | None:
+            del signal
+            return await extensions.emit_after_tool_call(context)
+
+        self._agent.before_tool_call = before
+        self._agent.after_tool_call = after
+
+    def _install_extension_context(self) -> None:
+        """把 ``context`` 钩子接到请求前变换上（**包装**调用方已有的变换）。
+
+        包装而不是替换：压缩（S15）已经把 ``transform_context`` 换成了"从会话投影
+        重建"，扩展看到的是投影之后的对话——这正是模型即将看到的那份。
+        """
+        extensions = self._extensions
+        assert extensions is not None
+        previous = self._agent.transform_context
+
+        async def transform(
+            messages: list[AgentMessage], signal: CancelToken | None
+        ) -> list[AgentMessage]:
+            if previous is None:
+                current: list[AgentMessage] = messages
+            else:
+                result = previous(messages, signal)
+                current = await result if inspect.isawaitable(result) else result
+            return await extensions.emit_context(current)
+
+        self._agent.transform_context = transform
+
+    async def _prepare_prompts(
+        self, text: str, images: Sequence[ImageContent] | None
+    ) -> list[AgentMessage]:
+        """一次 run 的待发消息：刷工具 → 扩展改提示词 → 提示词补丁 → 扩展消息 → 用户消息。
+
+        顺序是契约：补丁必须先于用户消息（模型要先知道新规则），扩展追加的消息排在
+        用户消息之前（它们是"这次 run 的背景"，不是"用户说的话"）。
+        """
+        self._refresh_tools()
+        sections: Mapping[str, str] | None = None
+        extra: Sequence[AgentMessage] = ()
+        if self._extensions is not None and self._extensions.has_handlers("before_agent_start"):
+            current = self._prompt.sections()
+            result = await self._extensions.emit_before_agent_start(
+                BeforeAgentStartEvent(
+                    prompt=text,
+                    system_prompt=render_prompt_sections(current),
+                    sections=current,
+                )
+            )
+            sections = result.sections
+            extra = result.messages
+        prompts: list[AgentMessage] = []
+        patch = self._prompt.patch_for(self._agent.state.messages, sections)
+        if patch is not None:
+            prompts.append(patch)
+        prompts.extend(extra)
+        prompts.append(self._user_message(text, images))
+        return prompts
+
+    async def _on_extension_error(self, error: ExtensionError) -> None:
+        """扩展失败 → 会话事件。主流程继续，订阅方自行决定怎么呈现。"""
+        await self._dispatch(
+            ExtensionErrorEvent(extension=error.extension, event=error.event, error=error.error)
+        )
+
+    async def _request_extension_compaction(
+        self,
+        preparation: CompactionPreparation,
+        custom_instructions: str | None,
+        reason: CompactionReason,
+        will_retry: bool,
+    ) -> CompactionResult | None:
+        """问一次扩展要不要接管这次压缩。
+
+        返回 ``None`` 表示"照常摘要"，返回结果表示"用我给的摘要"，抛
+        :class:`CompactionCancelledByExtension` 表示"这次不压了"。
+        """
+        extensions = self._extensions
+        if extensions is None or not extensions.has_handlers("session_before_compact"):
+            return None
+        result = await extensions.emit_session_before_compact(
+            SessionBeforeCompactEvent(
+                preparation=preparation,
+                branch_entries=self._session.get_branch(),
+                custom_instructions=custom_instructions,
+                reason=reason,
+                will_retry=will_retry,
+            )
+        )
+        if result is None:
+            return None
+        if result.cancel:
+            raise CompactionCancelledByExtension("Compaction cancelled by extension")
+        return result.compaction
 
     # ------------------------------------------------- 溢出恢复钩子路径（S14）
 
@@ -1622,9 +1877,11 @@ __all__ = [
     "AgentSettledEvent",
     "AutoRetryEndEvent",
     "AutoRetryStartEvent",
+    "CompactionCancelledByExtension",
     "CompactionEndEvent",
     "CompactionReason",
     "CompactionStartEvent",
+    "ExtensionErrorEvent",
     "ModelChangedEvent",
     "OverflowRecoveryHook",
     "OverflowRecoveryRequest",

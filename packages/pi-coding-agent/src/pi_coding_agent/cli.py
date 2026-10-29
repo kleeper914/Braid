@@ -16,6 +16,7 @@ pi-py [options] [--] [@files...] [message...]
   --no-session                 不落盘（内存会话）
   --session-dir DIR            会话目录（默认 ~/.pi/agent/sessions/--cwd编码--）
   --tools LIST                 逗号分隔的工具白名单（默认全部七个）
+  --extension PATH             加载一个扩展文件（Python，模块级 activate(api)），可重复
   --cwd PATH                   工作目录（工具与 @file 的基准）
   --script PATH                testing-only：faux 响应脚本（非 faux 模型报错）
 ```
@@ -97,6 +98,7 @@ from pi_ai.types import (
 )
 from pi_ai.utils.clock import Clock
 from pi_coding_agent.compaction.prepare import DEFAULT_COMPACTION_SETTINGS
+from pi_coding_agent.extensions import ExtensionError, ExtensionLoadError, ExtensionRunner
 from pi_coding_agent.messages import convert_to_llm
 from pi_coding_agent.modes import (
     NewSessionFn,
@@ -139,6 +141,7 @@ USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问、JSON 事件流、
   --no-session             不写会话文件
   --session-dir DIR        会话存储目录
   --tools LIST             逗号分隔的工具白名单（默认 read,write,edit,bash,grep,find,ls）
+  --extension PATH         加载一个扩展文件（Python 模块，需定义 activate(api)），可重复
   --cwd PATH               工作目录（默认当前目录）
   --script PATH            testing-only: faux 响应脚本，只对 faux/* 模型有效
   --help, -h               显示本帮助
@@ -156,6 +159,10 @@ USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问、JSON 事件流、
   # 真实端点（需要 DEEPSEEK_API_KEY）
   python -m pi_coding_agent.cli -p "用一句话介绍会话树。" \\
       --model deepseek/deepseek-chat
+
+  # 带扩展（扩展可以加工具、改提示词、拦工具调用）
+  python -m pi_coding_agent.cli -p "现在几点？" --model deepseek/deepseek-chat \\
+      --extension examples/extensions/clock_tool.py
 
   # 交互式 REPL（离线 faux；stdin 是管道时逐行驱动）
   python -m pi_coding_agent.cli --repl --model faux/faux-1 \\
@@ -211,6 +218,7 @@ class CliArgs:
     no_session: bool = False
     session_dir: str | None = None
     tools: str | None = None
+    extensions: list[str] = field(default_factory=list[str])
     cwd: str | None = None
     script: str | None = None
     help: bool = False
@@ -302,6 +310,12 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
                 args.error("--tools requires a value")
             else:
                 args.tools = values[i + 1]
+                i += 1
+        elif arg == "--extension":
+            if i + 1 >= len(values):
+                args.error("--extension requires a path")
+            else:
+                args.extensions.append(values[i + 1])
                 i += 1
         elif arg == "--cwd":
             if i + 1 >= len(values):
@@ -431,6 +445,18 @@ def _stdin_text() -> str | None:
     except OSError:
         return None
     return data if data.strip() else None
+
+
+def _print_extension_error(error: ExtensionError) -> None:
+    """装载期的扩展诊断：写 stderr。
+
+    运行期的扩展失败走会话事件（渲染器或 JSON 协议），装载期还没有会话可挂，
+    所以直接写 stderr——stdout 是协议通道，诊断不能混进去。
+    """
+    print(
+        f"{APP_NAME}: 扩展 {error.extension} 在 {error.event} 上失败：{error.error}",
+        file=sys.stderr,
+    )
 
 
 def _terminal_width() -> int:
@@ -634,6 +660,21 @@ async def run_cli(argv: Sequence[str]) -> int:
         clock=clock,
     )
 
+    # ---- 扩展（S18）：装载期失败直接退出（配置错了就该停下），运行期失败由会话隔离。
+    extension_runner: ExtensionRunner | None = None
+    if args.extensions:
+        runner = ExtensionRunner()
+        unsubscribe_load_errors = runner.on_error(_print_extension_error)
+        try:
+            for path in args.extensions:
+                try:
+                    await runner.load_module(path)
+                except ExtensionLoadError as exc:
+                    raise CliError(str(exc)) from exc
+        finally:
+            unsubscribe_load_errors()
+        extension_runner = runner
+
     def build_session(target: SessionManager, *, compaction: bool = False) -> AgentSession:
         """按当前装配参数为新会话造一个 Agent。
 
@@ -658,6 +699,7 @@ async def run_cli(argv: Sequence[str]) -> int:
             # REPL 的会话活得更久，需要 /compact 与自动压缩（S15）；print 模式一次性
             # 往返用不上，保持 S13 的行为不变。
             compaction_settings=DEFAULT_COMPACTION_SETTINGS if compaction else None,
+            extensions=extension_runner,
         )
 
     # ---- 会话：--session 恢复；--no-session 内存；默认按 cwd 编码目录新建。
@@ -691,8 +733,11 @@ async def run_cli(argv: Sequence[str]) -> int:
         renderer = StreamRenderer(style=style, live=style.color)
         repl_input: ReplInput
         if sys.stdin.isatty():
+            command_names = [spec.name for spec in SPECS]
+            if extension_runner is not None:
+                command_names.extend(extension_runner.commands())
             repl_input = PromptToolkitInput(
-                commands=[f"/{spec.name}" for spec in SPECS],
+                commands=[f"/{name}" for name in command_names],
                 history_path=_history_path(),
             )
         else:

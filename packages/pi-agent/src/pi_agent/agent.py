@@ -225,6 +225,29 @@ class Agent:
     def transform_context(self, value: TransformContext | None) -> None:
         self._transform_context = value
 
+    @property
+    def before_tool_call(self) -> BeforeToolCall | None:
+        """当前的执行前钩子。
+
+        会话层（S18 的扩展机制）在构造之后才装钩子：它需要先拿到扩展运行时，
+        而 Agent 的构造参数里没有那个对象。给一对属性比要求调用方把钩子拼好再传
+        更直接——钩子读的是运行时的当前状态，晚装一步不会漏掉任何一次调用。
+        """
+        return self._before_tool_call
+
+    @before_tool_call.setter
+    def before_tool_call(self, value: BeforeToolCall | None) -> None:
+        self._before_tool_call = value
+
+    @property
+    def after_tool_call(self) -> AfterToolCall | None:
+        """当前的执行后钩子。理由同 :attr:`before_tool_call`。"""
+        return self._after_tool_call
+
+    @after_tool_call.setter
+    def after_tool_call(self, value: AfterToolCall | None) -> None:
+        self._after_tool_call = value
+
     # ------------------------------------------------------------------ 订阅
 
     def subscribe(self, listener: Listener) -> Callable[[], None]:

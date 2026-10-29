@@ -18,10 +18,18 @@
 命令不进入模型上下文（PLAN S16 契约）：解析发生在 :meth:`Repl._handle_command`，
 它不发 ``session.prompt``。唯一可能产生消息的是命令自己明确调用的动作
 （``/compact`` 会写一条压缩条目），那是会话操作的结果，不是"用户发了一句话"。
+
+## 扩展命令（S18）
+
+``parse_slash_command`` 接受一张额外的命令表（``extra``）：扩展注册的命令由 REPL
+在每次解析时传进来。合并规则是"内置优先"——扩展不能遮蔽 ``/help`` 这类内建命令，
+冲突由 REPL 报出来（见 :meth:`Repl._extension_specs`）。放在解析参数里而不是让
+解析器持有扩展运行时：这个函数是纯的，可以被单元测试直接喂字符串。
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 __all__ = [
@@ -86,9 +94,13 @@ class SlashCommand:
         return _SPEC_BY_NAME[self.name]
 
 
-def parse_slash_command(text: str) -> SlashCommand | None:
+def parse_slash_command(
+    text: str, extra: Mapping[str, CommandSpec] | None = None
+) -> SlashCommand | None:
     """把一行输入解析成命令；不是命令时返回 ``None``。
 
+    :param extra: 扩展注册的命令（S18）。键是命令名，不含前导 ``/``。内建命令优先：
+      同名项被忽略，调用方负责报冲突。
     :raises CommandError: 以 ``/`` 开头但不是合法命令（空名、未知、多余参数）。
     """
     stripped = text.strip()
@@ -100,6 +112,8 @@ def parse_slash_command(text: str) -> SlashCommand | None:
     head, _, rest = body.partition(" ")
     name = ALIASES.get(head.lower(), head.lower())
     spec = _SPEC_BY_NAME.get(name)
+    if spec is None and extra is not None:
+        spec = extra.get(name)
     if spec is None:
         raise CommandError(f"未知命令：/{head}（输入 /help 查看可用命令）")
     args = rest.strip()

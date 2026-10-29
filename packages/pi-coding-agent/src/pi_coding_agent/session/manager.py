@@ -649,11 +649,14 @@ class SessionManager:
         system_message: SystemMessage | None = None,
         usage: Usage | None = None,
         details: JsonValue | None = None,
+        from_hook: bool = False,
     ) -> str:
         """追加压缩条目，返回条目 id。
 
         ``system_message`` 省略时从当前投影计算检查点（与上游一致）。``first_kept_entry_id``
         为 ``None`` 表示"一条都不保留"，条目存自己的 id（上游 null 语义）。
+        ``from_hook`` 标记"摘要由扩展提供"（S18）：恢复与导出时能看出这条摘要不是
+        模型生成的。
         """
         timestamp = self._now_iso()
         entry_id = self._next_entry_id()
@@ -670,6 +673,7 @@ class SessionManager:
             tokens_before=tokens_before,
             details=details,
             usage=usage,
+            from_hook=True if from_hook else None,
             system_message=replace(system_message, timestamp=ms_from_iso(timestamp))
             if system_message is not None
             else None,

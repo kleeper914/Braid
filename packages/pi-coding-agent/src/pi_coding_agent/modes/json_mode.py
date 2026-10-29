@@ -70,6 +70,7 @@ from pi_coding_agent.session.agent_session import (
     AutoRetryStartEvent,
     CompactionEndEvent,
     CompactionStartEvent,
+    ExtensionErrorEvent,
     ModelChangedEvent,
     QueueUpdateEvent,
     SessionEvent,
@@ -240,6 +241,14 @@ def session_event_to_wire(event: SessionEvent) -> dict[str, Any]:
                 "type": "queue_update",
                 "steering": list(event.steering),
                 "followUp": list(event.follow_up),
+            }
+        case ExtensionErrorEvent():
+            # 错误被隔离了，但订阅方要能看见：一条静默的失败等于没有这条规则。
+            return {
+                "type": "extension_error",
+                "extension": event.extension,
+                "event": event.event,
+                "error": event.error,
             }
         case ModelChangedEvent():
             return {
