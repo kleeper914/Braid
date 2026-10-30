@@ -1244,6 +1244,18 @@ class AgentSession:
         """按消息自报的 provider/model 在目录里找回产生它的模型；找不到返回 ``None``。"""
         return self._models.get_model(message.provider, message.model)
 
+    def _is_output_truncation(self, message: AssistantMessage, message_model: Model) -> bool:
+        """这条 ``length`` 停是否属于"本可以更长"的截断。
+
+        调用方显式给了输出预算（``--max-tokens``）时不算：停在那个数字上正是它要的
+        结果，压缩改不了调用方定下的上限，重试只会再截一次。没有显式预算时按模型
+        目录值判断——低于目录上限却停在 ``length``，说明截断来自端点或上下文挤压，
+        值得一次有界的压缩续跑。
+        """
+        if self._agent.stream_options.max_tokens is not None:
+            return False
+        return is_recoverable_length(message, message_model.max_tokens)
+
     # ------------------------------------------------------- 压缩与溢出（S15）
 
     async def _check_overflow_or_compaction(self, message: AssistantMessage) -> bool:
@@ -1380,7 +1392,7 @@ class AgentSession:
         recoverable_length = (
             message_model is not None
             and assistant_is_projected
-            and is_recoverable_length(message, message_model.max_tokens)
+            and self._is_output_truncation(message, message_model)
         )
 
         if context_overflow or recoverable_length:
@@ -1737,7 +1749,7 @@ class AgentSession:
 
         context_window = message_model.context_window
         overflow = is_context_overflow(message, context_window)
-        truncated = is_recoverable_length(message, message_model.max_tokens)
+        truncated = self._is_output_truncation(message, message_model)
         if not (overflow or truncated):
             return False
 

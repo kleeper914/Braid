@@ -10,7 +10,8 @@
    没有第二次请求。
 5. **默认不重试**：策略是显式选择的（与上游 settings 默认开启的差异，见 PARITY）。
 6. **溢出恢复**：显式报错、静默溢出、截断式 `length` 三种识别都通向恢复钩子；
-   成功后重试一次，失败则保留原始错误，且只尝试一次。
+   成功后重试一次，失败则保留原始错误，且只尝试一次。调用方显式给了输出预算时
+   `length` 不算截断：停在那个数字上正是它要的结果。
 7. **``agent_end.willRetry``**：JSON 协议里"低层 run 结束但会话还有重试"的预告。
 8. **恢复失败不留残余**：下一次 prompt 从干净状态开始，正常收尾。
 
@@ -38,6 +39,7 @@ from pi_ai import (
     Models,
     RetryBackoffCancelled,
     RetryPolicy,
+    SimpleStreamOptions,
     StreamOptions,
     TextContent,
     TranscriptContext,
@@ -153,6 +155,7 @@ class Harness:
         retry_policy: RetryPolicy | None = None,
         overflow_recovery: Callable[[OverflowRecoveryRequest], object] | None = None,
         context_window: int = 128_000,
+        stream_max_tokens: int | None = None,
     ) -> Harness:
         clock = FakeClock(now=T0, monotonic=0)
         faux = FauxProvider(
@@ -175,6 +178,7 @@ class Harness:
             model=faux.get_model("faux-1"),
             clock=clock,
             convert_to_llm=convert_to_llm,
+            stream_options=SimpleStreamOptions(max_tokens=stream_max_tokens),
         )
         sleep = SleepSwitch()
         session = AgentSession(
@@ -487,6 +491,27 @@ async def test_truncated_length_triggers_recovery_and_retry(workdir: Path) -> No
     assert len(harness.requests) == 2
     assert [(r.kind, r.will_retry) for r in hooks] == [("truncated_length", True)]
     assert text_of(harness.session.agent.state.messages[-1]) == "完整回答"
+
+
+async def test_explicit_output_budget_is_not_a_truncation(workdir: Path) -> None:
+    """调用方给了输出预算：停在 ``length`` 是预算命中，压缩续跑救不回来。"""
+    hooks: list[OverflowRecoveryRequest] = []
+
+    async def recovery(request: OverflowRecoveryRequest) -> bool:
+        hooks.append(request)
+        return True
+
+    harness = Harness.build(
+        workdir / "sessions",
+        overflow_recovery=recovery,
+        stream_max_tokens=128,
+    )
+    harness.respond(faux_message("被预算截断的回答", stop_reason="length"))
+
+    await harness.prompt("在吗")
+
+    assert len(harness.requests) == 1
+    assert hooks == []
 
 
 async def test_overflow_without_hook_is_ignored(workdir: Path) -> None:

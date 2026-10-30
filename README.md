@@ -155,6 +155,7 @@ pi-py [options] [--] [@files...] [message...]
   --mode text|json|rpc   输出模式（text 默认；json=事件 JSONL；rpc=长驻协议）
   --model provider/id    模型（faux/faux-1、deepseek/deepseek-chat、…）
   --thinking LEVEL       off/minimal/low/medium/high/xhigh/max
+  --max-tokens N         单次回答的输出 token 上限（默认取模型目录值；实测用它压成本）
   --session PATH         恢复指定会话文件（默认目录 ~/.pi/agent/sessions/）
   --no-session           不落盘
   --tools LIST           工具白名单（默认全部七个）

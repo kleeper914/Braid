@@ -194,6 +194,14 @@
 | P-86 | 追加提示词读文件失败 | 打一条黄色警告，退回原字符串（`resource-loader.ts:194-209`） | `CliError`，退出码 1 | 提示词被静默换成一段文件名，用户看到的是模型行为莫名变化，没有任何入口能查到。fast-fail 的代价是一个写错路径的选项会让进程起不来 | `test_unreadable_append_prompt_file_is_a_cli_error` |
 | P-87 | 整段替换提示词的参数 | `--system-prompt`：文本或文件，整块替换 | 未提供，只有 `--append-system-prompt` | 上游这条会连工具清单一并丢掉，本仓库的 `custom_prompt` 只替换 `preamble`（P-43），把 CLI 参数接上去会让"参数名相同、效果不同"更难解释。代价：想整段接管提示词的用户只能用追加 | `test_help_lists_the_new_flags`（参数面就是这两个） |
 
+### S23 输出预算
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-88 | 请求体的输出预算 | 只在调用方给了 `maxTokens` 时写入该字段（`api/openai-completions.ts:827-834`）；没人给就不发，由服务端用自己的默认值 | 没给时用模型目录的 `max_tokens` 填进请求体（`pi_ai/providers/openai_compat.py:688-692`） | 目录里的数字是端点能力的声明，也是本仓库唯一记录"这个模型最多写多少"的地方；各家服务端默认值从 4096 到"等同上下文窗口"都有，不写就等回答长度随厂商漂移。代价：服务端默认更省 token 的端点上，我们的请求预算更大 | `test_output_budget_defaults_to_the_model_catalog` |
+| P-89 | 输出预算的 CLI 参数 | 没有 `--max-tokens`：`maxTokens` 只能从配置或 SDK 参数进入（`core/model-config.ts:62-63` 是模型级字段） | `--max-tokens N`，正整数，覆盖目录值 | 没有它，用户能控制输出长度的唯一方式是改代码或改目录；实测、演示与"只想看一段短回答"的日常使用都需要这个旋钮。代价：参数面多一个名字，将来接入 S26 的配置项时要定优先级（命令行优先） | `tests/cli/test_max_tokens.py`（6 条进程级用例） |
+| P-90 | 截断的判定 | `isRecoverableLength(assistantMessage, messageModel.maxTokens)`（`core/agent-session.ts:3069`），与调用方预算无关 | 调用方显式给了输出预算时不做截断续跑 | 上游没有"调用方压低预算"这条路径，不需要区分；这里有了 `--max-tokens` 之后，停在预算上就是预期结果——压缩改不了调用方定下的数字，重试只会再截一次并报一句"恢复失败"。代价：端点侧真的截断而调用方又压低了预算时，不会自动续跑 | `test_explicit_output_budget_is_not_a_truncation`、`test_explicit_output_budget_skips_truncation_recovery` |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：

@@ -187,6 +187,15 @@ class Agent:
         return self._state
 
     @property
+    def stream_options(self) -> SimpleStreamOptions:
+        """本次会话的请求参数（只读）。
+
+        上层据此了解"调用方要求了多少输出"：``max_tokens`` 为 ``None`` 表示不设上限，
+        由 Provider 用模型目录的值填请求体。
+        """
+        return self._stream_options
+
+    @property
     def signal(self) -> CancelToken | None:
         """当前 run 的取消令牌；空闲时为 ``None``。"""
         return self._run.token if self._run is not None else None

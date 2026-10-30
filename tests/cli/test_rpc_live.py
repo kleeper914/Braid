@@ -4,8 +4,8 @@
 
     uv run --env-file .env pytest tests/cli/test_rpc_live.py -m network -q -s
 
-**请求预算：3 次**（两次提问 + 一次被取消的提问）。CLI 把输出预算压到 200 token
-（``cli.MAX_OUTPUT_TOKENS``），所以每次请求的花费有上界。
+**请求预算：3 次**（两次提问 + 一次被取消的提问）。提问都要求一句话回答，加上
+``--max-tokens 200``，每次请求的花费有上界。
 
 离线测试已经覆盖了协议形状、拒绝路径与反压；这里要证明三件只有真实端点才能
 证明的事：
@@ -33,7 +33,7 @@ MODEL = "deepseek/deepseek-chat"
 #: 一次回答最多几次模型调用。写死在这里，测试写错就立刻失败，不至于烧钱。
 REQUEST_BUDGET = 3
 
-#: 真实端点的单条记录等待上限：一次 200 token 的回答通常几秒内结束。
+#: 真实端点的单条记录等待上限：一句话回答通常几秒内结束。
 RECORD_TIMEOUT = 180.0
 
 
@@ -47,6 +47,9 @@ def start() -> RpcProcess:
         "--model",
         MODEL,
         "--no-session",
+        # 实测要的是协议行为，不需要长回答：把每次请求的输出预算压到 200 token。
+        "--max-tokens",
+        "200",
         # 不给工具：实测只想验证协议与会话行为，工具往返会让请求次数随模型心情变化
         # （第 4 次实测就自己调了一次 read）。工具链路另有 live 用例覆盖。
         "--tools",

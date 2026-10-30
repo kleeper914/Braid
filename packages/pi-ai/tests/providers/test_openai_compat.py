@@ -768,6 +768,22 @@ async def test_request_omits_unset_options_and_uses_option_overrides(
     assert "reasoning_effort" not in payload
 
 
+def test_output_budget_defaults_to_the_model_catalog() -> None:
+    """不传 ``max_tokens`` 时请求体用模型目录值：目录是端点承诺的能力。"""
+    model = make_model(max_tokens=2_048)
+    payload = build_chat_completions_request(model, TranscriptContext(messages=[]), None, CONFIG)
+    assert payload["max_tokens"] == 2_048
+
+
+def test_output_budget_option_overrides_the_catalog() -> None:
+    """显式选项优先于目录值：CLI 的 ``--max-tokens`` 靠这条接线生效。"""
+    model = make_model(max_tokens=2_048)
+    payload = build_chat_completions_request(
+        model, TranscriptContext(messages=[]), SimpleStreamOptions(max_tokens=128), CONFIG
+    )
+    assert payload["max_tokens"] == 128
+
+
 async def test_include_usage_can_be_turned_off(
     open_provider: Callable[[Handler], OpenAICompatProvider],
 ) -> None:

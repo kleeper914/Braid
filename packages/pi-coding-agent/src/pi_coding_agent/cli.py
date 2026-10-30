@@ -12,6 +12,7 @@ pi-py [options] [--] [@files...] [message...]
   --model provider/model       模型（"provider/id" 或裸 id）
   --provider NAME              提供商（与 --model 裸 id 搭配）
   --thinking LEVEL             思考级别：off/minimal/low/medium/high/xhigh/max
+  --max-tokens N               单次回答的输出 token 上限（默认取模型目录值）
   --session PATH               恢复指定会话文件
   --no-session                 不落盘（内存会话）
   --session-dir DIR            会话目录（默认 ~/.pi/agent/sessions/--cwd编码--）
@@ -63,6 +64,16 @@ Python 侧手写同样形状的单遍扫描，保持与上游逐分支对齐。
 ``--append-system-prompt`` 把一段文本或一个文件的正文追加成 ``addendum`` 节，
 排在 ``project_context`` 之前——用户临时补的话应当先于项目规则被读到。
 
+## 输出预算
+
+一次回答最多写多少 token 由模型目录的 ``max_tokens`` 决定（DeepSeek ``deepseek-chat``
+是 8192，faux 是 16384），CLI 不另设默认值：目录里的数字就是端点承诺的能力，覆盖它
+只会让长回答在用户不知情的地方被切断。需要压低成本时显式给 ``--max-tokens N``，
+这个值进入 ``SimpleStreamOptions.max_tokens``，Provider 构造请求时优先于目录值。
+
+压缩摘要不走这条路径：摘要请求不设 ``max_tokens``（见
+:mod:`pi_coding_agent.compaction.summarize`），它要用满模型自己的输出上限。
+
 ## 真实模式与离线模式
 
 真实端点目前注册 DeepSeek（``--model deepseek/deepseek-chat``），凭证由
@@ -94,6 +105,8 @@ from pi_ai import (
     EnvAuthResolver,
     FakeClock,
     FauxProvider,
+    FauxProviderState,
+    FauxResponse,
     Model,
     ModelCost,
     Models,
@@ -109,8 +122,10 @@ from pi_ai.types import (
     ImageContent,
     JsonValue,
     ModelThinkingLevel,
+    StreamOptions,
     TextContent,
     ToolCall,
+    TranscriptContext,
 )
 from pi_ai.utils.clock import Clock
 from pi_coding_agent.compaction.prepare import DEFAULT_COMPACTION_SETTINGS
@@ -154,6 +169,7 @@ USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问、JSON 事件流、
   --model provider/model   模型；裸 id 需搭配 --provider
   --provider NAME          提供商名
   --thinking LEVEL         思考级别: off, minimal, low, medium, high, xhigh, max
+  --max-tokens N           单次回答的输出 token 上限（默认取模型目录值）
   --session PATH           恢复指定会话文件并继续
   --no-session             不写会话文件
   --session-dir DIR        会话存储目录
@@ -198,9 +214,6 @@ USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问、JSON 事件流、
 
 THINKING_LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
-#: 真实端点的输出预算（.env 模板第 5 条：实测必须压低 max_tokens，避免跑满目录值）。
-MAX_OUTPUT_TOKENS = 200
-
 #: DeepSeek 模型目录条目。真实实测走这个端点；离线回归用 --script 的 faux。
 DEEPSEEK_MODEL = Model(
     id="deepseek-chat",
@@ -233,6 +246,7 @@ class CliArgs:
     model: str | None = None
     provider: str | None = None
     thinking: ModelThinkingLevel = "off"
+    max_tokens: int | None = None
     session: str | None = None
     no_session: bool = False
     session_dir: str | None = None
@@ -312,6 +326,15 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
                 args.error(
                     f'Invalid thinking level "{level}". Valid values: {", ".join(THINKING_LEVELS)}'
                 )
+        elif arg == "--max-tokens":
+            raw = values[i + 1] if i + 1 < len(values) else None
+            if raw is None:
+                args.error("--max-tokens requires a value")
+            elif not raw.isdigit() or int(raw) <= 0:
+                args.error(f'--max-tokens requires a positive integer (got "{raw}")')
+            else:
+                args.max_tokens = int(raw)
+                i += 1
         elif arg == "--session":
             if i + 1 >= len(values):
                 args.error("--session requires a value")
@@ -371,11 +394,30 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
 # ---------------------------------------------------------------------- 装配
 
 
+def _echo_max_tokens(
+    context: TranscriptContext,
+    options: StreamOptions | None,
+    state: FauxProviderState,
+    model: Model,
+) -> AssistantMessage:
+    """把这次请求的输出预算原样写进回答——离线验证 ``--max-tokens`` 的接线。
+
+    输出预算是请求参数，不出现在事件流里，所以只能让它绕一圈回到回答文本上：
+    ``max_tokens=<值>``。``None`` 表示 CLI 没设上限，Provider 会用模型目录的值。
+    """
+    del context, state, model
+    budget = options.max_tokens if options is not None else None
+    return faux_message(f"max_tokens={budget}")
+
+
 def _faux_models(script_path: str, clock: FakeClock) -> Models:
     """读 faux 脚本并注册 provider（脚本格式见 fixtures/scripts/hello.json）。
 
     测试专用入口：只在这里把 JSON 翻译成 ``FauxProvider`` 的响应队列，
-    不渗进 Provider 或 Agent（PLAN S13 契约）。
+    不渗进 Provider 或 Agent（PLAN S13 契约）。步骤有两种形态：
+
+    - ``{"text": ..., "tool_calls": [...]}``：既定助手消息；
+    - ``{"echo_max_tokens": true}``：把收到的输出预算写进回答（见 :func:`_echo_max_tokens`）。
     """
     try:
         data: dict[str, JsonValue] = json.loads(Path(script_path).read_text(encoding="utf-8"))
@@ -391,12 +433,15 @@ def _faux_models(script_path: str, clock: FakeClock) -> Models:
         chunk_delay_ms=float(provider_spec.get("delay_ms", 0)),  # type: ignore[arg-type]
         clock=clock,
     )
-    responses: list[AssistantMessage] = []
+    responses: list[FauxResponse] = []
     script_steps = data.get("script", [])
     assert isinstance(script_steps, list)
     for step in script_steps:
         assert isinstance(step, dict)
-        # 脚本步骤只有两种内容：工具调用与文本（faux 助手消息的全部形态）。
+        if step.get("echo_max_tokens"):
+            responses.append(_echo_max_tokens)
+            continue
+        # 助手消息的内容块只有两种：工具调用与文本。
         blocks: list[TextContent | ToolCall] = []
         tool_calls = step.get("tool_calls") or []
         assert isinstance(tool_calls, list)
@@ -754,7 +799,8 @@ async def run_cli(argv: Sequence[str]) -> int:
             thinking_level=args.thinking,
             clock=clock,
             convert_to_llm=convert_to_llm,
-            stream_options=SimpleStreamOptions(max_tokens=MAX_OUTPUT_TOKENS),
+            # None 表示不设上限：Provider 用模型目录的 max_tokens 填请求体。
+            stream_options=SimpleStreamOptions(max_tokens=args.max_tokens),
         )
         return AgentSession(
             agent=agent,

@@ -31,7 +31,7 @@ from pi_ai import (
     Models,
     faux_message,
 )
-from pi_ai.types import StreamOptions, TranscriptContext
+from pi_ai.types import SimpleStreamOptions, StreamOptions, TranscriptContext
 from pi_coding_agent.compaction import CompactionSettings, SummarizationError
 from pi_coding_agent.messages import convert_to_llm
 from pi_coding_agent.modes.json_mode import session_event_to_wire
@@ -79,6 +79,7 @@ class Harness:
         *,
         compaction_settings: CompactionSettings | None = None,
         context_window: int = 128_000,
+        stream_max_tokens: int | None = None,
     ) -> Harness:
         clock = FakeClock(now=T0, monotonic=0)
         model = Model(
@@ -105,6 +106,7 @@ class Harness:
             model=model,
             clock=clock,
             convert_to_llm=convert_to_llm,
+            stream_options=SimpleStreamOptions(max_tokens=stream_max_tokens),
         )
         session = AgentSession(
             agent=agent,
@@ -356,6 +358,25 @@ async def test_builtin_overflow_recovery_compacts_and_retries(workdir: Path) -> 
     ends = [e for e in harness.compaction_events() if isinstance(e, CompactionEndEvent)]
     assert [e.reason for e in starts] == ["overflow"]
     assert [(e.reason, e.will_retry, e.aborted) for e in ends] == [("overflow", True, False)]
+
+
+async def test_explicit_output_budget_skips_truncation_recovery(workdir: Path) -> None:
+    """调用方定了输出预算：``length`` 停是预算命中，不压缩也不续跑。
+
+    没有这条判定，每次压到预算的回答都会触发一次"压缩 + 重试"，重试仍然停在
+    同一个预算上，用户拿到的是一句 "Truncated response recovery failed"。
+    """
+    harness = Harness.build(
+        workdir / "s",
+        compaction_settings=CompactionSettings(keep_recent_tokens=30),
+        stream_max_tokens=128,
+    )
+    harness.respond(faux_message("被预算截断的回答", stop_reason="length"))
+
+    await harness.prompt("x" * 400)
+
+    assert len(harness.requests) == 1
+    assert harness.compaction_events() == []
 
 
 # ------------------------------------------------------------------ 取消与互斥

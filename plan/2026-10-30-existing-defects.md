@@ -229,6 +229,43 @@ uv run pytest packages/pi-ai/tests/providers/test_openai_compat.py \
 
 用 faux 事件流验证 `--max-tokens 128` 会传进 `SimpleStreamOptions.max_tokens`，无参数时使用模型目录值。
 
+### 修复记录（2026-10-30 完成）
+
+1. 删除 `MAX_OUTPUT_TOKENS`。装配改为 `SimpleStreamOptions(max_tokens=args.max_tokens)`，
+   `None` 表示不设上限，请求体取模型目录的 `max_tokens`（DeepSeek 8192、faux 16384）。
+2. 新增 `--max-tokens N`：只接受正整数，缺值/0/负数/小数都在解析阶段失败退出；
+   帮助文本与 README 参数速查同步。
+3. 请求构造的默认值语义写进 PARITY P-88（上游不发该字段、由服务端定，本仓库发目录值）。
+4. 截断判定补齐第二半：`Agent.stream_options` 只读访问器 +
+   `AgentSession._is_output_truncation`。调用方显式给了预算时，`length` 停算预算命中，
+   不再触发"压缩 + 续跑"（P-90）。没有这一条，压低预算的每次长回答都会多花一次
+   摘要请求，最后报"截断恢复失败"。
+5. faux 脚本通道新增 `{"echo_max_tokens": true}` 步骤（testing-only），
+   配 `fixtures/scripts/echo_max_tokens.json`：把收到的预算写进回答，
+   让"参数是否到达 Provider 选项"在进程边界上可见。
+6. 测试：`tests/cli/test_max_tokens.py`（6 条进程级）、
+   `tests/cli/test_max_tokens_live.py`（2 次请求，硬上限 3）、
+   `test_openai_compat.py` 新增 2 条请求体断言、会话层新增 2 条预算判定用例
+   （钩子路径与内建压缩路径各一条）。
+7. 学习文档 `docs/learning/025-max-output-budget.md`；索引、PARITY P-88–P-90、
+   `015` §2.2 与 `.env` 模板里的过时表述、`test_rpc_live.py` 的预算说明同步更新。
+
+验证结果：
+
+```text
+uv run pytest tests/cli/test_max_tokens.py -q      6 passed
+uv run pytest -q                                   1028 passed, 22 deselected
+make verify                                        ruff / format / pyright 全通过
+uv run --env-file .env pytest tests/cli/test_max_tokens_live.py -m network -q -s
+                                                   2 passed（2 次请求）
+```
+
+真实端点：默认预算下同一提示产出 891 个输出 token（旧上限下只能是 200 与 `length`）；
+`--max-tokens 120` 时 `usage.output` 精确为 120、`stopReason=length`、text 模式退出码 1。
+
+反向实验：装配改回 `max_tokens=200` 时 3 条 CLI 用例变红；撤掉预算判定时 2 条会话用例变红
+（其中内建路径直接报出多出来的 `CompactionStartEvent(reason='overflow')`）。
+
 ## S24 长任务没有护栏与完成证据检查
 
 ### 现象与证据

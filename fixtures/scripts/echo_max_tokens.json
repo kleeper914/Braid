@@ -1,0 +1,7 @@
+{
+  "description": "S23 输出预算脚本：把这次请求收到的 max_tokens 写进回答，用于验证 CLI 参数接线",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    { "echo_max_tokens": true }
+  ]
+}

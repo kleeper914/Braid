@@ -107,8 +107,8 @@ docs/json.md 里给了协议的完整事件表。设计动机写在函数 docstr
    `{"provider": {...}, "script": [{"text": ..., "stop_reason": ...}, ...]}`，
    逻辑全部在 `cli.py` 的 `_faux_models`，不渗进 Provider 或 Agent。脚本还能带
    `delay_ms`（配合 2.3）与 `error_message`。
-3. **`SimpleStreamOptions(max_tokens=200)`**。真实端点的输出预算写死在装配处
-   （`.env` 模板第 5 条：实测必须压低 max_tokens）；faux 不受影响。
+3. **输出预算来自模型目录**。真实端点的请求体不写死 `max_tokens`，缺省用目录里的值；
+   要压低时给 `--max-tokens N`（S23，见 [025](./025-max-output-budget.md)）。faux 不受影响。
 4. **`FauxProvider` 加了 `chunk_delay_ms` 构造参数**（S02 模块的最小增强）。
    SIGINT 测试需要"确定慢"的流：每块之间 `sleep(delay)`，信号才能可靠落在流中。
    默认 0 等价于原来的 `sleep(0)`，既有测试不受影响。
