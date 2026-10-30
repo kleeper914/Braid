@@ -184,6 +184,16 @@
 | P-81 | Input 的编辑能力 | kill-ring、undo 栈、bracketed paste、词导航、多行 Editor（合计 ~1.4k 行） | 插入/退格/前向删除/左右/Home/End/回车提交/转义，光标用 APC marker 定位硬件光标 | PLAN S20 交付物只要求 Input 存在并演示光标机制；编辑增强属 S16 REPL 的行编辑器（`prompt` 读行）与未来 Editor 移植。代价：没有 Ctrl+U/Ctrl+W/多行输入 | `test_components.py::test_input_*`（键位、滚动、占位符、marker） |
 | P-82 | ScrollView 的滚动条与视口协商 | 滚动条（hidden/auto/always + 瞬态隐藏）、overscroll 链、鼠标滚轮、视口高度由布局引擎（`layout.ts`）计算注入 | 视口高度是构造参数（`update_layout` 保留给 resize），无滚动条/鼠标；render 恒定输出 viewport_height 行 | 没有布局引擎就没有"视口高度的计算方"——固定高度让"恒定行数 → 滚动走纯行 diff"成为可测试的契约。代价：没有自适应高度的滚动容器 | `test_renderer.py::test_scrollview_scroll_does_not_full_redraw`、`test_components.py::test_scrollview_*` |
 
+### S22 CLI 项目上下文
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-83 | 禁用上下文文件的参数名 | `--no-context-files`、`-nc` | 同名，并额外接受 `--no-project-context` | 缺陷计划用的是后一个名字，参数面以上游为准。三个写法指向同一个布尔值，帮助文本写在同一行，读者不会以为有第二层语义。代价：别名多一个要维护的词 | `test_disable_flags_remove_the_section`（三个参数各跑一次） |
+| P-84 | 全局配置目录 | `getAgentDir()`：认 `PI_CODING_AGENT_DIR`（`config.ts:604-611`），否则 `~/.pi/agent` | 固定 `~/.pi/agent` | 配置模型（含环境变量与配置文件的优先级）属于 S26，先引入一半会造出"环境变量说 A、配置文件说 B"的两套来源。代价：想换全局 `AGENTS.md` 位置只能改 `HOME` | `tests/cli/test_project_context.py`（全部用例把 `HOME` 指到临时目录，等价地验证了这条路径） |
+| P-85 | 上下文文件的读取时机 | `AgentSession.reload()` 重建资源加载器，运行中可重读 `AGENTS.md`（`agent-session.ts:3720-3759`） | 装配时读一次，`/clear` 与 `new_session` 复用同一份 | 本仓库没有设置管理器与扩展资源面，reload 只能重建一半（提示词变了、工具与扩展不会）。代价：改完 `AGENTS.md` 要重启进程 | `test_resume_patches_project_context_in`（说明补丁只在"上一版没有这一节"时产生） |
+| P-86 | 追加提示词读文件失败 | 打一条黄色警告，退回原字符串（`resource-loader.ts:194-209`） | `CliError`，退出码 1 | 提示词被静默换成一段文件名，用户看到的是模型行为莫名变化，没有任何入口能查到。fast-fail 的代价是一个写错路径的选项会让进程起不来 | `test_unreadable_append_prompt_file_is_a_cli_error` |
+| P-87 | 整段替换提示词的参数 | `--system-prompt`：文本或文件，整块替换 | 未提供，只有 `--append-system-prompt` | 上游这条会连工具清单一并丢掉，本仓库的 `custom_prompt` 只替换 `preamble`（P-43），把 CLI 参数接上去会让"参数名相同、效果不同"更难解释。代价：想整段接管提示词的用户只能用追加 | `test_help_lists_the_new_flags`（参数面就是这两个） |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：

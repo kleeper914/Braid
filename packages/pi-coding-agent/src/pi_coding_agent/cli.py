@@ -18,6 +18,8 @@ pi-py [options] [--] [@files...] [message...]
   --tools LIST                 逗号分隔的工具白名单（默认全部七个）
   --extension PATH             加载一个扩展文件（Python，模块级 activate(api)），可重复
   --cwd PATH                   工作目录（工具与 @file 的基准）
+  --no-context-files           不加载 AGENTS.md / CLAUDE.md
+  --append-system-prompt TEXT  追加系统提示词（存在的文件读正文），可重复
   --script PATH                testing-only：faux 响应脚本（非 faux 模型报错）
 ```
 
@@ -46,6 +48,20 @@ Python 侧手写同样形状的单遍扫描，保持与上游逐分支对齐。
 - 一切诊断（解析错误、请求失败、工具异常）走 stderr，退出码 1；
 - SIGINT：取消当前 run、输出已产生的事件后退出，退出码 130；再按一次强退；
 - 管道 stdin：内容前置到第一条提示；``@file`` 读文本文件（图片后置）。
+
+## 项目上下文文件
+
+仓库里的 ``AGENTS.md`` / ``CLAUDE.md`` 在这里被读进来，作为系统提示词的
+``project_context`` 节交给模型。加载顺序与上游一致（:mod:`pi_coding_agent.prompt.context_files`）：
+
+```text
+~/.pi/agent/AGENTS.md   → /repo/AGENTS.md   → /repo/packages/app/AGENTS.md
+用户级偏好                 仓库级              包级（最具体，最后渲染）
+```
+
+``--no-context-files`` 跳过整个加载过程，给调试与"最小上下文"场景用；
+``--append-system-prompt`` 把一段文本或一个文件的正文追加成 ``addendum`` 节，
+排在 ``project_context`` 之前——用户临时补的话应当先于项目规则被读到。
 
 ## 真实模式与离线模式
 
@@ -115,6 +131,7 @@ from pi_coding_agent.modes.repl import (
     StdinInput,
 )
 from pi_coding_agent.modes.repl_commands import SPECS
+from pi_coding_agent.prompt import load_project_context_files, strip_bom
 from pi_coding_agent.render.stream import RenderStyle, StreamRenderer
 from pi_coding_agent.session import AgentSession, PromptBuilder, SessionManager
 from pi_coding_agent.tools import (
@@ -143,6 +160,8 @@ USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问、JSON 事件流、
   --tools LIST             逗号分隔的工具白名单（默认 read,write,edit,bash,grep,find,ls）
   --extension PATH         加载一个扩展文件（Python 模块，需定义 activate(api)），可重复
   --cwd PATH               工作目录（默认当前目录）
+  --no-context-files       不加载 AGENTS.md / CLAUDE.md（别名 -nc、--no-project-context）
+  --append-system-prompt T 追加一段系统提示词；T 是已存在的文件时读它的正文，可重复
   --script PATH            testing-only: faux 响应脚本，只对 faux/* 模型有效
   --help, -h               显示本帮助
   --version, -v            显示版本
@@ -220,6 +239,8 @@ class CliArgs:
     tools: str | None = None
     extensions: list[str] = field(default_factory=list[str])
     cwd: str | None = None
+    no_context_files: bool = False
+    append_system_prompt: list[str] = field(default_factory=list[str])
     script: str | None = None
     help: bool = False
     version: bool = False
@@ -322,6 +343,14 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
                 args.error("--cwd requires a value")
             else:
                 args.cwd = values[i + 1]
+                i += 1
+        elif arg in ("--no-context-files", "-nc", "--no-project-context"):
+            args.no_context_files = True
+        elif arg == "--append-system-prompt":
+            if i + 1 >= len(values):
+                args.error("--append-system-prompt requires a value")
+            else:
+                args.append_system_prompt.append(values[i + 1])
                 i += 1
         elif arg == "--script":
             if i + 1 >= len(values):
@@ -436,6 +465,22 @@ def _load_file_args(paths: Sequence[str], cwd: str) -> tuple[str, list[ImageCont
     return "\n\n".join(texts), images
 
 
+def _prompt_input(value: str) -> str:
+    """``--append-system-prompt`` 的一个取值：存在的文件读正文，否则当作字面文本。
+
+    与上游 ``resolvePromptInput`` 同一语义，只有失败处理不同：上游读不出来时打一条
+    警告再用原字符串，这里直接报错——把一段提示词静默换成一段文件名，用户看到的是
+    模型行为莫名变化，查不到原因。
+    """
+    path = Path(value).expanduser()
+    if not path.is_file():
+        return value
+    try:
+        return strip_bom(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CliError(f"无法读取 --append-system-prompt 文件 {value}: {exc}") from exc
+
+
 def _stdin_text() -> str | None:
     """管道 stdin：不是 tty 且有内容时读入，前置到第一条提示。"""
     if sys.stdin.isatty():
@@ -471,13 +516,22 @@ def _terminal_width() -> int:
     return max(40, min(columns, 120))
 
 
+def _agent_dir() -> Path:
+    """全局配置目录 ``~/.pi/agent``：会话、REPL 历史与全局 ``AGENTS.md`` 都在这里。
+
+    上游由 ``getAgentDir()`` 提供，还认 ``PI_CODING_AGENT_DIR`` 环境变量；配置模型属于
+    S26，本切片固定用默认位置。
+    """
+    return Path.home() / ".pi" / "agent"
+
+
 def _history_path() -> Path | None:
     """REPL 历史文件。目录建不出来时返回 ``None``（退回内存历史）。
 
     交互入口不该因为一个历史文件起不来——只读的 HOME、容器里的临时用户都会
     让 ``mkdir`` 失败。
     """
-    path = Path.home() / ".pi" / "agent" / "repl_history.txt"
+    path = _agent_dir() / "repl_history.txt"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -649,6 +703,16 @@ async def run_cli(argv: Sequence[str]) -> int:
         tools = [tool for tool in all_tools if tool.name in wanted]
     else:
         tools = all_tools
+
+    # ---- 项目上下文：全局 AGENTS.md → 外层目录 → cwd，顺序由加载器保证。
+    # 一次装配只读一次，`/clear` 与 `new_session` 复用同一份；会话中途改文件属于
+    # 资源重载，下一次进程启动才生效。
+    context_files = (
+        [] if args.no_context_files else load_project_context_files(cwd, agent_dir=_agent_dir())
+    )
+    appended = [_prompt_input(value) for value in args.append_system_prompt]
+    append_prompt = "\n\n".join(text for text in appended if text.strip())
+
     names = [tool.name for tool in tools]
     builder = PromptBuilder(
         cwd=cwd,
@@ -657,6 +721,8 @@ async def run_cli(argv: Sequence[str]) -> int:
         tool_guidelines={
             name: PROMPT_GUIDELINES[name] for name in names if name in PROMPT_GUIDELINES
         },
+        context_files=context_files,
+        append_system_prompt=append_prompt,
         clock=clock,
     )
 

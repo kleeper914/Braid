@@ -153,6 +153,35 @@ CLI 装配 `PromptBuilder` 时没有传 `context_files`：
 4. `--no-project-context` 时该节不存在。
 5. CLI 端到端测试断言 faux 收到的请求文本包含规则内容。
 
+### 修复记录（2026-10-30 完成）
+
+1. `run_cli()` 解析 `cwd` 后调用 `load_project_context_files(cwd, agent_dir=~/.pi/agent)`，
+   结果传入 `PromptBuilder(context_files=...)`。空会话的 `baseline()` 自动带上
+   `project_context` 节，恢复会话时由 `patch_for` 补发只含该节的系统消息。
+2. 新增 `--no-context-files`（别名 `-nc`、`--no-project-context`）。上游名为主，
+   计划里的名字作为别名接受，三个写法指向同一个布尔值。
+3. 新增可重复的 `--append-system-prompt`：取值是已存在的文件时读正文（去 BOM），
+   否则当字面文本；多次给出按 `\n\n` 拼进 `addendum` 节，排在 `project_context` 之前。
+   读文件失败直接报错退出（上游是警告后退回原字符串，差异记 PARITY P-86）。
+4. `_agent_dir()` 抽出 `~/.pi/agent`，`_history_path()` 复用它；全局目录暂不可配置
+   （PARITY P-84），运行中不重读文件（P-85），`--system-prompt` 未实现（P-87）。
+5. 新增 `tests/cli/test_project_context.py`（12 条进程级用例，其中第一条把落盘分节用
+   `system_message_text` 渲染回请求文本，覆盖验收第 5 条）与
+   `tests/cli/test_project_context_live.py`（3 次真实请求，硬上限 5）。
+6. 学习文档 `docs/learning/024-project-context-in-cli.md`，索引与 PARITY P-83–P-87 同步。
+
+验证结果：
+
+```text
+uv run pytest tests/cli/test_project_context.py -q        12 passed
+uv run pytest -q                                          1017 passed, 20 deselected
+make verify                                               ruff / format / pyright 全通过
+uv run --env-file .env pytest tests/cli/test_project_context_live.py -m network -q -s
+                                                          1 passed（3 次请求）
+```
+
+反向实验：把装配改回 `context_files = []`，6 条正向用例全红、6 条负向用例保持绿色。
+
 ## S23 真实模型输出上限固定为 200 token
 
 ### 现象与证据

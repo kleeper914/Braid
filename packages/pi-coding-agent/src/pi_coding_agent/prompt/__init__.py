@@ -17,6 +17,7 @@ from pi_coding_agent.prompt.context_files import (
     ContextFile,
     load_context_file_from_dir,
     load_project_context_files,
+    strip_bom,
 )
 from pi_coding_agent.prompt.system_prompt import (
     DEFAULT_PREAMBLE,
@@ -44,5 +45,6 @@ __all__ = [
     "format_skills_for_prompt",
     "load_context_file_from_dir",
     "load_project_context_files",
+    "strip_bom",
     "validate_section_names",
 ]
