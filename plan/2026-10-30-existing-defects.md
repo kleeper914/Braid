@@ -1,0 +1,656 @@
+# 已有功能缺陷与修复切片
+
+> 检查日期：2026-10-30  
+> 检查范围：S00–S20 已交付代码、测试、学习文档、PARITY 台账与 CLI 实际进程行为  
+> 证据来源：当前仓库源码、离线测试、只读进程检查；本文不引用未完成的外部审查结果  
+> 状态：方案设计，未修改任何项目代码
+
+## 检查基线
+
+```bash
+make -C /Users/roy/Workspace/ppi verify
+```
+
+实际结果：
+
+```text
+uv run ruff check .             All checks passed!
+uv run ruff format --check .    190 files already formatted
+uv run pyright                  0 errors, 0 warnings, 0 informations
+uv run pytest -q                1002 passed, 17 deselected in 22.26s
+```
+
+REPL 状态命令检查：
+
+```bash
+printf '%s\n' '/models' '/status' '/context' '/quit' | \
+uv run python -m pi_coding_agent.cli --repl \
+  --model faux/faux-1 --script fixtures/scripts/repl.json --no-session
+```
+
+关键输出：
+
+```text
+模型目录：
+· * faux/faux-1
+· 用 /model <provider/id> 切换
+· [错误] 未知命令：/status（输入 /help 查看可用命令）
+· [错误] 未知命令：/context（输入 /help 查看可用命令）
+```
+
+静态检查与离线测试稳定。缺陷集中在产品装配、真实端点参数、状态呈现、长任务护栏、MCP 接线、文件边界与进程生命周期。测试目前大量验证库层契约，较少验证“用户从 CLI 得到的完整产品行为”。
+
+## 切片清单
+
+| 切片 | 优先级 | 缺陷 | 主要位置 |
+|---|---|---|---|
+| S21 | P0 | `EventStream.result()` 在已挂起后收到终态事件不唤醒 | `pi_ai/event_stream.py` |
+| S22 | P0 | CLI 不加载 `AGENTS.md` / `CLAUDE.md`，项目规则没有进入模型 | `pi_coding_agent/cli.py` |
+| S23 | P0 | 真实模型输出上限固定为 200 token | `pi_coding_agent/cli.py` |
+| S24 | P0 | 回合循环没有步数上限、重复调用护栏与完成证据检查 | `pi_agent/loop.py` |
+| S25 | P0 | MCP 客户端没有接入 CLI 与 AgentSession | `pi_mcp`、`cli.py` |
+| S26 | P1 | CLI 只注册 faux 与 DeepSeek，模型目录不可配置 | `pi_coding_agent/cli.py` |
+| S27 | P1 | 没有上下文占用、成本与会话状态命令 | REPL、RPC |
+| S28 | P1 | 产品装配没有启用自动重试 | `cli.py`、`agent_session.py` |
+| S29 | P1 | `edit` 会把非 UTF-8 文件改写成替换字符 | `tools/edit.py` |
+| S30 | P1 | 会话文件没有跨进程锁，RPC 缺少 SIGTERM 收尾 | `session/manager.py`、`modes/rpc.py` |
+| S31 | P2 | 终端输出存在并发状态行、多文本块、BrokenPipe 与多提示输出缺口 | `render/stream.py`、`print_mode.py` |
+| S32 | P2 | bash 完整输出临时文件只关闭不清理 | `tools/output_accumulator.py` |
+| S33 | P2 | 工程追溯信息落后：上游 SHA 缺失，graphify 索引比源码旧 | `docs/learning`、`graphify-out` |
+
+优先级含义：P0 直接影响真实任务能否完成；P1 影响可用性与数据安全；P2 影响边缘场景、维护成本与长期运行整洁度。
+
+## S21 EventStream 终值唤醒缺陷
+
+### 现象与证据
+
+`EventStream.result()` 先检查 `_has_result`，再在未关闭时等待 `_closed`：
+
+- `packages/pi-ai/src/pi_ai/event_stream.py:142-153`
+- `packages/pi-ai/src/pi_ai/event_stream.py:166-170`
+
+生产者只 `push(终态事件)`、不调用 `end(result)` 时，`push()` 会执行 `_resolve_result()`，但不会置位 `_closed`。已经挂起的 `result()` 继续等待 `_closed`，永久不醒。
+
+学习文档已经记录了可复现结果与建议修复：
+
+- `docs/learning/004-event-stream-design.md:554-610`
+- `docs/learning/README.md:38-40` 仍把它标为待修缺陷
+
+当前生产者都成对执行“推终态事件 + `end(final)`”，所以现有测试没有暴露这条路径。库层契约允许“`done` 是语义终止、`end()` 是兜底”，缺陷真实存在。
+
+### 影响
+
+任何第三方 Provider 或扩展实现只推终态事件时，`await stream.result()` 会变成静默死锁。S19 的 MCP 适配层、后续子代理与外部 Provider 都可能成为新的调用方。
+
+### 修复方案
+
+1. 在 `_resolve_result()` 中同步置位 `_closed`，或将内部事件改名为 `_result_ready`，在 `end()` 与 `_resolve_result()` 两处置位。
+2. 增加回归测试：先创建 `result()` 任务，再只 `push` 终态事件，断言 `asyncio.wait_for(..., 0.1)` 返回结果。
+3. 保持 `StreamEndedWithoutResult` 行为不变：关闭且无结果时仍然抛错。
+4. 更新 `docs/learning/004-event-stream-design.md` 与 `docs/learning/README.md`，移除“待修缺陷”表述。
+
+### 验收
+
+```bash
+uv run pytest packages/pi-ai/tests/test_event_stream.py -q
+uv run pytest -q
+```
+
+新增测试必须覆盖“result 已挂起后收到终态事件”的路径。
+
+### 修复记录（2026-10-30 完成）
+
+1. `_closed` 改名 `_settled`，语义为“终值已定稿”；`_resolve_result()` 与 `end()` 两处都置真。
+2. `result()` 改为等待 `_settled`，不再看 `_done`；`StreamEndedWithoutResult` 行为不变。
+3. `push()` 终态分支在投递之后调 `_wake_waiters()`：其余已挂起的消费者收到哨兵。
+   这一条与第 1、2 条同属一个不变量：`_done` 为真后不再有事件，挂着的等待者必须被放行。
+4. 新增 4 条离线回归用例与 1 个真实端点实测文件（2 次请求，硬上限 3）。
+5. 学习文档 `docs/learning/023-event-stream-settlement.md`，并回填 `004` 的 §0/§1.4/§2/§3.3/§3.4/§3.6/§3.8–§3.10/§4.5/§6/§7/§8/§9 与 `README.md`。
+
+验证结果：
+
+```text
+uv run pytest packages/pi-ai/tests/test_event_stream.py -q   21 passed
+uv run pytest -q                                             1006 passed, 19 deselected
+make verify                                                  ruff / format / pyright 全通过
+uv run --env-file .env pytest packages/pi-ai/tests/test_event_stream_live.py -m network -q -s
+                                                             2 passed（真实 DeepSeek，2 次请求）
+```
+
+## S22 CLI 不加载项目上下文文件
+
+### 现象与证据
+
+项目已经实现了完整的上下文文件发现与预算逻辑：
+
+- `packages/pi-coding-agent/src/pi_coding_agent/prompt/context_files.py:43-53` 定义候选名
+- `context_files.py:85-124` 实现全局、父目录、当前目录的收集顺序
+- `system_prompt.py:139-145` 渲染 `project_context` 节
+
+CLI 装配 `PromptBuilder` 时没有传 `context_files`：
+
+- `packages/pi-coding-agent/src/pi_coding_agent/cli.py:653-661`
+
+搜索结果显示，`load_project_context_files` 只在示例与测试中使用，没有任何 CLI 调用点。
+
+### 影响
+
+用户在仓库里维护的 `AGENTS.md` 与 `CLAUDE.md`，连同编码规范、测试命令和架构约束都不会进入模型。模型只能依赖极简系统提示词与工具说明理解项目，需求理解和约束遵守能力明显受损。当前仓库自身就有 `AGENTS.md`，CLI 实际没有读取它。
+
+### 修复方案
+
+1. 在 `run_cli()` 解析 `cwd` 后调用 `load_project_context_files(cwd, agent_dir=~/.pi/agent)`。
+2. 把结果传入 `PromptBuilder(context_files=...)`，空会话基线自动带上 `project_context` 节。
+3. 增加 `--no-project-context`，用于调试与最小上下文场景。
+4. 增加 `--append-system-prompt`，复用 `PromptBuilder.append_system_prompt`。
+5. 配置文件实现后，把禁用开关与额外指令文件并入同一配置模型，避免 CLI 参数与配置出现两套优先级。
+
+### 验收
+
+1. 在临时目录写入 `AGENTS.md`，用 faux 运行 CLI 并落盘会话。
+2. 会话文件第一条系统消息的 `sections.project_context` 包含该文件路径与正文。
+3. 父目录与当前目录同时存在规则时，渲染顺序为全局、外层、当前目录。
+4. `--no-project-context` 时该节不存在。
+5. CLI 端到端测试断言 faux 收到的请求文本包含规则内容。
+
+## S23 真实模型输出上限固定为 200 token
+
+### 现象与证据
+
+`MAX_OUTPUT_TOKENS = 200` 写在 CLI：
+
+- `packages/pi-coding-agent/src/pi_coding_agent/cli.py:182-183`
+
+所有真实端点的 Agent 都使用它：
+
+- `cli.py:685-692`
+
+DeepSeek 模型目录声明 `max_tokens=8192`：
+
+- `cli.py:185-197`
+
+请求构造规则是“调用方给了 `options.max_tokens` 就优先使用”：
+
+- `packages/pi-ai/src/pi_ai/providers/openai_compat.py:688-692`
+
+### 影响
+
+真实模型超过 200 token 的回答会以 `stop_reason="length"` 结束：
+
+- text 模式输出截断告警并返回退出码 1（`modes/print_mode.py:120-123`）
+- REPL 显示“回答被输出长度上限截断”（`render/stream.py:449-450`）
+- 工具调用批次会被整体拒绝执行（`pi_agent/loop.py:384-394`）
+
+这个数值来自早期真实实测的费用保护，现在变成了产品默认上限。用户没有任何参数可以调整它。
+
+### 修复方案
+
+1. 删除产品默认值 200，真实模型默认使用 `model.max_tokens`。
+2. 增加 `--max-tokens N`，显式参数覆盖模型目录。
+3. 测试与演示需要压低输出时显式传入 `--max-tokens` 或使用专门的测试配置。
+4. 保留摘要请求“不设 `max_tokens`”的行为，压缩摘要仍使用模型输出上限。
+5. 请求构造测试增加两条断言：默认取 `model.max_tokens`，显式参数优先。
+
+### 验收
+
+```bash
+uv run pytest packages/pi-ai/tests/providers/test_openai_compat.py \
+  tests/cli/test_print_mode.py -q
+```
+
+用 faux 事件流验证 `--max-tokens 128` 会传进 `SimpleStreamOptions.max_tokens`，无参数时使用模型目录值。
+
+## S24 长任务没有护栏与完成证据检查
+
+### 现象与证据
+
+回合循环是无限 `while True`：
+
+- `packages/pi-agent/src/pi_agent/loop.py:322-431`
+
+循环退出只依赖四类语义事件：模型停止、错误或取消、钩子要求结束、整批工具要求终止。没有：
+
+- 单次 run 的最大回合数
+- 连续相同工具调用的检测
+- 单次 run 的请求预算
+- 死循环诊断事件
+
+搜索 `max_turns`、`max_steps`、`loop_limit`、`doom_loop` 未发现内核实现。
+
+### 影响
+
+模型陷入“同一参数反复调用同一个工具”或“不断发起无效工具调用”时，进程会持续请求模型并消耗费用，直到用户手动取消。工具错误会变成 `is_error` 结果继续循环，无法在客户端侧自动止损。
+
+### 完成证据缺口
+
+系统提示词只要求回答简洁与显示文件路径：
+
+- `packages/pi-coding-agent/src/pi_coding_agent/prompt/system_prompt.py:291-321`
+
+它没有要求模型在声称“测试通过”前真的运行测试，也没有要求最终回答引用工具输出。回合循环在模型发出普通文本后直接结束，不检查本次 run 是否发生过文件修改、是否执行过验证命令。
+
+模型可以在没有运行测试的情况下写出“全部测试通过”，用户无法从事件流区分真实执行与语言声明。长任务越接近尾声，这种风险越高。
+
+### 修复方案
+
+1. 在 `AgentLoopConfig` 增加 `max_turns`，默认 200；达到上限时发出带错误消息的 `agent_end`，错误文本写明“回合上限”。
+2. 增加重复调用检测：同一 run 内连续 3 次相同 `tool_name + arguments` 且中间没有用户 steering，第 3 次前置检查直接返回 `is_error` 结果，并携带前两次调用的摘要。
+3. 增加请求预算：`max_requests_per_run` 默认 200，覆盖重试、续跑与压缩摘要之外的模型请求。
+4. 发出新的 `loop_guard_triggered` 会话事件，JSON/RPC/REPL 都能呈现。
+5. 预算必须记录在转录中，恢复会话后不能重新获得同一 run 的预算。
+6. 在 `AgentSession` 记录本次 run 的文件修改与验证命令：`write`、`edit`、`bash` 的调用参数与结果都可用于判定。
+7. 发生文件修改且没有验证命令时，`finish_turn` 向模型注入一次提醒，要求运行项目验证命令或明确说明未验证；只提醒一次，不进入新的无限循环。
+8. 系统提示词增加规则：不得声称未运行的测试通过；最终回答必须列出运行过的命令与关键结果；没有运行时必须写“未验证”。
+9. faux 测试构造无限重复工具调用，断言第 3 次被拦截、run 正常收尾、错误信息可读。
+10. faux 测试构造“修改文件后直接声称测试通过”，断言收到一次验证提醒；模型仍未验证时，最终消息被标记为“未验证”。
+
+### 验收
+
+```bash
+uv run pytest packages/pi-agent/tests/test_agent_loop_tools.py \
+  packages/pi-agent/tests/test_agent_loop_text.py -q
+```
+
+新增用例必须证明无限 faux 脚本会在有限时间内结束，并且转录中有可诊断的终止原因。
+
+## S25 MCP 客户端没有接入产品装配
+
+### 现象与证据
+
+`pi_mcp` 实现了从握手与工具列表到调用、超时和取消，再到 stdio 传输与进程清理的完整链路：
+
+- `packages/pi-mcp/src/pi_mcp/client.py:147-354`
+
+跨包测试验证了 MCP 工具可以进入 Agent 循环：
+
+- `tests/test_mcp_agent.py:58-89`
+- `examples/s19_mcp.py:82-102`
+
+CLI 参数表没有 `--mcp`，`run_cli()` 没有任何 `McpClient` 构造、连接、关闭或工具注册逻辑：
+
+- `packages/pi-coding-agent/src/pi_coding_agent/cli.py:126-178`
+- `cli.py:616-727`
+
+测试与示例中的适配层直接丢弃取消令牌：
+
+- `tests/test_mcp_agent.py:70-79`
+- `examples/s19_mcp.py:85-93`
+
+### 影响
+
+用户无法通过配置或命令导入 MCP 服务器。README 中“MCP 工具可接进 Agent 循环”只对编程调用方成立，CLI、REPL、RPC 都没有入口。示例适配层忽略 `signal`，后续照抄会让 Ctrl+C 只能等待默认 30 秒超时。
+
+### 修复方案
+
+1. 在 `pi-coding-agent` 新增 `mcp/runtime.py`：
+   - 读取 MCP 配置
+   - 创建 `StdioTransport` 与 `McpClient`
+   - 执行 `connect()` 与 `list_tools()`
+   - 生成 `AgentTool`
+   - 绑定会话生命周期
+2. 工具名使用 `mcp__<server>__<tool>`，避免与内建工具、扩展工具冲突。
+3. 适配层必须把 Agent 的 `CancelToken` 传给 `McpRequestOptions.cancel`，并为每个服务器应用可配置超时。
+4. `AgentSession.dispose()` 触发 `session_shutdown` 时关闭全部 MCP 客户端。
+5. CLI 增加 `--mcp name` 与配置文件加载；先支持本地 stdio，远程传输进入成熟能力路线。
+6. REPL/RPC 增加 `/mcp` 与 `mcp_status`，显示服务器状态、工具数量与最近错误。
+7. 处理 `notifications/tools/list_changed`：收到通知后刷新工具表，并用工具声明差异机制通知模型。
+8. 对工具描述设置长度上限，防止外部服务器通过超长描述占满上下文。
+
+### 验收
+
+```bash
+uv run pytest tests/test_mcp_agent.py packages/pi-mcp/tests -q
+uv run python examples/s19_mcp.py
+```
+
+新增 CLI 端到端测试使用 `fixtures/mcp/fake_server.py`：
+
+1. 配置一个本地 MCP 服务器。
+2. faux 模型调用 `add` 工具。
+3. 转录出现 `mcp__fake__add` 的工具结果。
+4. Ctrl+C 后 MCP 请求在 100ms 内返回 aborted 结果。
+5. 进程退出后 fake server 子进程不存在。
+
+## S26 模型目录不可配置
+
+### 现象与证据
+
+CLI 真实端点只硬编码 DeepSeek：
+
+- `cli.py:396-406`
+- `cli.py:630-637`
+
+未知 provider 直接报错：
+
+- `cli.py:631-633`
+
+README 声称支持 DeepSeek、OpenAI、Qwen 等多家厂商，但 `/models` 实测只显示 `faux/faux-1`；真实目录只有 `deepseek/deepseek-chat`。
+
+### 影响
+
+`/models` 无法展示可用模型，用户不能接入 OpenAI、Qwen 等厂商，也不能接入本地端点或自定义兼容服务。模型切换、上下文窗口、费用与思考能力都受硬编码目录限制。
+
+### 修复方案
+
+1. 新增 `pi_coding_agent/config.py`，支持 `~/.pi/agent/config.toml` 与 `<cwd>/.pi/config.toml`。
+2. 配置结构包含：
+   - provider：`id`、`base_url`、`env_key`、`max_tokens_field`
+   - model：`id`、`name`、`context_window`、`max_tokens`、`input`、`cost`、`reasoning`
+   - 默认模型与默认思考级别
+3. 使用标准库 `tomllib` 读取 TOML，写路径后续再实现。
+4. 内置一份常见 OpenAI 兼容端点目录，配置文件可覆盖与扩展。
+5. `/models` 列出 provider、模型、上下文窗口、输入能力与当前选中项。
+6. 增加 `--model provider/id` 的目录校验错误，错误文本列出全部可用项。
+7. 模型目录变化要写 session entry，恢复会话时能解析当时使用的模型。
+
+### 验收
+
+1. 配置文件新增一个 `openai/gpt-4o` 条目后，`/models` 显示它。
+2. 用 faux provider 与配置目录运行 CLI，不发起真实请求。
+3. 上下文窗口与 max tokens 从配置进入压缩阈值计算。
+4. 未知模型错误包含可用模型清单。
+
+## S27 缺少上下文占用与会话状态呈现
+
+### 现象与证据
+
+REPL 命令表只有 help、model、compact、resume、clear、quit：
+
+- `packages/pi-coding-agent/src/pi_coding_agent/modes/repl_commands.py:60-80`
+
+实测 `/status` 与 `/context` 都是未知命令。
+
+RPC `get_state` 只有模型、思考级别、运行状态、队列数量、消息数量与会话文件：
+
+- `packages/pi-coding-agent/src/pi_coding_agent/modes/rpc.py:467-491`
+
+`AgentSession` 有 `usage` 属性：
+
+- `packages/pi-coding-agent/src/pi_coding_agent/session/agent_session.py:707-710`
+
+压缩模块已经能计算上下文 token：
+
+- `compaction/tokens.py:171-194`
+
+### 影响
+
+用户看不到当前上下文占用了多少 token、距离自动压缩还有多少、本次会话花费多少、当前工具与权限状态是什么。长任务中无法判断“模型为什么变慢”或“是否即将压缩”。
+
+### 修复方案
+
+1. 在 `AgentSession` 增加 `context_status()`：
+   - 当前模型与上下文窗口
+   - `usage_tokens`、估算尾部、总估算
+   - 自动压缩阈值与剩余空间
+   - 会话累计 input/output/cache/cost
+   - 当前工具数量与队列长度
+2. REPL 增加 `/status` 与 `/context`，前者显示全量状态，后者只显示上下文与压缩状态。
+3. RPC `get_state` 增加 `usage`、`context`、`cost`、`tools` 字段，保持既有字段不变。
+4. JSON 模式在 `message_end` 后保留现有 usage 字段，新增 `agent_settled` 中的累计 usage，客户端不必自己累计。
+5. REPL 状态行在 TTY 下显示 `model · context/window · cost`，并随 `message_end` 更新。
+6. 压缩阈值剩余不足 20% 时发出提示事件，不自动改变压缩策略。
+
+### 验收
+
+1. faux 会话跑两次请求后，`/status` 显示累计 usage 与估算上下文。
+2. 构造 60k token 上下文，`/context` 显示阈值与剩余空间。
+3. RPC `get_state` 返回字段有类型稳定的 golden 测试。
+4. 非 TTY 输出不含 ANSI 控制字符。
+
+## S28 产品装配没有启用自动重试
+
+### 现象与证据
+
+`AgentSession` 的自动重试需要显式传入 `RetryPolicy`：
+
+- `agent_session.py:597-610`
+- `agent_session.py:643-649`
+
+CLI 构造 `AgentSession` 时没有传 `retry_policy`：
+
+- `cli.py:678-703`
+
+README 的“失败恢复”写着“可重试错误自动退避重试”，但 CLI 用户实际得到的是默认关闭。
+
+### 影响
+
+网络中断、503、429 这类瞬时错误会直接结束当前 run。用户必须重新输入任务，长任务的连续性被打断。
+
+### 修复方案
+
+1. CLI 默认启用 `RetryPolicy(max_retries=3, base_delay_ms=2000)`。
+2. 增加 `--no-retry` 与 `--max-retries`。
+3. 配置文件实现后把重试策略放进配置模型。
+4. RPC 与 REPL 复用同一装配，避免两种模式行为不同。
+5. 保留库层默认关闭，让编程调用方显式选择。
+6. 离线测试用 faux 构造两次可重试错误与一次成功，断言 CLI 事件序列包含 `auto_retry_start` 与 `auto_retry_end`。
+
+### 验收
+
+```bash
+uv run pytest packages/pi-coding-agent/tests/session/test_agent_session_retry.py \
+  tests/cli/test_print_mode.py -q
+```
+
+CLI 端到端测试证明第三次请求成功时用户收到完整回答，进程退出码为 0。
+
+## S29 `edit` 会破坏非 UTF-8 文件
+
+### 现象与证据
+
+`edit` 读取文件时使用：
+
+```python
+raw = (await ops.read_bytes(absolute_path)).decode("utf-8", errors="replace")
+```
+
+位置：
+
+- `packages/pi-coding-agent/src/pi_coding_agent/tools/edit.py:124-132`
+
+写回使用 UTF-8：
+
+- `packages/pi-coding-agent/src/pi_coding_agent/tools/operations.py:119-123`
+
+### 影响
+
+GBK、Shift-JIS、Latin-1 或含有非法 UTF-8 字节的文件会被解码成 `U+FFFD`，再整体写回。文件中所有无法解码的字节都被破坏，且没有任何错误提示。`read` 使用替换字符只影响展示，`edit` 是持久写入，风险等级不同。
+
+### 修复方案
+
+1. `edit` 先用 `raw.decode("utf-8")` 严格解码，失败时返回 `is_error` 结果，错误文本包含路径、失败字节位置与建议（确认编码或转换为 UTF-8）。
+2. 增加 `encoding` 参数，默认只支持 UTF-8；显式传入 GBK 等编码时按该编码解码与写回。
+3. 检查 BOM 与换行策略保持现有行为。
+4. 增加二进制文件保护：文件包含 NUL 字节时直接拒绝编辑。
+5. 测试覆盖 UTF-8、BOM、CRLF、GBK、非法字节与二进制文件。
+
+### 验收
+
+```bash
+uv run pytest packages/pi-coding-agent/tests/tools/test_edit.py -q
+```
+
+用一份 GBK 编码文件执行编辑，默认路径必须失败且原文件字节完全不变。
+
+## S30 会话跨进程并发与 RPC 信号收尾缺失
+
+### 现象与证据
+
+会话加载与追加没有文件锁：
+
+- `packages/pi-coding-agent/src/pi_coding_agent/session/manager.py:125-171`
+- `manager.py:337-371`
+
+两个进程都可以用 `--session` 打开同一文件，各自维护内存叶节点并追加，父子关系会交错。
+
+RPC 只在 stdin EOF 时执行清理：
+
+- `packages/pi-coding-agent/src/pi_coding_agent/modes/rpc.py:246-275`
+
+没有 SIGTERM/SIGHUP 处理。PARITY P-66 已记录该差异。
+
+### 影响
+
+并发写同一会话会产生无法解释的树，恢复后的上下文顺序不可预测。服务化使用时，进程管理器发送 SIGTERM 会直接杀死进程，在跑的 run 没有收尾，客户端收不到 `agent_settled`。
+
+### 修复方案
+
+1. `SessionManager.open()` 与首次追加时获取同目录锁文件：
+   - macOS/Linux 使用 `fcntl.flock`
+   - Windows 使用 `msvcrt.locking`
+   - 锁不可用时明确报错，禁止静默并发写
+2. 锁文件命名为 `<session>.lock`，进程退出或 `dispose()` 时释放。
+3. RPC 注册 SIGTERM 与 SIGHUP：
+   - 取消当前 run
+   - 等待后台任务
+   - `dispose()` 会话
+   - 刷新 stdout
+   - 分别返回 143 与 129
+4. REPL 与 print 模式复用同一信号收尾函数，避免三种模式各自实现。
+5. 增加子进程测试：两个进程同时打开同一会话，第二个必须收到明确错误；RPC 收到 SIGTERM 后会话文件最后一行是合法 JSON。
+
+### 验收
+
+```bash
+uv run pytest tests/cli/test_rpc_mode.py packages/pi-coding-agent/tests/session/test_manager.py -q
+```
+
+并发锁测试需要真实子进程，不能用进程内任务替代。
+
+## S31 终端输出边界缺陷
+
+### 现象与证据
+
+并发工具状态行只有一个 `_status_open`：
+
+- `packages/pi-coding-agent/src/pi_coding_agent/render/stream.py:456-494`
+
+第一个工具运行中时第二个工具开始，两个状态片段会追加在同一行；第一个工具结束时 `\r\x1b[K` 清掉整行，第二个工具的运行中状态消失。
+
+多条文本内容块共用一个 `_LineWriter`：
+
+- `render/stream.py:396-423`
+- `render/stream.py:426-443`
+
+块边界没有强制换行，两个 `TextContent` 会在 REPL 中拼成连续文本。
+
+text 模式多条提示只输出最后一条助手消息：
+
+- `packages/pi-coding-agent/src/pi_coding_agent/modes/print_mode.py:86-99`
+- `print_mode.py:102-123`
+
+print 写 stdout 没有 BrokenPipe 处理：
+
+- `print_mode.py:117-123`
+
+CLI 主入口只捕获 `CliError` 与 `KeyboardInterrupt`：
+
+- `cli.py:806-822`
+
+### 影响
+
+并发工具时终端状态不稳定；协议支持多个文本块时显示边界丢失；管道消费者提前关闭时可能出现 Python 的 BrokenPipe 追加输出与非零退出码；多条提示的中间回答在 text 模式丢失。
+
+### 修复方案
+
+1. 并发工具状态改为聚合状态行：显示运行中工具数量、最近两个工具名与 spinner；每个工具结束追加一行摘要。
+2. `TextStartEvent` 到达时如果已有前一个文本块，先结束当前行；`TextEndEvent` 保证行边界。
+3. text 模式改为每条 prompt 结束后立即输出该轮最终文本，最后统一返回退出码；JSON 模式保持事件流语义不变。
+4. 捕获 `BrokenPipeError`：关闭 stdout 或重定向到 `os.devnull`，返回 141，不再打印 Python 追踪。
+5. 增加多文本块 faux fixture 与并发工具渲染测试。
+6. 管道测试用 `head -c 0` 提前关闭读端，断言 stderr 无 traceback、退出码为 141。
+
+### 验收
+
+```bash
+uv run pytest packages/pi-coding-agent/tests/repl/test_render.py \
+  tests/cli/test_print_mode.py -q
+```
+
+渲染测试必须同时覆盖 TTY 与非 TTY 两种 `live` 值。
+
+## S32 bash 完整输出临时文件没有清理策略
+
+### 现象与证据
+
+`OutputAccumulator.close()` 只关闭文件句柄：
+
+- `packages/pi-coding-agent/src/pi_coding_agent/tools/output_accumulator.py:198-203`
+
+bash 工具把 `full_output_path` 写进工具结果与 `details`：
+
+- `packages/pi-coding-agent/src/pi_coding_agent/tools/bash.py:127-141`
+
+没有任何删除或生命周期管理逻辑。
+
+### 影响
+
+长会话中每次超过 50KB 的命令输出都会留下一个 `pi-bash-*.log`。文件路径还会进入模型上下文，模型可能在后续回合继续读取。会话结束后这些文件成为孤儿，磁盘占用持续增长。
+
+### 修复方案
+
+1. 为会话建立输出存储目录：`<session_dir>/<session_id>/outputs/`，内存会话使用可配置临时目录。
+2. `SessionManager` 记录输出文件条目，`dispose()` 时按策略清理。
+3. 保留策略：
+   - 默认保留最近 20 个完整输出文件
+   - 会话退出时删除未被引用的文件
+   - `--keep-tool-output` 保留全部
+4. 工具结果中的路径始终是绝对路径，会话恢复后仍能找到存在的文件。
+5. 增加测试：连续执行三次超限 bash 命令，清理后只保留策略允许的文件；进程退出后目录为空。
+
+### 验收
+
+```bash
+uv run pytest packages/pi-coding-agent/tests/tools/test_bash.py -q
+```
+
+测试需要断言文件系统状态，不能只断言返回文本中的路径。
+
+## S33 工程追溯信息落后
+
+### 现象与证据
+
+上游参考 commit SHA 缺失：
+
+- `docs/learning/source-baseline.md:12-14`
+- `source-baseline.md:51-59`
+
+graphify 状态检查显示：
+
+```text
+nodes: 5218
+edges: 16069
+code_files_newer_than_graph: 32
+fresh: no
+```
+
+学习文档 016 也记录过一次 graphify 索引未同步的历史问题。
+
+### 影响
+
+AGENTS.md 要求每次代码更新后同步 graphify，当前索引比源码旧，后续用图谱定位会得到过期符号。上游没有 commit SHA，后续源码引用无法精确复核。
+
+### 修复方案
+
+1. 下一个代码切片合入前执行 `graphify update .`；若遇到目录已存在错误，按 skill 的回退命令执行 `graphify extract . --code-only`。
+2. 更新后比较节点数与边数，确认新增代码进入索引。
+3. 获取完整上游仓库或固定发布 commit，补写 `source-baseline.md` 的 SHA 与获取日期。
+4. 在 `docs/learning/README.md` 的约定中增加一条：交付前运行 graphify 状态检查，`fresh: no` 时不能声称图谱已更新。
+
+### 验收
+
+```bash
+python3 ~/.workbuddy/skills/graphify-codebase/scripts/graph_status.py /Users/roy/Workspace/ppi
+```
+
+结果必须为 `fresh: yes`，`source-baseline.md` 的 SHA 字段非空。
+
+## 实施顺序
+
+1. S21、S23、S24：先消除死锁、输出截断与无限循环这三类直接阻断。
+2. S22、S25：把已有上下文加载与 MCP 客户端接入产品装配。
+3. S26、S27、S28：补齐配置、状态与重试，让 CLI 具备持续使用条件。
+4. S29、S30、S31、S32：处理数据安全、并发、终端边界与文件生命周期。
+5. S33 随第一个代码切片一起完成，避免工程索引继续落后。
+
+每个切片保持 AGENTS.md 的交付规则：先读 Pi 对应实现，写学习文档，补测试，跑最小相关测试，再跑 `make verify`，最后更新 graphify。

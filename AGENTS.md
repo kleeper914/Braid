@@ -6,7 +6,11 @@
 
 pi原项目仓库packages源码: ./pi
 
-项目重构参考文档: PLAN.md
+项目重构参考文档: 
+
++ ./plan/refactor_plan.md（已完成）
++ ./plan/2026-10-30-existing-defects（进行中）
+
 阅读项目时推荐使用graphify进行辅助，每次工作区内确认更新完成后，也需要同步更新graphify
 
 ## 核心规则

@@ -1,7 +1,7 @@
 # 004 — `EventStream` 逐方法拆解：一个 135 行的原语如何定义"一次响应"
 
 > 性质：**专题文档**（纯文档，无代码改动），不是新的功能切片。
-> 对应实现：`packages/pi-ai/src/pi_ai/event_stream.py:52-174`
+> 对应实现：`packages/pi-ai/src/pi_ai/event_stream.py:58-195`
 > 上游实现：`pi/packages/ai/src/utils/event-stream.ts:26-89`
 > 关联阅读：[003 §1.2](./003-event-stream-faux.md)（结构图）、[003 §5](./003-event-stream-faux.md)（设计动机）。
 > 本文回答"每个方法怎么写、为什么这么写"；003 §5 回答"为什么需要这个类"。
@@ -22,9 +22,10 @@
 | `end` | 生产者 | 关闭流，可选附带终值，唤醒全部等待者 | 只关不给 → `result()` 抛 `StreamEndedWithoutResult` |
 | `__aiter__` | `async for` | 返回自身（共享同一个迭代状态） | 两次迭代分摊事件（不是各自一份） |
 | `__anext__` | 消费者 | 取下一个：缓冲 → 判断关闭 → 登记等待者 | 取消后若不注销，队列增长 |
-| `result` | 任意 | 等终值；关闭无结果时大声失败 | 只推 `done` 不调 `end()` → 挂起（见 D-01） |
+| `result` | 任意 | 等终值；终值定稿前挂起，无结果时大声失败 | 生产者既不推终态事件也不 `end()` → 挂起（合法的"还没结束"） |
 | `_deliver` | `push` | 交给最老的**活着**的等待者，否则入缓冲 | 死 future 必须跳过，否则 `InvalidStateError` |
-| `_resolve_result` | `push` / `end` | 幂等写入终值槽 | 后者覆盖前者（已挡住：只认第一次） |
+| `_resolve_result` | `push` / `end` | 幂等写入终值槽，并宣布终值定稿 | 后者覆盖前者（已挡住：只认第一次） |
+| `_wake_waiters` | `end` / `push` 的终态分支 | 给全部挂起的消费者放哨兵 | 少了它，终态事件之后的等待者永久挂起 |
 | `_discard_waiter` | `__anext__` 的取消分支 | 把已取消的等待者从队列摘掉 | `deque.remove` 找不到会抛（已 suppress） |
 
 ---
@@ -90,27 +91,31 @@ def __init__(self, is_complete: Callable[[T], bool], extract_result: Callable[[T
 | 字段 | 类型 | 含义 | 谁能改 |
 |---|---|---|---|
 | `_events` | `deque[T]` | 已生产、尚未交付的事件 | `push`（入队）、`__anext__`（出队） |
-| `_waiters` | `deque[Future[T \| object]]` | 挂起在 `__anext__` 上的消费者，FIFO | `__anext__`（登记/注销）、`_deliver`、`end` |
+| `_waiters` | `deque[Future[T \| object]]` | 挂起在 `__anext__` 上的消费者，FIFO | `__anext__`（登记/注销）、`_deliver`、`_wake_waiters` |
 | `_done` | `bool` | 不再接受新事件（语义终止**或**显式关闭） | `push`、`end` |
 | `_result` / `_has_result` | `R \| None` + `bool` | 终值槽 + 是否已解析 | `_resolve_result` |
-| `_closed` | `asyncio.Event` | **终值通道**的唤醒器，与事件通道无关 | `end` |
+| `_settled` | `asyncio.Event` | **终值通道**的唤醒器，与事件通道无关 | `_resolve_result`、`end` |
 
 前四个字段和上游一一对应（上游把 `_result`/`_has_result` 合成一个 Promise），
 第五个字段是 Python 侧新增的：TS 的 `result()` 可以直接返回一个 Promise，
 Python 里要"多个 `await result()` 同时挂起"，就得有一个可广播的唤醒器。
 
-**关键：`_done` 服务迭代，`_closed` 服务 `result()`，两条通道是分开的。**
+**关键：`_done` 服务迭代，`_settled` 服务 `result()`，两条通道分开置真，但由同一批动作驱动。**
 
 ```text
-   push(终态事件) ──┬──► _done = True ─────────────────────► __anext__ 退出
-                    └──► _resolve_result() ──► _has_result ─┐
-                                                             ├──► result() 返回
-   end(result) ─────────► _resolve_result() ─────────────────┘
-        └──────────────► _closed.set() ─────────────────────► result() 从挂起中醒来
+   push(终态事件) ──┬──► _done = True ──────────────────────────► __anext__ 退出
+                    ├──► _resolve_result() ──► _settled.set() ──► result() 返回终值
+                    └──► _wake_waiters() ───────────────────────► 其余等待者收到哨兵
+
+   end(result) ─────┬──► _resolve_result() ──► _settled.set() ──► result() 返回终值
+                    └──► _wake_waiters() ───────────────────────► 全部等待者收到哨兵
+
+   end()（无结果） ─┬──► _settled.set() ─────────────────────────► result() 抛 StreamEndedWithoutResult
+                    └──► _wake_waiters() ────────────────────────► 全部等待者收到哨兵
 ```
 
-这张图同时暴露了一个缺陷：走上面那条路（只推终态事件）时，`_closed` 永远不会被
-`set()`，于是**已经挂起的 `result()` 不会醒**。见 §7 的 D-01。
+**`_settled` 的语义是"终值已定稿"**，两种定稿方式（有结果、确定没有结果）都要置真。
+名字里带 `closed` 会误导：`end()` 之前终值就可能已定稿，而 `end()` 本身不一定带结果。
 
 ---
 
@@ -127,9 +132,9 @@ Python 里要"多个 `await result()` 同时挂起"，就得有一个可广播�
 |---|---|---|---|
 | S0 | `push` 非终态，有活等待者 | S0 | 直接交付，不入缓冲 |
 | S0 | `push` 非终态，无活等待者 | S0 | 入 `_events` |
-| S0 | `push` 终态 | S1/S2 | `_done=T` → 解析终值 → 仍投递该事件 |
-| S0 | `end(r)` | S1/S2 | `_done=T` → 解析 `r` → `_closed` → 唤醒全部 |
-| S0 | `end()` | S1/S3 | `_done=T` → `_closed` → 唤醒全部 |
+| S0 | `push` 终态 | S1/S2 | `_done=T` → 解析终值 → 投递该事件 → 给其余等待者放哨兵 |
+| S0 | `end(r)` | S1/S2 | `_done=T` → 解析 `r` → `_settled` → 唤醒全部 |
+| S0 | `end()` | S1/S3 | `_done=T` → `_settled` → 唤醒全部 |
 | S1 | `__anext__` 且缓冲非空 | S1/S2 | 出队并返回 |
 | S1/S2/S3 | `__anext__` 且缓冲空 | 不变 | 抛 `StopAsyncIteration` |
 | S1/S2/S3 | `push` | 不变 | 静默丢弃 |
@@ -140,15 +145,15 @@ Python 里要"多个 `await result()` 同时挂起"，就得有一个可广播�
 
 - **S1 是一个真实存在的状态**：`end()` 之后 `closed` 已经是 `True`，但缓冲里还有
   事件没被读走。所以"已关闭"≠"已读完"，`closed` 不能用来判断消费进度。
-- **`end()` 在成功路径上不是必需的**：只 `push(终态事件)` 也能让 `async for` 退出、
-  让 `result()` 返回（如果它是在 `push` 之后才被调用）。`end()` 真正不可替代的场景
-  是"没有终态事件"：取消、崩溃、上游超时。
+- **`end()` 在成功路径上不是必需的**：终态事件同时完成"语义终止"和"终值定稿"，
+  所以只 `push(终态事件)` 也能让 `async for` 退出、让已挂起的 `result()` 返回。
+  `end()` 真正不可替代的场景是"没有终态事件"：取消、崩溃、上游超时。
 
 ---
 
 ## 3. 逐方法拆解
 
-### 3.1 `__init__`（`event_stream.py:69-84`）
+### 3.1 `__init__`（`event_stream.py:75-91`）
 
 ```python
 def __init__(self, is_complete, extract_result) -> None:
@@ -159,7 +164,7 @@ def __init__(self, is_complete, extract_result) -> None:
     self._done = False
     self._result: R | None = None
     self._has_result = False
-    self._closed = asyncio.Event()
+    self._settled = asyncio.Event()
 ```
 
 **为什么是 `deque` 而不是 `list`**：两端都要 O(1)。`_events` 只在一端进、一端出；
@@ -205,7 +210,7 @@ finally:
 **陷阱**：`closed` 只表示"不再接受新事件"，不表示"消费者读完了"（S1 状态）。
 把它当后者用，会在 `end()` 之后误判"没有事件可读了"，从而漏掉缓冲里的事件。
 
-### 3.3 `push`（`event_stream.py:91-102`）
+### 3.3 `push`（`event_stream.py:98-115`）
 
 ```python
 def push(self, event: T) -> None:
@@ -215,9 +220,11 @@ def push(self, event: T) -> None:
         self._done = True
         self._resolve_result(self._extract_result(event))
     self._deliver(event)
+    if self._done:
+        self._wake_waiters()
 ```
 
-四步，顺序都有理由：
+五步，顺序都有理由：
 
 1. **`if self._done: return`** —— 关闭后静默丢弃。为什么不是抛异常？因为"迟到的事件"
    在真实路径上很常见（取消后网络回调仍然到达、并行任务的上报晚于终态事件），
@@ -228,6 +235,9 @@ def push(self, event: T) -> None:
 3. **解析终值**：`_resolve_result` 幂等，`done` 事件与 `end(result)` 谁先到谁生效。
 4. **投递**：`_deliver` **不检查 `_done`**，所以终态事件本身仍然会交给消费者——
    这是"消费者要能看到 `done`"的前提。
+5. **给其余等待者放哨兵**：终态事件只交给一个消费者，而 `_done` 一旦为真，`push`
+   就是空操作。剩下那些已经挂起的消费者再也等不到事件，只能靠哨兵退出——
+   少了这一步，`async for` 会永久挂起。
 
 **必须是普通函数**：`push` 不是 `async def`，内部没有 `await`。这不是风格问题：
 
@@ -245,18 +255,15 @@ def push(self, event: T) -> None:
 **对应测试**：`test_push_is_synchronous`（返回 `None`）、`test_push_after_end_is_a_no_op`、
 `test_drains_buffered_events_in_order_and_ignores_events_after_completion`（推 4 只读到 3）。
 
-### 3.4 `end`（`event_stream.py:104-115`）
+### 3.4 `end`（`event_stream.py:117-124`）
 
 ```python
 def end(self, result: R | None = None) -> None:
     self._done = True
     if result is not None:
         self._resolve_result(result)
-    self._closed.set()
-    while self._waiters:
-        waiter = self._waiters.popleft()
-        if not waiter.done():
-            waiter.set_result(_END)
+    self._settled.set()      # 没有结果时也要置真，否则 result() 会挂到进程结束
+    self._wake_waiters()
 ```
 
 四步：
@@ -266,21 +273,24 @@ def end(self, result: R | None = None) -> None:
    `end([])` 是真实场景（循环在产出任何消息之前就结束），`end(0)`、`end("")` 同理；
    写成 `if result:` 会把它们当成"没给结果"，症状是 `result()` 抛
    `StreamEndedWithoutResult`，而且很难查。
-3. **`_closed.set()`** —— 唤醒所有 `result()` 的等待者。放在唤醒事件等待者之前：
-   `end` 是同步函数，同一 tick 内不会交错，先后不影响可见结果；但语义上应该
+3. **`_settled.set()`** —— 唤醒所有 `result()` 的等待者。`_resolve_result` 内部已经
+   置过一次，这里再置一次是为了覆盖"关闭但没结果"：那种情况下终值永远不会来，
+   等待者必须被放行去收到 `StreamEndedWithoutResult`。放在唤醒事件等待者之前：
+   `end` 是同步函数，同一 tick 内不会交错，先后不影响可见结果；但语义上应该是
    "先宣布终值定稿，再叫消费者停"，将来若在中间插入 `await`，这个顺序就是正确性
    的一部分。
-4. **唤醒全部等待者** —— 只放一个哨兵只能叫醒一个（003 §2.2-②）。这里逐个
-   `set_result(_END)`，用对象身份而不是 `None` 当哨兵，避免和真实事件混淆
+4. **唤醒全部等待者** —— 只放一个哨兵只能叫醒一个（003 §2.2-②）。`_wake_waiters`
+   逐个 `set_result(_END)`，用对象身份而不是 `None` 当哨兵，避免和真实事件混淆
    （`event_stream.py:41`）。
 
-**幂等性**：重复调用安全——`_done` 重复置真无害，`_waiters` 已空，`_closed` 重复
+**幂等性**：重复调用安全——`_done` 重复置真无害，`_waiters` 已空，`_settled` 重复
 `set()` 无害，`_resolve_result` 有 `_has_result` 守卫。
 
 **对应测试**：`test_end_wakes_all_waiting_consumers`（3 个等待者，外层套
-`wait_for`，因为失败模式是挂起而不是报错）、`test_end_drains_buffer_and_resolves_explicit_result`。
+`wait_for`，因为失败模式是挂起而不是报错）、`test_end_drains_buffer_and_resolves_explicit_result`、
+`test_pending_result_raises_when_ended_without_result`。
 
-### 3.5 `__aiter__` / `__anext__`（`event_stream.py:117-140`）
+### 3.5 `__aiter__` / `__anext__`（`event_stream.py:128-151`）
 
 ```python
 def __aiter__(self) -> AsyncIterator[T]:
@@ -340,29 +350,34 @@ future，而那个 future 所属的 Task 在这之后、恢复之前被取消，
 新事件不插队）、`test_delivers_to_waiting_consumers_in_registration_order`、
 `test_cancelled_consumer_does_not_break_the_stream`、`test_slow_consumer_does_not_drop_events`。
 
-### 3.6 `result`（`event_stream.py:142-155`）
+### 3.6 `result`（`event_stream.py:153-165`）
 
 ```python
 async def result(self) -> R:
+    await self._settled.wait()
     if not self._has_result:
-        if not self._done:
-            await self._closed.wait()
-        if not self._has_result:
-            raise StreamEndedWithoutResult("流已关闭但没有最终结果")
+        raise StreamEndedWithoutResult("流已关闭但没有最终结果")
     return cast("R", self._result)
 ```
 
-**三种进入状态**：
+**两种进入状态**：
 
 | 进入时 | 行为 |
 |---|---|
-| 已有结果 | 立刻返回（不检查 `_done`）——但这只在 `result()` 是 push 之后才调用时成立，已挂起的情况见 D-01 |
-| 未关闭、无结果 | 挂起在 `_closed` 上 |
-| 已关闭、无结果 | 立刻抛 `StreamEndedWithoutResult` |
+| 终值已定稿（有结果） | `Event.wait()` 立即返回，读到 `_result` |
+| 终值未定稿 | 挂起在 `_settled` 上，等 `push(终态)` 或 `end()` 放行 |
+| 终值已定稿但没结果 | 抛 `StreamEndedWithoutResult` |
 
 **为什么是独立通道，而不是"消费事件直到终态"**：`result()` 若走迭代，一个只想拿
 终值的调用方会把 UI 的事件偷走（这正是"分摊"语义的后果）。所以 `result()` 读的是
 `_has_result`，不碰 `_events`，也不登记到 `_waiters`。
+
+**为什么等待的是 `_settled` 而不是迭代关闭标志**：上游的 `result()` 返回
+`finalResultPromise`，`push` 里的 `resolveFinalResult(...)` 一执行它就 settle，
+`end()` 只是另一条触发路径。用"迭代是否关闭"当等待条件，就把 `push(终态事件)`
+这条合法路径漏掉了：终值明明已经定了，等待者却还在等一个永远不会到来的 `end()`。
+`_settled` 与 Promise 的 settle 语义一一对应，两条写入点（`_resolve_result` 与
+`end`）都要置真。
 
 **为什么用 `asyncio.Event` 而不是 `Future`**：`result()` 允许同时有多个等待者
 （例如一个读增量的 UI 加一个只等终值的 RPC 桥），`Event` 天然广播、无值、可重复
@@ -373,15 +388,13 @@ async def result(self) -> R:
 "泄漏的 Promise"，浏览器/Node 的开发者工具会提示；Python 里没有这种可见性，表现为
 测试超时（PARITY P-08）。抛异常是把这个失败模式变成可诊断的错误。
 
-**缺陷 D-01**：如果生产者**只 push 终态事件、不调 `end()`**，`_has_result` 会变真，
-但 `_closed` 不会被 `set()`。此时一个**在 push 之前**就挂起的 `result()` 永远不会醒。
-实测见 §7。这违反了 003 §1.3 写的"`done` 是语义终止，`result()` 可以解析"。
-
 **对应测试**：`test_result_waits_until_the_stream_ends`（先挂起、再 `end`）、
-`test_result_raises_when_ended_without_result`。**没有**覆盖"只 push 终态事件"的用例
-——这正是 D-01 逃过测试的原因。
+`test_result_wakes_on_terminal_event_without_end`（先挂起、只 `push(终态)`）、
+`test_pending_result_raises_when_ended_without_result`、
+`test_result_raises_when_ended_without_result`、`test_assistant_result_wakes_on_done_event_without_end`
+（子类的计时钩子在同一条路径上仍然生效）。
 
-### 3.7 `_deliver`（`event_stream.py:157-164`）
+### 3.7 `_deliver`（`event_stream.py:169-176`）
 
 ```python
 def _deliver(self, event: T) -> None:
@@ -408,7 +421,7 @@ def _deliver(self, event: T) -> None:
 缓冲为空时登记等待者，而 `_deliver` 只在没有活等待者时才入缓冲。有了它，"先看缓冲、
 再挂起"就不会出现"我在等，但缓冲里其实有货"的死锁状态。
 
-### 3.8 `_resolve_result`（`event_stream.py:166-170`）
+### 3.8 `_resolve_result`（`event_stream.py:178-185`）
 
 ```python
 def _resolve_result(self, result: R) -> None:
@@ -416,16 +429,41 @@ def _resolve_result(self, result: R) -> None:
         return
     self._has_result = True
     self._result = result
+    self._settled.set()
 ```
 
 **幂等点**：`push(终态)` 与 `end(result)` 都可能解析终值，顺序不定（正常路径是先
 `push(done)` 再 `end(message)`）。第一次生效，后来者丢弃。**不做"后者覆盖前者"**是
 有意的：`end(result)` 在正常路径上只是兜底转发，它没有比终态事件更权威的信息。
 
+**为什么置真 `_settled` 写在这里而不是调用方**：解析终值与"宣布终值可读"是同一件
+事的两个面。写在唯一的写入点上，`push` 与 `end` 两条路径自动一致，新增调用点时
+也不会漏。
+
 **为什么不直接把结果塞进队列**：终值不是事件。把它当事件投递会让"只想拿结果的
 调用方"必须消费事件，也会让 `T` 和 `R` 两个类型参数合并成一个。
 
-### 3.9 `_discard_waiter`（`event_stream.py:172-174`）
+### 3.9 `_wake_waiters`（`event_stream.py:187-192`）
+
+```python
+def _wake_waiters(self) -> None:
+    while self._waiters:
+        waiter = self._waiters.popleft()
+        if not waiter.done():
+            waiter.set_result(_END)
+```
+
+两个调用点：`end()` 与 `push()` 的终态分支。前提都是 `_done` 已经为真——此时不会
+再有事件进来，留在队列里的等待者只可能永久挂起。
+
+- **为什么终态分支也要调**：终态事件只交付给一个消费者（分摊语义），其余等待者
+  拿不到它。`push` 在 `_done` 之后变成空操作，它们等的那条事件永远不会出现。
+- **为什么放在 `_deliver` 之后**：顺序反过来会把终态事件推进缓冲，让已经挂起的
+  消费者先收到哨兵、从而看不到 `done`——REPL 依赖这条事件收尾。
+- **`waiter.done()` 守卫与 `_deliver` 同源**：已取消的 future 再 `set_result` 会抛
+  `InvalidStateError`。
+
+### 3.10 `_discard_waiter`（`event_stream.py:194-195`）
 
 ```python
 def _discard_waiter(self, waiter: asyncio.Future[T | object]) -> None:
@@ -444,7 +482,7 @@ def _discard_waiter(self, waiter: asyncio.Future[T | object]) -> None:
 
 ---
 
-## 4. 四条关键时序
+## 4. 五条关键时序
 
 ### 4.1 消费者先到（等待者路径）
 
@@ -500,11 +538,41 @@ def _discard_waiter(self, waiter: asyncio.Future[T | object]) -> None:
   producer ── push(e) ────────►│ 队列里没有活等待者 → 入缓冲（事件不丢）
 ```
 
+### 4.5 生产者只推终态事件（不调 `end()`）
+
+这是"`done` 是语义终止"的唯一执行路径，也是终值通道与事件通道必须同时定稿的原因。
+
+```mermaid
+sequenceDiagram
+    participant R as result() 等待者
+    participant S as EventStream
+    participant C1 as __anext__ 等待者 A
+    participant C2 as __anext__ 等待者 B
+    participant P as producer
+
+    R->>S: await _settled（挂起）
+    C1->>S: 登记 waiter
+    C2->>S: 登记 waiter
+    P->>S: push(DoneEvent)
+    Note over S: _done = True
+    S->>S: _resolve_result → _settled.set()
+    R-->>R: 醒来，读到终值
+    S->>C1: _deliver(DoneEvent)
+    S->>C2: _wake_waiters → _END
+    C2-->>C2: StopAsyncIteration
+```
+
+三条性质同时成立，缺一条就有一方永久挂起：
+
+- `result()` 醒来靠 `_settled`，不是靠"迭代关闭"；
+- 终态事件本身仍然可见（先 `_deliver` 再放哨兵）；
+- 其余等待者靠哨兵退出，因为 `push` 从此是空操作。
+
 ---
 
 ## 5. `AssistantMessageEventStream`：继承只覆盖三个方法
 
-（`event_stream.py:177-212`；另加一个私有助手 `_time`）
+（`event_stream.py:199-234`；另加一个私有助手 `_time`）
 
 | 方法 | 额外职责 |
 |---|---|
@@ -540,78 +608,18 @@ def push(self, event):
 | 方法 | 上游（TS） | ppi（Python） | 差异与原因 |
 |---|---|---|---|
 | `__init__` | 2 个策略 + `FifoQueue`×2 + 1 个 Promise | 2 个策略 + `deque`×2 + `Event` + `_has_result` | `deque` 天然双端 O(1)；`Event` 用来广播"终值已定稿" |
-| `push` | `event-stream.ts:43-58` | `:91-102` | 形状相同；Python 用 `is_complete` 回调而非内联判断 |
-| `end` | `:60-70`，`result !== undefined` | `:104-115`，`result is not None` | 语义相同；`is not None` 是为了让 `end([])`/`end(0)` 有效 |
+| `push` | `event-stream.ts:43-58` | `:98-115` | 形状相同；Python 用 `is_complete` 回调而非内联判断，另外显式给其余等待者放哨兵 |
+| `end` | `:60-70`，`result !== undefined` | `:117-124`，`result is not None` | 语义相同；`is not None` 是为了让 `end([])`/`end(0)` 有效 |
 | 迭代 | `async *[Symbol.asyncIterator]()`（每次新建 generator） | `__aiter__` 返回 `self` + `__anext__` | 行为一致（都是分摊）；Python 没有"独立游标"概念 |
-| `result` | 返回 `finalResultPromise`，无结果时永久 pending | 关闭无结果时抛 `StreamEndedWithoutResult` | PARITY P-08：Python 没有泄漏 Promise 的可见性 |
-| 唤醒全部 | `while (waiting.length > 0)` | `while self._waiters` | 相同 |
+| `result` | 返回 `finalResultPromise`，被 `push` 的 `resolveFinalResult` 或 `end` 任一路径 settle | 等待 `_settled`，两处写入点与 TS 的 settle 对应 | 上游无结果时永久 pending；ppi 关闭无结果时抛 `StreamEndedWithoutResult`（PARITY P-08） |
+| 唤醒全部 | `while (waiting.length > 0)` | `_wake_waiters` | 相同 |
 | 取消清理 | 无（`break` 后 resolver 留在队列里） | `_discard_waiter` | ppi 更严格：上游会吞掉一条事件 |
 | 计时 | `#startedAt` / `#startedAtMonotonic` | `_started_at` / `_started_at_monotonic` + `Clock` | 可注入时钟，测试可复现 |
 | 终值存储 | Promise（天然"只解析一次"） | `_result` + `_has_result` | Python 没有"Promise 已 settle"的内建查询 |
 
 ---
 
-## 7. 已知限制与缺陷
-
-### D-01（缺陷，待修）`result()` 在"只推终态事件"后不醒
-
-**现象**：先挂起 `result()`，再 `push(终态事件)`，不调 `end()` → 永远挂着。
-
-**复现**（真实运行结果，Python 3.12 / asyncio）：
-
-```bash
-$ uv run python -c "
-import asyncio
-from pi_ai import EventStream
-
-async def main():
-    s = EventStream[int, int](lambda e: e == 3, lambda e: e)
-    task = asyncio.create_task(s.result())
-    await asyncio.sleep(0)
-    s.push(3)
-    print('push 之后 has_result =', s._has_result, 'done =', s._done, 'closed =', s._closed.is_set())
-    try:
-        print('result =', await asyncio.wait_for(task, timeout=0.5))
-    except TimeoutError:
-        print('超时：result() 没有在 done 事件后醒来')
-
-asyncio.run(main())
-"
-push 之后 has_result = True done = True closed = False
-超时：result() 没有在 done 事件后醒来
-```
-
-**根因**：`_closed` 只在 `end()` 里 `set()`，而 `_resolve_result()` 不碰它。
-`result()` 挂起时等的是 `_closed`，不是 `_has_result`。
-
-**为什么现在没炸**：pi 的每个生产者都**成对**地写"推终态事件 + `end()`"：
-
-- `agent-loop.ts:65-67`：`.then((messages) => { stream.end(messages); })`；
-- `faux.py:462-463`：`stream.push(DoneEvent(...)); stream.end(message)`，
-  `error`/`aborted` 分支同样是 `push(ErrorEvent) + end(message)`。
-
-也就是说，`_closed` 一定会被置真，缺陷被这条**隐式约定**盖住了——但没有任何机制
-保证它，而这正是 003 §1.3 声明为合法的用法（`done` 是语义终止，`end()` 只是兜底）。
-
-**建议的最小修复**（1 行，等下一个切片动手时一并做）：
-
-```python
-def _resolve_result(self, result: R) -> None:
-    if self._has_result:
-        return
-    self._has_result = True
-    self._result = result
-    self._closed.set()      # 让终值通道立刻可唤醒，而不是等 end()
-```
-
-配套要加一条测试：`test_result_wakes_on_terminal_event_without_end`（就是上面那段
-脚本的 pytest 版）。这条**不需要**进 PARITY——它是 bug，不是与上游的行为差异。
-反过来说，如果决定"不修、把 `end()` 当成必须调用"，那就该把这条限制写进 PARITY，
-让"只推终态事件"从合法用法降级为未定义用法。
-
-> 注意：改完之后 `_closed` 的语义就从"迭代关闭"变成"终值定稿"，名字会变得不准确。
-> 更彻底的做法是把它改名 `_result_ready`，并在 `end()` 与 `_resolve_result()` 里
-> 都置真。
+## 7. 已知限制
 
 ### L-01 `end(None)` 无法表达"结果是 `None`"
 
@@ -633,7 +641,7 @@ asyncio 丢弃。属于"分摊 + 取消"的固有代价。
 
 ### L-04 跨 loop / 跨线程不安全
 
-`_closed` 是 `asyncio.Event`，`_waiters` 里的 future 绑定创建时的 loop：
+`_settled` 是 `asyncio.Event`，`_waiters` 里的 future 绑定创建时的 loop：
 
 - 在 A loop 创建、B loop 等待 → `RuntimeError`；
 - 从其他线程 `push` → 不是线程安全的（`Event.set` 会跨线程调度回调）。
@@ -647,6 +655,16 @@ asyncio 丢弃。属于"分摊 + 取消"的固有代价。
 ### L-06 `closed` 与"消费完"不同义
 
 见 3.2 / 4.3。S1 状态的存在使这两个概念分离。
+
+### L-07 `result()` 的开销集中在"终值未定稿"这一段
+
+`result()` 的第一行就是 `await self._settled.wait()`。已定稿时 `Event.wait()` 立即
+返回，不创建 future、不让出控制权；未定稿时挂起一个 future。所以"先 push 再取结果"
+和"先取结果再 push"两种调用顺序代价相同，不需要在调用侧做判断。
+
+生产者既不推终态事件也不 `end()` 时，`result()` 会一直挂起——那表示"请求还在跑"，
+是正常状态。多消费者同时 `await result()` 会在 `_settled` 上排队，`set()` 时全部
+放行。
 
 ---
 
@@ -665,13 +683,17 @@ class Stream[T, R]:
         if self._done: return
         if is_done(e):
             self._done = True
-            self._set(result_of(e))     # 顺带 _ready.set()，D-01 的修复就在这
+            self._set(result_of(e))     # 顺带 _ready.set()
         self._give(e)                   # 同步，不 await
+        if self._done: self._wake()     # 终态之后不可能再有事件，等待者只能靠哨兵退出
 
     def end(self, r=None):
         self._done = True
         if r is not None: self._set(r)
-        self._ready.set()
+        self._ready.set()               # 没结果也要放行，否则 result() 永不返回
+        self._wake()
+
+    def _wake(self):
         while self._w:
             f = self._w.popleft()
             if not f.done(): f.set_result(END)
@@ -703,9 +725,8 @@ class Stream[T, R]:
         return e
 
     async def result(self):
-        if not self._has:
-            if not self._done: await self._ready.wait()
-            if not self._has: raise StreamEndedWithoutResult
+        await self._ready.wait()        # 幂等：已 set 时立即返回，不让出控制权
+        if not self._has: raise StreamEndedWithoutResult
         return self._result
 ```
 
@@ -713,14 +734,15 @@ class Stream[T, R]:
 
 1. `push` 是不是普通函数？内部有没有 `await`？
 2. 关闭后 `push` 是否静默返回，而不是抛异常？
-3. 终态事件是否**仍然**被投递给消费者？
-4. `end()` 是否唤醒**全部**等待者？
+3. 终态事件是否**仍然**被投递给消费者，且在给其余等待者放哨兵**之前**？
+4. `end()` 是否唤醒**全部**等待者？终态事件之后是否也唤醒剩余等待者？
 5. `__anext__` 是否"先缓冲、后判断关闭"？
 6. "检查 `_done`"与"登记等待者"之间是否**没有** `await`？
 7. `_deliver` 是否跳过 `future.done()` 的等待者？
-8. 终值解析是否幂等？无结果时是否**大声失败**而不是挂起？
-9. 取消路径是否把 future 从等待队列摘掉？
-10. `end()` 的判断是 `is not None` 还是真值判断？（`end([])` 会暴露它）
+8. 终值解析是否幂等？`_has_result` 与"宣布可读"是否在同一个写入点？
+9. 无结果关闭时，`result()` 是否**大声失败**而不是挂起？
+10. 取消路径是否把 future 从等待队列摘掉？
+11. `end()` 的判断是 `is not None` 还是真值判断？（`end([])` 会暴露它）
 
 ---
 
@@ -728,26 +750,28 @@ class Stream[T, R]:
 
 ```bash
 $ uv run pytest packages/pi-ai/tests/test_event_stream.py -q
-.................                                                        [100%]
-17 passed in 0.04s
+.....................                                                    [100%]
+21 passed in 0.22s
 ```
 
-方法 → 测试映射（行号指 `packages/pi-ai/tests/test_event_stream.py`）：
+方法 → 测试映射（名称指 `packages/pi-ai/tests/test_event_stream.py` 里的用例）：
 
 | 方法 | 覆盖测试 |
 |---|---|
-| `push` | `:43`、`:131`、`:139` |
-| `end` | `:85`、`:102` |
-| `__anext__` | `:55`、`:71`、`:148`、`:168` |
-| `result` | `:112`、`:123` |
-| `_deliver` | `:71`、`:168` |
-| `_resolve_result` | `:43`（推 `3` 与 `end` 只解析一次）、`:102` |
-| `AssistantMessageEventStream._time` | `:185`、`:197`、`:208`、`:219`、`:231`、`:241` |
+| `push` | `test_push_is_synchronous`、`test_push_after_end_is_a_no_op`、`test_drains_buffered_events_in_order_and_ignores_events_after_completion`、`test_terminal_event_wakes_remaining_consumers_without_end` |
+| `end` | `test_end_wakes_all_waiting_consumers`、`test_end_drains_buffer_and_resolves_explicit_result`、`test_pending_result_raises_when_ended_without_result` |
+| `__anext__` | `test_keeps_order_when_events_arrive_after_draining_starts`、`test_delivers_to_waiting_consumers_in_registration_order`、`test_cancelled_consumer_does_not_break_the_stream`、`test_slow_consumer_does_not_drop_events` |
+| `result` | `test_result_waits_until_the_stream_ends`、`test_result_wakes_on_terminal_event_without_end`、`test_result_raises_when_ended_without_result` |
+| `_resolve_result` | `test_drains_buffered_events_in_order_and_ignores_events_after_completion`（推 `3` 与 `end` 只解析一次）、`test_end_drains_buffer_and_resolves_explicit_result` |
+| `_wake_waiters` | `test_end_wakes_all_waiting_consumers`、`test_terminal_event_wakes_remaining_consumers_without_end` |
+| `AssistantMessageEventStream._time` | `test_done_event_times_the_final_message`、`test_error_event_times_the_final_message`、`test_end_with_result_times_it`、`test_existing_duration_is_kept_so_forwarding_does_not_retime`、`test_message_started_before_the_stream_is_left_untimed`、`test_message_pushed_after_completion_is_not_timed`、`test_assistant_result_wakes_on_done_event_without_end` |
+
+真实端点上的同一条路径由 `packages/pi-ai/tests/test_event_stream_live.py` 覆盖
+（两个用例各发一次请求，见该文件头部说明）。
 
 **未覆盖**：
 
-- D-01 对应的"只 push 终态事件"路径（本文档提出，建议补测）；
 - 跨 loop / 跨线程（L-04，属误用，不打算支持）；
 - 背压与内存上限（L-05，未实现）；
-- 两个 `async for` 同时迭代（§3.5 有说明，测试只在 `:71` 用 `anext` 覆盖了
-  两个等待者，没有覆盖两个完整 `async for` 循环）。
+- 两个 `async for` 同时迭代（§3.5 有说明，测试只用 `anext` 覆盖了两个等待者，
+  没有覆盖两个完整 `async for` 循环）。

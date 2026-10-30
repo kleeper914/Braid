@@ -488,7 +488,7 @@ $ uv run python examples/s02_stream.py
 > `pi/packages/ai/src/utils/event-stream.ts`、`pi/packages/ai/test/event-stream.test.ts`
 > 和本切片的 `test_event_stream.py` 里。
 >
-> 本节只讲"为什么需要这个形状"；每个方法怎么实现、有哪些陷阱和一处待修缺陷，
+> 本节只讲"为什么需要这个形状"；每个方法怎么实现、有哪些陷阱，
 > 见 [004 — EventStream 逐方法拆解](./004-event-stream-design.md)。
 
 ### 5.1 先拆一个说法：它不是消息总线，是"一次响应的句柄"
@@ -581,7 +581,7 @@ push() ─┤  过程面：AsyncIterable[T]       结论面：result() -> R     
 | `end()` 必须让所有人退出 | 单槽位只能唤醒一个，其余永久 pending。上游第 66 行 `while (this.waiting.length > 0)` 是显式的设计声明 |
 
 那 `result()` 算不算第二个消费者？**算，但它不走等待者队列**——它是一条独立的一次性
-Promise/Event（`finalResultPromise` / `_closed` + `_has_result`）。这正是关键设计：
+Promise/Event（`finalResultPromise` / `_settled` + `_has_result`）。这正是关键设计：
 **"等结果"不能消费事件**，否则一个只想拿终值的调用方会把 UI 的事件偷走。
 于是同一个流上可以同时存在"读增量的"和"等结论的"，互不干扰。
 

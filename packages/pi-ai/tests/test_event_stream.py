@@ -128,6 +128,51 @@ async def test_result_raises_when_ended_without_result() -> None:
         await stream.result()
 
 
+async def test_result_wakes_on_terminal_event_without_end() -> None:
+    """S21 回归：``done`` 是语义终止，生产者只推终态事件也必须叫醒已挂起的 ``result()``。
+
+    先挂起再推，才是缺陷的真实形态——推完再调 ``result()`` 时 ``_has_result`` 已经
+    为真，走的是短路返回，碰不到等待路径。
+    """
+    stream = number_stream()
+    pending = asyncio.create_task(stream.result())
+    await asyncio.sleep(0)
+    assert not pending.done()
+
+    stream.push(3)
+
+    assert await asyncio.wait_for(pending, timeout=0.1) == 3
+
+
+async def test_pending_result_raises_when_ended_without_result() -> None:
+    """已经挂起的 ``result()`` 在无结果的 ``end()`` 之后必须立刻报错，不能挂到进程结束。"""
+    stream = EventStream[int, int](lambda _event: False, lambda event: event)
+    pending = asyncio.create_task(stream.result())
+    await asyncio.sleep(0)
+
+    stream.end()
+
+    with pytest.raises(StreamEndedWithoutResult):
+        await asyncio.wait_for(pending, timeout=0.1)
+
+
+async def test_terminal_event_wakes_remaining_consumers_without_end() -> None:
+    """终态事件只交付给一个消费者；其余挂起的消费者必须收到哨兵并退出。
+
+    ``_done`` 置真之后 ``push`` 是空操作，等待者再也拿不到事件；不给哨兵就是永久挂起。
+    """
+    stream = number_stream()
+    first = asyncio.create_task(anext(stream))
+    second = asyncio.create_task(anext(stream))
+    await asyncio.sleep(0)
+
+    stream.push(3)
+
+    assert await asyncio.wait_for(first, timeout=0.1) == 3
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(second, timeout=0.1)
+
+
 async def test_push_after_end_is_a_no_op() -> None:
     stream = number_stream()
     stream.end(7)
@@ -203,6 +248,21 @@ async def test_error_event_times_the_final_message() -> None:
     stream.push(ErrorEvent(reason="error", error=error))
 
     assert error.duration_ms == 5
+
+
+async def test_assistant_result_wakes_on_done_event_without_end() -> None:
+    """S21 回归（子类）：只推 ``DoneEvent`` 也要唤醒 ``result()``，且耗时照常写入。"""
+    clock = FakeClock()
+    stream = AssistantMessageEventStream(clock)
+    message = assistant_message(timestamp=0)
+    pending = asyncio.create_task(stream.result())
+    await asyncio.sleep(0)
+    clock.advance(12)
+
+    stream.push(DoneEvent(reason="stop", message=message))
+
+    assert await asyncio.wait_for(pending, timeout=0.1) is message
+    assert message.duration_ms == 12
 
 
 async def test_end_with_result_times_it() -> None:
