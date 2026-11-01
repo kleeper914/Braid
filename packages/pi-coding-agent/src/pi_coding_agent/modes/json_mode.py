@@ -33,6 +33,7 @@ from pi_agent.tools import AgentToolResult
 from pi_agent.types import (
     AgentEndEvent,
     AgentStartEvent,
+    LoopGuardTriggeredEvent,
     MessageEndEvent,
     MessageStartEvent,
     MessageUpdateEvent,
@@ -70,6 +71,7 @@ from pi_coding_agent.session.agent_session import (
     AutoRetryStartEvent,
     CompactionEndEvent,
     CompactionStartEvent,
+    CompletionEvidenceEvent,
     ExtensionErrorEvent,
     ModelChangedEvent,
     QueueUpdateEvent,
@@ -262,6 +264,28 @@ def session_event_to_wire(event: SessionEvent) -> dict[str, Any]:
             }
         case ThinkingLevelChangedEvent():
             return {"type": "thinking_level_changed", "level": event.level}
+        case LoopGuardTriggeredEvent():
+            # 护栏事件的字段可选：``max_turns`` 没有工具名，``repeated_tool_call``
+            # 没有上限（上限是配置里的重复次数，已在 repeats 里体现）。空字段省略，
+            # 消费方按"缺省即不适用"读。
+            wire = {"type": "loop_guard_triggered", "guard": event.guard, "message": event.message}
+            if event.limit is not None:
+                wire["limit"] = event.limit
+            if event.used is not None:
+                wire["used"] = event.used
+            if event.tool_name is not None:
+                wire["toolName"] = event.tool_name
+            if event.repeats is not None:
+                wire["repeats"] = event.repeats
+            return wire
+        case CompletionEvidenceEvent():
+            return {
+                "type": "completion_evidence",
+                "modifiedPaths": list(event.modified_paths),
+                "verificationCommands": list(event.verification_commands),
+                "reminderSent": event.reminder_sent,
+                "unverified": event.unverified,
+            }
     raise ValueError(f"未知的会话事件类型: {type(event).__name__}")
 
 

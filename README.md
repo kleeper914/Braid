@@ -27,6 +27,8 @@ wire 格式、会话文件格式都有 golden fixture 钉住。
 | 会话树 | 追加式 JSONL 树：分支、fork/clone、context_edit、跨版本迁移、按路径恢复 |
 | 上下文压缩 | token 预算、安全切点（不落 toolResult）、LLM 摘要、压缩后重建转录 |
 | 失败恢复 | 可重试错误自动退避重试；上下文溢出自动触发压缩 |
+| 长任务护栏 | 回合上限（默认 200）、请求预算、连续相同工具调用拦截；三者都发 `loop_guard_triggered` 说明卡在哪一步 |
+| 完成证据 | 改了文件却没跑验证命令时追问模型一次；最终回答随 `completion_evidence` 事件标记"未验证" |
 | CLI 三模式 | `--print` 单发 / `--repl` 交互（slash 命令）/ `--mode json\|rpc` 协议通道 |
 | 扩展机制 | 7 类钩子（提示词补丁、工具拦截、上下文注入等）+ Python 扩展文件装载 |
 | MCP 客户端 | JSON-RPC 2.0、initialize 握手、tools/list + tools/call、超时/取消/进程组清理；MCP 工具可接进 Agent 循环 |
@@ -156,6 +158,7 @@ pi-py [options] [--] [@files...] [message...]
   --model provider/id    模型（faux/faux-1、deepseek/deepseek-chat、…）
   --thinking LEVEL       off/minimal/low/medium/high/xhigh/max
   --max-tokens N         单次回答的输出 token 上限（默认取模型目录值；实测用它压成本）
+  --max-turns N          单次 run 的回合上限（默认 200；超限以错误结束，写明用了几回合）
   --session PATH         恢复指定会话文件（默认目录 ~/.pi/agent/sessions/）
   --no-session           不落盘
   --tools LIST           工具白名单（默认全部七个）

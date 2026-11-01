@@ -316,6 +316,11 @@ def _build_rules(
     for name in selected_tools:
         for rule in tool_guidelines.get(name, ()):
             add(rule)
+    add(
+        "Never claim that tests, builds or checks passed unless you ran them in this session. "
+        "When you report results, list the commands you ran and their key output; if you "
+        "changed files without running any verification, say the change is unverified"
+    )
     add("Be concise in your responses")
     add("Show file paths clearly when working with files")
     return "\n".join(f"- {rule}" for rule in rules)

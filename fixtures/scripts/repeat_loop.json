@@ -1,0 +1,14 @@
+{
+  "description": "S24 停不下来的模型：同一个 bash 调用连发 8 次（配合 --max-turns 验证回合上限）",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    { "tool_calls": [{ "id": "call_1", "name": "bash", "arguments": { "command": "echo hi" } }], "stop_reason": "toolUse" },
+    { "tool_calls": [{ "id": "call_2", "name": "bash", "arguments": { "command": "echo hi" } }], "stop_reason": "toolUse" },
+    { "tool_calls": [{ "id": "call_3", "name": "bash", "arguments": { "command": "echo hi" } }], "stop_reason": "toolUse" },
+    { "tool_calls": [{ "id": "call_4", "name": "bash", "arguments": { "command": "echo hi" } }], "stop_reason": "toolUse" },
+    { "tool_calls": [{ "id": "call_5", "name": "bash", "arguments": { "command": "echo hi" } }], "stop_reason": "toolUse" },
+    { "tool_calls": [{ "id": "call_6", "name": "bash", "arguments": { "command": "echo hi" } }], "stop_reason": "toolUse" },
+    { "tool_calls": [{ "id": "call_7", "name": "bash", "arguments": { "command": "echo hi" } }], "stop_reason": "toolUse" },
+    { "tool_calls": [{ "id": "call_8", "name": "bash", "arguments": { "command": "echo hi" } }], "stop_reason": "toolUse" }
+  ]
+}

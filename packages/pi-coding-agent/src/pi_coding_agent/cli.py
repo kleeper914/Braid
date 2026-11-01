@@ -101,6 +101,7 @@ from pathlib import Path
 from typing import Any, Protocol, TextIO, cast
 
 from pi_agent import Agent
+from pi_agent.types import DEFAULT_MAX_TURNS
 from pi_ai import (
     EnvAuthResolver,
     FakeClock,
@@ -170,6 +171,7 @@ USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问、JSON 事件流、
   --provider NAME          提供商名
   --thinking LEVEL         思考级别: off, minimal, low, medium, high, xhigh, max
   --max-tokens N           单次回答的输出 token 上限（默认取模型目录值）
+  --max-turns N            单次 run 的回合上限（默认 200，超限以错误结束）
   --session PATH           恢复指定会话文件并继续
   --no-session             不写会话文件
   --session-dir DIR        会话存储目录
@@ -247,6 +249,7 @@ class CliArgs:
     provider: str | None = None
     thinking: ModelThinkingLevel = "off"
     max_tokens: int | None = None
+    max_turns: int | None = None
     session: str | None = None
     no_session: bool = False
     session_dir: str | None = None
@@ -334,6 +337,15 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
                 args.error(f'--max-tokens requires a positive integer (got "{raw}")')
             else:
                 args.max_tokens = int(raw)
+                i += 1
+        elif arg == "--max-turns":
+            raw = values[i + 1] if i + 1 < len(values) else None
+            if raw is None:
+                args.error("--max-turns requires a value")
+            elif not raw.isdigit() or int(raw) <= 0:
+                args.error(f'--max-turns requires a positive integer (got "{raw}")')
+            else:
+                args.max_turns = int(raw)
                 i += 1
         elif arg == "--session":
             if i + 1 >= len(values):
@@ -801,6 +813,9 @@ async def run_cli(argv: Sequence[str]) -> int:
             convert_to_llm=convert_to_llm,
             # None 表示不设上限：Provider 用模型目录的 max_tokens 填请求体。
             stream_options=SimpleStreamOptions(max_tokens=args.max_tokens),
+            # 没给 --max-turns 时用内核默认值；``None`` 在这里表示"不设上限"，
+            # 与"没指定"是两件事，所以显式取默认常量。
+            max_turns=args.max_turns if args.max_turns is not None else DEFAULT_MAX_TURNS,
         )
         return AgentSession(
             agent=agent,

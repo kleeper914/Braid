@@ -1,0 +1,14 @@
+{
+  "description": "S24 完成证据：写文件后直接声称测试通过，收到追问后仍然没有验证",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        { "id": "call_1", "name": "write", "arguments": { "path": "notes.txt", "content": "hello\n" } }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "写好了，全部测试通过。", "stop_reason": "stop" },
+    { "text": "确认：这次没有运行任何验证命令。", "stop_reason": "stop" }
+  ]
+}

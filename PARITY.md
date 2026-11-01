@@ -202,6 +202,16 @@
 | P-89 | 输出预算的 CLI 参数 | 没有 `--max-tokens`：`maxTokens` 只能从配置或 SDK 参数进入（`core/model-config.ts:62-63` 是模型级字段） | `--max-tokens N`，正整数，覆盖目录值 | 没有它，用户能控制输出长度的唯一方式是改代码或改目录；实测、演示与"只想看一段短回答"的日常使用都需要这个旋钮。代价：参数面多一个名字，将来接入 S26 的配置项时要定优先级（命令行优先） | `tests/cli/test_max_tokens.py`（6 条进程级用例） |
 | P-90 | 截断的判定 | `isRecoverableLength(assistantMessage, messageModel.maxTokens)`（`core/agent-session.ts:3069`），与调用方预算无关 | 调用方显式给了输出预算时不做截断续跑 | 上游没有"调用方压低预算"这条路径，不需要区分；这里有了 `--max-tokens` 之后，停在预算上就是预期结果——压缩改不了调用方定下的数字，重试只会再截一次并报一句"恢复失败"。代价：端点侧真的截断而调用方又压低了预算时，不会自动续跑 | `test_explicit_output_budget_is_not_a_truncation`、`test_explicit_output_budget_skips_truncation_recovery` |
 
+### S24 长任务护栏与完成证据
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-91 | 循环是否设上界 | 没有：`runLoop` 是 `while (true)`，出口全由语义事件决定（`agent/src/agent-loop.ts:188-329`） | `AgentLoopConfig.max_turns` / `max_requests_per_run`，默认 200/200，`None` 表示不设上界 | 无人监督的循环可以无限请求；上游把这个责任留给使用者，而本仓库的 CLI 是面向人的产品，默认必须有一个上界。代价：真的需要 300 回合的任务会在第 200 回合被叫停，得到一条写明原因的失败消息后需要重发 | `test_turn_limit_stops_before_the_extra_request`、`test_request_budget_is_a_separate_counter`、`tests/cli/test_loop_guard.py` |
+| P-92 | 连续相同工具调用 | 没有检测 | 同一 `tool_name + 排序后 arguments` 连续第 3 次不执行，返回带前两次摘要的 `is_error` 结果；steering 到达即重置 | 模型陷入"同一调用反复发"时，工具结果永远是 `is_error` 也拦不住它；OpenHands 的 Stuck Detector 用同样的判据（同名同内容，忽略 id）。代价：轮询式用法（反复 `tail` 同一日志）会被误拦一次 | `test_third_identical_call_is_blocked_with_the_earlier_results`、`test_argument_key_order_does_not_make_a_new_call`、`test_steering_resets_the_repeat_counter` |
+| P-93 | 护栏的可见性 | 没有对应事件 | `loop_guard_triggered`（`guard` / `limit` / `used` / `toolName` / `repeats`），JSON、RPC、REPL 都呈现 | 只返回一句 "loop detected" 的护栏既不能调参也不能判断该不该重试；Claude Code 用 `error_max_turns` 表达同一立场。代价：事件协议多一个成员，所有 `match` 必须处理它 | `test_turn_limit_ends_the_process_with_a_readable_error`（wire 字段）、`test_guard_event_is_a_warning_line`（终端文案） |
+| P-94 | 完成证据 | 没有；Stop hook 是扩展点，产品不带"先跑测试再收尾"的策略 | 会话层记录 `write`/`edit` 的成功改动与看起来像检查的 `bash` 命令；有改动无验证时追问一次，并在 `completion_evidence` 事件里标记 `unverified` | 比 OpenHands 的 goal judge 便宜（不额外调用模型），代价是判据只到"有没有跑过检查"，证明不了"检查是否覆盖了改动"。详见 `docs/learning/026` §3.4 的四级对照 | `test_write_then_claiming_tests_passed_triggers_one_reminder`、`test_verification_command_suppresses_the_reminder`、`tests/cli/test_loop_guard.py::test_unverified_write_is_marked_on_stderr_and_in_the_stream` |
+| P-95 | 追问次数 | Stop hook 可连续阻断，8 次后强制放行（`CLAUDE_CODE_STOP_HOOK_BLOCK_CAP`） | 一次，`reminder_sent` 记录在本次 run 上 | 提醒的价值在第一次；第二次开始是会话在与模型对峙，成本由用户承担。代价：模型第一次敷衍、第二次才认真时，会话不会追问第二次 | `test_second_refusal_does_not_produce_a_second_reminder` |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：

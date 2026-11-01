@@ -279,6 +279,13 @@ type FinishTurn = Callable[
 ]
 
 
+#: 三个护栏的默认值。写成常量是因为产品装配（CLI）也要用同一个数字：
+#: 两处各写一个 200，改一处就会出现"库说 200、命令行说 100"。
+DEFAULT_MAX_TURNS = 200
+DEFAULT_MAX_REQUESTS_PER_RUN = 200
+DEFAULT_MAX_REPEATED_TOOL_CALLS = 3
+
+
 @dataclass(slots=True, kw_only=True)
 class AgentLoopConfig:
     """一次 run 的配置。
@@ -290,6 +297,10 @@ class AgentLoopConfig:
     只影响"这一批调用怎么跑、结果能不能改"，不改变事件协议。回合边界相关的四项
     （``finish_turn``、``get_steering_messages``、``get_follow_up_messages`` 以及
     :class:`AgentTurnContext`）决定"这个回合之后还跑不跑、带哪些消息再跑"。
+
+    三个护栏（``max_turns``、``max_requests_per_run``、``max_repeated_tool_calls``）
+    给"这一轮 run 会不会自己停下来"一个上界。它们是配置而不是常量，因为上界取决于
+    调用方的付费意愿：批处理希望它小，交互式希望它大。``None`` 表示不设上界。
 
     ``prepare_request`` / ``prepare_next_turn`` 两个上游钩子没有建模：它们服务于
     "在一轮 run 中间换模型、换上下文"（S12 的会话恢复与 S15 的压缩），本切片没有
@@ -320,6 +331,44 @@ class AgentLoopConfig:
     get_steering_messages: MessagePoller | None = None
     #: 只在"本来要停下来"时轮询：没有工具调用、没有 steering 之后才问。
     get_follow_up_messages: MessagePoller | None = None
+    #: 单次 run 的回合上限：每个回合是一次模型请求加它引发的工具执行。
+    #: 达到上限时不再请求，run 以一条写明上限的错误消息收尾。
+    max_turns: int | None = DEFAULT_MAX_TURNS
+    #: 单次 run 的模型请求预算。与 ``max_turns`` 分开计数：回合上限约束的是"来回几次"，
+    #: 请求预算约束的是"花几次钱"，将来某个回合内出现多次请求（例如循环内的重试）时
+    #: 两者会分叉。重试、续跑与压缩摘要是**别的入口**发起的请求，不计入这个预算。
+    max_requests_per_run: int | None = DEFAULT_MAX_REQUESTS_PER_RUN
+    #: 同一 run 内连续相同 ``tool_name + arguments`` 的允许次数。第 N 次在预检阶段
+    #: 直接返回错误结果，并附上前 N-1 次的摘要；用户 steering 到达时重新计数。
+    max_repeated_tool_calls: int = DEFAULT_MAX_REPEATED_TOOL_CALLS
+
+    def __post_init__(self) -> None:
+        validate_loop_limits(
+            max_turns=self.max_turns,
+            max_requests_per_run=self.max_requests_per_run,
+            max_repeated_tool_calls=self.max_repeated_tool_calls,
+        )
+
+
+def validate_loop_limits(
+    *,
+    max_turns: int | None,
+    max_requests_per_run: int | None,
+    max_repeated_tool_calls: int,
+) -> None:
+    """校验三个护栏参数。``Agent`` 与 :class:`AgentLoopConfig` 共用这一份。
+
+    ``Agent`` 在构造时就把它们交给配置对象，所以这里也校验一次：参数写错时应当
+    在构造对象的地方失败，而不是等到第一次 ``prompt``。
+    """
+    for name, value in (
+        ("max_turns", max_turns),
+        ("max_requests_per_run", max_requests_per_run),
+    ):
+        if value is not None and value < 1:
+            raise ValueError(f"{name} 必须是正整数或 None，收到 {value}")
+    if max_repeated_tool_calls < 2:
+        raise ValueError(f"max_repeated_tool_calls 必须 >= 2，收到 {max_repeated_tool_calls}")
 
 
 # ---------------------------------------------------------------------- 事件
@@ -460,6 +509,37 @@ class ToolExecutionEndEvent:
     type: ClassVar[Literal["tool_execution_end"]] = "tool_execution_end"
 
 
+#: 护栏种类。三个值对应三道不同的闸门，订阅者据此决定要不要提示用户。
+type LoopGuard = Literal["max_turns", "request_budget", "repeated_tool_call"]
+
+
+@dataclass(slots=True, kw_only=True)
+class LoopGuardTriggeredEvent:
+    """一道护栏拦下了这一步。
+
+    它不是错误事件：``max_turns`` / ``request_budget`` 之后紧跟一条 ``error`` 助手消息
+    （run 到此结束），``repeated_tool_call`` 之后紧跟那条被拦住调用的 ``is_error``
+    工具结果（run 继续）。三种情形的共同点是"循环本可以继续，但代价不值得"，
+    所以用同一个事件把它们暴露出来，UI 与 RPC 只需要认一次。
+
+    ``message`` 是给人读的一句话，也是写进失败助手消息的 ``error_message``；
+    其余字段是可选的诊断数字，缺省表示该种类用不上。
+    """
+
+    guard: LoopGuard
+    message: str
+    #: 触发的上限（回合数、请求数、允许的重复次数）。
+    limit: int | None = None
+    #: 触发时的实际用量。
+    used: int | None = None
+    #: 被拦下的工具名，只有 ``repeated_tool_call`` 会填。
+    tool_name: str | None = None
+    #: 这是第几次相同的调用，只有 ``repeated_tool_call`` 会填。
+    repeats: int | None = None
+
+    type: ClassVar[Literal["loop_guard_triggered"]] = "loop_guard_triggered"
+
+
 #: 循环对外发出的全部事件。
 #:
 #: 顺序契约：``agent_start`` → 每个回合 ``turn_start`` → 消息/工具事件 → ``turn_end`` →
@@ -469,6 +549,10 @@ class ToolExecutionEndEvent:
 #: - **执行**可并发：``tool_execution_end`` 按完成顺序；随后工具结果消息按源顺序。
 #:
 #: 也就是"结束事件的顺序"与"消息的顺序"可以不一致，这是契约的一部分，不是竞态。
+#:
+#: ``loop_guard_triggered`` 插在它解释的那一步之前：``repeated_tool_call`` 出现在该次
+#: 调用的 ``tool_execution_start`` 之后、``tool_execution_end`` 之前；另外两种出现在
+#: 本该发出的那次请求之前，紧随其后的是失败助手消息与 ``agent_end``。
 type AgentEvent = (
     AgentStartEvent
     | AgentEndEvent
@@ -480,6 +564,7 @@ type AgentEvent = (
     | ToolExecutionStartEvent
     | ToolExecutionUpdateEvent
     | ToolExecutionEndEvent
+    | LoopGuardTriggeredEvent
 )
 
 
@@ -562,6 +647,9 @@ class AgentState:
 
 
 __all__ = [
+    "DEFAULT_MAX_REPEATED_TOOL_CALLS",
+    "DEFAULT_MAX_REQUESTS_PER_RUN",
+    "DEFAULT_MAX_TURNS",
     "AfterToolCall",
     "AfterToolCallContext",
     "AfterToolCallResult",
@@ -580,6 +668,8 @@ __all__ = [
     "ConvertToLlm",
     "FinishTurn",
     "GetApiKey",
+    "LoopGuard",
+    "LoopGuardTriggeredEvent",
     "MessageEndEvent",
     "MessagePoller",
     "MessageStartEvent",
@@ -593,4 +683,5 @@ __all__ = [
     "TurnAction",
     "TurnEndEvent",
     "TurnStartEvent",
+    "validate_loop_limits",
 ]

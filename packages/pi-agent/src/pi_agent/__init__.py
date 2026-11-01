@@ -17,6 +17,9 @@ S07 加并发与钩子：一批调用预检串行、执行并发，``tool_execut
 S08 加有状态封装与队列：``Agent`` 持有转录、可被订阅、能 ``steer`` / ``follow_up`` /
 ``abort`` / ``wait_for_idle`` / ``reset``；循环在回合边界注入 steering、在将要停下时注入
 follow-up，``finish_turn`` 决定这一回合之后还跑不跑。
+
+S24 加三道护栏：回合上限、请求预算、连续相同工具调用。它们不改变"怎么跑"，只保证
+"一定会停"，并用 ``loop_guard_triggered`` 说明是哪一道闸门、卡在第几次。
 """
 
 from __future__ import annotations
@@ -63,6 +66,8 @@ from pi_agent.types import (
     ConvertToLlm,
     FinishTurn,
     GetApiKey,
+    LoopGuard,
+    LoopGuardTriggeredEvent,
     MessageEndEvent,
     MessagePoller,
     MessageStartEvent,
@@ -104,6 +109,8 @@ __all__ = [
     "FinishTurn",
     "GetApiKey",
     "Listener",
+    "LoopGuard",
+    "LoopGuardTriggeredEvent",
     "MessageEndEvent",
     "MessagePoller",
     "MessageStartEvent",

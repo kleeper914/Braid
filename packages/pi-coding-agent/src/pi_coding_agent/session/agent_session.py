@@ -28,6 +28,8 @@ HTML 导出全在里面。Python 侧只保留"一个会话对象必须回答的�
 4. **会话级事件**：``agent_settled`` 只在整次 run（含 ``agent_end`` 的订阅者）结束后发；
    ``queue_update``、``model_changed``、``thinking_level_changed`` 描述的是会话状态，
    不是 Agent 的状态。
+5. **完成证据**：这次 run 改过哪些文件、跑没跑过验证命令。两者都从工具事件里读，
+   不依赖模型自述；有改动没验证时追问一次，收尾时发 ``completion_evidence``。
 
 ## 三个容易写错的地方
 
@@ -87,6 +89,8 @@ from pi_agent.types import (
     BeforeToolCallResult,
     MessageEndEvent,
     MessageStartEvent,
+    ToolExecutionEndEvent,
+    ToolExecutionStartEvent,
 )
 from pi_ai.cancel import CancelToken
 from pi_ai.models import Models, clamp_thinking_level
@@ -158,6 +162,7 @@ from pi_coding_agent.session.entries import (
     StorableMessage,
     ms_from_iso,
 )
+from pi_coding_agent.session.evidence import RunEvidence
 from pi_coding_agent.session.manager import SessionManager
 from pi_coding_agent.session.projection import ModelRef
 
@@ -555,6 +560,30 @@ class CompactionCancelledByExtension(SummarizationError):
     """
 
 
+@dataclass(slots=True, kw_only=True)
+class CompletionEvidenceEvent:
+    """一次逻辑 run 的完成证据。只在**这次 run 改过文件**时发出。
+
+    ``unverified`` 为真表示"改了文件、但一条验证命令都没跑"。它不是错误：改动可能
+    本来就是文档或配置，验证也确实可能无从跑起。它的用途是让用户与上层知道
+    "这一次的结论没有执行证据"，模型自己在最终回答里应当写明。
+
+    ``reminder_sent`` 说明会话是否已经为此追问过模型一次。追问只发生一次：模型第二次
+    仍然没有跑检查时，会话不再循环追问——那样会把"提醒"变成另一条无限循环。
+    """
+
+    #: 本次 run 成功写入/编辑过的路径，按第一次出现的顺序。
+    modified_paths: list[str]
+    #: 本次 run 执行过的验证命令原文，按执行顺序。
+    verification_commands: list[str]
+    #: 是否已经因为"有改动、没验证"追问过模型。
+    reminder_sent: bool
+    #: 有改动、却没有验证命令。
+    unverified: bool
+
+    type: ClassVar[Literal["completion_evidence"]] = "completion_evidence"
+
+
 #: 会话对外发出的事件：Agent 事件原样转发，外加会话级事件、重试事件与压缩事件。
 type SessionEvent = (
     AgentEvent
@@ -564,6 +593,7 @@ type SessionEvent = (
     | AutoRetryEndEvent
     | CompactionEndEvent
     | CompactionStartEvent
+    | CompletionEvidenceEvent
     | ExtensionErrorEvent
     | QueueUpdateEvent
     | ModelChangedEvent
@@ -661,6 +691,10 @@ class AgentSession:
         # 消息对象 → 会话条目 id。键是 id()：record 时的对象、转录里的对象、
         # 会话条目里的对象是同一个引用，对象活着期间 id 不会变。
         self._entry_ids: dict[int, str] = {}
+        # ---- 完成证据（S24）--------------------------------------------
+        # 与 run 同生命周期：prompt() 开头清零，agent_settled 之前结算。
+        self._evidence = RunEvidence()
+        self._completion_evidence: CompletionEvidenceEvent | None = None
 
         self._refresh_tools()
         self._restore_or_initialize()
@@ -708,6 +742,15 @@ class AgentSession:
     def usage(self) -> SessionUsage:
         """本次会话进程内累计的用量。恢复的历史不计入——那些数字在会话文件里。"""
         return self._recorder.usage
+
+    @property
+    def completion_evidence(self) -> CompletionEvidenceEvent | None:
+        """上一次逻辑 run 的完成证据；那次 run 没改文件时为 ``None``。
+
+        文本模式用它决定要不要在 stderr 写一句"未验证"：stdout 是产物通道，
+        结论的可信度属于诊断信息。
+        """
+        return self._completion_evidence
 
     @property
     def is_streaming(self) -> bool:
@@ -1036,8 +1079,14 @@ class AgentSession:
         消息可能触发自动重试或溢出恢复（两者都要求"再跑一次"），每次续跑后重新
         判断，直到没有后续工作或用户取消。这就是 ``agent_end`` 与 ``agent_settled``
         之间那段时间的真正用途（S14 的重试、S15 的压缩都从这里接管）。
+
+        完成证据（S24）也在这个边界上结算：``prompt`` 开头清零，``agent_settled``
+        之前把"改了什么、验证没有"作为一条事件发出去。放在 ``finally`` 里，是因为
+        被取消的 run 同样需要交代——半成品改动没有验证，正是最该说出来的情形。
         """
         self._abort_requested = False
+        self._evidence.reset()
+        self._completion_evidence = None
         try:
             await self._agent.prompt(list(prompts))
             while not self._abort_requested:
@@ -1051,6 +1100,7 @@ class AgentSession:
             if self._abort_requested:
                 await self._finish_cancelled_retry()
             self._failed_response = None
+            await self._dispatch_completion_evidence()
             await self._dispatch(AgentSettledEvent(aborted=self._abort_requested))
 
     async def _on_agent_event(self, event: AgentEvent, signal: CancelToken | None) -> None:
@@ -1063,7 +1113,11 @@ class AgentSession:
         """
         del signal  # 会话层不消费取消令牌：取消由 Agent 处理，状态由事件反映。
         retry_end: AutoRetryEndEvent | None = None
-        if isinstance(event, MessageEndEvent):
+        if isinstance(event, ToolExecutionStartEvent):
+            self._evidence.note_start(event.tool_call_id, event.tool_name, event.args)
+        elif isinstance(event, ToolExecutionEndEvent):
+            self._evidence.note_end(event.tool_call_id, event.tool_name, is_error=event.is_error)
+        elif isinstance(event, MessageEndEvent):
             entry_id = self._recorder.record(event.message)
             if entry_id is not None:
                 self._entry_ids[id(event.message)] = entry_id
@@ -1175,8 +1229,68 @@ class AgentSession:
         if await self._check_overflow_or_compaction(message):
             return not self._abort_requested
 
+        if await self._remind_unverified_completion(message):
+            return not self._abort_requested
+
         # agent_end 订阅者可能刚排了新消息（S18 之前只可能是队列兜底）。
         return not self._abort_requested and self._agent.has_queued_messages()
+
+    # ------------------------------------------- 完成证据与验证提醒（S24）
+
+    async def _remind_unverified_completion(self, message: AssistantMessage) -> bool:
+        """改了文件却没跑验证时，追问模型一次，返回是否排进了消息。
+
+        追问排在**压缩之后**：上下文刚被压缩过就再塞一条长提醒，等于把压缩省下来的
+        空间又填回去。排在重试之后则是因为失败重试有自己的收尾，不该被提醒打断。
+
+        只追问一次（``reminder_sent``），且只在模型真的给出了回答时追问：run 以
+        ``error``/``aborted``/``length`` 收尾时，缺的是成功的回合本身，不缺验证。
+        """
+        if not self._should_remind_verification(message):
+            return False
+        self._evidence.reminder_sent = True
+        await self.follow_up(self._verification_reminder_text())
+        return True
+
+    def _should_remind_verification(self, message: AssistantMessage) -> bool:
+        if self._abort_requested or self._evidence.reminder_sent:
+            return False
+        if message.stop_reason not in ("stop", "toolUse"):
+            return False
+        if not self._evidence.needs_verification:
+            return False
+        # 没有 bash 就无从验证：追问只会让模型编一条命令，或者直接说"我做不到"。
+        return any(tool.name == "bash" for tool in self._agent.state.tools)
+
+    def _verification_reminder_text(self) -> str:
+        """追问正文。写成用户口吻，因为它就是以用户消息的形式进转录的。
+
+        明确给出三条出路（跑验证、改口说未验证、解释为什么不需要），否则模型容易
+        把"提醒"读成"再试一次"，然后在没有新信息的情况下重复上一轮。
+        """
+        modified = self._evidence.modified_paths
+        listed = ", ".join(modified[:5]) + ("…" if len(modified) > 5 else "")
+        return (
+            f"[pi] You changed {len(modified)} file(s) in this run ({listed}) but ran no "
+            "verification command. Before answering, do one of these: run the project's "
+            "check (for example `uv run pytest -q`, `npm test`, `make verify`), or state "
+            "explicitly that the change is unverified and why you could not check it. "
+            "Do not claim tests passed without running them."
+        )
+
+    async def _dispatch_completion_evidence(self) -> None:
+        """结算本次 run 的完成证据。没改文件就什么都不发——那是最常见的情形。"""
+        if not self._evidence.modified_paths:
+            self._completion_evidence = None
+            return
+        event = CompletionEvidenceEvent(
+            modified_paths=list(self._evidence.modified_paths),
+            verification_commands=list(self._evidence.verification_commands),
+            reminder_sent=self._evidence.reminder_sent,
+            unverified=self._evidence.needs_verification,
+        )
+        self._completion_evidence = event
+        await self._dispatch(event)
 
     async def _prepare_retry(self, message: AssistantMessage) -> bool:
         """为一次自动重试做三件事，返回是否真的要重试。

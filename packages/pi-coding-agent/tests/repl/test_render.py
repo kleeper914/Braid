@@ -10,6 +10,7 @@ import io
 
 from pi_agent.tools import AgentToolResult
 from pi_agent.types import (
+    LoopGuardTriggeredEvent,
     MessageEndEvent,
     MessageStartEvent,
     MessageUpdateEvent,
@@ -32,6 +33,7 @@ from pi_coding_agent.render import (
     summarize_args,
     wrap_text,
 )
+from pi_coding_agent.session.agent_session import CompletionEvidenceEvent
 
 T0 = 1_760_000_000_000
 
@@ -330,3 +332,73 @@ def test_snapshot_text_and_tool_at_eighty_columns() -> None:
         "我先读一下 notes.txt，然后告诉你它讲的是什么。",
         "✓ read notes.txt · 7ms · 2.0KB",
     ]
+
+
+# ------------------------------------------------------------ 护栏与完成证据
+
+
+def test_guard_event_is_a_warning_line() -> None:
+    """护栏不是错误：run 结束得有理有据，用"注意"而不是"错误"。"""
+    renderer, out = make_renderer()
+    renderer.handle(LoopGuardTriggeredEvent(guard="max_turns", message="x", limit=2, used=2))
+    assert lines(out) == ["[注意] 回合上限用尽（2/2），本次 run 结束"]
+
+
+def test_repeated_tool_call_says_the_run_continues() -> None:
+    renderer, out = make_renderer()
+    renderer.handle(
+        LoopGuardTriggeredEvent(
+            guard="repeated_tool_call", message="x", tool_name="bash", repeats=3
+        )
+    )
+    text = lines(out)[0]
+    assert text.startswith("[注意] 连续 3 次相同的 bash 调用")
+    assert "run 继续" in text
+
+
+def test_request_budget_has_its_own_wording() -> None:
+    renderer, out = make_renderer()
+    renderer.handle(
+        LoopGuardTriggeredEvent(guard="request_budget", message="x", limit=200, used=200)
+    )
+    assert lines(out) == ["[注意] 请求预算用尽（200/200），本次 run 结束"]
+
+
+def test_unverified_completion_is_reported() -> None:
+    renderer, out = make_renderer()
+    renderer.handle(
+        CompletionEvidenceEvent(
+            modified_paths=["src/app.py"],
+            verification_commands=[],
+            reminder_sent=True,
+            unverified=True,
+        )
+    )
+    assert lines(out) == ["[注意] 未验证：改了 src/app.py，这次 run 没有执行任何验证命令"]
+
+
+def test_verified_completion_is_silent() -> None:
+    """跑过验证就什么都不说：正常路径不该多一行噪音。"""
+    renderer, out = make_renderer()
+    renderer.handle(
+        CompletionEvidenceEvent(
+            modified_paths=["a.py"],
+            verification_commands=["uv run pytest -q"],
+            reminder_sent=False,
+            unverified=False,
+        )
+    )
+    assert out.getvalue() == ""
+
+
+def test_unverified_with_many_files_lists_the_count() -> None:
+    renderer, out = make_renderer()
+    renderer.handle(
+        CompletionEvidenceEvent(
+            modified_paths=["a.py", "b.py", "c.py", "d.py"],
+            verification_commands=[],
+            reminder_sent=True,
+            unverified=True,
+        )
+    )
+    assert "a.py、b.py、c.py 等 4 个文件" in lines(out)[0]

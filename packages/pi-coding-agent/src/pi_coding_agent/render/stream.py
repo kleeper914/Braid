@@ -40,6 +40,7 @@ from wcwidth import wcswidth, wcwidth
 from pi_agent.tools import AgentToolResult
 from pi_agent.types import (
     AgentEndEvent,
+    LoopGuardTriggeredEvent,
     MessageEndEvent,
     MessageStartEvent,
     MessageUpdateEvent,
@@ -67,6 +68,7 @@ from pi_coding_agent.session.agent_session import (
     AutoRetryStartEvent,
     CompactionEndEvent,
     CompactionStartEvent,
+    CompletionEvidenceEvent,
     ExtensionErrorEvent,
     ModelChangedEvent,
     QueueUpdateEvent,
@@ -103,6 +105,22 @@ _COMPACTION_START_TEXT: dict[str, str] = {
     "threshold": "上下文接近上限，自动压缩中…",
     "overflow": "上下文溢出，压缩后重试…",
 }
+
+
+def _guard_text(event: LoopGuardTriggeredEvent) -> str:
+    """护栏事件 → 一行中文。数字放在最前面，用户一眼看到"卡在哪"。
+
+    三种护栏的后果不同，说法也不同：重复调用拦下的是一次调用（run 继续），
+    另外两种是整次 run 到此为止。
+    """
+    if event.guard == "repeated_tool_call":
+        return (
+            f"连续 {event.repeats} 次相同的 {event.tool_name} 调用，已拦下这一次"
+            "（run 继续，模型会看到拦截原因）"
+        )
+    if event.guard == "request_budget":
+        return f"请求预算用尽（{event.used}/{event.limit}），本次 run 结束"
+    return f"回合上限用尽（{event.used}/{event.limit}），本次 run 结束"
 
 
 @dataclass(slots=True)
@@ -361,6 +379,12 @@ class StreamRenderer:
             # 隔离不等于静默：扩展失败了要说出来，否则用户以为那条规则还生效。
             self.notice(f"扩展 {event.extension} 在 {event.event} 上失败：{_clip(event.error, 80)}")
             return
+        if isinstance(event, LoopGuardTriggeredEvent):
+            self.warning(_guard_text(event))
+            return
+        if isinstance(event, CompletionEvidenceEvent):
+            self._on_completion_evidence(event)
+            return
 
     # ------------------------------------------------------------ 普通输出
 
@@ -373,6 +397,11 @@ class StreamRenderer:
         """提示信息：暗色、单行、可以随时忽略。"""
         self._close_status()
         self._write(self._paint(f"· {text}", "dim") + "\n")
+
+    def warning(self, text: str) -> None:
+        """警告：值得看一眼，但没有失败。护栏与未验证结论走这一档。"""
+        self._close_status()
+        self._write(self._paint(f"[注意] {text}", "yellow") + "\n")
 
     def error(self, text: str) -> None:
         """错误信息：红色，出现在它该出现的位置（不换到下一个提示符之后）。"""
@@ -503,6 +532,14 @@ class StreamRenderer:
         after = event.result.estimated_tokens_after
         tail = f" → 约 {after} tokens" if after is not None else ""
         self.notice(f"压缩完成：{event.result.tokens_before} tokens{tail}")
+
+    def _on_completion_evidence(self, event: CompletionEvidenceEvent) -> None:
+        """改了文件却没有验证：说出结论缺什么，而不是替用户判定对错。"""
+        if not event.unverified:
+            return
+        files = "、".join(event.modified_paths[:3])
+        more = f" 等 {len(event.modified_paths)} 个文件" if len(event.modified_paths) > 3 else ""
+        self.warning(f"未验证：改了 {files}{more}，这次 run 没有执行任何验证命令")
 
     # ---------------------------------------------------------------- 底层
 

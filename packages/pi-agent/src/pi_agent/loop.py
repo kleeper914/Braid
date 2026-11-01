@@ -56,8 +56,9 @@ from __future__ import annotations
 import asyncio
 import copy
 import inspect
+import json
 from collections.abc import Awaitable, Coroutine, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, cast
 
 from pi_agent.tools import (
@@ -81,6 +82,7 @@ from pi_agent.types import (
     AgentTurnContext,
     BeforeToolCall,
     BeforeToolCallContext,
+    LoopGuardTriggeredEvent,
     MessageEndEvent,
     MessagePoller,
     MessageStartEvent,
@@ -213,7 +215,8 @@ async def run_agent_loop(
         await _emit(emit, MessageStartEvent(message=_snapshot(message)))
         await _emit(emit, MessageEndEvent(message=_snapshot(message)))
 
-    await _run_loop(current, new_messages, config, signal, emit, stream_fn)
+    guards = _LoopGuards.from_config(config)
+    await _run_loop(current, new_messages, config, signal, emit, stream_fn, guards)
     return new_messages
 
 
@@ -232,7 +235,8 @@ async def run_agent_loop_continue(
 
     await _emit(emit, AgentStartEvent())
     await _emit(emit, TurnStartEvent())
-    await _run_loop(current, new_messages, config, signal, emit, stream_fn)
+    guards = _LoopGuards.from_config(config)
+    await _run_loop(current, new_messages, config, signal, emit, stream_fn, guards)
     return new_messages
 
 
@@ -319,6 +323,139 @@ def _with_tool_changes(message: SystemMessage, changes: ToolStateChanges) -> Sys
 # ------------------------------------------------------------------------ 回合
 
 
+@dataclass(slots=True)
+class _LoopGuards:
+    """一次 run 的护栏状态：回合数、请求数、连续相同调用。
+
+    三份状态放在一个对象里，因为它们都由配置的三个上限驱动，且都要在"这一次 run"
+    的边界上从零开始。分散成三个局部变量会让 ``_run_loop`` 的签名再长三个参数，
+    也说不清"它们是同一件事的三个侧面"。
+
+    计数器在**放行时**递增，不是在完成时：预算是"允许发起多少次"，用完成后的数字
+    去比会在最后一次越过上限之后才发现，那一次的花费已经产生。
+
+    ``summaries`` 只保留当前签名对应的那几次调用的结果摘要。换一个签名就清空——
+    拦截消息要说的是"你刚才这三次做的是同一件事"，混进别次调用的摘要会让人读错。
+    """
+
+    max_turns: int | None
+    max_requests: int | None
+    max_repeats: int
+    turns: int = 0
+    requests: int = 0
+    signature: str | None = None
+    attempts: int = 0
+    summaries: list[str] = field(default_factory=list[str])
+
+    @classmethod
+    def from_config(cls, config: AgentLoopConfig) -> _LoopGuards:
+        return cls(
+            max_turns=config.max_turns,
+            max_requests=config.max_requests_per_run,
+            max_repeats=config.max_repeated_tool_calls,
+        )
+
+    def admit_turn(self) -> LoopGuardTriggeredEvent | None:
+        """放行一个回合，返回 ``None``；预算用尽时返回触发事件且不递增。"""
+        if self.max_turns is not None and self.turns >= self.max_turns:
+            return LoopGuardTriggeredEvent(
+                guard="max_turns",
+                message=(
+                    f"Turn limit reached: this run used {self.turns} of {self.max_turns} "
+                    "allowed turns. Report what is done and what is left; the remaining "
+                    "work needs a new run."
+                ),
+                limit=self.max_turns,
+                used=self.turns,
+            )
+        self.turns += 1
+        return None
+
+    def admit_request(self) -> LoopGuardTriggeredEvent | None:
+        """放行一次模型请求，语义同 :meth:`admit_turn`。"""
+        if self.max_requests is not None and self.requests >= self.max_requests:
+            return LoopGuardTriggeredEvent(
+                guard="request_budget",
+                message=(
+                    f"Request budget exhausted: this run used {self.requests} of "
+                    f"{self.max_requests} allowed model requests. Report what is done and "
+                    "what is left; the remaining work needs a new run."
+                ),
+                limit=self.max_requests,
+                used=self.requests,
+            )
+        self.requests += 1
+        return None
+
+    def reset_repeats(self) -> None:
+        """忘掉重复计数。用户插话之后，同一个调用重新调用是有理由的。"""
+        self.signature = None
+        self.attempts = 0
+        self.summaries.clear()
+
+    def reject_repeat(self, tool_call: ToolCall) -> LoopGuardTriggeredEvent | None:
+        """记账一次预检；第 ``max_repeats`` 次相同调用返回拦截事件。
+
+        "相同"指工具名与参数都相同。参数按排序后的 JSON 比较，键顺序不同不算变化——
+        模型换个键序重发同一个调用，仍然是同一个调用。
+        """
+        signature = _call_signature(tool_call)
+        if signature != self.signature:
+            self.signature = signature
+            self.attempts = 0
+            self.summaries.clear()
+        self.attempts += 1
+        if self.attempts < self.max_repeats:
+            return None
+        return LoopGuardTriggeredEvent(
+            guard="repeated_tool_call",
+            message=(
+                f'Tool call "{tool_call.name}" was blocked: the same call with identical '
+                f"arguments has been requested {self.attempts} times in a row without "
+                "progress. Change the arguments, use a different tool, or explain why "
+                "repeating it would help."
+            ),
+            limit=self.max_repeats,
+            used=self.attempts,
+            tool_name=tool_call.name,
+            repeats=self.attempts,
+        )
+
+    def blocked_result(self, event: LoopGuardTriggeredEvent) -> AgentToolResult:
+        """拦截结果：事件里那句话，加上此前几次调用的摘要。"""
+        text = event.message
+        if self.summaries:
+            text = f"{text}\n\nPrevious attempts:\n" + "\n".join(self.summaries)
+        return AgentToolResult(content=[TextContent(text=text)], details={})
+
+    def observe(
+        self, tool_calls: Sequence[ToolCall], messages: Sequence[ToolResultMessage]
+    ) -> None:
+        """把这一批的结果记进摘要表。只记当前签名的那几条（见类文档）。"""
+        for tool_call, message in zip(tool_calls, messages, strict=True):
+            if _call_signature(tool_call) != self.signature:
+                continue
+            self.summaries.append(f"{len(self.summaries) + 1}. {_summarize_result(message)}")
+
+
+def _call_signature(tool_call: ToolCall) -> str:
+    """``工具名 + 规范化参数`` 的指纹。参数键序不影响结果。"""
+    encoded = json.dumps(tool_call.arguments, sort_keys=True, ensure_ascii=False)
+    return f"{tool_call.name}\n{encoded}"
+
+
+def _summarize_result(message: ToolResultMessage) -> str:
+    """一条工具结果的摘要：成功/失败 + 前 200 字符正文。"""
+    text = " ".join(
+        block.text.strip() for block in message.content if isinstance(block, TextContent)
+    )
+    text = " ".join(text.split())
+    if len(text) > 200:
+        text = text[:200] + "…"
+    status = "error" if message.is_error else "ok"
+    return f"{status}: {text or '(no text)'}"
+
+
 async def _run_loop(
     context: AgentContext,
     new_messages: list[AgentMessage],
@@ -326,15 +463,21 @@ async def _run_loop(
     signal: CancelToken | None,
     emit: AgentEventSink,
     stream_fn: StreamFn,
+    guards: _LoopGuards,
 ) -> None:
     """回合循环：请求模型、执行它要求的工具、决定要不要再来一回合。
 
-    出口有四个：
+    出口有五个：
 
     - 助手消息终态是 ``error``/``aborted``：硬退出，不执行工具、不再请求。
     - ``finish_turn`` 返回 ``"end"``：这一回合做完就停，**不去轮询队列**。
     - 这一回合没有工具调用，且两条队列都空：正常停下。
     - 工具批次整批要求 ``terminate``：做完就停。
+    - 护栏拒绝放行下一个回合（回合上限、请求预算）：发一条写明原因的错误消息再退出。
+
+    前四个是"任务做完了"，第五个是"代价到头了"。两者的收尾形状一样（``turn_end`` →
+    ``agent_end``），区别在最后那条助手消息的 ``stop_reason`` 与 ``error_message``：
+    调用方据此判断这次 run 是正常完成还是被止损。
 
     两层循环的分工是这一节最容易被写错的地方：
 
@@ -359,12 +502,22 @@ async def _run_loop(
             if last_turn is not None:
                 await _emit(emit, TurnStartEvent())
 
-            for message in declare_tool_changes(context, pending, now_ms=config.clock.now_ms()):
+            injected = declare_tool_changes(context, pending, now_ms=config.clock.now_ms())
+            for message in injected:
                 await _emit(emit, MessageStartEvent(message=_snapshot(message)))
                 await _emit(emit, MessageEndEvent(message=_snapshot(message)))
                 context.messages.append(message)
                 new_messages.append(message)
             pending = []
+            if injected:
+                # 有新消息进上下文（用户插话，或工具集变化带来的声明补丁）：同一个调用
+                # 再发一次有了新的理由，重复计数归零。
+                guards.reset_repeats()
+
+            refusal = guards.admit_turn() or guards.admit_request()
+            if refusal is not None:
+                await _fail_run_guard(refusal, config, emit, new_messages)
+                return
 
             message = await _stream_assistant_response(context, config, signal, emit, stream_fn)
             new_messages.append(message)
@@ -387,7 +540,7 @@ async def _run_loop(
                     await _fail_truncated_tool_calls(tool_calls, config, emit)
                     if message.stop_reason == "length"
                     else await _execute_tool_calls(
-                        context, message, tool_calls, config, signal, emit
+                        context, message, tool_calls, config, signal, emit, guards
                     )
                 )
                 tool_results = batch.messages
@@ -545,6 +698,10 @@ class _ToolCallBatch:
 
     messages: list[ToolResultMessage]
     terminate: bool
+
+
+#: 被护栏拦下的一次调用：已定论的结果 + 要发的诊断事件。
+type _Rejection = tuple[AgentToolCallOutcome, LoopGuardTriggeredEvent]
 
 
 async def run_tool_call(
@@ -773,20 +930,54 @@ async def _execute_tool_calls(
     config: AgentLoopConfig,
     signal: CancelToken | None,
     emit: AgentEventSink,
+    guards: _LoopGuards,
 ) -> _ToolCallBatch:
     """按执行方式把一批调用分派给顺序或并发路径。
 
     只有"拉向串行"的方向存在：配置写了 ``sequential``，或者这批里任何一个工具声明了
     ``execution_mode="sequential"``，整批串行。反过来（单工具要求并发）不成立，
     因为"另一个工具要独占"这件事，单个工具无从知道。
+
+    重复调用的判定在**分派之前**一次算完：预检本来就要串行走一遍，护栏搭在这条路上
+    才不会因为并发执行而让"第几次"取决于完成顺序。被拦下的调用仍然会得到
+    ``tool_execution_start`` / ``end`` 与一条 ``is_error`` 结果——模型必须看到"我被拦了、
+    为什么"，否则它会以为调用还在排队。
     """
+    rejections = _reject_repeated_calls(guards, tool_calls)
     if config.tool_execution == "sequential" or _requires_sequential(tool_calls, context.tools):
-        return await _execute_tool_calls_sequential(
-            context, assistant_message, tool_calls, config, signal, emit
+        batch = await _execute_tool_calls_sequential(
+            context, assistant_message, tool_calls, config, signal, emit, rejections
         )
-    return await _execute_tool_calls_parallel(
-        context, assistant_message, tool_calls, config, signal, emit
-    )
+    else:
+        batch = await _execute_tool_calls_parallel(
+            context, assistant_message, tool_calls, config, signal, emit, rejections
+        )
+    guards.observe(tool_calls, batch.messages)
+    return batch
+
+
+def _reject_repeated_calls(
+    guards: _LoopGuards,
+    tool_calls: Sequence[ToolCall],
+) -> list[_Rejection | None]:
+    """逐条问护栏"这次还能不能跑"，返回与调用等长的结论表。
+
+    这里只算结论，不发事件：事件必须排在那条调用的 ``tool_execution_start`` 之后，
+    而 ``tool_execution_start`` 由两个执行器各自发（顺序路径与并发路径的时机不同）。
+    """
+    rejections: list[_Rejection | None] = []
+    for tool_call in tool_calls:
+        event = guards.reject_repeat(tool_call)
+        if event is None:
+            rejections.append(None)
+            continue
+        outcome = AgentToolCallOutcome(
+            tool_call=tool_call,
+            result=guards.blocked_result(event),
+            is_error=True,
+        )
+        rejections.append((outcome, event))
+    return rejections
 
 
 async def _execute_tool_calls_sequential(
@@ -796,6 +987,7 @@ async def _execute_tool_calls_sequential(
     config: AgentLoopConfig,
     signal: CancelToken | None,
     emit: AgentEventSink,
+    rejections: Sequence[_Rejection | None],
 ) -> _ToolCallBatch:
     """顺序执行：准备、执行、收尾、发结果整套走完，再开始下一个调用。
 
@@ -804,8 +996,15 @@ async def _execute_tool_calls_sequential(
     """
     messages: list[ToolResultMessage] = []
     outcomes: list[AgentToolCallOutcome] = []
-    for tool_call in tool_calls:
+    for index, tool_call in enumerate(tool_calls):
         await _emit_tool_call_start(tool_call, emit)
+        rejection = rejections[index] if index < len(rejections) else None
+        if rejection is not None:
+            outcome, event = rejection
+            await _emit(emit, event)
+            outcomes.append(outcome)
+            messages.append(await _finish_tool_call(outcome, config, emit))
+            continue
         outcome = await run_tool_call(
             tool_call,
             tools=context.tools,
@@ -829,6 +1028,7 @@ async def _execute_tool_calls_parallel(
     config: AgentLoopConfig,
     signal: CancelToken | None,
     emit: AgentEventSink,
+    rejections: Sequence[_Rejection | None],
 ) -> _ToolCallBatch:
     """预检串行、执行并发、结果消息按源顺序。
 
@@ -849,6 +1049,14 @@ async def _execute_tool_calls_parallel(
 
     for index, tool_call in enumerate(tool_calls):
         await _emit_tool_call_start(tool_call, emit)
+        rejection = rejections[index] if index < len(rejections) else None
+        if rejection is not None:
+            # 护栏的结论同样是"已有结论"：不进入并发阶段，立刻发结束事件。
+            outcome, event = rejection
+            outcomes[index] = outcome
+            await _emit(serialized, event)
+            await _emit(serialized, _tool_end_event(outcome))
+            continue
         preparation = await _prepare_tool_call(
             tool_call,
             tools=context.tools,
@@ -1040,6 +1248,35 @@ def _error_result(message: str) -> AgentToolResult:
 
 
 # ------------------------------------------------------------------------ 失败
+
+
+async def _fail_run_guard(
+    event: LoopGuardTriggeredEvent,
+    config: AgentLoopConfig,
+    emit: AgentEventSink,
+    new_messages: list[AgentMessage],
+) -> None:
+    """因为护栏而结束本次 run：先发诊断事件，再补一条失败助手消息。
+
+    顺序与形状同 :func:`_emit_run_failure`：``message_start`` → ``message_end`` →
+    ``turn_end`` → ``agent_end``。差别在这条消息是**转录里的记录**——用户恢复会话时
+    能看到"这次是在第 N 回合被上限叫停的"，而不是一个没有解释的结束。
+    """
+    await _emit(emit, event)
+    failure = AssistantMessage(
+        timestamp=config.clock.now_ms(),
+        content=[TextContent(text="")],
+        api=config.model.api,
+        provider=config.model.provider,
+        model=config.model.id,
+        stop_reason="error",
+        error_message=event.message,
+    )
+    new_messages.append(failure)
+    await _emit(emit, MessageStartEvent(message=_snapshot(failure)))
+    await _emit(emit, MessageEndEvent(message=_snapshot(failure)))
+    await _emit(emit, TurnEndEvent(message=_snapshot(failure)))
+    await _emit(emit, AgentEndEvent(messages=list(new_messages)))
 
 
 async def _emit_run_failure(

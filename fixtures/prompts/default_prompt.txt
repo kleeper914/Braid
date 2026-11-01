@@ -20,6 +20,7 @@ In addition to the tools above, you may have access to other custom tools depend
 - Each edits[].oldText is matched against the original file, not after earlier edits are applied. Do not emit overlapping or nested edits. Merge nearby changes into one edit.
 - Keep edits[].oldText as small as possible while still being unique in the file. Do not pad with large unchanged regions.
 - You can inspect PI_* environment variables for current model and session details.
+- Never claim that tests, builds or checks passed unless you ran them in this session. When you report results, list the commands you ran and their key output; if you changed files without running any verification, say the change is unverified
 - Be concise in your responses
 - Show file paths clearly when working with files
 </rules>

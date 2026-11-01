@@ -104,12 +104,18 @@ def _print_final_text(session: AgentSession, stdout: TextIO, stderr: TextIO) -> 
 
     读转录而不是攒流式增量：``message_end`` 落盘的消息就是权威终态，
     "最后一条助手消息"天然是最终回答。
+
+    "未验证"写 stderr 而不是 stdout：stdout 是这次任务的产物，管道消费方拿到的
+    应当是模型说的话；"这句话有没有执行证据"是诊断信息。退出码保持 0——结论可能
+    本来就是文档改动，没跑验证不代表失败。
     """
     messages = list(session.agent.state.messages)
     if not messages:
+        _print_unverified(session, stderr)
         return 0
     last = messages[-1]
     if not isinstance(last, AssistantMessage):
+        _print_unverified(session, stderr)
         return 0
     if last.stop_reason in ("error", "aborted"):
         print(last.error_message or f"Request {last.stop_reason}", file=stderr)
@@ -120,7 +126,24 @@ def _print_final_text(session: AgentSession, stdout: TextIO, stderr: TextIO) -> 
     if last.stop_reason == "length":
         print("Response was truncated: the model reached its output token limit.", file=stderr)
         return 1
+    _print_unverified(session, stderr)
     return 0
+
+
+def _print_unverified(session: AgentSession, stderr: TextIO) -> None:
+    """改了文件却没有验证命令时，在 stderr 补一句"未验证"。
+
+    它必须出现在 stdout 之外：回答本身照常输出，标记只说明这份结论缺执行证据。
+    """
+    evidence = session.completion_evidence
+    if evidence is None or not evidence.unverified:
+        return
+    paths = ", ".join(evidence.modified_paths[:3])
+    print(
+        f"Unverified: {len(evidence.modified_paths)} file(s) changed ({paths}) "
+        "without any verification command in this run.",
+        file=stderr,
+    )
 
 
 def _emit(record: dict[str, object], stdout: TextIO) -> None:

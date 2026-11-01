@@ -53,6 +53,9 @@ from pi_agent.loop import run_agent_loop, run_agent_loop_continue
 from pi_agent.queues import PendingMessageQueue, QueueMode
 from pi_agent.tools import AgentTool, ToolExecutionMode
 from pi_agent.types import (
+    DEFAULT_MAX_REPEATED_TOOL_CALLS,
+    DEFAULT_MAX_REQUESTS_PER_RUN,
+    DEFAULT_MAX_TURNS,
     AfterToolCall,
     AgentContext,
     AgentEndEvent,
@@ -65,6 +68,7 @@ from pi_agent.types import (
     ConvertToLlm,
     FinishTurn,
     GetApiKey,
+    LoopGuardTriggeredEvent,
     MessageEndEvent,
     MessageStartEvent,
     MessageUpdateEvent,
@@ -75,6 +79,7 @@ from pi_agent.types import (
     TransformContext,
     TurnEndEvent,
     TurnStartEvent,
+    validate_loop_limits,
 )
 from pi_ai.cancel import CancelToken
 from pi_ai.types import (
@@ -131,6 +136,9 @@ class Agent:
     :param clock: 时间来源。消息时间戳与工具耗时都查它。
     :param steering_mode: steering 队列一次注入几条，默认 ``one-at-a-time``。
     :param follow_up_mode: follow-up 队列一次注入几条，默认 ``one-at-a-time``。
+    :param max_turns: 单次 run 的回合上限。``None`` 表示不设上界。
+    :param max_requests_per_run: 单次 run 的模型请求预算。``None`` 表示不设上界。
+    :param max_repeated_tool_calls: 连续相同工具调用的允许次数，达到即拦截。
     """
 
     def __init__(
@@ -152,6 +160,9 @@ class Agent:
         finish_turn: FinishTurn | None = None,
         steering_mode: QueueMode = "one-at-a-time",
         follow_up_mode: QueueMode = "one-at-a-time",
+        max_turns: int | None = DEFAULT_MAX_TURNS,
+        max_requests_per_run: int | None = DEFAULT_MAX_REQUESTS_PER_RUN,
+        max_repeated_tool_calls: int = DEFAULT_MAX_REPEATED_TOOL_CALLS,
     ) -> None:
         self._stream_fn = stream_fn
         self._state = AgentState(
@@ -173,6 +184,16 @@ class Agent:
         self._before_tool_call = before_tool_call
         self._after_tool_call = after_tool_call
         self._finish_turn = finish_turn
+        # 护栏参数只影响"跑多久"，不影响"怎么跑"，所以它们不像钩子那样需要 setter：
+        # 一次 run 的上界在构造时就定下来，运行中改它等于让同一次 run 前后适用两个规则。
+        validate_loop_limits(
+            max_turns=max_turns,
+            max_requests_per_run=max_requests_per_run,
+            max_repeated_tool_calls=max_repeated_tool_calls,
+        )
+        self._max_turns = max_turns
+        self._max_requests_per_run = max_requests_per_run
+        self._max_repeated_tool_calls = max_repeated_tool_calls
 
         self._listeners: list[Listener] = []
         self._steering = PendingMessageQueue(mode=steering_mode)
@@ -471,6 +492,9 @@ class Agent:
             finish_turn=self._finish_turn,
             get_steering_messages=get_steering_messages,
             get_follow_up_messages=self._follow_up.drain,
+            max_turns=self._max_turns,
+            max_requests_per_run=self._max_requests_per_run,
+            max_repeated_tool_calls=self._max_repeated_tool_calls,
         )
 
     async def _run_with_lifecycle(self, executor: Callable[[CancelToken], Awaitable[None]]) -> None:
@@ -558,6 +582,10 @@ class Agent:
                 self._state.streaming_message = None
             case AgentStartEvent() | TurnStartEvent() | ToolExecutionUpdateEvent():
                 # 不改状态：这三类事件只是通知。
+                pass
+            case LoopGuardTriggeredEvent():
+                # 护栏不改状态：它是"接下来这一步不做了"的诊断，转录里的失败消息
+                # 才是这次 run 的结局。
                 pass
 
         run = self._run

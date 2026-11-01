@@ -319,6 +319,54 @@ uv run pytest packages/pi-agent/tests/test_agent_loop_tools.py \
 
 新增用例必须证明无限 faux 脚本会在有限时间内结束，并且转录中有可诊断的终止原因。
 
+### 修复记录（2026-10-31 完成）
+
+1. `AgentLoopConfig` 增加 `max_turns`（默认 200）、`max_requests_per_run`（默认 200）、
+   `max_repeated_tool_calls`（默认 3），`None` 表示不设上界；三个默认值抽成
+   `DEFAULT_MAX_*` 常量，CLI 与内核共用同一个数字。合法性由 `validate_loop_limits`
+   统一校验（`Agent` 构造期与配置构造期各调一次），非正数直接抛 `ValueError`。
+2. 三道闸门集中在 `_LoopGuards`：`admit_turn` / `admit_request` 在**放行时**递增，
+   用尽时返回 `LoopGuardTriggeredEvent`；`reject_repeat` 按 `工具名 + 排序后参数`
+   记录签名与连续次数，第 3 次返回拦截结论。
+3. 两类触发共用同一个收尾：`loop_guard_triggered` → 一条 `stop_reason="error"`、
+   `error_message` 写明上限的助手消息 → `turn_end` → `agent_end`。被拦的调用仍走
+   `tool_execution_start` / `end` 并得到 `is_error` 结果，模型看得见"为什么被拦"。
+4. 新增会话事件 `loop_guard_triggered`（`guard`/`limit`/`used`/`toolName`/`repeats`），
+   JSON、RPC、REPL 都能呈现。预算记录在转录里：会话文件最后一条就是那条失败消息
+   （`tests/cli/test_loop_guard.py::test_guard_failure_is_written_into_the_session_file`）。
+5. 完成证据放在会话层（`session/evidence.py`）：`write`/`edit` 的成功结果记入改动，
+   `bash` 的验证类命令记入验证（保守匹配，`grep pytest` 不算）；失败的工具调用两头都不算。
+6. 有改动无验证时，`_handle_post_agent_run` 排一条 follow-up 追问，`reminder_sent`
+   保证只问一次；追问走既有的注入通道，因此进转录也落盘。
+7. `completion_evidence` 事件在 `agent_settled` 之前发出，带 `modifiedPaths` /
+   `verificationCommands` / `reminderSent` / `unverified`；text 模式另在 stderr 写一行
+   `Unverified:`，退出码保持 0。
+8. 系统提示词增加一条规则：未运行不得声称通过，报告要列命令与关键输出，没验证要说明。
+9. 新增 `--max-turns N`（正整数，缺值与非法值都在解析阶段失败）。
+10. 计划里"finish_turn 注入提醒"改为 follow-up 队列：`finish_turn` 只能改"继续/结束"，
+    在其中塞消息不会经过 `message_start`/`message_end`，既不落盘也不进 Agent 状态。
+11. 学习文档 `docs/learning/026-loop-guards.md`，PARITY P-91–P-95 与 README 参数表同步。
+
+验证结果：
+
+```text
+uv run pytest packages/pi-agent/tests/test_agent_loop_guards.py -q      19 passed
+uv run pytest packages/pi-coding-agent/tests/session/test_completion_evidence.py \
+  packages/pi-coding-agent/tests/repl/test_render.py -q                 56 passed
+uv run pytest tests/cli/test_loop_guard.py -q                           12 passed
+uv run pytest -q                                                        1098 passed, 24 deselected
+make verify                                                             ruff / format / pyright 全通过
+uv run --env-file .env pytest tests/cli/test_loop_guard_live.py -m network -q -s
+                                                                        2 passed（4 次请求）
+```
+
+真实端点：`--max-turns 1` 下 DeepSeek 完成一次 `bash` 往返后第二次请求被拦，进程退出码 1；
+写文件后声称完成时收到一次追问，第二次回答明确写出"改动未经验证"。
+
+反向实验：撤掉 `admit_turn`/`admit_request` 让 5 条用例变红（无限脚本那条以超时告负）；
+`_reject_repeated_calls` 恒返回空让 6 条用例变红；`_should_remind_verification` 恒为假
+让 4 条用例变红（2 条会话级、2 条进程级，`unverified` 标记仍然为真）。
+
 ## S25 MCP 客户端没有接入产品装配
 
 ### 现象与证据

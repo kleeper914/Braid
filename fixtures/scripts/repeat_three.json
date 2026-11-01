@@ -1,0 +1,10 @@
+{
+  "description": "S24 同一次调用连续三次：第 3 次必须被护栏拦下，之后模型收尾",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    { "tool_calls": [{ "id": "call_1", "name": "bash", "arguments": { "command": "echo same" } }], "stop_reason": "toolUse" },
+    { "tool_calls": [{ "id": "call_2", "name": "bash", "arguments": { "command": "echo same" } }], "stop_reason": "toolUse" },
+    { "tool_calls": [{ "id": "call_3", "name": "bash", "arguments": { "command": "echo same" } }], "stop_reason": "toolUse" },
+    { "text": "被拦下之后我改用别的办法。", "stop_reason": "stop" }
+  ]
+}
