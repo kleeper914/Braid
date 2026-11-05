@@ -212,6 +212,16 @@
 | P-94 | 完成证据 | 没有；Stop hook 是扩展点，产品不带"先跑测试再收尾"的策略 | 会话层记录 `write`/`edit` 的成功改动与看起来像检查的 `bash` 命令；有改动无验证时追问一次，并在 `completion_evidence` 事件里标记 `unverified` | 比 OpenHands 的 goal judge 便宜（不额外调用模型），代价是判据只到"有没有跑过检查"，证明不了"检查是否覆盖了改动"。详见 `docs/learning/026` §3.4 的四级对照 | `test_write_then_claiming_tests_passed_triggers_one_reminder`、`test_verification_command_suppresses_the_reminder`、`tests/cli/test_loop_guard.py::test_unverified_write_is_marked_on_stderr_and_in_the_stream` |
 | P-95 | 追问次数 | Stop hook 可连续阻断，8 次后强制放行（`CLAUDE_CODE_STOP_HOOK_BLOCK_CAP`） | 一次，`reminder_sent` 记录在本次 run 上 | 提醒的价值在第一次；第二次开始是会话在与模型对峙，成本由用户承担。代价：模型第一次敷衍、第二次才认真时，会话不会追问第二次 | `test_second_refusal_does_not_produce_a_second_reminder` |
 
+### S25 MCP 接入产品
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-96 | MCP 传输范围 | `StreamableHttpTransport` + OAuth 动态客户端注册（`extensions/mcp/oauth.ts`，558 行） | 只有本地 stdio；`url` 条目在读配置阶段报错 | `pi_mcp` 只有 stdio 实现，接一个"能读进配置、连不上"的远程分支只会把故障推迟到握手超时。代价：想把远程 MCP 服务器接进来的人现在没有入口，读配置时会看到明确错误 | `test_http_entry_is_rejected_explicitly` |
+| P-97 | 工具暴露级别 | 四级 `exposure`（`codemode` / `deferred` / `direct` / `hidden`），撤下的工具以 `hidden` 重新注册（`index.ts:456-462`） | 只有"直接声明给模型"；撤下的工具用新增的 `ExtensionAPI.unregister_tool` 真正移除 | 本仓库没有 codemode 与工具搜索，四个级别里三个没有语义。移除比 `hidden` 更彻底：循环下一次请求就会按声明差异告诉模型"这个工具没了"。代价：`exposure` / `toolExposure` 两个配置键被忽略 | `test_list_changed_refreshes_the_registered_tools` |
+| P-98 | 项目配置的覆盖语义 | 项目条目只写 `enabled` / `exposure` / `toolExposure` 时按键覆盖同名全局条目，其余字段沿用全局（`config.ts:73-77`） | 同名条目**整体替换** | 覆盖语义的价值在"项目里关掉一台全局服务器"；本切片没有启用/禁用动作，先引入半套规则会让"为什么我的 args 没了"变成常见困惑。代价：项目文件里写 `{"enabled": false}` 会因为缺 `command` 报错，要关掉它得写完整条目或不写 | `test_project_entry_replaces_global_entry` |
+| P-99 | 服务端 instructions | 握手拿到的 `instructions` 进 `mcp_servers` 提示词节，作为该服务器工具的集体说明（`index.ts:390-397`） | 读进 `McpServerConnection.instructions`，不进提示词 | 提示词分节是全局的（`build_system_prompt_sections`），加一节要同时决定预算、缓存前缀与压缩处理；本切片只保证工具本身可用。代价：模型看不到服务端写的"这批工具怎么配合使用" | `test_connect_lists_tools_and_records_status`（断言存下来了） |
+| P-100 | 工具结果的长度上限 | 文本超 20KB 掐中间、落盘全文并给出路径，二进制资源落盘（`tools.ts:200-260`） | 原样进转录 | 截断要同时决定落盘位置与生命周期（S32 的输出目录尚未建立），半套实现会留下无人清理的临时文件。代价：一条超大工具结果会一次性把上下文推过压缩阈值 | `test_result_maps_to_model_content_and_details`（只固定映射本身） |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：

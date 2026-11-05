@@ -31,6 +31,7 @@ from pi_ai.types import ImageContent, TextContent
 from pi_mcp import (
     McpClient,
     McpClientOptions,
+    McpRequestOptions,
     McpTool,
     StdioTransport,
     StdioTransportOptions,
@@ -73,10 +74,11 @@ def mcp_tool_to_agent_tool(
         signal: CancelToken | None,
         on_update: object,
     ) -> AgentToolResult:
-        del tool_call_id, signal, on_update
+        del tool_call_id, on_update
         if call_log is not None:
             call_log.append((tool.name, dict(args)))
-        result = await client.call_tool(tool.name, args)
+        # 取消令牌必须传下去：丢了它，Ctrl+C 之后要等满整条请求超时。
+        result = await client.call_tool(tool.name, args, McpRequestOptions(cancel=signal))
         content: list[TextContent | ImageContent] = list(to_llm_content(result))
         return AgentToolResult(content=content, is_error=result.is_error)
 

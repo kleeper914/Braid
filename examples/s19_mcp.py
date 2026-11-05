@@ -80,7 +80,7 @@ def section(title: str) -> None:
 
 
 def mcp_tool_to_agent_tool(tool: McpTool, client: McpClient) -> AgentTool:
-    """适配层：MCP 工具 → Agent 工具（生产里这属于使用方，见学习文档 021 §2.3）。"""
+    """适配层：MCP 工具 → Agent 工具（生产版本见 pi_coding_agent.mcp.runtime）。"""
 
     async def execute(
         tool_call_id: str,
@@ -88,8 +88,9 @@ def mcp_tool_to_agent_tool(tool: McpTool, client: McpClient) -> AgentTool:
         signal: CancelToken | None,
         on_update: object,
     ) -> AgentToolResult:
-        del tool_call_id, signal, on_update
-        result = await client.call_tool(tool.name, args)
+        del tool_call_id, on_update
+        # 取消令牌必须传下去：丢了它，Ctrl+C 之后要等满整条请求超时。
+        result = await client.call_tool(tool.name, args, McpRequestOptions(cancel=signal))
         content: list[TextContent | ImageContent] = list(to_llm_content(result))
         return AgentToolResult(content=content, is_error=result.is_error)
 

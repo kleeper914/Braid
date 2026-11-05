@@ -6,6 +6,7 @@ requires-python = ">=3.12"
 dependencies = [
     "pi-ai",
     "pi-agent",
+    "pi-mcp",
     "pathspec>=0.12",
     "prompt-toolkit>=3.0",
     "wcwidth>=0.2",
@@ -14,6 +15,7 @@ dependencies = [
 [tool.uv.sources]
 pi-ai = { workspace = true }
 pi-agent = { workspace = true }
+pi-mcp = { workspace = true }
 
 [build-system]
 requires = ["uv_build>=0.11,<0.12"]

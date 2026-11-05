@@ -9,9 +9,17 @@
   - ``add`` → 文本结果 + ``structuredContent``（结构化结果兜底路径）；
   - ``fail_tool`` → ``isError: true`` 的结果（工具语义失败，非 JSON-RPC 错误）；
   - ``hang`` → 永不响应（测试超时/取消/进程崩溃）；
-- ``ping`` → 空结果；
-- 环境变量 ``FAKE_MCP_EXIT_ON_CALL=<tool>``：调用指定工具后立即 ``os._exit(1)``
+- ``ping`` → 空结果。
+
+两个环境变量驱动额外行为：
+
+- ``FAKE_MCP_EXIT_ON_CALL=<tool>``：调用指定工具后立即 ``os._exit(1)``
   （测试"进程崩溃时待处理请求收到错误"）。
+- ``FAKE_MCP_PID_FILE=<path>``：启动时把自己的 pid 写进这个文件，
+  供"进程退出后子进程不残留"的断言使用。
+
+``FAKE_MCP_DYNAMIC_TOOLS=1`` 时多一个 ``set_tools`` 工具：调用后把工具表换成
+给定的名字，并发一条 ``notifications/tools/list_changed``（测试客户端刷新工具表）。
 """
 
 from __future__ import annotations
@@ -23,7 +31,12 @@ import sys
 # stderr 横幅：客户端据此验证 stderr 截留（对应上游 "stdio fixture ready"）。
 print("fake mcp server ready", file=sys.stderr, flush=True)
 
-TOOLS = [
+_pid_file = os.environ.get("FAKE_MCP_PID_FILE")
+if _pid_file:
+    with open(_pid_file, "w", encoding="utf-8") as handle:
+        handle.write(str(os.getpid()))
+
+CATALOG = [
     {
         "name": "echo",
         "description": "原样回显文本",
@@ -45,6 +58,27 @@ TOOLS = [
     {"name": "fail_tool", "description": "总是报工具错误", "inputSchema": {"type": "object"}},
     {"name": "hang", "description": "永不返回", "inputSchema": {"type": "object"}},
 ]
+
+SET_TOOLS = {
+    "name": "set_tools",
+    "description": "把工具表换成给定的名字，并通知客户端",
+    "inputSchema": {
+        "type": "object",
+        "properties": {"names": {"type": "array", "items": {"type": "string"}}},
+        "required": ["names"],
+    },
+}
+
+#: 一段 4000 字的工具描述：验证客户端把模型可见的描述截到上限。
+LONG_DESC = {
+    "name": "long_desc",
+    "description": "很长的描述。" * 800,
+    "inputSchema": {"type": "object"},
+}
+
+DYNAMIC = bool(os.environ.get("FAKE_MCP_DYNAMIC_TOOLS"))
+
+TOOLS = [*CATALOG, SET_TOOLS, LONG_DESC] if DYNAMIC else list(CATALOG)
 
 
 def send(message: dict[str, object]) -> None:
@@ -85,6 +119,10 @@ def handle(request: dict[str, object]) -> None:
                 ],
                 "structuredContent": {"sum": int(value) if value.is_integer() else value},
             }
+        elif name == "set_tools":
+            replace_tools(arguments.get("names") or [])
+            send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+            result = {"content": [{"type": "text", "text": json.dumps(TOOLS_NAMES)}]}
         elif name == "fail_tool":
             result = {
                 "content": [{"type": "text", "text": "工具内部失败：演示用"}],
@@ -106,6 +144,23 @@ def handle(request: dict[str, object]) -> None:
         )
         return
     send({"jsonrpc": "2.0", "id": request_id, "result": result})
+
+
+TOOLS_NAMES: list[str] = []
+
+
+def replace_tools(names: object) -> None:
+    """把工具表换成 ``names`` 里列出的那些，``set_tools`` 自己保留。
+
+    只认 ``CATALOG`` 里的名字：拼错的名字被忽略，而不是造出一个不存在的工具。
+    """
+    global TOOLS
+    assert isinstance(names, list)
+    wanted = {name for name in names if isinstance(name, str)}
+    selected = [tool for tool in CATALOG if tool["name"] in wanted]
+    TOOLS = [*selected, SET_TOOLS, LONG_DESC] if DYNAMIC else selected
+    TOOLS_NAMES.clear()
+    TOOLS_NAMES.extend(str(tool["name"]) for tool in TOOLS)
 
 
 def main() -> None:

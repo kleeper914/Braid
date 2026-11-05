@@ -18,6 +18,8 @@ pi-py [options] [--] [@files...] [message...]
   --session-dir DIR            会话目录（默认 ~/.pi/agent/sessions/--cwd编码--）
   --tools LIST                 逗号分隔的工具白名单（默认全部七个）
   --extension PATH             加载一个扩展文件（Python，模块级 activate(api)），可重复
+  --mcp NAME                   只启用指定的 MCP 服务器（配置文件里定义），可重复
+  --no-mcp                     不连接任何 MCP 服务器
   --cwd PATH                   工作目录（工具与 @file 的基准）
   --no-context-files           不加载 AGENTS.md / CLAUDE.md
   --append-system-prompt TEXT  追加系统提示词（存在的文件读正文），可重复
@@ -73,6 +75,17 @@ Python 侧手写同样形状的单遍扫描，保持与上游逐分支对齐。
 
 压缩摘要不走这条路径：摘要请求不设 ``max_tokens``（见
 :mod:`pi_coding_agent.compaction.summarize`），它要用满模型自己的输出上限。
+
+## MCP 服务器
+
+配置写在 ``~/.pi/agent/mcp.json``（全局）与 ``<cwd>/.pi/mcp.json``（项目），形状是
+其它 MCP 客户端共用的 ``mcpServers`` 对象（见 :mod:`pi_coding_agent.mcp.config`）。
+默认连接全部条目；``--mcp NAME`` 只启用指定的几个，``--no-mcp`` 一个都不连。
+
+连接发生在装配之前：``--tools`` 白名单要能校验 ``mcp__<server>__<tool>`` 这样的名字，
+就必须先知道服务端声明了哪些工具。连不上的服务器只在 stderr 留一行原因并跳过——
+一个暂时起不来的外部进程不该让整个 CLI 退不出去。会话释放（``session_shutdown``）
+时关闭全部连接；REPL 的 ``/clear`` 之后下一次工具调用会重连。
 
 ## 真实模式与离线模式
 
@@ -131,6 +144,7 @@ from pi_ai.types import (
 from pi_ai.utils.clock import Clock
 from pi_coding_agent.compaction.prepare import DEFAULT_COMPACTION_SETTINGS
 from pi_coding_agent.extensions import ExtensionError, ExtensionLoadError, ExtensionRunner
+from pi_coding_agent.mcp import McpRuntime, load_mcp_config
 from pi_coding_agent.messages import convert_to_llm
 from pi_coding_agent.modes import (
     NewSessionFn,
@@ -177,6 +191,8 @@ USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问、JSON 事件流、
   --session-dir DIR        会话存储目录
   --tools LIST             逗号分隔的工具白名单（默认 read,write,edit,bash,grep,find,ls）
   --extension PATH         加载一个扩展文件（Python 模块，需定义 activate(api)），可重复
+  --mcp NAME               只启用指定的 MCP 服务器（配置文件里定义），可重复
+  --no-mcp                 不连接任何 MCP 服务器
   --cwd PATH               工作目录（默认当前目录）
   --no-context-files       不加载 AGENTS.md / CLAUDE.md（别名 -nc、--no-project-context）
   --append-system-prompt T 追加一段系统提示词；T 是已存在的文件时读它的正文，可重复
@@ -200,6 +216,10 @@ USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问、JSON 事件流、
   # 带扩展（扩展可以加工具、改提示词、拦工具调用）
   python -m pi_coding_agent.cli -p "现在几点？" --model deepseek/deepseek-chat \\
       --extension examples/extensions/clock_tool.py
+
+  # 接 MCP 服务器（配置写在 ~/.pi/agent/mcp.json 或 .pi/mcp.json）
+  python -m pi_coding_agent.cli -p "用 add 算一下 3+4" --model deepseek/deepseek-chat \\
+      --mcp fake
 
   # 交互式 REPL（离线 faux；stdin 是管道时逐行驱动）
   python -m pi_coding_agent.cli --repl --model faux/faux-1 \\
@@ -255,6 +275,8 @@ class CliArgs:
     session_dir: str | None = None
     tools: str | None = None
     extensions: list[str] = field(default_factory=list[str])
+    mcp: list[str] = field(default_factory=list[str])
+    no_mcp: bool = False
     cwd: str | None = None
     no_context_files: bool = False
     append_system_prompt: list[str] = field(default_factory=list[str])
@@ -373,6 +395,14 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
             else:
                 args.extensions.append(values[i + 1])
                 i += 1
+        elif arg == "--mcp":
+            if i + 1 >= len(values):
+                args.error("--mcp requires a server name")
+            else:
+                args.mcp.append(values[i + 1])
+                i += 1
+        elif arg == "--no-mcp":
+            args.no_mcp = True
         elif arg == "--cwd":
             if i + 1 >= len(values):
                 args.error("--cwd requires a value")
@@ -683,7 +713,9 @@ def _write_line(stream: TextIO, line: str) -> None:
     print(line, file=stream, flush=True)
 
 
-async def _run_rpc(*, session: AgentSession, new_session: NewSessionFn) -> int:
+async def _run_rpc(
+    *, session: AgentSession, new_session: NewSessionFn, mcp: McpRuntime | None = None
+) -> int:
     """跑到 stdin 关闭。退出码恒 0：协议内的失败都是响应，不是进程失败。
 
     ``redirect_stdout`` 对应上游 ``takeOverStdout()``：任何"顺手 print 一句"的代码
@@ -692,9 +724,41 @@ async def _run_rpc(*, session: AgentSession, new_session: NewSessionFn) -> int:
     """
     stdout = sys.stdout
     with contextlib.redirect_stdout(sys.stderr):
-        server = RpcServer(session=session, new_session=new_session)
+        server = RpcServer(session=session, new_session=new_session, mcp=mcp)
         await server.run(_stdin_chunks(), _record_writer(stdout))
     return 0
+
+
+async def _connect_mcp(args: CliArgs, cwd: str) -> McpRuntime | None:
+    """读 MCP 配置并连接选中的服务器。没有服务器时返回 ``None``。
+
+    配置错误写 stderr 后继续：一条写坏的条目不该让整个进程起不来。``--mcp`` 指名的
+    服务器不存在则是用法错误——用户明确要的东西给不出来，退出比"少了一个工具"清楚。
+
+    连接失败同样只写 stderr：服务器状态记在运行时里，``/mcp`` 与 ``mcp_status``
+    能看到原因，模型只是少了那批工具。
+    """
+    if args.no_mcp:
+        return None
+    loaded = load_mcp_config(_agent_dir(), cwd)
+    for message in loaded.errors:
+        print(f"{APP_NAME}: {message}", file=sys.stderr)
+    if args.mcp:
+        missing = [name for name in args.mcp if name not in loaded.servers]
+        if missing:
+            known = ", ".join(sorted(loaded.servers)) or "（配置里没有服务器）"
+            raise CliError(f"未知 MCP 服务器: {', '.join(missing)}（可用: {known}）")
+        selected = [loaded.servers[name] for name in dict.fromkeys(args.mcp)]
+    else:
+        selected = list(loaded.servers.values())
+    if not selected:
+        return None
+    runtime = McpRuntime(selected, cwd=cwd)
+    await runtime.connect()
+    for status in runtime.statuses():
+        if status.error is not None:
+            print(f"{APP_NAME}: MCP 服务器 {status.name} 连接失败：{status.error}", file=sys.stderr)
+    return runtime
 
 
 async def run_cli(argv: Sequence[str]) -> int:
@@ -747,187 +811,203 @@ async def run_cli(argv: Sequence[str]) -> int:
         models = _deepseek_models()
     agent_model = _resolve_model(models, provider_name, model_id)
 
-    # ---- 工具白名单
-    all_tools = create_encoding_tools(cwd)
-    if args.tools is not None:
-        wanted = {name.strip() for name in args.tools.split(",") if name.strip()}
-        known = {tool.name for tool in all_tools}
-        unknown = wanted - known
-        if unknown:
-            raise CliError(
-                f"未知工具: {', '.join(sorted(unknown))}（可用: {', '.join(sorted(known))}）"
-            )
-        tools = [tool for tool in all_tools if tool.name in wanted]
-    else:
-        tools = all_tools
-
-    # ---- 项目上下文：全局 AGENTS.md → 外层目录 → cwd，顺序由加载器保证。
-    # 一次装配只读一次，`/clear` 与 `new_session` 复用同一份；会话中途改文件属于
-    # 资源重载，下一次进程启动才生效。
-    context_files = (
-        [] if args.no_context_files else load_project_context_files(cwd, agent_dir=_agent_dir())
-    )
-    appended = [_prompt_input(value) for value in args.append_system_prompt]
-    append_prompt = "\n\n".join(text for text in appended if text.strip())
-
-    names = [tool.name for tool in tools]
-    builder = PromptBuilder(
-        cwd=cwd,
-        tools=tools,
-        tool_snippets={name: PROMPT_SNIPPETS[name] for name in names},
-        tool_guidelines={
-            name: PROMPT_GUIDELINES[name] for name in names if name in PROMPT_GUIDELINES
-        },
-        context_files=context_files,
-        append_system_prompt=append_prompt,
-        clock=clock,
-    )
-
-    # ---- 扩展（S18）：装载期失败直接退出（配置错了就该停下），运行期失败由会话隔离。
-    extension_runner: ExtensionRunner | None = None
-    if args.extensions:
-        runner = ExtensionRunner()
-        unsubscribe_load_errors = runner.on_error(_print_extension_error)
-        try:
-            for path in args.extensions:
-                try:
-                    await runner.load_module(path)
-                except ExtensionLoadError as exc:
-                    raise CliError(str(exc)) from exc
-        finally:
-            unsubscribe_load_errors()
-        extension_runner = runner
-
-    def build_session(target: SessionManager, *, compaction: bool = False) -> AgentSession:
-        """按当前装配参数为新会话造一个 Agent。
-
-        ``/resume`` 与 ``/clear`` 会换掉 ``SessionManager``，但 Provider、工具、
-        提示词、时钟都是同一套——所以装配写成一个闭包，而不是复制一份。REPL 只拿到
-        "给一个 manager，还我一个 session" 的契约（见 ``modes/repl.py``）。
-        """
-        agent = Agent(
-            stream_fn=models.stream,
-            model=agent_model,
-            thinking_level=args.thinking,
-            clock=clock,
-            convert_to_llm=convert_to_llm,
-            # None 表示不设上限：Provider 用模型目录的 max_tokens 填请求体。
-            stream_options=SimpleStreamOptions(max_tokens=args.max_tokens),
-            # 没给 --max-turns 时用内核默认值；``None`` 在这里表示"不设上限"，
-            # 与"没指定"是两件事，所以显式取默认常量。
-            max_turns=args.max_turns if args.max_turns is not None else DEFAULT_MAX_TURNS,
-        )
-        return AgentSession(
-            agent=agent,
-            session=target,
-            models=models,
-            prompt_builder=builder,
-            clock=clock,
-            # REPL 的会话活得更久，需要 /compact 与自动压缩（S15）；print 模式一次性
-            # 往返用不上，保持 S13 的行为不变。
-            compaction_settings=DEFAULT_COMPACTION_SETTINGS if compaction else None,
-            extensions=extension_runner,
-        )
-
-    # ---- 会话：--session 恢复；--no-session 内存；默认按 cwd 编码目录新建。
-    # clock 与 Agent 同源：faux 模式下 header 时间戳也可复现。
-    if args.session is not None:
-        try:
-            manager = SessionManager.open(args.session)
-        except (OSError, ValueError) as exc:
-            raise CliError(f"无法打开会话 {args.session}: {exc}") from exc
-    elif args.no_session:
-        manager = SessionManager.in_memory(cwd, clock=clock)
-    else:
-        manager = SessionManager.create(cwd, args.session_dir, clock=clock)
-
-    # REPL 与 RPC 的会话活得更久，需要 compact 与自动压缩（S15）；print 模式一次性
-    # 往返用不上，保持 S13 的行为不变。
-    session = build_session(manager, compaction=args.repl or args.mode == "rpc")
-
-    # ---- RPC（S17）：长驻进程，stdin 是命令通道，不能走下面的"管道内容前置"。
-    if args.mode == "rpc":
-
-        async def new_session(current: AgentSession, parent: str | None) -> AgentSession:
-            return _rpc_new_session(build_session, current, parent, clock)
-
-        return await _run_rpc(session=session, new_session=new_session)
-
-    # ---- 交互式 REPL（S16）：与 -p / --repl 之外的模式互斥，且这里不能碰 stdin 的
-    # "管道内容前置"逻辑——stdin 是 REPL 的输入源，读走一行就少一行。
-    if args.repl:
-        style = RenderStyle(width=_terminal_width(), color=sys.stdout.isatty())
-        renderer = StreamRenderer(style=style, live=style.color)
-        repl_input: ReplInput
-        if sys.stdin.isatty():
-            command_names = [spec.name for spec in SPECS]
-            if extension_runner is not None:
-                command_names.extend(extension_runner.commands())
-            repl_input = PromptToolkitInput(
-                commands=[f"/{name}" for name in command_names],
-                history_path=_history_path(),
-            )
-        else:
-            repl_input = StdinInput(sys.stdin, renderer)
-        repl = Repl(
-            session=session,
-            build_session=lambda target: build_session(target, compaction=True),
-            models=models,
-            input=repl_input,
-            renderer=renderer,
-            options=ReplOptions(width=style.width, color=style.color),
-            clock=clock,
-        )
-        file_text, _ = _load_file_args(args.file_args, cwd)
-        parts = [part for part in (file_text, *args.messages) if part]
-        return await repl.run("\n\n".join(parts) if parts else None)
-
-    # ---- SIGINT：第一次取消当前 run（退出码 130）；第二次强制退出。
-    # abort 任务保存在列表里：asyncio 只持弱引用，无人引用的任务可能被 GC。
-    loop = asyncio.get_running_loop()
-    interrupted = [0]
-    abort_task: list[asyncio.Task[None]] = []
-
-    def on_sigint() -> None:
-        interrupted[0] += 1
-        if interrupted[0] >= 2:
-            os._exit(SIGINT_EXIT_CODE)
-        abort_task.append(loop.create_task(session.abort()))
-
-    loop.add_signal_handler(signal.SIGINT, on_sigint)
-
-    # ---- 提示组装：stdin 前置、@file 拼接、位置参数按序
-    initial: str | None = None
-    images: list[ImageContent] = []
-    file_text, file_images = _load_file_args(args.file_args, cwd)
-    images.extend(file_images)
-    stdin_text = _stdin_text()
-    prompts = list(args.messages)
-    head_parts = [part for part in (stdin_text, file_text) if part]
-    if prompts:
-        initial = "\n\n".join([*head_parts, prompts[0]]) if head_parts else prompts[0]
-        prompts = prompts[1:]
-    elif head_parts:
-        initial = "\n\n".join(head_parts)
-
-    if initial is None and not prompts:
-        print(
-            '没有提供提示。用法: python -m pi_coding_agent.cli -p "问题" [选项]',
-            file=sys.stderr,
-        )
-        await session.dispose()
-        return 1
-
+    # ---- MCP 服务器（S25）：先连上，工具名才能进 --tools 白名单的校验。
+    # 从这里往后所有路径都在 try/finally 里：装配中途的配置错误也要把子进程收掉，
+    # 否则一个写错的 --tools 会留下一个没人管的 MCP 服务端。
+    mcp_runtime = await _connect_mcp(args, cwd)
     try:
-        options = PrintModeOptions(
-            mode=args.mode, messages=prompts, initial_message=initial, initial_images=images
+        # ---- 工具白名单（内建七件套 + MCP 工具）
+        all_tools = create_encoding_tools(cwd)
+        mcp_names = set(mcp_runtime.tool_names()) if mcp_runtime is not None else set[str]()
+        if args.tools is not None:
+            wanted = {name.strip() for name in args.tools.split(",") if name.strip()}
+            known = {tool.name for tool in all_tools} | mcp_names
+            unknown = wanted - known
+            if unknown:
+                raise CliError(
+                    f"未知工具: {', '.join(sorted(unknown))}（可用: {', '.join(sorted(known))}）"
+                )
+            tools = [tool for tool in all_tools if tool.name in wanted]
+            if mcp_runtime is not None:
+                mcp_runtime.set_tool_filter(wanted)
+        else:
+            tools = all_tools
+
+        # ---- 项目上下文：全局 AGENTS.md → 外层目录 → cwd，顺序由加载器保证。
+        # 一次装配只读一次，`/clear` 与 `new_session` 复用同一份；会话中途改文件属于
+        # 资源重载，下一次进程启动才生效。
+        context_files = (
+            [] if args.no_context_files else load_project_context_files(cwd, agent_dir=_agent_dir())
         )
-        exit_code = await run_print_mode(session, options)
-        if interrupted[0]:
-            exit_code = SIGINT_EXIT_CODE
-        return exit_code
+        appended = [_prompt_input(value) for value in args.append_system_prompt]
+        append_prompt = "\n\n".join(text for text in appended if text.strip())
+
+        names = [tool.name for tool in tools]
+        builder = PromptBuilder(
+            cwd=cwd,
+            tools=tools,
+            tool_snippets={name: PROMPT_SNIPPETS[name] for name in names},
+            tool_guidelines={
+                name: PROMPT_GUIDELINES[name] for name in names if name in PROMPT_GUIDELINES
+            },
+            context_files=context_files,
+            append_system_prompt=append_prompt,
+            clock=clock,
+        )
+
+        # ---- 扩展（S18）：装载期失败直接退出（配置错了就该停下），运行期失败由会话隔离。
+        # MCP 运行时也是一个扩展（见 mcp/runtime.py），排在文件扩展之前：它的工具名带
+        # mcp__ 前缀，重名的机会只来自另一个 MCP 服务器。
+        extension_runner: ExtensionRunner | None = None
+        if args.extensions or mcp_runtime is not None:
+            runner = ExtensionRunner()
+            unsubscribe_load_errors = runner.on_error(_print_extension_error)
+            try:
+                if mcp_runtime is not None:
+                    await runner.load(mcp_runtime)
+                for path in args.extensions:
+                    try:
+                        await runner.load_module(path)
+                    except ExtensionLoadError as exc:
+                        raise CliError(str(exc)) from exc
+            finally:
+                unsubscribe_load_errors()
+            extension_runner = runner
+
+        def build_session(target: SessionManager, *, compaction: bool = False) -> AgentSession:
+            """按当前装配参数为新会话造一个 Agent。
+
+            ``/resume`` 与 ``/clear`` 会换掉 ``SessionManager``，但 Provider、工具、
+            提示词、时钟都是同一套——所以装配写成一个闭包，而不是复制一份。REPL 只拿到
+            "给一个 manager，还我一个 session" 的契约（见 ``modes/repl.py``）。
+            """
+            agent = Agent(
+                stream_fn=models.stream,
+                model=agent_model,
+                thinking_level=args.thinking,
+                clock=clock,
+                convert_to_llm=convert_to_llm,
+                # None 表示不设上限：Provider 用模型目录的 max_tokens 填请求体。
+                stream_options=SimpleStreamOptions(max_tokens=args.max_tokens),
+                # 没给 --max-turns 时用内核默认值；``None`` 在这里表示"不设上限"，
+                # 与"没指定"是两件事，所以显式取默认常量。
+                max_turns=args.max_turns if args.max_turns is not None else DEFAULT_MAX_TURNS,
+            )
+            return AgentSession(
+                agent=agent,
+                session=target,
+                models=models,
+                prompt_builder=builder,
+                clock=clock,
+                # REPL 的会话活得更久，需要 /compact 与自动压缩（S15）；print 模式一次性
+                # 往返用不上，保持 S13 的行为不变。
+                compaction_settings=DEFAULT_COMPACTION_SETTINGS if compaction else None,
+                extensions=extension_runner,
+            )
+
+        # ---- 会话：--session 恢复；--no-session 内存；默认按 cwd 编码目录新建。
+        # clock 与 Agent 同源：faux 模式下 header 时间戳也可复现。
+        if args.session is not None:
+            try:
+                manager = SessionManager.open(args.session)
+            except (OSError, ValueError) as exc:
+                raise CliError(f"无法打开会话 {args.session}: {exc}") from exc
+        elif args.no_session:
+            manager = SessionManager.in_memory(cwd, clock=clock)
+        else:
+            manager = SessionManager.create(cwd, args.session_dir, clock=clock)
+
+        # REPL 与 RPC 的会话活得更久，需要 compact 与自动压缩（S15）；print 模式一次性
+        # 往返用不上，保持 S13 的行为不变。
+        session = build_session(manager, compaction=args.repl or args.mode == "rpc")
+
+        # ---- RPC（S17）：长驻进程，stdin 是命令通道，不能走下面的"管道内容前置"。
+        if args.mode == "rpc":
+
+            async def new_session(current: AgentSession, parent: str | None) -> AgentSession:
+                return _rpc_new_session(build_session, current, parent, clock)
+
+            return await _run_rpc(session=session, new_session=new_session, mcp=mcp_runtime)
+
+        # ---- 交互式 REPL（S16）：与 -p / --repl 之外的模式互斥，且这里不能碰 stdin 的
+        # "管道内容前置"逻辑——stdin 是 REPL 的输入源，读走一行就少一行。
+        if args.repl:
+            style = RenderStyle(width=_terminal_width(), color=sys.stdout.isatty())
+            renderer = StreamRenderer(style=style, live=style.color)
+            repl_input: ReplInput
+            if sys.stdin.isatty():
+                command_names = [spec.name for spec in SPECS]
+                if extension_runner is not None:
+                    command_names.extend(extension_runner.commands())
+                repl_input = PromptToolkitInput(
+                    commands=[f"/{name}" for name in command_names],
+                    history_path=_history_path(),
+                )
+            else:
+                repl_input = StdinInput(sys.stdin, renderer)
+            repl = Repl(
+                session=session,
+                build_session=lambda target: build_session(target, compaction=True),
+                models=models,
+                input=repl_input,
+                renderer=renderer,
+                options=ReplOptions(width=style.width, color=style.color),
+                clock=clock,
+                mcp=mcp_runtime,
+            )
+            file_text, _ = _load_file_args(args.file_args, cwd)
+            parts = [part for part in (file_text, *args.messages) if part]
+            return await repl.run("\n\n".join(parts) if parts else None)
+
+        # ---- SIGINT：第一次取消当前 run（退出码 130）；第二次强制退出。
+        # abort 任务保存在列表里：asyncio 只持弱引用，无人引用的任务可能被 GC。
+        loop = asyncio.get_running_loop()
+        interrupted = [0]
+        abort_task: list[asyncio.Task[None]] = []
+
+        def on_sigint() -> None:
+            interrupted[0] += 1
+            if interrupted[0] >= 2:
+                os._exit(SIGINT_EXIT_CODE)
+            abort_task.append(loop.create_task(session.abort()))
+
+        loop.add_signal_handler(signal.SIGINT, on_sigint)
+
+        # ---- 提示组装：stdin 前置、@file 拼接、位置参数按序
+        initial: str | None = None
+        images: list[ImageContent] = []
+        file_text, file_images = _load_file_args(args.file_args, cwd)
+        images.extend(file_images)
+        stdin_text = _stdin_text()
+        prompts = list(args.messages)
+        head_parts = [part for part in (stdin_text, file_text) if part]
+        if prompts:
+            initial = "\n\n".join([*head_parts, prompts[0]]) if head_parts else prompts[0]
+            prompts = prompts[1:]
+        elif head_parts:
+            initial = "\n\n".join(head_parts)
+
+        if initial is None and not prompts:
+            print(
+                '没有提供提示。用法: python -m pi_coding_agent.cli -p "问题" [选项]',
+                file=sys.stderr,
+            )
+            await session.dispose()
+            return 1
+
+        try:
+            options = PrintModeOptions(
+                mode=args.mode, messages=prompts, initial_message=initial, initial_images=images
+            )
+            exit_code = await run_print_mode(session, options)
+            if interrupted[0]:
+                exit_code = SIGINT_EXIT_CODE
+            return exit_code
+        finally:
+            loop.remove_signal_handler(signal.SIGINT)
     finally:
-        loop.remove_signal_handler(signal.SIGINT)
+        if mcp_runtime is not None:
+            await mcp_runtime.close()
 
 
 def main(argv: Sequence[str] | None = None) -> int:

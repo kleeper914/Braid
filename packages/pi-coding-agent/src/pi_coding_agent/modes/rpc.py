@@ -7,7 +7,7 @@ Python 侧保持同样的三段划分，只是把类型联合换成一次 ``matc
 
 ## 三类记录
 
-- **命令**（stdin）：``{"id"?: str, "type": str, ...}``，本切片支持 10 个类型；
+- **命令**（stdin）：``{"id"?: str, "type": str, ...}``，本切片支持 11 个类型；
 - **响应**（stdout）：``{"id"?: str, "type": "response", "command": str, "success": bool}``，
   成功时带 ``data``，失败时带 ``error``；
 - **事件**（stdout）：与 ``--mode json`` 完全同形（:func:`session_event_to_wire`），
@@ -46,6 +46,7 @@ from typing import Any, Final, cast
 
 from pi_ai.types import ImageContent, JsonValue, Model, ModelThinkingLevel
 from pi_coding_agent.compaction.summarize import SummarizationError
+from pi_coding_agent.mcp import McpRuntime, McpServerStatus
 from pi_coding_agent.modes.json_mode import (
     compaction_result_to_wire,
     session_event_to_wire,
@@ -169,6 +170,23 @@ def _model_to_wire(model: Model) -> JsonRecord:
     }
 
 
+def _mcp_status_to_wire(status: McpServerStatus) -> JsonRecord:
+    """一个 MCP 服务器的状态 → wire。
+
+    ``tools`` 是注册名（``mcp__<server>__<tool>``），与模型看到的声明一致；
+    ``error`` 只在有错时出现，客户端不必区分 ``null`` 与缺字段。
+    """
+    record: JsonRecord = {
+        "name": status.name,
+        "state": status.state,
+        "toolCount": status.tool_count,
+        "tools": list(status.tools),
+    }
+    if status.error is not None:
+        record["error"] = status.error
+    return record
+
+
 def _require_str(command: Mapping[str, JsonValue], key: str, kind: str) -> str:
     """必填字符串字段。缺了或类型不对都算客户端的问题，直接回一条错误响应。"""
     value = command.get(key)
@@ -215,6 +233,7 @@ class RpcServer:
     :param session: 初始会话。``new_session`` 之后指向新的那个。
     :param new_session: 造新会话的回调。``None`` 表示这个运行时没有会话管理能力，
         ``new_session`` 命令会回一条错误响应，不假装成功。
+    :param mcp: MCP 运行时。``mcp_status`` 从这里读状态；``None`` 时回空列表。
 
     生命周期只有一次：:meth:`run` 退订、释放会话、等后台任务收尾，然后返回。
     """
@@ -224,9 +243,11 @@ class RpcServer:
         *,
         session: AgentSession,
         new_session: NewSessionFn | None = None,
+        mcp: McpRuntime | None = None,
     ) -> None:
         self._session = session
         self._new_session_factory = new_session
+        self._mcp = mcp
         self._stdout: Stdout | None = None
         self._write_lock: asyncio.Lock | None = None
         self._unsubscribe: Callable[[], None] | None = None
@@ -345,6 +366,12 @@ class RpcServer:
                 return await self._compact(request_id, command)
             case "new_session":
                 return await self._new_session(request_id, command)
+            case "mcp_status":
+                return _success(
+                    request_id,
+                    kind,
+                    {"servers": [_mcp_status_to_wire(status) for status in self._mcp_statuses()]},
+                )
             case _:
                 return _error(request_id, kind, f"Unknown command: {kind}")
 
@@ -489,6 +516,10 @@ class RpcServer:
         if name is not None:
             state["sessionName"] = name
         return state
+
+    def _mcp_statuses(self) -> Sequence[McpServerStatus]:
+        """MCP 服务器状态快照；这次进程没接 MCP 时为空。"""
+        return () if self._mcp is None else tuple(self._mcp.statuses())
 
     # ---------------------------------------------------------- 后台 run
 

@@ -31,7 +31,7 @@ wire 格式、会话文件格式都有 golden fixture 钉住。
 | 完成证据 | 改了文件却没跑验证命令时追问模型一次；最终回答随 `completion_evidence` 事件标记"未验证" |
 | CLI 三模式 | `--print` 单发 / `--repl` 交互（slash 命令）/ `--mode json\|rpc` 协议通道 |
 | 扩展机制 | 7 类钩子（提示词补丁、工具拦截、上下文注入等）+ Python 扩展文件装载 |
-| MCP 客户端 | JSON-RPC 2.0、initialize 握手、tools/list + tools/call、超时/取消/进程组清理；MCP 工具可接进 Agent 循环 |
+| MCP 客户端 | JSON-RPC 2.0、initialize 握手、tools/list + tools/call、超时/取消/进程组清理；配置驱动的 CLI 接入（`mcp__<服务器>__<工具>`、`/mcp`、`mcp_status`） |
 | 终端差分渲染 | 最小 TUI 库：行 diff、宽字符测量、光标定位、CSI 2026 同步输出、resize 重排 |
 
 ---
@@ -161,14 +161,30 @@ pi-py [options] [--] [@files...] [message...]
   --max-turns N          单次 run 的回合上限（默认 200；超限以错误结束，写明用了几回合）
   --session PATH         恢复指定会话文件（默认目录 ~/.pi/agent/sessions/）
   --no-session           不落盘
-  --tools LIST           工具白名单（默认全部七个）
+  --tools LIST           工具白名单（默认全部七个；可写 mcp__<服务器>__<工具>）
   --extension PATH       加载 Python 扩展文件（可重复）
+  --mcp NAME             只启用指定的 MCP 服务器（配置文件里定义，可重复）
+  --no-mcp               不连接任何 MCP 服务器
   --script PATH          faux 响应脚本（testing-only）
 ```
 
-REPL 内 slash 命令：`/help` `/model` `/compact` `/resume` `/clear` `/quit`
+REPL 内 slash 命令：`/help` `/model` `/mcp` `/compact` `/resume` `/clear` `/quit`
 （别名 `?` `h` `q` `exit` `new` `models`）。进程契约：stdout 永远是协议通道，
 诊断走 stderr；SIGINT 取消当前 run（退出码 130）。
+
+MCP 服务器写在 `~/.pi/agent/mcp.json`（全局）与 `<cwd>/.pi/mcp.json`（项目），
+形状是其它 MCP 客户端共用的 `mcpServers` 对象：
+
+```json
+{
+  "mcpServers": {
+    "fake": { "command": "python", "args": ["fixtures/mcp/fake_server.py"], "timeout": 60 }
+  }
+}
+```
+
+服务器声明的工具以 `mcp__<服务器>__<工具>` 出现在模型面前，进程退出（`session_shutdown`）
+时子进程一起关掉。远程（`url`）传输不在当前范围内，写进去会在读配置阶段报错。
 
 ---
 
@@ -257,7 +273,7 @@ REPL 内 slash 命令：`/help` `/model` `/compact` `/resume` `/clear` `/quit`
 |---|---|---|---|
 | `pi-ai` | S01–S04, S14 | 模型边界：消息协议与 wire 映射、事件流、faux/OpenAI 兼容 Provider、模型注册与凭证解析链、重试与溢出分类、工具参数校验 | 无 pi 依赖 |
 | `pi-agent` | S05–S08 | Agent 内核：回合状态机、工具闭环（预检/并发/钩子）、有状态 Agent（订阅、steer/follow_up/abort/wait_for_idle） | pi-ai |
-| `pi-coding-agent` | S09–S13, S15–S18 | 产品组装：JSONL 会话树、七个编码工具、系统提示词分节、AgentSession、CLI 四模式、上下文压缩、扩展运行时 | pi-ai, pi-agent |
+| `pi-coding-agent` | S09–S13, S15–S18, S25 | 产品组装：JSONL 会话树、七个编码工具、系统提示词分节、AgentSession、CLI 四模式、上下文压缩、扩展运行时、MCP 接入（配置/连接/工具适配） | pi-ai, pi-agent, pi-mcp |
 | `pi-mcp` | S19 | MCP 客户端：JSON-RPC 2.0、握手、工具发现与调用、stdio 传输（stderr 截留、进程组清理）、结果到 LLM 内容块的映射 | pi-ai |
 | `pi-tui` | S20 | 最小差分渲染终端 UI：宽度/换行/截断（ANSI 感知）、行 diff 渲染器、Text/Input/Loader/ScrollView/Container | 无（纯标准库） |
 

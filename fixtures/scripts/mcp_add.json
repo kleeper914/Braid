@@ -1,0 +1,13 @@
+{
+  "description": "S25 MCP 脚本：模型调用 MCP 服务器的 add 工具（工具名 mcp__fake__add），再用工具结果作答",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        { "id": "call_mcp_1", "name": "mcp__fake__add", "arguments": { "a": 3, "b": 4 } }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "3 加 4 等于 7。", "stop_reason": "stop" }
+  ]
+}

@@ -92,7 +92,15 @@ def test_commands_without_args_reject_extra_arguments(name: str) -> None:
 
 def test_specs_cover_every_command_the_repl_dispatches() -> None:
     """``Repl._handle_command`` 的 match 分支必须与命令表一一对应。"""
-    assert {spec.name for spec in SPECS} == {"help", "model", "compact", "resume", "clear", "quit"}
+    assert {spec.name for spec in SPECS} == {
+        "help",
+        "model",
+        "mcp",
+        "compact",
+        "resume",
+        "clear",
+        "quit",
+    }
     assert len(SPECS) == len({spec.name for spec in SPECS})
     for spec in SPECS:
         assert spec.usage.startswith(f"/{spec.name}")

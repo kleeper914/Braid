@@ -376,6 +376,15 @@ class ExtensionAPI:
         require_parameters_schema(tool.name, tool.parameters)
         self._tools[tool.name] = tool
 
+    def unregister_tool(self, name: str) -> bool:
+        """撤下一个本扩展注册的工具。返回是否真的移除了。
+
+        典型调用方是 MCP：服务端可以随时改工具表（``tools/list_changed``），撤下的
+        工具必须从可执行集合里消失，循环下一次请求才会告诉模型"这个工具没了"。
+        注册表按扩展隔离，所以它只能撤掉自己注册的那一份。
+        """
+        return self._tools.pop(name, None) is not None
+
     def register_command(
         self, name: str, handler: CommandHandler, *, description: str = ""
     ) -> None:

@@ -195,6 +195,7 @@ dependencies = [
     { name = "pathspec" },
     { name = "pi-agent" },
     { name = "pi-ai" },
+    { name = "pi-mcp" },
     { name = "prompt-toolkit" },
     { name = "wcwidth" },
 ]
@@ -204,6 +205,7 @@ requires-dist = [
     { name = "pathspec", specifier = ">=0.12" },
     { name = "pi-agent", editable = "packages/pi-agent" },
     { name = "pi-ai", editable = "packages/pi-ai" },
+    { name = "pi-mcp", editable = "packages/pi-mcp" },
     { name = "prompt-toolkit", specifier = ">=3.0" },
     { name = "wcwidth", specifier = ">=0.2" },
 ]

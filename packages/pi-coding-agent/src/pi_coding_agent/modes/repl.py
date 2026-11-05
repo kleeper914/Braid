@@ -74,6 +74,7 @@ from pi_ai.models import Models
 from pi_ai.types import Model
 from pi_ai.utils.clock import Clock, SystemClock
 from pi_coding_agent import __version__
+from pi_coding_agent.mcp import McpRuntime
 from pi_coding_agent.render.stream import RenderStyle, StreamRenderer
 from pi_coding_agent.session.agent_session import AgentSession, SessionEvent
 from pi_coding_agent.session.manager import SessionManager
@@ -280,6 +281,8 @@ class Repl:
     :param options: 提示符与显示选项。
     :param clock: 新建会话（``/clear``）时的时间戳来源。与会话同一个时钟，faux 下
         新会话的 header 才能复现。
+    :param mcp: MCP 运行时，``/mcp`` 从这里读服务器状态。``None`` 表示这次进程没有
+        接任何 MCP 服务器。
     """
 
     def __init__(
@@ -293,11 +296,13 @@ class Repl:
         renderer: StreamRenderer | None = None,
         options: ReplOptions | None = None,
         clock: Clock | None = None,
+        mcp: McpRuntime | None = None,
     ) -> None:
         self._session = session
         self._build_session = build_session
         self._models = models
         self._input = input
+        self._mcp = mcp
         self._out: TextIO = output if output is not None else sys.stdout
         self._options = options if options is not None else ReplOptions()
         self._renderer = (
@@ -404,6 +409,8 @@ class Repl:
                 self._cmd_help()
             case "model":
                 await self._cmd_model(command.args)
+            case "mcp":
+                self._cmd_mcp()
             case "compact":
                 await self._cmd_compact(command.args)
             case "resume":
@@ -492,6 +499,25 @@ class Repl:
             return self._models.get_model(provider, model_id)
         current = self._session.model
         return self._models.get_model(current.provider, spec)
+
+    def _cmd_mcp(self) -> None:
+        """列出 MCP 服务器状态。
+
+        只读：连接与重连由运行时自己管（连不上时下一次工具调用会重试），
+        这里显示"现在是断开还是失败、为什么、有几个工具"。
+        """
+        if self._mcp is None:
+            self._renderer.notice(
+                "没有配置 MCP 服务器（~/.pi/agent/mcp.json 或 <工作目录>/.pi/mcp.json）"
+            )
+            return
+        self._renderer.write_line("MCP 服务器：")
+        for status in self._mcp.statuses():
+            line = f"  {status.name:<16} {status.state:<10} {status.tool_count} 个工具"
+            if status.error:
+                line += f"  最近错误：{' '.join(status.error.split())}"
+            self._renderer.notice(line)
+        self._renderer.notice("工具名形如 mcp__<服务器>__<工具>；断开的服务器会在下次调用时重连")
 
     async def _cmd_compact(self, args: str) -> None:
         """手动压缩。成功与失败的输出都归 ``compaction_end`` 事件，这里不重复打印。"""

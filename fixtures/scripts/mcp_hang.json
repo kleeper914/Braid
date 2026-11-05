@@ -1,0 +1,13 @@
+{
+  "description": "S25 取消脚本：模型调用永不返回的 MCP 工具（mcp__fake__hang），用于验证 Ctrl+C 能打断外部调用",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        { "id": "call_hang", "name": "mcp__fake__hang", "arguments": {} }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "工具被取消了。", "stop_reason": "stop" }
+  ]
+}

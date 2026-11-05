@@ -425,6 +425,55 @@ uv run python examples/s19_mcp.py
 4. Ctrl+C 后 MCP 请求在 100ms 内返回 aborted 结果。
 5. 进程退出后 fake server 子进程不存在。
 
+### 修复记录（2026-11-01 完成）
+
+1. 新增 `mcp/config.py`：读 `~/.pi/agent/mcp.json` 与 `<cwd>/.pi/mcp.json`，形状是
+   `mcpServers`；项目同名条目整体替换全局条目。条目级校验失败只丢那一条并进
+   `errors`，由 CLI 写 stderr。支持 `command` / `args` / `env` / `cwd` / `timeout` /
+   `description` / `enabled`，`env` 与 `args` 里的 `${NAME}` 从进程环境展开；
+   `url` 在读配置阶段直接报错（本仓库只有 stdio 传输，P-96）。
+2. 新增 `mcp/runtime.py`：
+   - `McpServerConnection`：`idle → connecting → connected / failed` 状态机，
+     `close()` 回 `idle`，下一次调用惰性重连（REPL 的 `/clear` 会触发释放）；
+   - `McpRuntime`：一个扩展（`name="mcp"`），`activate(api)` 注册工具并订阅
+     `session_shutdown`；
+   - 工具名 `mcp__<server>__<tool>`，规范化 + 64 字符上限 + 冲突哈希后缀；描述截到
+     1024 字符；`inputSchema` 补齐 `type` / `properties`；
+   - 适配层把 `CancelToken` 放进 `McpRequestOptions.cancel`，超时按服务器配置；
+   - `notifications/tools/list_changed` 触发重读工具表并重新注册，撤下的工具用新增的
+     `ExtensionAPI.unregister_tool` 移除（P-97）。
+3. CLI 增加 `--mcp NAME`（可重复）与 `--no-mcp`。连接发生在 `--tools` 校验之前：
+   白名单要能认出 `mcp__…` 就必须先知道服务端声明了什么。装配后的所有路径都在
+   `try/finally` 里，配置错误也不会留下子进程。
+4. REPL 增加 `/mcp`（状态、工具数、最近错误），RPC 增加 `mcp_status`
+   （`name` / `state` / `toolCount` / `tools` / 可选 `error`）。
+5. `tests/test_mcp_agent.py` 与 `examples/s19_mcp.py` 的适配层补上取消令牌传递。
+6. 测试：`packages/pi-coding-agent/tests/mcp/`（配置 15 条 + 运行时 19 条）、
+   `tests/cli/test_mcp_cli.py`（14 条进程级）、`tests/cli/test_mcp_cli_live.py`
+   （1 次进程 / 2 次请求，硬上限 3）。`fixtures/mcp/fake_server.py` 增加
+   `FAKE_MCP_PID_FILE`、`FAKE_MCP_DYNAMIC_TOOLS`（`set_tools` 发
+   `list_changed`、`long_desc` 供描述截断断言）。
+7. 学习文档 `docs/learning/027-mcp-runtime.md`，索引与 PARITY P-96–P-100 同步。
+
+验证结果：
+
+```text
+uv run pytest packages/pi-coding-agent/tests/mcp -q          34 passed
+uv run pytest tests/cli/test_mcp_cli.py -q                   14 passed
+uv run pytest -q                                             1147 passed, 25 deselected
+make verify                                                  ruff / format / pyright 全通过
+uv run --env-file .env pytest tests/cli/test_mcp_cli_live.py -m network -q -s
+                                                             1 passed（2 次请求）
+```
+
+真实端点：DeepSeek 在只看到工具声明的情况下自己调用 `mcp__fake__add`，工具结果 "7"
+进转录，第二回合答"3 加 4 的结果是 7。"；首次请求 6446 输入 token（含四个 MCP 工具
+声明），第二回合命中前缀缓存。取消耗时三次取样均为 21ms。
+
+反向实验：`cancel=signal` 换成 `cancel=None` 让取消用例得到 `McpTimeoutError`、
+进程级 SIGINT 用例卡满 60 秒；删掉 `session_shutdown` 订阅后 `dispose()` 不再结束
+子进程；删掉 `list_changed` 订阅后工具表停在连接时的那份。
+
 ## S26 模型目录不可配置
 
 ### 现象与证据
