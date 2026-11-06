@@ -18,6 +18,7 @@ Python 侧保持同样的形状：**工具是工厂函数，不是一个全局�
 | :mod:`.ignore` | ``.gitignore`` 语义 + 目录遍历 |
 | :mod:`.edit_diff` | 精确替换、展示 diff、unified patch |
 | :mod:`.output_accumulator` | 命令输出的尾部保留与落盘 |
+| :mod:`.output_store` | 完整输出的会话级目录、数量上限与保留期 |
 | :mod:`.args` | schema 校验之后的类型收窄（``assert``，就地失败） |
 | 七个工具模块 | 参数声明、执行流程、结果形态 |
 
@@ -51,6 +52,7 @@ from pi_coding_agent.tools.edit import EDIT_PARAMETERS, create_edit_tool
 from pi_coding_agent.tools.find import FIND_PARAMETERS, create_find_tool
 from pi_coding_agent.tools.grep import GREP_PARAMETERS, create_grep_tool
 from pi_coding_agent.tools.ls import LS_PARAMETERS, create_ls_tool
+from pi_coding_agent.tools.output_store import ToolOutputStore
 from pi_coding_agent.tools.read import READ_PARAMETERS, create_read_tool
 from pi_coding_agent.tools.write import WRITE_PARAMETERS, create_write_tool
 
@@ -80,13 +82,17 @@ PROMPT_GUIDELINES: dict[str, tuple[str, ...]] = {
 }
 
 
-def create_encoding_tools(cwd: str) -> list[AgentTool]:
-    """一次构造整套编码工具。顺序与 :data:`ENCODING_TOOL_NAMES` 一致。"""
+def create_encoding_tools(cwd: str, *, output_store: ToolOutputStore) -> list[AgentTool]:
+    """一次构造整套编码工具。顺序与 :data:`ENCODING_TOOL_NAMES` 一致。
+
+    ``output_store`` 是完整命令输出的落盘目录（会话级）：``bash`` 超过展示上限时
+    把原始字节写进去，目录与保留策略见 :mod:`pi_coding_agent.tools.output_store`。
+    """
     return [
         create_read_tool(cwd),
         create_write_tool(cwd),
         create_edit_tool(cwd),
-        create_bash_tool(cwd),
+        create_bash_tool(cwd, output_store=output_store),
         create_grep_tool(cwd),
         create_find_tool(cwd),
         create_ls_tool(cwd),
@@ -104,6 +110,7 @@ __all__ = [
     "PROMPT_SNIPPETS",
     "READ_PARAMETERS",
     "WRITE_PARAMETERS",
+    "ToolOutputStore",
     "create_bash_tool",
     "create_edit_tool",
     "create_encoding_tools",

@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import tempfile
 
 from pi_agent.tools import tool_declaration
 from pi_ai import SystemMessage, get_current_tools, get_tool_state_changes, message_to_wire
@@ -37,8 +38,12 @@ from pi_coding_agent.tools import (
     ENCODING_TOOL_NAMES,
     PROMPT_GUIDELINES,
     PROMPT_SNIPPETS,
+    ToolOutputStore,
     create_encoding_tools,
 )
+
+#: 本演示只用工具声明，不执行 ``bash``；输出目录取一个固定路径，一个文件都不会产生。
+OUTPUT_STORE = ToolOutputStore(os.path.join(tempfile.gettempdir(), "pi-s11-declarations"))
 
 SECTION_ORDER_NOTE = {
     "preamble": "开场白：唯一不带标签的节",
@@ -108,7 +113,9 @@ def show_loadout(tools_before: list[str], tools_after: list[str]) -> None:
 
     def declarations(names: list[str]) -> list[Tool]:
         # 这里只用声明（名字/描述/schema），执行函数与本次演示无关。
-        by_name = {tool.name: tool for tool in create_encoding_tools(".")}
+        by_name = {
+            tool.name: tool for tool in create_encoding_tools(".", output_store=OUTPUT_STORE)
+        }
         return [tool_declaration(by_name[name]) for name in names]
 
     transcript: list[object] = [

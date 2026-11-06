@@ -769,6 +769,54 @@ uv run pytest packages/pi-coding-agent/tests/tools/test_bash.py -q
 
 测试需要断言文件系统状态，不能只断言返回文本中的路径。
 
+### 修复记录（2026-11-05 完成）
+
+1. 新增 `tools/output_store.py`：`ToolOutputStore` 管一个会话的输出目录，三条动作分别是
+   数量裁剪（`prune`，默认留 20 个）、启动清扫（`sweep_expired_outputs`，默认 7 天）、
+   退出释放（`release`，只对内存会话生效）。`for_session()` 按会话落盘与否选目录：
+   落盘会话 `<会话目录>/<会话 id>/outputs/`，内存会话
+   `<系统临时目录>/pi-session-outputs/<会话 id>/outputs/`。
+2. `OutputAccumulator` 不再自己 `mkstemp`，改为向仓库要路径与描述符；`create_bash_tool`
+   与 `create_encoding_tools` 的 `output_store` 是必填参数，漏接线在类型检查阶段就失败。
+3. `AgentSession` 新增 `tool_outputs` 参数，`dispose()` 末尾调用 `release()`。位置在
+   `wait_for_idle()` 之后：还在收尾的 `bash` 不能撞上一个刚被删掉的目录。
+4. CLI 装配顺序倒过来：先建 `SessionManager`，再在 `build_session()` 里按目标会话造工具与
+   `PromptBuilder`。`/clear`、`/resume`、RPC `new_session` 因此各自拿到属于自己的输出目录。
+   `--tools` 的白名单校验改为对着 `ENCODING_TOOL_NAMES` 常量做。
+5. 新增 `--keep-tool-output`，同时关掉数量裁剪、启动清扫与退出释放。
+6. 计划里"`SessionManager` 记录输出文件条目"没有采用：路径已经在工具结果与 `details` 里，
+   再加一种 entry 类型要升会话格式版本并为旧文件写迁移，收益不足（PARITY P-101）。
+   计划里"会话退出时删除未被引用的文件"没有采用：它与同一条验收里的"会话恢复后仍能找到
+   存在的文件"冲突，按时间清是两处成熟实现的共同选择（PARITY P-102）。
+7. 测试：`packages/pi-coding-agent/tests/tools/test_output_store.py`（13 条）、
+   `test_bash.py` 新增 2 条（落盘目录归属、绝对路径与 `0o600`）、
+   `tests/cli/test_tool_outputs.py`（7 条进程级）、
+   `tests/cli/test_tool_outputs_live.py`（2 个进程 / 4 次请求，进程上限 3）。
+   `fixtures/scripts/large_output.json` 是一次两万行的 `bash` 调用。
+8. 学习文档 `docs/learning/028-tool-output-retention.md`，PARITY P-101–P-104 同步。
+
+验证结果：
+
+```text
+uv run pytest packages/pi-coding-agent/tests/tools/test_output_store.py -q   13 passed
+uv run pytest packages/pi-coding-agent/tests/tools/test_bash.py -q           15 passed
+uv run pytest tests/cli/test_tool_outputs.py -q                              7 passed
+uv run pytest -q                                                             1168 passed, 27 deselected
+make verify                                                                  ruff / format / pyright 全通过
+uv run --env-file .env pytest tests/cli/test_tool_outputs_live.py -m network -q -s
+                                                                             2 passed（4 次请求）
+```
+
+真实端点：DeepSeek 执行 `seq 1 20000`，完整输出落在
+`.scratch/s32-live/sessions/<会话 id>/outputs/pi-bash-d5nc3gqj.log`，108894 字节、20000 行、
+权限 `-rw-------`；第二次请求 `input=6097 output=2`，模型答出最后一行 `20000`。
+把该目录的修改时间改成 30 天前再启动一次进程，目录与空掉的会话目录一起消失，两份 `.jsonl`
+原样保留。
+
+反向实验：`prune` 恒返回空让 4 条用例变红（进程级那条打出"上限是 20，实际 25"）；
+撤掉 `sweep_expired_outputs` 调用让 2 条变红；`release` 恒返回让 2 条变红（打出残留在
+`pi-session-outputs/<uuid>/outputs` 下的路径）。
+
 ## S33 工程追溯信息落后
 
 ### 现象与证据

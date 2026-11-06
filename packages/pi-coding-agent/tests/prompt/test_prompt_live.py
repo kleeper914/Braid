@@ -56,6 +56,7 @@ from pi_coding_agent.prompt import (
 from pi_coding_agent.tools import (
     PROMPT_GUIDELINES,
     PROMPT_SNIPPETS,
+    ToolOutputStore,
     create_bash_tool,
     create_read_tool,
 )
@@ -146,7 +147,9 @@ async def test_live_prompt_sections_and_tool_loadout() -> None:
             return models.stream(model, context, options)  # type: ignore[arg-type]
 
         read_tool = create_read_tool(str(root))
-        bash_tool = create_bash_tool(str(root))
+        bash_tool = create_bash_tool(
+            str(root), output_store=ToolOutputStore(str(root / "tool-outputs"))
+        )
 
         # 首条系统消息同时承担两件事：提示词分节 + 工具声明（PLAN §1.6-6）。
         sections = build_system_prompt_sections(

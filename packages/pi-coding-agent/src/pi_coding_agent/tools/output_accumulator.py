@@ -4,9 +4,15 @@
 （``yes``、日志、``find /``），三条约束同时成立：
 
 1. **内存有界**：只保留最后约 ``4 × max_bytes`` 的文本用于快照，更早的内容丢弃；
-2. **完整输出可找回**：一旦总量超过上限，就把**原始字节**写进临时文件，结果里给出路径；
+2. **完整输出可找回**：一旦总量超过上限，就把**原始字节**写进文件，结果里给出路径；
 3. **行数/字节数准确**：模型看到的 ``[Showing lines 1998-2000 of 2000 …]`` 必须是真的，
    所以统计在累积时做，不靠事后数快照。
+
+## 文件放在哪里由调用方决定
+
+上游把文件写进系统临时目录，没有任何清理责任。这里改为向 :class:`ToolOutputStore`
+申请路径：目录、数量上限与保留期都由仓库管，累积器只负责写。这样"谁创建、谁保留多久"
+只有一个答案，不会散落在工具实现里。
 
 ## 为什么同时留原始字节与解码文本
 
@@ -24,10 +30,10 @@ from __future__ import annotations
 
 import codecs
 import os
-import tempfile
 from dataclasses import dataclass
 from typing import IO, Final
 
+from pi_coding_agent.tools.output_store import ToolOutputStore
 from pi_coding_agent.tools.truncate import (
     DEFAULT_MAX_BYTES,
     DEFAULT_MAX_LINES,
@@ -69,9 +75,9 @@ class OutputAccumulator:
         "_max_bytes",
         "_max_lines",
         "_raw_chunks",
+        "_store",
         "_tail_bytes",
         "_tail_text",
-        "_temp_dir",
         "_temp_file",
         "_temp_path",
         "_temp_prefix",
@@ -83,15 +89,15 @@ class OutputAccumulator:
     def __init__(
         self,
         *,
+        store: ToolOutputStore,
         max_lines: int = DEFAULT_MAX_LINES,
         max_bytes: int = DEFAULT_MAX_BYTES,
         temp_prefix: str = "pi-bash",
-        temp_dir: str | None = None,
     ) -> None:
         self._max_lines = max_lines
         self._max_bytes = max_bytes
         self._temp_prefix = temp_prefix
-        self._temp_dir = temp_dir
+        self._store = store
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._raw_chunks: list[bytes] = []
         self._tail_text = ""
@@ -196,11 +202,13 @@ class OutputAccumulator:
         )
 
     def close(self) -> None:
-        """关闭临时文件。可重复调用。"""
+        """关闭文件并把"写完了"告诉仓库。可重复调用。"""
         handle = self._temp_file
         self._temp_file = None
         if handle is not None:
             handle.close()
+        if self._temp_path is not None:
+            self._store.close_output_file(self._temp_path)
 
     def last_line_bytes(self) -> int:
         """最后一行（可能还没写完）的字节数。用于"整行被截断"的提示。"""
@@ -254,9 +262,7 @@ class OutputAccumulator:
     def _ensure_temp_file(self) -> None:
         if self._temp_path is not None:
             return
-        descriptor, path = tempfile.mkstemp(
-            prefix=f"{self._temp_prefix}-", suffix=".log", dir=self._temp_dir
-        )
+        path, descriptor = self._store.open_output_file(self._temp_prefix)
         self._temp_path = path
         self._temp_file = os.fdopen(descriptor, "wb")
         for chunk in self._raw_chunks:

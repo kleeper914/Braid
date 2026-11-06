@@ -165,8 +165,10 @@ from pi_coding_agent.prompt import load_project_context_files, strip_bom
 from pi_coding_agent.render.stream import RenderStyle, StreamRenderer
 from pi_coding_agent.session import AgentSession, PromptBuilder, SessionManager
 from pi_coding_agent.tools import (
+    ENCODING_TOOL_NAMES,
     PROMPT_GUIDELINES,
     PROMPT_SNIPPETS,
+    ToolOutputStore,
     create_encoding_tools,
 )
 
@@ -190,6 +192,7 @@ USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问、JSON 事件流、
   --no-session             不写会话文件
   --session-dir DIR        会话存储目录
   --tools LIST             逗号分隔的工具白名单（默认 read,write,edit,bash,grep,find,ls）
+  --keep-tool-output       保留全部完整命令输出（默认每会话留最近 20 个、7 天后清扫）
   --extension PATH         加载一个扩展文件（Python 模块，需定义 activate(api)），可重复
   --mcp NAME               只启用指定的 MCP 服务器（配置文件里定义），可重复
   --no-mcp                 不连接任何 MCP 服务器
@@ -274,6 +277,7 @@ class CliArgs:
     no_session: bool = False
     session_dir: str | None = None
     tools: str | None = None
+    keep_tool_output: bool = False
     extensions: list[str] = field(default_factory=list[str])
     mcp: list[str] = field(default_factory=list[str])
     no_mcp: bool = False
@@ -389,6 +393,8 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
             else:
                 args.tools = values[i + 1]
                 i += 1
+        elif arg == "--keep-tool-output":
+            args.keep_tool_output = True
         elif arg == "--extension":
             if i + 1 >= len(values):
                 args.error("--extension requires a path")
@@ -816,22 +822,22 @@ async def run_cli(argv: Sequence[str]) -> int:
     # 否则一个写错的 --tools 会留下一个没人管的 MCP 服务端。
     mcp_runtime = await _connect_mcp(args, cwd)
     try:
-        # ---- 工具白名单（内建七件套 + MCP 工具）
-        all_tools = create_encoding_tools(cwd)
+        # ---- 工具白名单（内建七件套 + MCP 工具）。只校验名字，工具实例在
+        # ``build_session`` 里按会话重建：``bash`` 的完整输出目录属于会话（S32）。
         mcp_names = set(mcp_runtime.tool_names()) if mcp_runtime is not None else set[str]()
         if args.tools is not None:
             wanted = {name.strip() for name in args.tools.split(",") if name.strip()}
-            known = {tool.name for tool in all_tools} | mcp_names
+            known = set(ENCODING_TOOL_NAMES) | mcp_names
             unknown = wanted - known
             if unknown:
                 raise CliError(
                     f"未知工具: {', '.join(sorted(unknown))}（可用: {', '.join(sorted(known))}）"
                 )
-            tools = [tool for tool in all_tools if tool.name in wanted]
+            selected = tuple(name for name in ENCODING_TOOL_NAMES if name in wanted)
             if mcp_runtime is not None:
                 mcp_runtime.set_tool_filter(wanted)
         else:
-            tools = all_tools
+            selected = ENCODING_TOOL_NAMES
 
         # ---- 项目上下文：全局 AGENTS.md → 外层目录 → cwd，顺序由加载器保证。
         # 一次装配只读一次，`/clear` 与 `new_session` 复用同一份；会话中途改文件属于
@@ -841,19 +847,6 @@ async def run_cli(argv: Sequence[str]) -> int:
         )
         appended = [_prompt_input(value) for value in args.append_system_prompt]
         append_prompt = "\n\n".join(text for text in appended if text.strip())
-
-        names = [tool.name for tool in tools]
-        builder = PromptBuilder(
-            cwd=cwd,
-            tools=tools,
-            tool_snippets={name: PROMPT_SNIPPETS[name] for name in names},
-            tool_guidelines={
-                name: PROMPT_GUIDELINES[name] for name in names if name in PROMPT_GUIDELINES
-            },
-            context_files=context_files,
-            append_system_prompt=append_prompt,
-            clock=clock,
-        )
 
         # ---- 扩展（S18）：装载期失败直接退出（配置错了就该停下），运行期失败由会话隔离。
         # MCP 运行时也是一个扩展（见 mcp/runtime.py），排在文件扩展之前：它的工具名带
@@ -877,10 +870,30 @@ async def run_cli(argv: Sequence[str]) -> int:
         def build_session(target: SessionManager, *, compaction: bool = False) -> AgentSession:
             """按当前装配参数为新会话造一个 Agent。
 
-            ``/resume`` 与 ``/clear`` 会换掉 ``SessionManager``，但 Provider、工具、
-            提示词、时钟都是同一套——所以装配写成一个闭包，而不是复制一份。REPL 只拿到
+            ``/resume`` 与 ``/clear`` 会换掉 ``SessionManager``，但 Provider、提示词、
+            时钟都是同一套——所以装配写成一个闭包，而不是复制一份。REPL 只拿到
             "给一个 manager，还我一个 session" 的契约（见 ``modes/repl.py``）。
+
+            工具与输出目录按目标会话重建：``bash`` 的完整输出属于那一个会话，
+            换会话就该换目录（上一份由旧会话的 ``dispose`` 处理）。
             """
+            store = ToolOutputStore.for_session(target, keep=args.keep_tool_output)
+            tools = [
+                tool
+                for tool in create_encoding_tools(cwd, output_store=store)
+                if tool.name in selected
+            ]
+            builder = PromptBuilder(
+                cwd=cwd,
+                tools=tools,
+                tool_snippets={name: PROMPT_SNIPPETS[name] for name in selected},
+                tool_guidelines={
+                    name: PROMPT_GUIDELINES[name] for name in selected if name in PROMPT_GUIDELINES
+                },
+                context_files=context_files,
+                append_system_prompt=append_prompt,
+                clock=clock,
+            )
             agent = Agent(
                 stream_fn=models.stream,
                 model=agent_model,
@@ -903,6 +916,7 @@ async def run_cli(argv: Sequence[str]) -> int:
                 # 往返用不上，保持 S13 的行为不变。
                 compaction_settings=DEFAULT_COMPACTION_SETTINGS if compaction else None,
                 extensions=extension_runner,
+                tool_outputs=store,
             )
 
         # ---- 会话：--session 恢复；--no-session 内存；默认按 cwd 编码目录新建。

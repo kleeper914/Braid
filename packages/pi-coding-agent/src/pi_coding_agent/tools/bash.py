@@ -11,7 +11,8 @@
 3. **非 0 退出码是错误结果，但输出必须完整保留**。模型需要看到命令打印了什么才能
    判断为什么失败；``is_error=True`` 只影响下一回合的措辞，不影响内容。
 4. **截断保留尾部**。命令输出"结尾最重要"：最后的报错、最后的统计。完整输出落盘，
-   结果里给出路径，模型可以接着 ``read`` 或 ``grep`` 它。
+   结果里给出路径，模型可以接着 ``read`` 或 ``grep`` 它。文件放在调用方给的
+   :class:`ToolOutputStore` 里，目录与保留期由会话决定。
 
 超时单位是**秒**（与上游一致），不设默认超时：一条编译命令跑十分钟是正常的，替用户
 决定"太久"只会把正常工作打断。
@@ -35,6 +36,7 @@ from pi_coding_agent.tools.operations import (
     ShellOperations,
 )
 from pi_coding_agent.tools.output_accumulator import OutputAccumulator, OutputSnapshot
+from pi_coding_agent.tools.output_store import ToolOutputStore
 from pi_coding_agent.tools.truncate import DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, format_size
 
 #: 流式更新的最小间隔（毫秒）。与上游 ``BASH_UPDATE_THROTTLE_MS`` 一致。
@@ -63,16 +65,17 @@ BASH_PARAMETERS: dict[str, JsonValue] = {
 def create_bash_tool(
     cwd: str,
     *,
+    output_store: ToolOutputStore,
     operations: ShellOperations | None = None,
     shell: str = "bash",
     command_prefix: str | None = None,
     env: Mapping[str, str] | None = None,
     max_lines: int = DEFAULT_MAX_LINES,
     max_bytes: int = DEFAULT_MAX_BYTES,
-    temp_dir: str | None = None,
 ) -> AgentTool:
     """构造 ``bash`` 工具。
 
+    :param output_store: 完整输出的落盘目录。会话级，负责数量上限与保留期。
     :param command_prefix: 每条命令前先执行的一段脚本（例如 ``source .venv/bin/activate``）。
     :param env: 额外环境变量；``None`` 表示继承当前进程环境。
     """
@@ -95,7 +98,7 @@ def create_bash_tool(
             )
         resolved_command = f"{command_prefix}\n{command}" if command_prefix else command
         output = OutputAccumulator(
-            max_lines=max_lines, max_bytes=max_bytes, temp_prefix="pi-bash", temp_dir=temp_dir
+            store=output_store, max_lines=max_lines, max_bytes=max_bytes, temp_prefix="pi-bash"
         )
         started = time.monotonic()
         reporter = _Reporter(output, on_update)

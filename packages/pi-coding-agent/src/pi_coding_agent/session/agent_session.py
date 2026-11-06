@@ -165,6 +165,7 @@ from pi_coding_agent.session.entries import (
 from pi_coding_agent.session.evidence import RunEvidence
 from pi_coding_agent.session.manager import SessionManager
 from pi_coding_agent.session.projection import ModelRef
+from pi_coding_agent.tools.output_store import ToolOutputStore
 
 logger = logging.getLogger(__name__)
 
@@ -638,6 +639,8 @@ class AgentSession:
         （阻断/改写）、``session_before_compact`` 取消或接管压缩。``None``（缺省）
         表示本会话不认识扩展机制。
     :param retry_sleep: 退避睡眠实现，测试注入假时钟用；缺省用可取消的真实睡眠。
+    :param tool_outputs: ``bash`` 完整输出的落盘目录。内存会话在 :meth:`dispose` 时
+        整体删除，落盘会话把文件留给保留期（见 :mod:`pi_coding_agent.tools.output_store`）。
     """
 
     def __init__(
@@ -653,6 +656,7 @@ class AgentSession:
         compaction_settings: CompactionSettings | None = None,
         extensions: ExtensionRunner | None = None,
         retry_sleep: RetrySleepFn | None = None,
+        tool_outputs: ToolOutputStore | None = None,
     ) -> None:
         self._agent = agent
         self._session = session
@@ -662,6 +666,7 @@ class AgentSession:
         self._base_prompt = prompt_builder
         self._prompt = prompt_builder
         self._extensions = extensions
+        self._tool_outputs = tool_outputs
         self._clock: Clock = clock if clock is not None else SystemClock()
         self._recorder = SessionRecorder(session)
         self._listeners: list[SessionListener] = []
@@ -1033,6 +1038,9 @@ class AgentSession:
         self._listeners.clear()
         self._steering_texts.clear()
         self._follow_up_texts.clear()
+        if self._tool_outputs is not None:
+            # 放在最后：dispose 之前可能还有一次 bash 在收尾（已完成 wait_for_idle）。
+            self._tool_outputs.release()
 
     # -------------------------------------------------------------- 内部
 

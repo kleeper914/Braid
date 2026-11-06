@@ -151,7 +151,7 @@ flowchart LR
 | `edit.ts` | `tools/edit.py` | 参数修补（JSON 字符串/单对象/旧字段） |
 | `edit-diff.ts`（556 行） | `tools/edit_diff.py` | 精确匹配、倒序替换、展示 diff、unified patch |
 | `bash.ts`（442 行） | `tools/bash.py` | 输入校验、流式 update、三条失败路径 |
-| `output-accumulator.ts` | `tools/output_accumulator.py` | 尾部保留 + 临时文件 + 完整输出 |
+| `output-accumulator.ts` | `tools/output_accumulator.py` | 尾部保留 + 完整输出文件（目录由 `tools/output_store.py` 决定，见 [028](./028-tool-output-retention.md)） |
 | `grep.ts` / `find.ts` / `ls.ts` | `tools/grep.py` / `find.py` / `ls.py` | 自己遍历，`pathspec` 解释 `.gitignore` |
 | （7 个 `*Operations`） | `tools/operations.py` | 一个 `FileOperations` + 一个 `ShellOperations`（P-42） |
 | `tools/index.ts` | `tools/__init__.py` | `create_encoding_tools` + `tool_declarations` |

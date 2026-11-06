@@ -15,6 +15,7 @@ import pytest
 from pi_agent.tools import AgentTool, AgentToolResult, ToolUpdateSink
 from pi_ai.cancel import CancelToken
 from pi_ai.types import JsonValue
+from pi_coding_agent.tools.output_store import ToolOutputStore
 
 
 @pytest.fixture
@@ -22,6 +23,16 @@ def workspace() -> Iterator[Path]:
     """一个空的可写目录，测试结束时删除。"""
     with tempfile.TemporaryDirectory() as tmp:
         yield Path(tmp)
+
+
+@pytest.fixture
+def output_store(workspace: Path) -> ToolOutputStore:
+    """落在 ``workspace/outputs`` 的完整输出仓库。
+
+    放在工作区里而不是系统临时目录：断言文件系统状态时能一眼看到产物，
+    也不会因为测试并行而互相踩。
+    """
+    return ToolOutputStore(str(workspace / "outputs"))
 
 
 async def ignore_update(_result: AgentToolResult) -> None:

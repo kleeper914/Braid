@@ -220,7 +220,16 @@
 | P-97 | 工具暴露级别 | 四级 `exposure`（`codemode` / `deferred` / `direct` / `hidden`），撤下的工具以 `hidden` 重新注册（`index.ts:456-462`） | 只有"直接声明给模型"；撤下的工具用新增的 `ExtensionAPI.unregister_tool` 真正移除 | 本仓库没有 codemode 与工具搜索，四个级别里三个没有语义。移除比 `hidden` 更彻底：循环下一次请求就会按声明差异告诉模型"这个工具没了"。代价：`exposure` / `toolExposure` 两个配置键被忽略 | `test_list_changed_refreshes_the_registered_tools` |
 | P-98 | 项目配置的覆盖语义 | 项目条目只写 `enabled` / `exposure` / `toolExposure` 时按键覆盖同名全局条目，其余字段沿用全局（`config.ts:73-77`） | 同名条目**整体替换** | 覆盖语义的价值在"项目里关掉一台全局服务器"；本切片没有启用/禁用动作，先引入半套规则会让"为什么我的 args 没了"变成常见困惑。代价：项目文件里写 `{"enabled": false}` 会因为缺 `command` 报错，要关掉它得写完整条目或不写 | `test_project_entry_replaces_global_entry` |
 | P-99 | 服务端 instructions | 握手拿到的 `instructions` 进 `mcp_servers` 提示词节，作为该服务器工具的集体说明（`index.ts:390-397`） | 读进 `McpServerConnection.instructions`，不进提示词 | 提示词分节是全局的（`build_system_prompt_sections`），加一节要同时决定预算、缓存前缀与压缩处理；本切片只保证工具本身可用。代价：模型看不到服务端写的"这批工具怎么配合使用" | `test_connect_lists_tools_and_records_status`（断言存下来了） |
-| P-100 | 工具结果的长度上限 | 文本超 20KB 掐中间、落盘全文并给出路径，二进制资源落盘（`tools.ts:200-260`） | 原样进转录 | 截断要同时决定落盘位置与生命周期（S32 的输出目录尚未建立），半套实现会留下无人清理的临时文件。代价：一条超大工具结果会一次性把上下文推过压缩阈值 | `test_result_maps_to_model_content_and_details`（只固定映射本身） |
+| P-100 | 工具结果的长度上限 | 文本超 20KB 掐中间、落盘全文并给出路径，二进制资源落盘（`tools.ts:200-260`） | 原样进转录 | MCP 结果没有借用 `bash` 的截断与落盘（S10 的 `truncate` 只服务内建工具），硬接上去要先决定二进制资源存哪、由谁清。S32 已把输出目录与保留策略做好（P-101 至 P-104），接线仍在待办。代价：一条超大工具结果会一次性把上下文推过压缩阈值 | `test_result_maps_to_model_content_and_details`（只固定映射本身） |
+
+### S32 完整输出的保留策略
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-101 | 输出文件的位置 | 全部落在 `tmpdir()`，文件名 `<prefix>-<随机十六进制><扩展名>`（`utils/output-files.ts:17-34`） | 按会话分目录：落盘会话 `<会话目录>/<会话 id>/outputs/`，内存会话 `<系统临时目录>/pi-session-outputs/<会话 id>/outputs/` | 文件散在临时根下就没有清理范围可言；按会话分区之后，"删哪些"与"这张转录还引用什么"是同一个集合。同一份文件仍叫 `pi-bash-<随机>.log`，权限仍是 `0o600`。代价：`--session` 指向只读目录时 `bash` 落盘会失败（改前写到 `/tmp` 与工作区权限无关） | `test_persisted_session_writes_beside_its_session_file`、`test_memory_session_writes_under_the_temp_root`、`tests/cli/test_tool_outputs.py::test_full_output_lands_in_the_session_output_directory` |
+| P-102 | 输出文件的清理时机 | 没有清理 | 会话开始时清扫同级会话里超过 7 天的 `outputs`，空掉的会话目录一起移除；每个会话最多留 20 个文件 | 按时间清是 OpenCode（7 天定时）与 Claude Code（30 天、启动时）的共同选择。缺陷计划的"会话退出时删除未被引用的文件"与同一条的"会话恢复后仍能找到存在的文件"冲突，后一条优先：路径已经进了转录，退出即删会让恢复后的 `read` 静默失败。代价：不跑进程的项目目录不会被清扫，那批文件要等到下次在那里启动 | `test_expired_output_directories_are_swept`、`test_oldest_files_are_dropped_beyond_the_limit`、`tests/cli/test_tool_outputs.py::test_expired_session_outputs_are_swept_on_startup` |
+| P-103 | 内存会话的输出目录 | 与落盘会话同样散在 `tmpdir()`，进程退出后留下 | `dispose()` 删除整个会话输出目录（`--keep-tool-output` 时保留） | 没有转录就没有恢复路径，退出后那些文件不再被任何东西引用，留着只是垃圾。落盘会话走相反的处理（P-102），因为它的转录还在。代价：`--no-session` 跑完想回看完整输出的人需要在会话进行中把路径记下来 | `test_memory_session_deletes_its_outputs_on_release`、`tests/cli/test_tool_outputs.py::test_memory_session_removes_its_outputs_when_the_process_exits` |
+| P-104 | 保留策略的开关 | 无 | `--keep-tool-output` 同时关掉数量裁剪、启动清扫与退出删除 | "这份输出我要留着"是排查问题时的真实需求，而三处删除分散在三个位置，一个开关必须同时覆盖它们，否则用户会得到一个删了一半的结果。代价：真按这个开关跑久了，磁盘占用回到改前的水平 | `test_keep_disables_pruning_sweeping_and_release`、`test_keep_tool_output_preserves_expired_directories` |
 
 ## 2. 保留但未建模的字段（PLAN §2.6）
 

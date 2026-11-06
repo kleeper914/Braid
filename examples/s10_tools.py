@@ -22,9 +22,11 @@ import argparse
 import asyncio
 import os
 import shutil
+import tempfile
 
 from pi_agent.tools import AgentTool, AgentToolResult
 from pi_coding_agent.tools import (
+    ToolOutputStore,
     create_bash_tool,
     create_edit_tool,
     create_find_tool,
@@ -88,10 +90,15 @@ async def demo(workspace: str) -> None:
     build_workspace(root)
     print(f"工作区：{root}")
 
+    # ``bash`` 的完整输出要有归属目录；演示用系统临时目录，退出时删掉。
+    output_dir = tempfile.mkdtemp(prefix="pi-s10-outputs-")
+    store = ToolOutputStore(output_dir)
+    print(f"完整输出目录：{output_dir}")
+
     write = create_write_tool(root)
     read = create_read_tool(root)
     edit = create_edit_tool(root)
-    bash = create_bash_tool(root, max_lines=20)
+    bash = create_bash_tool(root, output_store=store, max_lines=20)
     grep = create_grep_tool(root)
     find = create_find_tool(root)
     ls = create_ls_tool(root)
@@ -153,6 +160,7 @@ async def demo(workspace: str) -> None:
         print(f"    {declaration.name:<6} 参数：{keys or '(无)'}")
 
     print("\n完成。以上全部为离线执行，没有网络请求。")
+    shutil.rmtree(output_dir)
 
 
 def main() -> int:

@@ -16,6 +16,7 @@ from pi_agent import (
     AgentEvent,
     AgentLoopConfig,
     AgentMessage,
+    AgentTool,
     agent_loop,
 )
 from pi_ai import (
@@ -35,9 +36,17 @@ from pi_ai import (
     faux_tool_call,
 )
 from pi_coding_agent.tools import create_encoding_tools, tool_declarations
+from pi_coding_agent.tools.output_store import ToolOutputStore
 
 T0 = 1_760_000_000_000
 CHUNK = (8, 8)
+
+
+def encoding_tools(workspace: Path) -> list[AgentTool]:
+    """工作区里的工具集；``bash`` 的完整输出落在 ``<workspace>/outputs``。"""
+    return create_encoding_tools(
+        str(workspace), output_store=ToolOutputStore(str(workspace / "outputs"))
+    )
 
 
 def llm_messages(messages: list[AgentMessage]) -> list[Message]:
@@ -69,7 +78,7 @@ async def run_script(
     models.set_provider(faux)
     model = faux.get_model()
 
-    tools = create_encoding_tools(str(workspace))
+    tools = encoding_tools(workspace)
     context = AgentContext(
         messages=[
             SystemMessage(
@@ -198,7 +207,7 @@ async def test_write_creates_a_new_file(workspace: Path) -> None:
 
 
 def test_tool_declarations_cover_every_executable_tool(workspace: Path) -> None:
-    tools = create_encoding_tools(str(workspace))
+    tools = encoding_tools(workspace)
     declarations = tool_declarations(tools)
 
     assert [item.name for item in declarations] == [tool.name for tool in tools]

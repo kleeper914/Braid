@@ -2,6 +2,9 @@
 
 取消/超时的断言都带时间上限：如果杀不掉进程组，测试会卡死在 ``sleep`` 上。
 这比断言"抛了异常"更接近真实故障。
+
+完整输出的落盘位置由 ``output_store`` 夹具决定（``workspace/outputs``），所以
+"文件真的在磁盘上"可以直接断言文件系统状态。
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ from pi_agent.tools import AgentToolResult
 from pi_ai.cancel import CancelToken
 from pi_coding_agent.tools.bash import create_bash_tool
 from pi_coding_agent.tools.operations import LocalShellOperations
+from pi_coding_agent.tools.output_store import ToolOutputStore
 
 Call = Callable[..., Awaitable[AgentToolResult]]
 
@@ -26,22 +30,28 @@ def text_of(result: AgentToolResult) -> str:
     return "".join(block.text for block in result.content)
 
 
-async def test_merges_stdout_and_stderr(workspace: Path, call: Call) -> None:
-    tool = create_bash_tool(str(workspace))
+async def test_merges_stdout_and_stderr(
+    workspace: Path, output_store: ToolOutputStore, call: Call
+) -> None:
+    tool = create_bash_tool(str(workspace), output_store=output_store)
     result = await call(tool, command="echo out; echo err >&2")
     # 末尾换行原样保留：命令打印了什么就返回什么，不由工具改写。
     assert text_of(result) == "out\nerr\n"
     assert result.is_error is False
 
 
-async def test_no_output_is_labelled(workspace: Path, call: Call) -> None:
-    tool = create_bash_tool(str(workspace))
+async def test_no_output_is_labelled(
+    workspace: Path, output_store: ToolOutputStore, call: Call
+) -> None:
+    tool = create_bash_tool(str(workspace), output_store=output_store)
     result = await call(tool, command="true")
     assert text_of(result) == "(no output)"
 
 
-async def test_non_zero_exit_is_an_error_that_keeps_the_output(workspace: Path, call: Call) -> None:
-    tool = create_bash_tool(str(workspace))
+async def test_non_zero_exit_is_an_error_that_keeps_the_output(
+    workspace: Path, output_store: ToolOutputStore, call: Call
+) -> None:
+    tool = create_bash_tool(str(workspace), output_store=output_store)
     result = await call(tool, command="echo before-failure; exit 7")
 
     body = text_of(result)
@@ -52,10 +62,12 @@ async def test_non_zero_exit_is_an_error_that_keeps_the_output(workspace: Path, 
     assert result.structured_content["exit_code"] == 7
 
 
-async def test_runs_in_the_tool_cwd(workspace: Path, call: Call) -> None:
+async def test_runs_in_the_tool_cwd(
+    workspace: Path, output_store: ToolOutputStore, call: Call
+) -> None:
     (workspace / "sub").mkdir()
     (workspace / "sub" / "marker.txt").write_text("here")
-    tool = create_bash_tool(str(workspace / "sub"))
+    tool = create_bash_tool(str(workspace / "sub"), output_store=output_store)
 
     result = await call(tool, command="cat marker.txt")
 
@@ -63,9 +75,9 @@ async def test_runs_in_the_tool_cwd(workspace: Path, call: Call) -> None:
 
 
 async def test_timeout_kills_the_command_and_keeps_partial_output(
-    workspace: Path, call: Call
+    workspace: Path, output_store: ToolOutputStore, call: Call
 ) -> None:
-    tool = create_bash_tool(str(workspace))
+    tool = create_bash_tool(str(workspace), output_store=output_store)
     started = time.monotonic()
 
     with pytest.raises(RuntimeError, match=r"Command timed out after 0\.2 seconds"):
@@ -74,8 +86,10 @@ async def test_timeout_kills_the_command_and_keeps_partial_output(
     assert time.monotonic() - started < 5
 
 
-async def test_timeout_message_includes_output_produced_so_far(workspace: Path, call: Call) -> None:
-    tool = create_bash_tool(str(workspace))
+async def test_timeout_message_includes_output_produced_so_far(
+    workspace: Path, output_store: ToolOutputStore, call: Call
+) -> None:
+    tool = create_bash_tool(str(workspace), output_store=output_store)
 
     with pytest.raises(RuntimeError) as error:
         await call(tool, command="echo before-timeout; sleep 10", timeout=0.2)
@@ -84,8 +98,10 @@ async def test_timeout_message_includes_output_produced_so_far(workspace: Path, 
     assert "Command timed out after 0.2 seconds" in str(error.value)
 
 
-async def test_cancel_already_requested_aborts_without_running(workspace: Path, call: Call) -> None:
-    tool = create_bash_tool(str(workspace))
+async def test_cancel_already_requested_aborts_without_running(
+    workspace: Path, output_store: ToolOutputStore
+) -> None:
+    tool = create_bash_tool(str(workspace), output_store=output_store)
     token = CancelToken()
     token.cancel("user")
 
@@ -93,9 +109,11 @@ async def test_cancel_already_requested_aborts_without_running(workspace: Path, 
         await tool.execute("call_1", {"command": "echo never"}, token, _ignore)
 
 
-async def test_cancel_mid_run_kills_the_process_group(workspace: Path, call: Call) -> None:
+async def test_cancel_mid_run_kills_the_process_group(
+    workspace: Path, output_store: ToolOutputStore
+) -> None:
     """后台子进程也必须死：它继承了 stdout/stderr 管道，活着会让读端等不到 EOF。"""
-    tool = create_bash_tool(str(workspace))
+    tool = create_bash_tool(str(workspace), output_store=output_store)
     token = CancelToken()
     marker = workspace / "background-ran.txt"
 
@@ -118,8 +136,10 @@ async def test_cancel_mid_run_kills_the_process_group(workspace: Path, call: Cal
     assert not marker.exists()
 
 
-async def test_tail_truncation_points_at_the_full_output_file(workspace: Path, call: Call) -> None:
-    tool = create_bash_tool(str(workspace), max_lines=5)
+async def test_tail_truncation_points_at_the_full_output_file(
+    workspace: Path, output_store: ToolOutputStore, call: Call
+) -> None:
+    tool = create_bash_tool(str(workspace), output_store=output_store, max_lines=5)
 
     result = await call(tool, command="seq 1 100")
 
@@ -132,10 +152,27 @@ async def test_tail_truncation_points_at_the_full_output_file(workspace: Path, c
     assert isinstance(full_output_path, str)
     # 完整输出真的落在磁盘上，模型可以接着 read/grep 它。
     assert Path(full_output_path).read_text(encoding="utf-8").count("\n") == 100
+    # 而且落在会话的输出目录里，不是系统临时目录的根下。
+    assert Path(full_output_path).parent == Path(output_store.directory)
 
 
-async def test_structured_content_carries_the_full_output(workspace: Path, call: Call) -> None:
-    tool = create_bash_tool(str(workspace), max_lines=3)
+async def test_full_output_path_is_absolute_and_private(
+    workspace: Path, output_store: ToolOutputStore, call: Call
+) -> None:
+    """路径必须是绝对路径（换工作目录后仍能打开），文件只给本人读写。"""
+    tool = create_bash_tool(str(workspace), output_store=output_store, max_lines=2)
+    result = await call(tool, command="seq 1 10")
+
+    assert result.details is not None
+    path = Path(str(result.details["full_output_path"]))
+    assert path.is_absolute()
+    assert (path.stat().st_mode & 0o777) == 0o600
+
+
+async def test_structured_content_carries_the_full_output(
+    workspace: Path, output_store: ToolOutputStore, call: Call
+) -> None:
+    tool = create_bash_tool(str(workspace), output_store=output_store, max_lines=3)
     result = await call(tool, command="seq 1 50")
 
     assert result.structured_content is not None
@@ -146,8 +183,10 @@ async def test_structured_content_carries_the_full_output(workspace: Path, call:
     assert result.structured_content["truncated"] is False
 
 
-async def test_streaming_updates_are_emitted(workspace: Path) -> None:
-    tool = create_bash_tool(str(workspace))
+async def test_streaming_updates_are_emitted(
+    workspace: Path, output_store: ToolOutputStore
+) -> None:
+    tool = create_bash_tool(str(workspace), output_store=output_store)
     updates: list[str] = []
 
     async def on_update(result: AgentToolResult) -> None:
@@ -166,15 +205,21 @@ async def test_streaming_updates_are_emitted(workspace: Path) -> None:
     assert updates[-1] != ""
 
 
-async def test_invalid_timeout_is_rejected(workspace: Path, call: Call) -> None:
-    tool = create_bash_tool(str(workspace))
+async def test_invalid_timeout_is_rejected(
+    workspace: Path, output_store: ToolOutputStore, call: Call
+) -> None:
+    tool = create_bash_tool(str(workspace), output_store=output_store)
 
     with pytest.raises(ValueError, match="Invalid timeout"):
         await call(tool, command="echo hi", timeout=0)
 
 
-async def test_command_prefix_runs_before_the_command(workspace: Path, call: Call) -> None:
-    tool = create_bash_tool(str(workspace), command_prefix="export GREETING=hello")
+async def test_command_prefix_runs_before_the_command(
+    workspace: Path, output_store: ToolOutputStore, call: Call
+) -> None:
+    tool = create_bash_tool(
+        str(workspace), output_store=output_store, command_prefix="export GREETING=hello"
+    )
     result = await call(tool, command="echo $GREETING")
     assert text_of(result) == "hello\n"
 

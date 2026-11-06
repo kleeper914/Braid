@@ -48,6 +48,7 @@ from pi_ai import (
     UserMessage,
 )
 from pi_coding_agent.tools import create_encoding_tools, tool_declarations
+from pi_coding_agent.tools.output_store import ToolOutputStore
 
 pytestmark = pytest.mark.network
 
@@ -118,7 +119,9 @@ async def test_live_read_edit_bash_workflow() -> None:
         target = root / "notes.txt"
         target.write_text("# 待办\n- 修 TODO 标记\n- 保持缩进\n", encoding="utf-8")
 
-        tools = create_encoding_tools(str(root))
+        tools = create_encoding_tools(
+            str(root), output_store=ToolOutputStore(str(root / "tool-outputs"))
+        )
         models = live_models()
         requests = {"n": 0}
 

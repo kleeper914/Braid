@@ -1,0 +1,13 @@
+{
+  "description": "S32 完整输出落盘：一条超过 50KB / 2000 行的 bash 命令，跑完只回答一句",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        { "id": "call_1", "name": "bash", "arguments": { "command": "seq 1 20000" } }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "命令输出了两万行，我只看了结尾。", "stop_reason": "stop" }
+  ]
+}
