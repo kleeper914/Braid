@@ -235,7 +235,8 @@ $ uv run pytest -q   # 3 passed
 - **未接 CI**：PLAN §6.6 的 workflow 等 S13 有 CLI 之后再建，现在建等于空转。
 - **pyright 只覆盖 `src`**：测试里大量 fixture 会让 strict 噪音盖过收益；
   若要强制，可后续用 execution environment 单独放宽。
-- **`pi/` 快照无 commit SHA**：基线靠版本号 + 指纹（见 source-baseline §2），比 SHA 弱一档。
+- **`pi/` 快照不含 `.git`**：本地无法 `git log`。基线靠"commit SHA + `packages` 子树哈希
+  + 指纹表"三件套固定（见 source-baseline §1–§3），换快照时按该文件 §6 的流程重算。
 - **没有 `PARITY.md` 和 ADR**：契约差异目前记录在 `PLAN.md` §2.4 与本文档；
   S01 开始写第一条 wire 映射时再建 `PARITY.md`，避免空文件占位。
 

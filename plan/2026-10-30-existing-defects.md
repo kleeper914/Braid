@@ -856,6 +856,51 @@ python3 ~/.workbuddy/skills/graphify-codebase/scripts/graph_status.py /Users/roy
 
 结果必须为 `fresh: yes`，`source-baseline.md` 的 SHA 字段非空。
 
+### 修复记录（2026-11-06 完成）
+
+1. 基线定位到 commit `911fbab32f2b4f98214c9043e788ad8aeb81c96e`（2026-10-25，
+   `v1.5.0~245`）。做法：先用 `v1.4.0` 标签（`4a08025`）逐文件比对，发现本地快照有
+   195 个文件内容不同、30 个缺失、55 个多出，说明它不是标签那一份；再拿 `packages`
+   子树哈希在 `v1.4.0..v1.5.0` 的 308 个提交里查找，命中两个提交
+   （`911fbab`、`38ff991`），两者之间只改了仓库根部的 `pi-test.sh`，取较新的那个。
+   基线文件同时记录 SHA、commit 时间、`packages` 树哈希 `4317f80…` 与复核命令。
+2. 指纹表按当前快照重算：`codemode` 从 17 个文件 / 3,037 行改为 19 / 3,094，合计从
+   691 / 181,704 改为 693 / 181,761。旧表量的是 `v1.4.0` 标签那一份（17 与标签里的文件数
+   相等），本地快照落在标签之后 63 个提交。基线文件里"与重构计划的版本声明对照"一节改为
+   只对照版本字段（那是 `package.json` 的真实取值），代码规模以指纹表为准。
+3. 新增 `tests/test_provenance.py`（4 条）：参考 commit 是 40 位十六进制、`packages`
+   树哈希格式同上、指纹表逐包与本地快照一致且合计等于各包相加、没有任何源码比
+   `graph.json` 新。后两条在 `pi/` 或 `graphify-out/` 缺失时跳过（两者都不在版本控制里）。
+4. 新增 `tests/cli/test_provenance_live.py`（1 个进程 / 2 次请求，硬上限 2）：真实模型
+   用工具读到基线段落，把 40 位 SHA 原样答出。断言只看"工具结果里有 SHA、回答里有 SHA"，
+   不绑定具体工具名——实测中模型既用过 `read` 也用过 `grep`。
+5. `docs/learning/README.md` 的"约定"增加图谱状态检查与 `fresh: no` 的用法；
+   `docs/learning/001-workspace-skeleton.md` 与 `plan/refactor_plan.md` 里"无法记录 commit SHA"
+   的旧表述同步改为三件套（SHA + 树哈希 + 指纹）。
+6. 图谱更新：`graphify update .` 复现 `[Errno 17] EEXIST`，按 skill 的回退命令
+   `graphify extract . --code-only` 重建。更新前 6027 节点 / 18168 边，新增两个测试文件后
+   6047 / 18221。更新前那 16 个"更新"的文件内容未变（AST 缓存全部命中），说明当时是时间戳
+   滞后；抽查 S32 的 `ToolOutputStore`、`output_store.py` 均在图谱内。
+7. 学习文档 `docs/learning/029-source-provenance.md`，索引同步。
+
+验证结果：
+
+```text
+uv run pytest tests/test_provenance.py -q                      4 passed
+uv run pytest -q                                               1172 passed, 28 deselected
+make verify                                                    ruff / format / pyright 全通过
+uv run --env-file .env pytest tests/cli/test_provenance_live.py -m network -q -s
+                                                               1 passed（2 次请求）
+graph_status.py /Users/roy/Workspace/ppi                       fresh: yes（6047 节点 / 18221 边）
+```
+
+真实端点：两次请求，第一次 `input=214 cacheRead=1664 output=78` 并调用 `grep` 定位，第二次
+`input=270 cacheRead=1920 output=24`，回答为 `911fbab32f2b4f98214c9043e788ad8aeb81c96e`。
+
+反向实验：把 `codemode` 改回 `17 / 3,037` 让指纹断言变红并打出两个字典的差异；
+`touch packages/pi-ai/src/pi_ai/types.py` 让新鲜度断言变红并指名那个文件；把 `graph.json`
+临时改名，该断言走跳过分支。
+
 ## 实施顺序
 
 1. S21、S23、S24：先消除死锁、输出截断与无限循环这三类直接阻断。

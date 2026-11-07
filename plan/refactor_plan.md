@@ -665,7 +665,8 @@ S15 → T2
 - `packages/ai/src/types.ts` 顶部（先看导出面，确认“模型边界层”有多大）。
 - 本仓库 `AGENTS.md`（工程纪律，等价于上游根 `AGENTS.md` 的角色）。
 - 注意：本地 `pi/` 快照只有 `packages/`，**没有根 `package.json`、没有根 `AGENTS.md`、没有 `.git`**，
-  所以无法引用根级脚本组织，也无法记录 commit SHA（见 `docs/learning/source-baseline.md` §3）。
+  所以无法引用根级脚本组织，本地也跑不了 `git log`。参考 commit 与 `packages` 子树哈希
+  记录在 `docs/learning/source-baseline.md` §1，取法与复核命令在同文件 §3。
 
 **交付物**
 

@@ -5,7 +5,7 @@
 
 | 编号 | 主题 | 对应切片 | 状态 |
 |---|---|---|---|
-| 000 | [上游基线](./source-baseline.md) | — | 已固定（Pi 1.4.0） |
+| 000 | [上游基线](./source-baseline.md) | — | 已固定（Pi 1.4.0，commit `911fbab`） |
 | 001 | [工作区骨架：让 `uv sync` 一次装好可验证的环境](./001-workspace-skeleton.md) | S00 | 完成 |
 | 002 | [协议类型与 JSON 往返：让消息无损穿过 Python](./002-protocol-types-wire.md) | S01 | 完成 |
 | 003 | [事件流与 Faux Provider：把不确定性关进协议](./003-event-stream-faux.md) | S02 | 完成 |
@@ -34,6 +34,7 @@
 | 026 | [长任务护栏与完成证据：让"停不下来"和"没验证就说通过"都变成可诊断的状态](./026-loop-guards.md) | S24 | 完成 |
 | 027 | [MCP 进产品装配：把外部工具服务器变成"用户能打开的一个开关"](./027-mcp-runtime.md) | S25 | 完成 |
 | 028 | [完整输出的归属：让 `pi-bash-*.log` 有目录、有上限、有寿命](./028-tool-output-retention.md) | S32 | 完成 |
+| 029 | [追溯信息：让"照着哪一版写"和"图谱比代码新"变成能失败的断言](./029-source-provenance.md) | S33 | 完成 |
 
 相关文档：
 
@@ -165,6 +166,11 @@
   §3.5 是并发删文件的顺序问题（正在写的文件不能被裁掉）。§2.4 记了三处与缺陷计划的差异，
   其中"退出即删"与"恢复后路径有效"是同一份计划里的两条冲突要求。改保留窗口、上限值或
   `dispose` 里的释放位置之前先读 §2 与 §3.4。
+- `029` 的 §1.2 是**生成物新鲜度**的两处上游做法（`ai/scripts/check-model-data.ts` 用
+  清单里的逐文件哈希挡住过期生成物，`generate-models.ts` 把"不要手改"写进文件头），
+  它解释了本仓库为什么把校验写成测试。§2.2 是定位 commit 的办法
+  （拿目录树哈希去比对候选提交），§2.5 说明为什么不额外维护逐文件清单。
+  换 `pi/` 快照、改 `tests/test_provenance.py` 或动 `source-baseline.md` 的表格之前先读 §2。
 
 ## 阅读顺序
 
@@ -177,3 +183,12 @@
 - 编号即顺序，不复用、不跳号。
 - 文档一旦发现自己写错（例如把 Pi 的行为说反了），**先改文档再改代码**，并在原处留一句说明改了什么。
 - 每份文档都必须有"如何验证"，且写的是**真实跑过的命令与输出**，不是"应该可以"。
+- 交付前跑一次图谱状态检查：
+
+  ```bash
+  python3 ~/.workbuddy/skills/graphify-codebase/scripts/graph_status.py "$PWD"
+  ```
+
+  `fresh: no` 时不能说图谱已更新。`graphify update .` 报 `EEXIST` 就换
+  `graphify extract . --code-only`。`tests/test_provenance.py` 把这条做成了会失败的断言，
+  `make verify` 因此也会拦住过期索引。
