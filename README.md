@@ -27,7 +27,7 @@ wire 格式、会话文件格式都有 golden fixture 钉住。
 | 会话树 | 追加式 JSONL 树：分支、fork/clone、context_edit、跨版本迁移、按路径恢复 |
 | 上下文压缩 | token 预算、安全切点（不落 toolResult）、LLM 摘要、压缩后重建转录 |
 | 状态呈现 | `/status` 与 `/context` 给出上下文占用、压缩触发线与剩余空间、累计用量与费用；TTY 状态行、`get_state` 四组字段、`agent_settled.usage`、接近阈值时的 `context_warning` 事件 |
-| 失败恢复 | 可重试错误自动退避重试；上下文溢出自动触发压缩 |
+| 失败恢复 | CLI 默认对瞬时错误自动退避重试（3 次、2 秒起、60 秒封顶），`--no-retry` / `--max-retries N` 与 `[retry]` 配置可调整；配额、账单与认证错误快速失败，上下文溢出自动触发压缩 |
 | 长任务护栏 | 回合上限（默认 200）、请求预算、连续相同工具调用拦截；三者都发 `loop_guard_triggered` 说明卡在哪一步 |
 | 完成证据 | 改了文件却没跑验证命令时追问模型一次；最终回答随 `completion_evidence` 事件标记"未验证" |
 | CLI 三模式 | `--print` 单发 / `--repl` 交互（slash 命令）/ `--mode json\|rpc` 协议通道 |
@@ -103,6 +103,21 @@ thinking_levels = ["off", "low", "high"]     # 端点真正接受的档位
 `provider/id`，也可以只写裸 id（在整份目录里找，命中多家就报错）。`--refresh-models` 拉到的
 条目在 `/models` 里带 `· 端点刷新`，缓存落在 `~/.pi/agent/models-cache.json`，下次启动
 离线复用。
+
+同一份 `config.toml` 还管自动重试。CLI 默认对 503、429 这类瞬时错误以及断流故障
+退避重试 3 次（2 秒起，逐次翻倍，封顶 60 秒）；配额和账单这类账户级错误直接交给用户，
+认证错误与上下文溢出也一样。
+
+```toml
+[retry]
+enabled = true
+max_retries = 3
+base_delay_ms = 2000
+max_agent_delay_ms = 60000
+```
+
+全局文件先读，项目文件按字段覆盖，命令行 `--no-retry` 与 `--max-retries N` 最后生效。
+编程调用方直接构造 `AgentSession` 时默认不重试，需要显式传 `RetryPolicy`。
 
 ### 2.3 Python API 三种深度
 
@@ -187,6 +202,8 @@ pi-py [options] [--] [@files...] [message...]
   --thinking LEVEL       off/minimal/low/medium/high/xhigh/max
   --max-tokens N         单次回答的输出 token 上限（默认取模型目录值；实测用它压成本）
   --max-turns N          单次 run 的回合上限（默认 200；超限以错误结束，写明用了几回合）
+  --no-retry             关闭自动重试（默认开启，最多 3 次）
+  --max-retries N        自动重试次数上限（默认 3，0 等于关闭）
   --session PATH         恢复指定会话文件（默认目录 ~/.pi/agent/sessions/）
   --no-session           不落盘
   --tools LIST           工具白名单（默认全部七个；可写 mcp__<服务器>__<工具>）

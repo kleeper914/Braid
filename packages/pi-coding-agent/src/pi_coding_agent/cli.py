@@ -13,6 +13,8 @@ pi-py [options] [--] [@files...] [message...]
   --provider NAME              提供商（与 --model 裸 id 搭配）
   --thinking LEVEL             思考级别：off/minimal/low/medium/high/xhigh/max
   --max-tokens N               单次回答的输出 token 上限（默认取模型目录值）
+  --no-retry                   关闭自动重试（默认开启，最多 3 次）
+  --max-retries N              自动重试次数上限（默认 3，0 等于关闭）
   --session PATH               恢复指定会话文件
   --no-session                 不落盘（内存会话）
   --session-dir DIR            会话目录（默认 ~/.pi/agent/sessions/--cwd编码--）
@@ -77,6 +79,17 @@ Python 侧手写同样形状的单遍扫描，保持与上游逐分支对齐。
 压缩摘要不走这条路径：摘要请求不设 ``max_tokens``（见
 :mod:`pi_coding_agent.compaction.summarize`），它要用满模型自己的输出上限。
 
+## 自动重试
+
+产品装配默认启用 ``RetryPolicy(enabled=True, max_retries=3, base_delay_ms=2000,
+max_agent_delay_ms=60000)``，数值取自上游 ``SETTINGS_DEFAULTS.retry``。库层的
+``AgentSession`` 仍保持 ``retry_policy=None``：编程调用方要显式选择才会退避。
+
+设置来自 ``config.toml`` 的 ``[retry]`` 节（全局 → 项目，逐字段覆盖），命令行
+``--no-retry`` 关闭它、``--max-retries N`` 覆盖次数，优先级是命令行 > 项目 > 全局 >
+内置默认。``build_session`` 是 print、JSON、REPL、RPC 四种入口共用的装配闭包，
+``/clear`` 与 ``new_session`` 换会话树时复用同一个策略对象。
+
 ## MCP 服务器
 
 配置写在 ``~/.pi/agent/mcp.json``（全局）与 ``<cwd>/.pi/mcp.json``（项目），形状是
@@ -137,6 +150,7 @@ from pi_ai import (
     FauxResponse,
     Model,
     Models,
+    RetryPolicy,
     SimpleStreamOptions,
     SystemClock,
     faux_message,
@@ -154,7 +168,12 @@ from pi_ai.types import (
 )
 from pi_ai.utils.clock import Clock
 from pi_coding_agent.compaction.prepare import DEFAULT_COMPACTION_SETTINGS
-from pi_coding_agent.config import ConfigError, create_models, load_model_catalog
+from pi_coding_agent.config import (
+    ConfigError,
+    RetrySettings,
+    create_models,
+    load_model_catalog,
+)
 from pi_coding_agent.discovery import merge_cached, refresh_catalog
 from pi_coding_agent.extensions import ExtensionError, ExtensionLoadError, ExtensionRunner
 from pi_coding_agent.mcp import McpRuntime, load_mcp_config
@@ -201,6 +220,8 @@ USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问、JSON 事件流、
   --thinking LEVEL         思考级别: off, minimal, low, medium, high, xhigh, max
   --max-tokens N           单次回答的输出 token 上限（默认取模型目录值）
   --max-turns N            单次 run 的回合上限（默认 200，超限以错误结束）
+  --no-retry               关闭自动重试（默认开启，最多 3 次）
+  --max-retries N          自动重试次数上限（默认 3，0 等于关闭）
   --session PATH           恢复指定会话文件并继续
   --no-session             不写会话文件
   --session-dir DIR        会话存储目录
@@ -276,6 +297,8 @@ class CliArgs:
     thinking: ModelThinkingLevel | None = None
     max_tokens: int | None = None
     max_turns: int | None = None
+    no_retry: bool = False
+    max_retries: int | None = None
     session: str | None = None
     no_session: bool = False
     session_dir: str | None = None
@@ -376,6 +399,17 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
                 args.error(f'--max-turns requires a positive integer (got "{raw}")')
             else:
                 args.max_turns = int(raw)
+                i += 1
+        elif arg == "--no-retry":
+            args.no_retry = True
+        elif arg == "--max-retries":
+            raw = values[i + 1] if i + 1 < len(values) else None
+            if raw is None:
+                args.error("--max-retries requires a value")
+            elif not raw.isdigit():
+                args.error(f'--max-retries requires a non-negative integer (got "{raw}")')
+            else:
+                args.max_retries = int(raw)
                 i += 1
         elif arg == "--session":
             if i + 1 >= len(values):
@@ -611,6 +645,21 @@ def _prompt_input(value: str) -> str:
         return strip_bom(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError) as exc:
         raise CliError(f"无法读取 --append-system-prompt 文件 {value}: {exc}") from exc
+
+
+def _resolve_retry_policy(args: CliArgs, settings: RetrySettings) -> RetryPolicy:
+    """把配置与命令行参数合成会话层的重试策略。
+
+    这一层只存在于产品装配：``AgentSession`` 缺省 ``None`` 仍表示不重试，编程调用方
+    必须自己选策略。``--no-retry`` 直接关掉开关，``--max-retries`` 只改次数；
+    其余数值来自配置，四个字段都在装配点一次定好，三种模式共用同一个对象。
+    """
+    return RetryPolicy(
+        enabled=settings.enabled and not args.no_retry,
+        max_retries=settings.max_retries if args.max_retries is None else args.max_retries,
+        base_delay_ms=settings.base_delay_ms,
+        max_agent_delay_ms=settings.max_agent_delay_ms,
+    )
 
 
 def _stdin_text() -> str | None:
@@ -851,6 +900,10 @@ async def run_cli(argv: Sequence[str]) -> int:
         for line in report.lines():
             print(line, file=sys.stderr)
 
+    # ---- 自动重试（S28）：默认开启，配置与命令行参数在这里一次定稿。
+    # build_session 是四种模式共用的闭包，/clear 与 new_session 也会复用这个策略。
+    retry_policy = _resolve_retry_policy(args, catalog.retry)
+
     # ---- 恢复的会话要先打开：它记录的模型是"这次该用哪个"的最后一条依据。
     # 顺序是 --model → 会话记录 → 配置默认 → faux：命令行最优先，会话记录压过配置默认，
     # 否则"配了个默认模型"会把每个恢复的旧会话悄悄换掉。
@@ -989,6 +1042,7 @@ async def run_cli(argv: Sequence[str]) -> int:
                 compaction_settings=DEFAULT_COMPACTION_SETTINGS if compaction else None,
                 extensions=extension_runner,
                 tool_outputs=store,
+                retry_policy=retry_policy,
             )
 
         # ---- 会话：--session 恢复（上面已经打开）；--no-session 内存；默认按 cwd

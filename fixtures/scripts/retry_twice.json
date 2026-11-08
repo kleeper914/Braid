@@ -1,0 +1,12 @@
+{
+  "description": "S28 自动重试：两轮各两次可重试错误后成功，供 RPC new_session 复用装配的验证",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    { "stop_reason": "error", "error_message": "503 Service Unavailable" },
+    { "stop_reason": "error", "error_message": "502 Bad Gateway" },
+    { "text": "第三次终于好了。", "stop_reason": "stop" },
+    { "stop_reason": "error", "error_message": "503 Service Unavailable" },
+    { "stop_reason": "error", "error_message": "502 Bad Gateway" },
+    { "text": "新会话也重试成功了。", "stop_reason": "stop" }
+  ]
+}

@@ -11,6 +11,12 @@
 model = "deepseek/deepseek-flash"
 thinking = "high"
 
+[retry]
+enabled = true
+max_retries = 3
+base_delay_ms = 2000
+max_agent_delay_ms = 60000
+
 [providers.deepseek]
 base_url = "https://api.deepseek.com/v1"
 env_key = "DEEPSEEK_API_KEY"
@@ -53,13 +59,25 @@ DeepSeek 会被端点以 400 拒绝。``thinking_levels`` 让目录把这件事�
 ``discover_context_window`` / ``discover_max_tokens`` 给出补齐用的两个数；两样都没有的
 模型会被跳过，而不是猜一个数字。目录里写着的条目永远优先。
 
+## `[retry]`：产品的自动重试设置
+
+上游由 ``SettingsManager`` 提供 ``settings.retry``（默认开启、3 次、2 秒起、封顶 60 秒），
+会话层每次 ``agent_end`` 都回读它（``agent-session.ts:1198-1210``）。本仓库没有设置管理器，
+``[retry]`` 与模型目录共用同一份 TOML：``~/.pi/agent/config.toml`` 与 ``<cwd>/.pi/config.toml``
+按字段覆盖，命令行 ``--no-retry`` / ``--max-retries`` 再压过配置文件。库层的
+``AgentSession`` 仍保持 ``retry_policy=None``（不重试），只有产品装配把设置变成
+:class:`~pi_ai.retry.RetryPolicy` 传进去。
+
+``max_retries`` 与 ``base_delay_ms`` 允许 0（分别等于"一次都不重试"与"不退避"），
+``max_agent_delay_ms`` 必须为正：它是指数退避的封顶值，0 会把所有等待抹掉。
+
 ## 合并规则
 
 ``~/.pi/agent/config.toml`` 先读，``<cwd>/.pi/config.toml`` 后读，后者按字段覆盖前者：
 
 - provider 的 ``base_url`` / ``env_key`` / ``max_tokens_field``：后读的文件给了就替换；
 - 模型按 ``id`` 对齐：同一个 ``id`` 只改它写出来的字段，新 ``id`` 追加到末尾；
-- ``[defaults]`` 逐字段覆盖。
+- ``[defaults]`` 与 ``[retry]`` 逐字段覆盖。
 
 按字段覆盖，不做整条替换（PARITY P-106）：模型条目有七个字段，
 整条替换意味着"只想把 max_tokens 改小"要把它不记得的五个字段一并抄对。
@@ -143,6 +161,13 @@ _MODEL_KEYS = frozenset(
     }
 )
 _DEFAULT_KEYS = frozenset({"model", "thinking"})
+_RETRY_KEYS = frozenset({"enabled", "max_retries", "base_delay_ms", "max_agent_delay_ms"})
+
+#: 产品装配的重试默认值，逐项取自上游 ``SETTINGS_DEFAULTS.retry``。
+DEFAULT_RETRY_ENABLED = True
+DEFAULT_RETRY_MAX_RETRIES = 3
+DEFAULT_RETRY_BASE_DELAY_MS = 2_000
+DEFAULT_RETRY_MAX_AGENT_DELAY_MS = 60_000
 
 
 class ConfigError(Exception):
@@ -150,6 +175,19 @@ class ConfigError(Exception):
 
 
 # ------------------------------------------------------------------- 数据
+
+
+@dataclass(slots=True, frozen=True)
+class RetrySettings:
+    """产品装配的自动重试设置。字段与 :class:`~pi_ai.retry.RetryPolicy` 一一对应。
+
+    这里只描述"用户想要什么"，不含分类与退避逻辑；CLI 把它翻译成策略后交给会话层。
+    """
+
+    enabled: bool = DEFAULT_RETRY_ENABLED
+    max_retries: int = DEFAULT_RETRY_MAX_RETRIES
+    base_delay_ms: int = DEFAULT_RETRY_BASE_DELAY_MS
+    max_agent_delay_ms: int = DEFAULT_RETRY_MAX_AGENT_DELAY_MS
 
 
 @dataclass(slots=True, frozen=True)
@@ -186,6 +224,8 @@ class ModelCatalog:
     sources: tuple[str, ...] = ()
     #: 由端点刷新得来的 ``provider/id``，用来在 ``/models`` 里标出"这个模型不是手写的"。
     discovered: frozenset[str] = frozenset()
+    #: 产品级自动重试设置。``merge_cached`` / ``refresh_catalog`` 用 ``replace`` 保留它。
+    retry: RetrySettings = field(default_factory=RetrySettings)
 
     def provider_ids(self) -> list[str]:
         return [entry.id for entry in self.providers]
@@ -264,6 +304,7 @@ def load_model_catalog(*, agent_dir: Path, cwd: str) -> ModelCatalog:
     """
     providers = _builtin_providers()
     defaults = _Defaults()
+    retry = RetrySettings()
     sources: list[str] = []
     for path in (
         agent_dir / CONFIG_FILE_NAME,
@@ -273,8 +314,9 @@ def load_model_catalog(*, agent_dir: Path, cwd: str) -> ModelCatalog:
         if document is None:
             continue
         _merge_document(document, path=path, providers=providers, defaults=defaults)
+        retry = _merge_retry(document, path=path, retry=retry)
         sources.append(str(path))
-    return _build_catalog(providers, defaults, sources)
+    return _build_catalog(providers, defaults, sources, retry)
 
 
 def _builtin_providers() -> dict[str, _ProviderDraft]:
@@ -462,9 +504,11 @@ def _merge_document(
     providers: dict[str, _ProviderDraft],
     defaults: _Defaults,
 ) -> None:
-    unknown = sorted(set(document) - {"providers", "defaults"})
+    unknown = sorted(set(document) - {"providers", "defaults", "retry"})
     if unknown:
-        raise ConfigError(f"{path}: 未知的配置节 {', '.join(unknown)}（可用: providers, defaults）")
+        raise ConfigError(
+            f"{path}: 未知的配置节 {', '.join(unknown)}（可用: providers, defaults, retry）"
+        )
 
     raw_providers = document.get("providers", {})
     if not isinstance(raw_providers, dict):
@@ -589,6 +633,45 @@ def _merge_defaults(raw: Mapping[str, JsonValue], *, path: Path, defaults: _Defa
         defaults.thinking = _as_thinking_level(raw["thinking"], where=f"{path}: defaults.thinking")
 
 
+def _merge_retry(
+    document: Mapping[str, JsonValue], *, path: Path, retry: RetrySettings
+) -> RetrySettings:
+    """``[retry]`` 逐字段覆盖。写错的字段在装配之前就报错，不留到第一次请求失败。"""
+    raw = document.get("retry", {})
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path}: retry 必须是一个表")
+    unknown = sorted(set(raw) - _RETRY_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"{path}: retry 里的未知字段 {', '.join(unknown)}"
+            f"（可用: {', '.join(sorted(_RETRY_KEYS))}）"
+        )
+    where = f"{path}: retry"
+    enabled = retry.enabled
+    max_retries = retry.max_retries
+    base_delay_ms = retry.base_delay_ms
+    max_agent_delay_ms = retry.max_agent_delay_ms
+    if "enabled" in raw:
+        value = raw["enabled"]
+        if not isinstance(value, bool):
+            raise ConfigError(f"{where}.enabled: 必须是 true 或 false")
+        enabled = value
+    if "max_retries" in raw:
+        max_retries = _non_negative_int(raw["max_retries"], where=f"{where}.max_retries")
+    if "base_delay_ms" in raw:
+        base_delay_ms = _non_negative_int(raw["base_delay_ms"], where=f"{where}.base_delay_ms")
+    if "max_agent_delay_ms" in raw:
+        max_agent_delay_ms = _positive_int(
+            raw["max_agent_delay_ms"], where=f"{where}.max_agent_delay_ms"
+        )
+    return RetrySettings(
+        enabled=enabled,
+        max_retries=max_retries,
+        base_delay_ms=base_delay_ms,
+        max_agent_delay_ms=max_agent_delay_ms,
+    )
+
+
 # ------------------------------------------------------------------ 值校验
 
 
@@ -603,6 +686,13 @@ def _positive_int(value: JsonValue, *, where: str) -> int:
         raise ConfigError(f"{where}: 必须是正整数")
     if value <= 0:
         raise ConfigError(f"{where}: 必须是正整数")
+    return value
+
+
+def _non_negative_int(value: JsonValue, *, where: str) -> int:
+    """重试次数与初始延迟允许 0：分别等于"不重试"与"不退避"。"""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ConfigError(f"{where}: 必须是非负整数")
     return value
 
 
@@ -674,6 +764,7 @@ def _build_catalog(
     providers: Mapping[str, _ProviderDraft],
     defaults: _Defaults,
     sources: Sequence[str],
+    retry: RetrySettings,
 ) -> ModelCatalog:
     entries: list[ProviderEntry] = []
     for provider_id, draft in providers.items():
@@ -702,6 +793,7 @@ def _build_catalog(
         default_model=defaults.model,
         default_thinking=defaults.thinking,
         sources=tuple(sources),
+        retry=retry,
     )
     _check_default_model(catalog)
     return catalog
@@ -782,12 +874,17 @@ def create_models(catalog: ModelCatalog, *, clock: Clock) -> Models:
 
 __all__ = [
     "CONFIG_FILE_NAME",
+    "DEFAULT_RETRY_BASE_DELAY_MS",
+    "DEFAULT_RETRY_ENABLED",
+    "DEFAULT_RETRY_MAX_AGENT_DELAY_MS",
+    "DEFAULT_RETRY_MAX_RETRIES",
     "MODEL_API",
     "PROJECT_CONFIG_DIR",
     "ConfigError",
     "MaxTokensField",
     "ModelCatalog",
     "ProviderEntry",
+    "RetrySettings",
     "create_models",
     "load_model_catalog",
 ]

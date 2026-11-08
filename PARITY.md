@@ -126,7 +126,7 @@
 
 | ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
 |---|---|---|---|---|---|
-| P-51 | 自动重试的默认值 | `settings.retry` 默认开启（`maxRetries=3`、`baseDelayMs=2000`），由 SettingsManager 提供 | `AgentSession` 的 `retry_policy` 显式传入才启用；缺省 `None` 等于关闭 | Python 侧没有 settings 管理器，库的默认行为必须可预测：真实退避（2s/4s/8s）出现在不知情的调用方与离线测试里就是事故。代价：产品面（CLI/REPL）要在装配点显式传一次策略 | `test_default_session_does_not_retry` |
+| P-51 | 自动重试的默认值 | `settings.retry` 默认开启（`maxRetries=3`、`baseDelayMs=2000`），由 SettingsManager 提供 | 库层 `AgentSession` 保持 `retry_policy=None`；CLI 装配默认传入同数值的 `RetryPolicy`，`[retry]` 配置与 `--no-retry` / `--max-retries` 可覆盖（S28 已接通） | 库层的隐式退避会让不知情的编程调用方与离线测试白等几秒，产品层必须有默认值。代价：两种入口的默认行为不同，要在文档里写清 | `test_default_session_does_not_retry`、`test_default_wiring_retries_twice_and_succeeds` |
 | P-52 | 退避等待的取消方式 | `AbortSignal` 事件式唤醒：`sleep()` 挂 abort 监听，取消即刻打断 | `CancelToken` 是纯标志位（`pi_ai.cancel` 的设计取舍），退避按 50ms 间隔轮询取消标志 | 给令牌加回调/事件是内核级改动，S14 不该为退避单独扩内核 API；轮询的代价上限是一个间隔（对秒级退避可忽略）。语义一致：退避中取消同样归一化成 `aborted` | `test_cancel_during_backoff_normalizes_to_aborted`、`test_abort_during_backoff_cancels_the_retry` |
 | P-53 | 溢出恢复的执行者 | `AgentSession._checkCompaction` 内建自动压缩（`prepareCompaction` + `compact()`） | 检测与编排同构，"执行压缩"抽成注入的 `overflow_recovery` 钩子；真实压缩在 S15 接入 | S14 只交付恢复的骨架：识别（错误文本/静默/截断）、一次性预算、省略失败尝试、续跑。钩子让 S14 可以离线测试全部编排分支。代价：S15 之前没有真正能缩小上下文的实现 | `test_explicit_overflow_triggers_hook_and_retry`、`test_overflow_recovery_failure_keeps_the_error` |
 | P-54 | 恢复耗尽的事件 | 发 `compaction_end`（reason=overflow，result 缺省）+ `session_compact_failed` 扩展事件 | 静默返回（不重试、保留原始错误）；`compaction_end`/`session_compact_failed` 属于 S15 的事件面 | 会话还没有压缩事件类型，先引入会迫使 S15 重定义形状。代价：恢复失败的 UI 提示要等 S15；错误本身仍通过 `agent_end`/`agent_settled` 可见 | `test_overflow_recovery_is_only_attempted_once` |
@@ -262,6 +262,15 @@
 | P-119 | 接近上限的提示 | 没有专门事件，只有 footer 的 70/90 颜色分级（`footer.ts:205-211`） | 新增 `context_warning` 事件，剩余空间占触发线不足 20% 时按状态边沿发一次，进 REPL/JSON/RPC | 事件能进协议，程序化客户端可以据此提示；颜色做不到。代价：20% 是本仓库自定值，与 Claude Code 的 13K buffer、Codex 的 90% 上限都不同 | `test_context_warning_is_printed_when_the_threshold_is_near`、`test_context_warning_fires_once_until_the_state_resets` |
 | P-120 | 常驻状态行 | 全屏 TUI 把 `FooterComponent` 钉在固定一行 | 行式 REPL 在 `message_end` 后输出一条已收尾的普通行，非 TTY 整行省略 | 状态行与工具状态行共用屏幕最后一行，原地覆盖会把状态文本并进模型回答。代价：每轮多一行，画面不如全屏 TUI 稳定 | `test_status_line_writes_one_line_on_a_tty`、`test_non_tty_output_has_no_ansi_and_no_status_line` |
 | P-121 | 累计用量在事件流里的位置 | 客户端自己累加 `message_end`，`agent_settled` 只有 `aborted` | `agent_settled.usage` 带整段会话累计，与 `get_state.usage` 取同一份快照 | 客户端不必自己累计；恢复出来的历史也计入。代价：每条收尾事件要多算一次条目遍历，事件体积多五个整数 | `test_json_agent_settled_carries_the_cumulative_usage`、`test_agent_settled_carries_the_cumulative_usage`、`test_session_status_live.py::test_json_settled_usage_matches_the_real_message_end_totals` |
+
+### S28 产品装配自动重试
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-122 | 重试设置的存放与生效时机 | `settings.json` 的 `retry` 段由 `SettingsManager` 管理，`setRetryEnabled()` 可在运行中改写；会话每次 `agent_end` 都回读 `getRetrySettings()`（`settings-manager.ts:893-912`、`agent-session.ts:1198-1210`） | `config.toml` 的 `[retry]` 与模型目录共用一份文件，启动时读一次，CLI 合成 `RetryPolicy` 后传给会话 | 本仓库没有设置管理器，也不在会话层回读文件；四个字段在装配点定稿，`merge_cached` / `refresh_catalog` 用 `replace` 保留它。代价：运行中改配置文件不生效，也没有"重新开启"的命令行开关 | `test_two_config_files_merge_field_by_field`、`test_endpoint_refresh_keeps_the_retry_settings` |
+| P-123 | RPC 运行时开关 | `set_auto_retry` 与 `abort_retry` 两条命令（`rpc-mode.ts:544-554`），客户端 `setAutoRetry()` 可在会话中途关掉重试或打断退避 | RPC 复用 CLI 装配的策略；两条命令都没有，会话层保留 `abort_retry()` 供编程调用 | S28 的范围是装配；运行时开关要同时改策略对象、事件订阅与 `get_state` 形状，`new_session` 还要把开关带到新会话。代价：长驻客户端不能按任务临时关掉重试 | `test_rpc_prompt_and_new_session_share_the_policy`、`test_abort_during_backoff_cancels_the_retry` |
+| P-124 | 退避的两层实现 | 会话层 2s 起、指数、60s 封顶；Provider 层另有 `retryProviderRequest`（0.5s 起、8s 封顶、jitter、解析 `Retry-After`，`provider-retry.ts:24-128`） | 会话层 2s 起、指数、60s 封顶；Provider 不做 HTTP 重试，没有 jitter 与 `Retry-After` 解析 | `pi_ai.retry` 的分类器只看助手消息的错误文本，拿不到响应头；随机 jitter 会让离线 golden 断言不确定。Provider 层保持单次请求，会话层因此是唯一一层重试循环。代价：服务端给出的等待时间不会被采用，多个客户端可能同步重试 | `test_default_base_delay_is_two_seconds`、`test_project_config_controls_budget_and_delay` |
+| P-125 | 重试的用户可见性 | 交互式模式用 `RetryStatusIndicator` 显示 `Retrying in Ns · attempt x/y`，Esc 可以打断退避（`interactive-mode.ts:3701-3725`）；JSON 文档定义 `auto_retry_*` 与 `agent_end.willRetry` | `auto_retry_start` / `auto_retry_end` / `willRetry` 进 JSON 与 RPC；行式 REPL 打印"自动重试 1/3（1ms 后）…"与"重试成功（第 2 次）"；没有 Esc 打断退避的绑定 | 事件形状与协议保持一致，程序化客户端不需要改解析器。代价：REPL 里退避期间用户只能用两次 Ctrl+C 退出，无法单独放弃重试 | `test_repl_renders_retry_notices_and_the_final_answer`、`test_agent_end_carries_will_retry_and_retry_events_serialize` |
 
 ## 2. 保留但未建模的字段（PLAN §2.6）
 

@@ -3,7 +3,7 @@
 > 检查日期：2026-10-30  
 > 检查范围：S00–S20 已交付代码、测试、学习文档、PARITY 台账与 CLI 实际进程行为  
 > 证据来源：当前仓库源码、离线测试、只读进程检查；本文不引用未完成的外部审查结果  
-> 状态：方案设计，未修改任何项目代码
+> 状态：S21–S28、S32–S34 已修复；S29–S31 待处理
 
 ## 检查基线
 
@@ -802,6 +802,55 @@ uv run pytest packages/pi-coding-agent/tests/session/test_agent_session_retry.py
 ```
 
 CLI 端到端测试证明第三次请求成功时用户收到完整回答，进程退出码为 0。
+
+### 修复记录（2026-11-08 完成）
+
+1. `config.py` 新增 `RetrySettings` 与四个默认值常量，数值逐项取自上游
+   `SETTINGS_DEFAULTS.retry`；`[retry]` 与模型目录共用 `~/.pi/agent/config.toml` 和
+   `<cwd>/.pi/config.toml`，全局 → 项目按字段覆盖。类型、取值、未知字段都在读配置
+   阶段报错。`ModelCatalog.retry` 由 `merge_cached` / `refresh_catalog` 的
+   `dataclasses.replace` 保留。
+2. `cli.py` 新增 `--no-retry` 与 `--max-retries N`（非负整数，0 等于关闭），
+   `_resolve_retry_policy()` 合成 `RetryPolicy`，`build_session()` 传给
+   `AgentSession`。库层 `retry_policy=None` 的缺省不变。
+3. print、JSON、REPL、RPC 共用同一个 `build_session` 闭包，RPC 的 `new_session`
+   与 REPL 的 `/clear` 换会话树时复用同一个策略对象。
+4. 测试：`packages/pi-coding-agent/tests/test_retry_settings.py`（17 条）、
+   `tests/cli/test_auto_retry.py`（14 条进程级）、
+   `tests/cli/test_auto_retry_live.py`（2 条真实端点，2 次请求，硬上限 5）；
+   新增 `fixtures/scripts/retry_then_success.json` 与 `retry_twice.json`。
+   JSON / REPL / RPC 都断言 `auto_retry_start`、`auto_retry_end` 与
+   `agent_end.willRetry`，配置优先级覆盖全局禁用、项目逐字段覆盖与命令行覆盖这三种组合。
+5. 学习文档 `docs/learning/033-auto-retry-product-wiring.md`，索引、PARITY P-51
+   改写与 P-122 至 P-125、README 能力表 / 参数速查 / `[retry]` 配置示例同步。
+
+验证结果（每条 pytest 命令都用工作区同级的新建 `TMPDIR`，原因见 S27 记录）：
+
+```text
+uv run pytest packages/pi-coding-agent/tests/session/test_agent_session_retry.py \
+  tests/cli/test_print_mode.py packages/pi-coding-agent/tests/test_retry_settings.py \
+  tests/cli/test_auto_retry.py -q                          59 passed
+uv run pytest packages/pi-coding-agent/tests/test_retry_settings.py \
+  tests/cli/test_auto_retry.py -q                           31 passed
+uv run pytest -q                                          1294 passed, 36 deselected
+make verify                                               ruff / format / pyright 全通过
+uv run --env-file .env pytest tests/cli/test_auto_retry_live.py -m network -q -s
+                                                          2 passed（2 次真实请求，硬上限 5）
+graph_status.py                                           fresh: yes（6431 节点 / 19549 边）
+```
+
+真实端点：`.env` 的 `DEEPSEEK_API_KEY` 由 `uv run --env-file .env` 注入，
+`--max-tokens 256` 压住成本。直接请求那次 `stopReason=stop`、
+`input=1662 output=31`、回答"失败后自动再次尝试。"，事件流没有
+`auto_retry_*`。本地代理首跳回 503、第二次带真实密钥转发到
+`https://api.deepseek.com/v1/chat/completions` 那次 `stopReason=stop`、
+`input=1663 output=26`、回答"失败后自动再次尝试。"；CLI 发出
+`auto_retry_start(1/2, 1ms, 503)` 与 `auto_retry_end(success=true)`，
+`willRetry` 序列为 `[true, false]`，代理转发次数为 1。
+
+反向实验：撤掉 `build_session()` 里的 `retry_policy=retry_policy`，
+`tests/cli/test_auto_retry.py` 变成 9 failed, 5 passed，9 条正向用例涵盖
+JSON / REPL / RPC 与配置覆盖，5 条保持绿的是负向用例；恢复装配后 14 条全绿。
 
 ## S29 `edit` 会破坏非 UTF-8 文件
 

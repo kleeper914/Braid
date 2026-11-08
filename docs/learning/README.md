@@ -38,6 +38,7 @@
 | 030 | [可配置的模型目录：把"能用哪个模型"从代码搬到文件](./030-configurable-model-catalog.md) | S26 | 完成 |
 | 031 | [端点模型清单：让目录跟着供应商走，而不是跟着上一次手抄](./031-endpoint-model-discovery.md) | S34 | 完成 |
 | 032 | [上下文占用与会话状态：把"模型为什么变慢"变成可读的数字](./032-session-context-status.md) | S27 | 完成 |
+| 033 | [自动重试进产品装配：让库层能力变成用户默认得到的行为](./033-auto-retry-product-wiring.md) | S28 | 完成 |
 
 相关文档：
 
@@ -191,6 +192,12 @@
   §2.3 区分"本进程累计"与"整段会话累计"两种账单口径，§3.2 说明状态呈现必须读投影。
   §5 记了真实端点的 3 次请求结果，以及 `TMPDIR` 必须落在项目外的环境原因。改
   `context_status()`、状态行或 `context_warning` 阈值之前先读 §2 与 §3.4。
+- `033` 的 §1.1 是**上游设置链**的流程图（`SETTINGS_DEFAULTS.retry` →
+  `SettingsManager.getRetrySettings()` → `AgentSession._willRetryAfterAgentEnd()`），
+  §1.2 把 OpenHands、LiteLLM 连同 Codex CLI 与 OpenCode 的重试默认值放在一张表里，
+  三条共同点决定了 S28 的形状；§2.3 是配置优先级图，另有一张时序图在 §2.4（两次失败后成功）。
+  §3.1 讲库默认与产品默认为什么可以不同；只保留一层重试循环的理由在 §3.3。
+  改 `[retry]` 合并规则、命令行开关或装配点之前先读 §2 与 §3.2。
 
 ## 阅读顺序
 
