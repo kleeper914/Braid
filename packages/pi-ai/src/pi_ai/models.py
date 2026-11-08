@@ -98,20 +98,25 @@ EXTENDED_THINKING_LEVELS: tuple[ModelThinkingLevel, ...] = (
 )
 
 #: ``xhigh``/``max`` 之后需要模型目录显式声明（上游 ``thinkingLevelMap``）才可用。
-#: Python 侧未建模 ``thinkingLevelMap``（S04 目录都是手写的，没有这个需求），
-#: 因此这两档**永远不可用**——钳制时自动落到 ``high``。
+#: 没有声明 ``thinking_levels`` 的模型仍按这条规则：``reasoning=True`` 最高到 ``high``。
 _EXPLICIT_ONLY_LEVELS: frozenset[str] = frozenset({"xhigh", "max"})
 
 
 def get_supported_thinking_levels(model: Model) -> list[ModelThinkingLevel]:
     """模型支持的思考级别。
 
-    上游规则：``reasoning=False`` 只支持 ``off``；``reasoning=True`` 支持基础五档，
-    ``xhigh``/``max`` 需要 ``thinkingLevelMap`` 显式声明。没有 map 的模型
-    （Python 侧全部如此）最高到 ``high``。
+    三条规则，按顺序判定：
+
+    1. ``reasoning=False`` 只支持 ``off``；
+    2. 目录里写了 ``thinking_levels``，就严格按它走——那是端点自己声明的档位
+       （DeepSeek 现在是 low/high/max，OpenAI 的 gpt-6 家族是 low…max），
+       钳制不能越过它，否则请求会被端点以 400 拒绝；
+    3. 没写就按旧规则：基础五档，``xhigh``/``max`` 需要显式声明。
     """
     if not model.reasoning:
         return ["off"]
+    if model.thinking_levels:
+        return list(model.thinking_levels)
     return [level for level in EXTENDED_THINKING_LEVELS if level not in _EXPLICIT_ONLY_LEVELS]
 
 

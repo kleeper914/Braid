@@ -20,6 +20,7 @@ pi-py [options] [--] [@files...] [message...]
   --extension PATH             加载一个扩展文件（Python，模块级 activate(api)），可重复
   --mcp NAME                   只启用指定的 MCP 服务器（配置文件里定义），可重复
   --no-mcp                     不连接任何 MCP 服务器
+  --refresh-models             拉取 discover 端点的最新模型清单并写入缓存
   --cwd PATH                   工作目录（工具与 @file 的基准）
   --no-context-files           不加载 AGENTS.md / CLAUDE.md
   --append-system-prompt TEXT  追加系统提示词（存在的文件读正文），可重复
@@ -87,13 +88,27 @@ Python 侧手写同样形状的单遍扫描，保持与上游逐分支对齐。
 一个暂时起不来的外部进程不该让整个 CLI 退不出去。会话释放（``session_shutdown``）
 时关闭全部连接；REPL 的 ``/clear`` 之后下一次工具调用会重连。
 
-## 真实模式与离线模式
+## 模型目录
 
-真实端点目前注册 DeepSeek（``--model deepseek/deepseek-chat``），凭证由
-``EnvAuthResolver`` 从进程环境读取（``uv run --env-file .env``）。离线模式用
-``--model faux/faux-1 --script <脚本>`` 走 FauxProvider，脚本格式见
-``fixtures/scripts/hello.json``。默认模型是 faux，不给 ``--script`` 会得到
-一条指引用法的错误——离线回归与真实实测因此都不会误发请求。
+目录由 :mod:`pi_coding_agent.config` 提供：内置 DeepSeek 与 OpenAI 两条已验证条目，
+再叠加 ``~/.pi/agent/config.toml``（全局）与 ``<cwd>/.pi/config.toml``（项目），
+后者按字段覆盖前者。凭证由 ``EnvAuthResolver`` 从进程环境读取
+（``uv run --env-file .env``），provider 条目里的 ``env_key`` 声明读哪个变量。
+
+``--model`` 接受三种写法：``provider/id`` 直接定位；裸 id 搭配 ``--provider``；
+裸 id 单独给出时在整份目录里查找，命中多家就报错而不是猜。错误消息列出全部可选模型。
+
+``--thinking`` 没给时取配置里 ``[defaults] thinking``，再没有就是 ``off``；
+``--model`` 没给时取 ``[defaults] model``，再没有就是 ``faux/faux-1``。
+
+``--refresh-models`` 访问开了 ``discover`` 的端点的 ``GET /models``，把清单写进
+``<agent dir>/models-cache.json`` 并标成"端点刷新"。不带这个参数时缓存照常读——
+启动路径不联网，缓存读坏了也只是回到手写目录。
+
+离线模式用 ``--model faux/faux-1 --script <脚本>`` 走 FauxProvider，脚本格式见
+``fixtures/scripts/hello.json``。``faux`` 只由 ``--script`` 注册，配置文件里不能声明同名
+provider；默认模型是 faux 且没有 ``--script`` 时得到一条指引用法的错误——离线回归与
+真实实测因此都不会误发请求。
 """
 
 from __future__ import annotations
@@ -116,16 +131,12 @@ from typing import Any, Protocol, TextIO, cast
 from pi_agent import Agent
 from pi_agent.types import DEFAULT_MAX_TURNS
 from pi_ai import (
-    EnvAuthResolver,
     FakeClock,
     FauxProvider,
     FauxProviderState,
     FauxResponse,
     Model,
-    ModelCost,
     Models,
-    OpenAICompatConfig,
-    OpenAICompatProvider,
     SimpleStreamOptions,
     SystemClock,
     faux_message,
@@ -143,6 +154,8 @@ from pi_ai.types import (
 )
 from pi_ai.utils.clock import Clock
 from pi_coding_agent.compaction.prepare import DEFAULT_COMPACTION_SETTINGS
+from pi_coding_agent.config import ConfigError, create_models, load_model_catalog
+from pi_coding_agent.discovery import merge_cached, refresh_catalog
 from pi_coding_agent.extensions import ExtensionError, ExtensionLoadError, ExtensionRunner
 from pi_coding_agent.mcp import McpRuntime, load_mcp_config
 from pi_coding_agent.messages import convert_to_llm
@@ -183,8 +196,8 @@ USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问、JSON 事件流、
   --repl                   交互模式：连续对话 + slash 命令（/help 查看）
   --mode text|json|rpc     输出模式：text 只输出最终回答（默认）；json 输出事件流；
                            rpc 长驻，用 stdin/stdout 的 JSONL 协议驱动
-  --model provider/model   模型；裸 id 需搭配 --provider
-  --provider NAME          提供商名
+  --model provider/model   模型；裸 id 在整份目录里查找，也可搭配 --provider
+  --provider NAME          提供商名（配合裸模型 id）
   --thinking LEVEL         思考级别: off, minimal, low, medium, high, xhigh, max
   --max-tokens N           单次回答的输出 token 上限（默认取模型目录值）
   --max-turns N            单次 run 的回合上限（默认 200，超限以错误结束）
@@ -196,6 +209,7 @@ USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问、JSON 事件流、
   --extension PATH         加载一个扩展文件（Python 模块，需定义 activate(api)），可重复
   --mcp NAME               只启用指定的 MCP 服务器（配置文件里定义），可重复
   --no-mcp                 不连接任何 MCP 服务器
+  --refresh-models         拉取 discover 端点的最新模型清单并写入缓存
   --cwd PATH               工作目录（默认当前目录）
   --no-context-files       不加载 AGENTS.md / CLAUDE.md（别名 -nc、--no-project-context）
   --append-system-prompt T 追加一段系统提示词；T 是已存在的文件时读它的正文，可重复
@@ -239,19 +253,8 @@ USAGE = f"""{APP_NAME} - Pi 的 Python 重构：单发提问、JSON 事件流、
 
 THINKING_LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
-#: DeepSeek 模型目录条目。真实实测走这个端点；离线回归用 --script 的 faux。
-DEEPSEEK_MODEL = Model(
-    id="deepseek-chat",
-    name="DeepSeek Chat",
-    api="openai-completions",
-    provider="deepseek",
-    base_url="https://api.deepseek.com/v1",
-    reasoning=False,
-    input=["text"],
-    cost=ModelCost(input=0.27, output=1.1),
-    context_window=64_000,
-    max_tokens=8192,
-)
+#: 全局配置目录的环境变量名（上游 ``ENV_AGENT_DIR``，见 ``config.ts:585``）。
+AGENT_DIR_ENV = "PI_CODING_AGENT_DIR"
 
 SIGINT_EXIT_CODE = 130
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
@@ -270,7 +273,7 @@ class CliArgs:
     mode: str = "text"
     model: str | None = None
     provider: str | None = None
-    thinking: ModelThinkingLevel = "off"
+    thinking: ModelThinkingLevel | None = None
     max_tokens: int | None = None
     max_turns: int | None = None
     session: str | None = None
@@ -281,6 +284,7 @@ class CliArgs:
     extensions: list[str] = field(default_factory=list[str])
     mcp: list[str] = field(default_factory=list[str])
     no_mcp: bool = False
+    refresh_models: bool = False
     cwd: str | None = None
     no_context_files: bool = False
     append_system_prompt: list[str] = field(default_factory=list[str])
@@ -409,6 +413,8 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
                 i += 1
         elif arg == "--no-mcp":
             args.no_mcp = True
+        elif arg == "--refresh-models":
+            args.refresh_models = True
         elif arg == "--cwd":
             if i + 1 >= len(values):
                 args.error("--cwd requires a value")
@@ -458,8 +464,8 @@ def _echo_max_tokens(
     return faux_message(f"max_tokens={budget}")
 
 
-def _faux_models(script_path: str, clock: FakeClock) -> Models:
-    """读 faux 脚本并注册 provider（脚本格式见 fixtures/scripts/hello.json）。
+def _faux_provider(script_path: str, clock: FakeClock) -> FauxProvider:
+    """读 faux 脚本并造出 provider（脚本格式见 fixtures/scripts/hello.json）。
 
     测试专用入口：只在这里把 JSON 翻译成 ``FauxProvider`` 的响应队列，
     不渗进 Provider 或 Agent（PLAN S13 契约）。步骤有两种形态：
@@ -510,30 +516,63 @@ def _faux_models(script_path: str, clock: FakeClock) -> Models:
         else:
             responses.append(faux_message(blocks, stop_reason=stop_reason))  # type: ignore[arg-type]
     faux.set_responses(responses)
-    models = Models(auth=EnvAuthResolver({}))
-    models.set_provider(faux)
-    return models
+    return faux
 
 
-def _deepseek_models() -> Models:
-    """真实端点的模型目录。凭证由 ``EnvAuthResolver`` 从进程环境读取。"""
-    provider = OpenAICompatProvider(
-        OpenAICompatConfig(base_url=DEEPSEEK_MODEL.base_url),
-        provider_id="deepseek",
-        env_keys=("DEEPSEEK_API_KEY",),
-        models=(DEEPSEEK_MODEL,),
-    )
-    models = Models()
-    models.set_provider(provider)
-    return models
+def _select_model(models: Models, spec: str, provider: str | None) -> Model:
+    """把 ``--model`` / ``--provider`` 解析成目录里的一个模型。
+
+    三种写法：``provider/id`` 直接定位；裸 id 搭配 ``--provider``；裸 id 单独给出时在
+    整份目录里找。最后一种命中多家就报错——同一个 id 出现在两家端点下时，猜错的那家
+    用的是别人的额度和别人的价目表。
+    """
+    if "/" in spec:
+        provider_id, _, model_id = spec.partition("/")
+        return _require_model(models, provider_id, model_id)
+    if provider is not None:
+        return _require_model(models, provider, spec)
+
+    matches = [model for model in models.list_models() if model.id == spec]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise CliError(f"未知模型: {spec}（可用: {_model_specs(models)}）")
+    known = ", ".join(f"{model.provider}/{model.id}" for model in matches)
+    raise CliError(f"模型 {spec} 在多家 provider 下都有：{known}；请写成 provider/id")
 
 
-def _resolve_model(models: Models, provider: str, model_id: str) -> Model:
-    model = models.get_model(provider, model_id)
+def _require_model(models: Models, provider_id: str, model_id: str) -> Model:
+    if models.get_provider(provider_id) is None:
+        known = ", ".join(_provider_ids(models)) or "（目录为空）"
+        raise CliError(f"未知 provider: {provider_id}（可用: {known}）")
+    model = models.get_model(provider_id, model_id)
     if model is None:
-        known = ", ".join(f"{m.provider}/{m.id}" for m in models.list_models())
-        raise CliError(f"未知模型: {provider}/{model_id}（可用: {known}）")
+        known = ", ".join(f"{m.provider}/{m.id}" for m in models.list_models(provider_id))
+        raise CliError(f"未知模型: {provider_id}/{model_id}（可用: {known}）")
     return model
+
+
+def _provider_ids(models: Models) -> list[str]:
+    """注册表里的 provider 名，按目录顺序去重。"""
+    seen: dict[str, None] = {}
+    for model in models.list_models():
+        seen.setdefault(model.provider, None)
+    return list(seen)
+
+
+def _names_faux(spec: str, provider: str | None) -> bool:
+    """``--model`` / ``--provider`` 是否指名了 faux。
+
+    faux 只有在给了 ``--script`` 时才注册；这里单独判断是为了在"用户以为 faux 一直可用"
+    这种最常见的用法上给出指引，而不是一句"未知 provider: faux"。
+    """
+    if "/" in spec:
+        return spec.partition("/")[0] == "faux"
+    return provider == "faux"
+
+
+def _model_specs(models: Models) -> str:
+    return ", ".join(f"{model.provider}/{model.id}" for model in models.list_models())
 
 
 def _load_file_args(paths: Sequence[str], cwd: str) -> tuple[str, list[ImageContent]]:
@@ -610,11 +649,14 @@ def _terminal_width() -> int:
 
 
 def _agent_dir() -> Path:
-    """全局配置目录 ``~/.pi/agent``：会话、REPL 历史与全局 ``AGENTS.md`` 都在这里。
+    """全局配置目录 ``~/.pi/agent``：会话、REPL 历史、MCP 与模型目录都在这里。
 
-    上游由 ``getAgentDir()`` 提供，还认 ``PI_CODING_AGENT_DIR`` 环境变量；配置模型属于
-    S26，本切片固定用默认位置。
+    ``PI_CODING_AGENT_DIR`` 可以整目录换掉（上游 ``getAgentDir()``，``config.ts:604-611``）：
+    容器与测试需要一份隔离的全局配置，而改 ``HOME`` 会连带影响别的工具。
     """
+    override = os.environ.get(AGENT_DIR_ENV)
+    if override:
+        return Path(override).expanduser()
     return Path.home() / ".pi" / "agent"
 
 
@@ -794,28 +836,58 @@ async def run_cli(argv: Sequence[str]) -> int:
 
     cwd = os.path.abspath(args.cwd) if args.cwd else os.getcwd()
 
-    # ---- provider / model：faux 脚本或 DeepSeek 真实端点
-    spec = args.model or "faux/faux-1"
-    if "/" in spec:
-        provider_name, model_id = spec.split("/", 1)
-    else:
-        provider_name, model_id = args.provider or "faux", spec
+    # ---- 模型目录（S26）：内置条目 + 全局 config.toml + 项目 config.toml。
+    # 配置写错在装配之前停下：一条写错的 base_url 不该等到第一次提问才变成 404。
+    try:
+        catalog = load_model_catalog(agent_dir=_agent_dir(), cwd=cwd)
+    except ConfigError as exc:
+        raise CliError(str(exc)) from exc
 
-    if provider_name == "faux":
-        if args.script is None:
-            raise CliError(
-                "faux 模型需要 --script 提供响应脚本；真实端点请用 --model deepseek/deepseek-chat"
-            )
-        clock: Clock = FakeClock(now=1760000000000, monotonic=0)
-        models = _faux_models(args.script, clock)  # type: ignore[arg-type]
-    else:
-        if provider_name != "deepseek":
-            raise CliError(f"未知 provider: {provider_name}（当前注册: faux, deepseek）")
-        if args.script is not None:
-            raise CliError(f"--script 只对 faux/* 模型有效，收到了 {provider_name}/{model_id}")
-        clock = SystemClock()
-        models = _deepseek_models()
-    agent_model = _resolve_model(models, provider_name, model_id)
+    # ---- 端点刷新（S34）：缓存是离线数据，启动时先并进来；--refresh-models 才联网。
+    # 摘要写 stderr：stdout 是协议通道（JSON / RPC 模式）。
+    catalog = merge_cached(catalog, agent_dir=_agent_dir())
+    if args.refresh_models:
+        catalog, report = await refresh_catalog(catalog, agent_dir=_agent_dir())
+        for line in report.lines():
+            print(line, file=sys.stderr)
+
+    # ---- 恢复的会话要先打开：它记录的模型是"这次该用哪个"的最后一条依据。
+    # 顺序是 --model → 会话记录 → 配置默认 → faux：命令行最优先，会话记录压过配置默认，
+    # 否则"配了个默认模型"会把每个恢复的旧会话悄悄换掉。
+    resumed: SessionManager | None = None
+    recorded_spec: str | None = None
+    if args.session is not None:
+        try:
+            resumed = SessionManager.open(args.session)
+        except (OSError, ValueError) as exc:
+            raise CliError(f"无法打开会话 {args.session}: {exc}") from exc
+        recorded = resumed.build_context().model
+        if recorded is not None:
+            recorded_spec = f"{recorded.provider}/{recorded.model_id}"
+
+    spec = args.model or recorded_spec or catalog.default_model or "faux/faux-1"
+    # faux 走固定时钟：会话头与消息时间戳可复现（S13 契约）。
+    faux_clock = FakeClock(now=1760000000000, monotonic=0)
+    clock: Clock = (
+        faux_clock if args.script is not None or spec.startswith("faux/") else SystemClock()
+    )
+    models = create_models(catalog, clock=clock)
+    if args.script is not None:
+        models.set_provider(_faux_provider(args.script, faux_clock))
+
+    if args.script is None and _names_faux(spec, args.provider):
+        raise CliError(
+            "faux 模型需要 --script 提供响应脚本；真实端点请用 --model <provider>/<模型>"
+            f"（当前目录: {_model_specs(models)}）"
+        )
+    agent_model = _select_model(models, spec, args.provider)
+    if agent_model.provider != "faux" and args.script is not None:
+        raise CliError(
+            f"--script 只对 faux/* 模型有效，收到了 {agent_model.provider}/{agent_model.id}"
+        )
+    thinking: ModelThinkingLevel = (
+        args.thinking if args.thinking is not None else (catalog.default_thinking or "off")
+    )
 
     # ---- MCP 服务器（S25）：先连上，工具名才能进 --tools 白名单的校验。
     # 从这里往后所有路径都在 try/finally 里：装配中途的配置错误也要把子进程收掉，
@@ -897,7 +969,7 @@ async def run_cli(argv: Sequence[str]) -> int:
             agent = Agent(
                 stream_fn=models.stream,
                 model=agent_model,
-                thinking_level=args.thinking,
+                thinking_level=thinking,
                 clock=clock,
                 convert_to_llm=convert_to_llm,
                 # None 表示不设上限：Provider 用模型目录的 max_tokens 填请求体。
@@ -919,13 +991,10 @@ async def run_cli(argv: Sequence[str]) -> int:
                 tool_outputs=store,
             )
 
-        # ---- 会话：--session 恢复；--no-session 内存；默认按 cwd 编码目录新建。
-        # clock 与 Agent 同源：faux 模式下 header 时间戳也可复现。
-        if args.session is not None:
-            try:
-                manager = SessionManager.open(args.session)
-            except (OSError, ValueError) as exc:
-                raise CliError(f"无法打开会话 {args.session}: {exc}") from exc
+        # ---- 会话：--session 恢复（上面已经打开）；--no-session 内存；默认按 cwd
+        # 编码目录新建。clock 与 Agent 同源：faux 模式下 header 时间戳也可复现。
+        if resumed is not None:
+            manager = resumed
         elif args.no_session:
             manager = SessionManager.in_memory(cwd, clock=clock)
         else:
@@ -934,6 +1003,12 @@ async def run_cli(argv: Sequence[str]) -> int:
         # REPL 与 RPC 的会话活得更久，需要 compact 与自动压缩（S15）；print 模式一次性
         # 往返用不上，保持 S13 的行为不变。
         session = build_session(manager, compaction=args.repl or args.mode == "rpc")
+
+        # 显式给了 --model 时把选择写进会话：恢复旧会话意味着它的 model_change 条目
+        # 可能指着另一个模型，只改内存里的 Agent 会让"这次用的哪个模型"在进程退出后消失
+        # （S26 验收第 7 条）。没给 --model 时配置默认值不覆盖会话记录的选择。
+        if args.model is not None:
+            await session.set_model(agent_model.provider, agent_model.id)
 
         # ---- RPC（S17）：长驻进程，stdin 是命令通道，不能走下面的"管道内容前置"。
         if args.mode == "rpc":
@@ -968,6 +1043,7 @@ async def run_cli(argv: Sequence[str]) -> int:
                 options=ReplOptions(width=style.width, color=style.color),
                 clock=clock,
                 mcp=mcp_runtime,
+                discovered=catalog.discovered,
             )
             file_text, _ = _load_file_args(args.file_args, cwd)
             parts = [part for part in (file_text, *args.messages) if part]

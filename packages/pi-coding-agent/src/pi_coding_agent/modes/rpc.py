@@ -167,6 +167,7 @@ def _model_to_wire(model: Model) -> JsonRecord:
         },
         "contextWindow": model.context_window,
         "maxTokens": model.max_tokens,
+        "thinkingLevels": list(model.thinking_levels),
     }
 
 

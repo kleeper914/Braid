@@ -305,7 +305,13 @@ def test_missing_script_for_faux_is_a_cli_error() -> None:
 
 def test_script_rejected_for_real_provider() -> None:
     result = run_cli(
-        "-p", "hello", "--model", "deepseek/deepseek-chat", "--script", str(HELLO), "--no-session"
+        "-p",
+        "hello",
+        "--model",
+        "deepseek/deepseek-flash",
+        "--script",
+        str(HELLO),
+        "--no-session",
     )
     assert result.returncode == 1
     assert "--script 只对 faux" in result.stderr

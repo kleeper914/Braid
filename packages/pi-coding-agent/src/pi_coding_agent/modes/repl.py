@@ -283,6 +283,8 @@ class Repl:
         新会话的 header 才能复现。
     :param mcp: MCP 运行时，``/mcp`` 从这里读服务器状态。``None`` 表示这次进程没有
         接任何 MCP 服务器。
+    :param discovered: 由 ``--refresh-models`` 从端点拉来的 ``provider/id``。``/models``
+        给这些条目加一个标记，用户才知道"这个模型我没写过，它从哪来的"。
     """
 
     def __init__(
@@ -297,12 +299,14 @@ class Repl:
         options: ReplOptions | None = None,
         clock: Clock | None = None,
         mcp: McpRuntime | None = None,
+        discovered: frozenset[str] = frozenset(),
     ) -> None:
         self._session = session
         self._build_session = build_session
         self._models = models
         self._input = input
         self._mcp = mcp
+        self._discovered = discovered
         self._out: TextIO = output if output is not None else sys.stdout
         self._options = options if options is not None else ReplOptions()
         self._renderer = (
@@ -475,11 +479,18 @@ class Repl:
 
     async def _cmd_model(self, args: str) -> None:
         if not args:
-            self._renderer.write_line("模型目录：")
+            catalog = self._models.list_models()
+            providers = list(dict.fromkeys(model.provider for model in catalog))
+            self._renderer.write_line(
+                f"模型目录（{len(providers)} 个 provider，{len(catalog)} 个模型）："
+            )
             current = self._session.model
-            for model in self._models.list_models():
+            for model in catalog:
                 mark = "*" if _same_model(model, current) else " "
-                self._renderer.notice(f"{mark} {_model_label(model)}")
+                origin = (
+                    " · 端点刷新" if model.provider + "/" + model.id in self._discovered else ""
+                )
+                self._renderer.notice(f"{mark} {_model_line(model)}{origin}")
             self._renderer.notice("用 /model <provider/id> 切换")
             return
         model = self._resolve_model(args)
@@ -648,6 +659,25 @@ class Repl:
 
 def _model_label(model: Model) -> str:
     return f"{model.provider}/{model.id}"
+
+
+def _model_line(model: Model) -> str:
+    """``/models`` 的一行：标识、显示名、上下文、输出上限、输入能力与思考档位。
+
+    这几个数决定"这个模型能不能装下我的仓库"与"一次回答能写多长"，是切换模型时
+    唯一需要的判据；价格与成本不在这一行——那属于 S27 的 ``/status``。
+    """
+    parts = [_model_label(model)]
+    if model.name and model.name != model.id:
+        parts.append(model.name)
+    parts.append(f"上下文 {model.context_window}")
+    parts.append(f"输出 {model.max_tokens}")
+    parts.append(f"输入 {'+'.join(model.input)}")
+    if model.thinking_levels:
+        parts.append(f"思考 {'/'.join(model.thinking_levels)}")
+    elif model.reasoning:
+        parts.append("推理")
+    return " · ".join(parts)
 
 
 def _same_model(left: Model, right: Model) -> bool:

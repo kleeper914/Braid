@@ -513,6 +513,156 @@ README 声称支持 DeepSeek、OpenAI、Qwen 等多家厂商，但 `/models` 实
 3. 上下文窗口与 max tokens 从配置进入压缩阈值计算。
 4. 未知模型错误包含可用模型清单。
 
+### 修复记录（2026-11-07 完成）
+
+1. 新增 `config.py`：内置 DeepSeek 与 OpenAI 的条目（出处写进注释），叠加
+   `~/.pi/agent/config.toml` 与 `<cwd>/.pi/config.toml`，后者**按字段**覆盖前者与内置条目
+   （模型按 `id` 对齐）。provider 名是表键，没有单独的 `id` 字段：计划里的 `provider.id`
+   因此没有对应的配置项。内置条目的具体模型在 S34 换成了端点当前列出的那一批。
+2. `context_window` 与 `max_tokens` 改为必填。上游给 128000 / 16384 默认值
+   （`model-config.ts:59-64`），那是因为它另有界面引导填写；手写文件上的默认值会让
+   8K 输出的模型按 16K 发请求、压缩阈值按 128K 算账（PARITY P-107）。
+3. 校验是严格的：未知字段、未知配置节、类型不符、负价格、TOML 日期、`faux` 同名
+   provider 全部在读配置阶段报错，消息带文件路径与 `providers.<id>.models.<模型 id>.<字段>`
+   路径。上游的策略是"空目录 + 警告继续跑"（P-110），这里换成退出码 1。
+4. CLI 装配改为"目录 → `Models` → 选中项 → 会话"。`--model` 支持三种写法：
+   `provider/id`、裸 id 配 `--provider`、裸 id 单独给出（整份目录里找，命中多家报歧义）；
+   三种失败消息都列出可用项。`--thinking` 与 `--model` 缺省时依次取 `[defaults]` 与
+   `faux/faux-1`。目录里的两个数字直接进会话层持有的模型对象：压缩阈值按
+   `should_compact(tokens, model.context_window, …)` 算，请求体的输出预算在
+   `--max-tokens` 缺省时取 `model.max_tokens`。
+5. `PI_CODING_AGENT_DIR` 生效（关闭 S22 留下的一半缺口，PARITY P-84 同步改写）。
+6. 会话的模型来源按 `--model` → 会话记录 → `[defaults] model` → faux 排序：会话记录压过
+   配置默认，否则改一次配置会把所有旧会话迁移到另一个模型（P-108）。`--session` 的打开
+   因此提前到模型解析之前。显式 `--model` 与恢复出的旧模型不同时写 `model_change` 条目，
+   之后不带参数的恢复沿用它。
+7. `/models` 每行给出 `provider/id · 名称 · 上下文 · 输出上限 · 输入能力 · 推理`，
+   对齐上游 `list-models.ts` 的六列（P-105 至 P-109 记录其余差异）。
+8. 测试：`packages/pi-coding-agent/tests/test_model_config.py`（25 条）、
+   `tests/cli/test_model_catalog.py`（11 条进程级）、
+   `tests/cli/test_model_catalog_live.py`（2 次请求，硬上限 3）。
+9. 学习文档 `docs/learning/030-configurable-model-catalog.md`，索引、PARITY P-105–P-110、
+   `README.md`（§2.2 配置示例、参数速查）与 `.env.example` 的 Provider 说明同步。
+
+验证结果：
+
+```text
+uv run pytest packages/pi-coding-agent/tests/test_model_config.py -q      25 passed
+uv run pytest tests/cli/test_model_catalog.py -q                          11 passed
+uv run pytest -q                                                          1208 passed, 30 deselected
+make verify                                                               ruff / format / pyright 全通过
+uv run --env-file .env pytest tests/cli/test_model_catalog_live.py -m network -q -s
+                                                                          2 passed（2 次请求）
+```
+
+真实端点：内置条目 `deepseek/deepseek-chat` 回答正常（`stopReason=stop`，
+`input=1656 output=37`）；只存在于项目 `config.toml` 的 `ds-alt` 拿到真实回答
+（`input=1652 output=29`），修复前这里是 `未知 provider: ds-alt`。顺带观察到 DeepSeek 的
+`GET /models` 现在只列 `deepseek-flash` 与 `deepseek-v4-pro`，`deepseek-chat` 仍作为别名
+受理（回答里的 `model` 字段回 `deepseek-flash`），所以内置条目继续保留这个名字。
+
+反向实验：把模型条目的合并改成整条替换，2 条用例变红（其中进程级那条打出
+`models.coder-32b.max_tokens: 必填`）；只读全局配置文件时 31 条变红、5 条保持绿；
+删掉 `await session.set_model(...)` 让恢复会话那条变红（`'local' != 'openai'`）。
+
+## S34 目录里的模型会过期，拉不到供应商的最新清单
+
+### 现象与证据
+
+S26 交付后的内置目录只有两条手写条目。两天后核对端点：
+
+```bash
+curl -s https://api.deepseek.com/v1/models -H "Authorization: Bearer $DEEPSEEK_API_KEY"
+```
+
+```text
+{"data": [{"id": "deepseek-flash", "name": "DeepSeek-V4.1-Flash",
+           "context_window": 1048576, "max_output_tokens": 393216, ...},
+          {"id": "deepseek-v4-pro", "name": "DeepSeek-V4-Pro", ...}]}
+```
+
+目录里写的 `deepseek-chat` 已经不在清单上（服务端仍把它当别名受理，回答的 `model` 字段回
+`deepseek-flash`）；上下文与输出上限也与实际差了一个数量级。OpenAI 那一侧同样过时：
+`gpt-4o` 已被 gpt-6 家族取代。
+
+手工抄这些数字有三个问题：抄错一个就是压缩阈值算错；供应商换代后没有任何提示；每家端点的
+元数据丰富程度不同（DeepSeek 给上下文与档位，OpenAI 只给 id），手抄等于替所有人做最保守的假设。
+
+### 影响
+
+- 新用户按文档连上 DeepSeek 之后，`/models` 里第一个条目是一个服务端已经下线的名字；
+- `deepseek/deepseek-flash` 这类真实 id 只能靠改代码或手写配置才能用上；
+- 目录里的上下文长度偏小（128K vs 实际 1M），会话被过早压缩；
+- 没有任何入口能回答"这个端点现在提供哪些模型"。
+
+### 修复方案
+
+1. `Model` 增加 `thinking_levels`：逐模型声明真实接受的思考档位，`clamp_thinking_level`
+   只在声明的档位里挑。`off` 无条件加入（它表示"请求里不带思考参数"）。
+2. 模型条目新增 `thinking_levels` 字段；provider 条目新增 `discover` /
+   `discover_context_window` / `discover_max_tokens`。
+3. 新增 `discovery.py`：对 `discover = true` 的端点请求 `GET {base_url}/models`，
+   解析 `id` / `name` / `context_window` / `max_output_tokens` / `input_modalities` /
+   `effort.supported_levels`，把清单写进 `<agent dir>/models-cache.json`，与手写目录合并。
+   端点没给上下文与输出上限时，先看 provider 的兜底值，两者都没有就跳过该条并写明原因。
+4. CLI 新增 `--refresh-models`；启动路径只读缓存、不联网。`/models` 给刷出来的条目加
+   `· 端点刷新`，RPC 的 `get_state` 多一个 `thinkingLevels`。
+5. 内置目录换成端点当前列出的模型：DeepSeek `deepseek-flash` 与 `deepseek-v4-pro`
+   （1M / 384K，思考档位 low/high/max）；OpenAI `gpt-6.1-sol`、`gpt-6.1-terra`、
+   `gpt-6-astra`、`gpt-6-sol`、`gpt-6-luna`（1.05M / 128K），并把
+   `max_tokens_field` 改成 `max_completion_tokens`。
+
+### 验收
+
+1. `--refresh-models` 之后，只在配置文件里声明的 provider 会列出端点自己的模型。
+2. 不带该参数时，第二次启动仍能从缓存里看到这些模型，且不发起任何网络请求。
+3. 端点只回 id 清单时，没声明兜底值的模型被跳过，摘要里写明原因。
+4. 手写条目的数值不会被刷新改掉。
+5. 刷出来的模型能真实发出一次请求；`/models` 标出来源。
+
+### 修复记录（2026-11-08 完成）
+
+1. `pi_ai.types.Model` 增加 `thinking_levels`，`get_supported_thinking_levels` 优先用它；
+   没声明时保持旧规则（`off` 加 `minimal`…`high`）。RPC `get_state` 同步暴露该字段。
+2. `config.py`：模型条目支持 `thinking_levels`（校验取值、去重、与 `reasoning` 的一致性）；
+   provider 支持 `discover` 三个字段；内置目录按端点与 models.dev 的当前数据重写。
+3. 新增 `discovery.py`：`GET /models`、三级补齐、缓存读写、合并与来源标记，错误只进摘要。
+4. `cli.py`：`--refresh-models`、启动时 `merge_cached`、摘要写 stderr（stdout 是协议通道）。
+5. 测试：`packages/pi-coding-agent/tests/test_model_discovery.py`（9 条，MockTransport）、
+   `tests/cli/test_refresh_models.py`（6 条，本地 HTTP 服务）、
+   `tests/cli/test_model_discovery_live.py`（真实 DeepSeek，2 次对话上限）。
+6. 文档 `docs/learning/031-endpoint-model-discovery.md`，PARITY P-109 改写 + P-111 至 P-115，
+   `README.md` 与索引同步。
+
+验证结果：
+
+```text
+uv run pyright                                                            0 errors
+uv run ruff check --no-cache .                                             All checks passed!
+PI_CODING_AGENT_DIR=.scratch/s34/agent … --refresh-models
+  模型目录已刷新：新增 2 个模型（缓存 …/models-cache.json）
+    deepseek：新增 0 个
+    ds-alt：新增 2 个（deepseek-flash、deepseek-v4-pro）
+… --model ds-alt/deepseek-v4-pro -p "…"
+  模型目录是一种以条目化方式管理人工智能模型相关信息的索引或注册表…
+JSON 模式：provider=ds-alt model=deepseek-v4-pro stopReason=stop
+  usage input=29 output=30 reasoning=28
+```
+
+真实端点：刷出来的 `ds-alt/deepseek-v4-pro` 两次请求都成功，`max_tokens=393216` 没有被端点
+拒绝；`thinkingLevel=off` 时回答里仍有 `thinking` 块，说明 DeepSeek 的思考模式默认开启
+（`off` 只表示"不发 `reasoning_effort`"）。
+
+反向实验：`added` 改回"端点返回的全部条目"让"手写条目优先"那条在 `assert added == ()` 变红；
+`_levels_from_effort` 去掉无条件加入的 `off` 让采纳用例的档位断言变红；`_read_cache` 去掉
+`JSONDecodeError` 捕获让坏缓存用例直接抛出解析异常。
+
+未完成项：本次会话后段沙箱的删除操作被安全策略整体拒绝，`tempfile` 找不到可用临时目录，
+pytest（`tmp_path`）与 ruff 的磁盘缓存都无法运行。改用两条替代路径取证：静态检查走
+`ruff check --no-cache` 与 `pyright`（均通过）；测试用 `.scratch/` 下的临时脚本逐个直接调用
+测试函数（每个用例一个真实目录），47 条断言全通过——其中包含 6 条真子进程 + 本地 HTTP 服务的
+进程级用例。环境恢复后仍需跑一次 `make verify`，把这些断言纳入常规回归。
+
 ## S27 缺少上下文占用与会话状态呈现
 
 ### 现象与证据

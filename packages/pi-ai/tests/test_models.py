@@ -434,6 +434,27 @@ async def test_supported_levels_follow_the_reasoning_flag() -> None:
     ]
 
 
+async def test_declared_thinking_levels_win_over_the_default_table() -> None:
+    """目录声明了档位，就只认那几档：DeepSeek 现在只有 low/high/max。"""
+    model = Model(
+        id="declared",
+        name="Declared",
+        api="faux",
+        provider="fake",
+        reasoning=True,
+        thinking_levels=("off", "low", "high", "max"),
+        context_window=1000,
+        max_tokens=100,
+    )
+
+    assert get_supported_thinking_levels(model) == ["off", "low", "high", "max"]
+    # 不在声明里的档位向上找最近的一档，找不到再向下。
+    assert clamp_thinking_level(model, "minimal") == "low"
+    assert clamp_thinking_level(model, "medium") == "high"
+    assert clamp_thinking_level(model, "xhigh") == "max"
+    assert clamp_thinking_level(model, "max") == "max"
+
+
 @pytest.mark.parametrize(
     ("reasoning", "requested", "expected"),
     [

@@ -228,6 +228,10 @@ class Model:
     cost: ModelCost = field(default_factory=ModelCost)
     context_window: int = 0
     max_tokens: int = 0
+    #: 这个模型真实接受的思考档位，空表示"按 ``reasoning`` 推断"（上游 ``thinkingLevelMap``
+    #: 的简化：上游按档位给出厂商侧的取值，这里只记录哪几档可用）。声明之后 ``xhigh``/``max``
+    #: 才可能出现在钳制结果里，``minimal``/``medium`` 也会被如实排除。
+    thinking_levels: tuple[ModelThinkingLevel, ...] = ()
 
 
 # -------------------------------------------------------------------------- 消息

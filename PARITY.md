@@ -189,7 +189,7 @@
 | ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
 |---|---|---|---|---|---|
 | P-83 | 禁用上下文文件的参数名 | `--no-context-files`、`-nc` | 同名，并额外接受 `--no-project-context` | 缺陷计划用的是后一个名字，参数面以上游为准。三个写法指向同一个布尔值，帮助文本写在同一行，读者不会以为有第二层语义。代价：别名多一个要维护的词 | `test_disable_flags_remove_the_section`（三个参数各跑一次） |
-| P-84 | 全局配置目录 | `getAgentDir()`：认 `PI_CODING_AGENT_DIR`（`config.ts:604-611`），否则 `~/.pi/agent` | 固定 `~/.pi/agent` | 配置模型（含环境变量与配置文件的优先级）属于 S26，先引入一半会造出"环境变量说 A、配置文件说 B"的两套来源。代价：想换全局 `AGENTS.md` 位置只能改 `HOME` | `tests/cli/test_project_context.py`（全部用例把 `HOME` 指到临时目录，等价地验证了这条路径） |
+| P-84 | 全局配置目录 | `getAgentDir()`：认 `PI_CODING_AGENT_DIR`（`config.ts:604-611`），否则 `~/.pi/agent` | 同名环境变量，缺省 `~/.pi/agent`（S26 补上） | 会话、REPL 历史、`AGENTS.md`、`mcp.json` 与 `config.toml` 都以这个目录为根，认环境变量才能把整套全局状态搬进容器或临时目录，而改 `HOME` 会连带影响别的工具。代价：家里设过这个变量的开发者，CI 与本地看到的是两份不同的全局配置 | `tests/cli/test_model_catalog.py::test_global_config_dir_env_var_moves_the_catalog`、`tests/cli/test_project_context.py`（把 `HOME` 指到临时目录） |
 | P-85 | 上下文文件的读取时机 | `AgentSession.reload()` 重建资源加载器，运行中可重读 `AGENTS.md`（`agent-session.ts:3720-3759`） | 装配时读一次，`/clear` 与 `new_session` 复用同一份 | 本仓库没有设置管理器与扩展资源面，reload 只能重建一半（提示词变了、工具与扩展不会）。代价：改完 `AGENTS.md` 要重启进程 | `test_resume_patches_project_context_in`（说明补丁只在"上一版没有这一节"时产生） |
 | P-86 | 追加提示词读文件失败 | 打一条黄色警告，退回原字符串（`resource-loader.ts:194-209`） | `CliError`，退出码 1 | 提示词被静默换成一段文件名，用户看到的是模型行为莫名变化，没有任何入口能查到。fast-fail 的代价是一个写错路径的选项会让进程起不来 | `test_unreadable_append_prompt_file_is_a_cli_error` |
 | P-87 | 整段替换提示词的参数 | `--system-prompt`：文本或文件，整块替换 | 未提供，只有 `--append-system-prompt` | 上游这条会连工具清单一并丢掉，本仓库的 `custom_prompt` 只替换 `preamble`（P-43），把 CLI 参数接上去会让"参数名相同、效果不同"更难解释。代价：想整段接管提示词的用户只能用追加 | `test_help_lists_the_new_flags`（参数面就是这两个） |
@@ -230,6 +230,27 @@
 | P-102 | 输出文件的清理时机 | 没有清理 | 会话开始时清扫同级会话里超过 7 天的 `outputs`，空掉的会话目录一起移除；每个会话最多留 20 个文件 | 按时间清是 OpenCode（7 天定时）与 Claude Code（30 天、启动时）的共同选择。缺陷计划的"会话退出时删除未被引用的文件"与同一条的"会话恢复后仍能找到存在的文件"冲突，后一条优先：路径已经进了转录，退出即删会让恢复后的 `read` 静默失败。代价：不跑进程的项目目录不会被清扫，那批文件要等到下次在那里启动 | `test_expired_output_directories_are_swept`、`test_oldest_files_are_dropped_beyond_the_limit`、`tests/cli/test_tool_outputs.py::test_expired_session_outputs_are_swept_on_startup` |
 | P-103 | 内存会话的输出目录 | 与落盘会话同样散在 `tmpdir()`，进程退出后留下 | `dispose()` 删除整个会话输出目录（`--keep-tool-output` 时保留） | 没有转录就没有恢复路径，退出后那些文件不再被任何东西引用，留着只是垃圾。落盘会话走相反的处理（P-102），因为它的转录还在。代价：`--no-session` 跑完想回看完整输出的人需要在会话进行中把路径记下来 | `test_memory_session_deletes_its_outputs_on_release`、`tests/cli/test_tool_outputs.py::test_memory_session_removes_its_outputs_when_the_process_exits` |
 | P-104 | 保留策略的开关 | 无 | `--keep-tool-output` 同时关掉数量裁剪、启动清扫与退出删除 | "这份输出我要留着"是排查问题时的真实需求，而三处删除分散在三个位置，一个开关必须同时覆盖它们，否则用户会得到一个删了一半的结果。代价：真按这个开关跑久了，磁盘占用回到改前的水平 | `test_keep_disables_pruning_sweeping_and_release`、`test_keep_tool_output_preserves_expired_directories` |
+
+### S26 模型目录
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-105 | 目录文件的形状 | `~/.pi/agent/models.json`：JSON，`{"providers": {<id>: {...}}}`，读入前用 `stripJsonComments` 去掉注释（`core/model-config.ts:168-206`） | `~/.pi/agent/config.toml` 与 `<cwd>/.pi/config.toml`：TOML，`[providers.<id>]` 配 `[[providers.<id>.models]]` | 标准库有 `tomllib`，JSON 要自己处理注释与尾逗号；TOML 的表数组正好表达"一家端点挂一批模型"，不需要额外的层级约定。代价：与上游的 `models.json` 不通用，从 pi 迁过来要转格式 | `test_project_file_adds_a_provider_and_model` |
+| P-106 | 同名条目的覆盖粒度 | `models` 条目整条替换，字段级覆盖只由 `modelOverrides` 提供（`model-config.ts:71-87`） | provider 与模型都按字段覆盖，模型按 `id` 对齐 | 一个模型条目有七个字段，整条替换意味着"只想把 `max_tokens` 改小"要把它不记得的五个字段一并抄对，抄错的那个恰好是压缩阈值。代价：想删掉某个内置字段（例如把 `input` 收窄）只能显式重写，没有"置空"语法 | `test_model_entry_overrides_only_the_fields_it_writes`、`test_project_provider_block_overrides_the_global_block` |
+| P-107 | 上下文与输出上限的默认值 | `contextWindow` 默认 128000、`maxTokens` 默认 16384（`model-config.ts:59-64`） | 两项都必填，缺了在读配置阶段报错 | 上游有图形界面引导填这两项，本仓库的文件是手写的；默认值会让一个 8K 输出的模型按 16K 发请求、压缩阈值按 128K 算账。一个花用户的钱，一个毁用户的上下文。代价：写一条新模型至少要写四行 | `test_context_window_is_required`、`test_max_tokens_is_required` |
+| P-108 | 恢复会话时的模型 | 会话记录里的模型不在目录时用当前模型继续（`agent-session` 的 `restore`） | 会话记录的模型优先于配置默认值；记录里的模型不在目录时直接报错并列出可用项 | 一次静默换模型既换额度也换行为，而用户看到的是"同一个会话，回答风格变了"。fast-fail 的代价：配置删掉某个模型后，旧会话要显式给 `--model` 才能打开 | `test_explicit_model_on_resume_is_recorded_and_reused`、`test_unknown_model_names_the_available_ones` |
+| P-109 | 思考档位的声明 | `thinkingLevelMap` 逐档给出厂商侧取值，`null` 表示该档不支持 | `thinking_levels` 只记录哪几档可用，取值与档位同名 | 本仓库的适配器只发 `reasoning_effort`，档位名与厂商取值一一对应，映射表多出来的一层没有读者。代价：某家把 `high` 叫成别的名字（或需要额外的开关字段）时要改适配器 | `test_builtin_catalog_needs_no_config_file`（DeepSeek 四档、OpenAI 六档）、`test_thinking_levels_can_be_declared`、`test_thinking_levels_need_reasoning` |
+| P-110 | 配置写坏时的处理 | 返回空目录 + 错误文本，CLI 打一条警告继续跑（`core/model-config.ts:168-199`、`cli/list-models.ts:34-37`） | `ConfigError` 直接退出，退出码 1，消息带文件路径与字段路径 | 空目录的后果是"所有 provider 一起消失"，用户面对的是"未知模型"，看不出"第 12 行写错了"；一次静默降级会把配置错误伪装成用法错误。代价：一个字段拼错就让进程起不来 | `test_unknown_provider_field_is_rejected`、`test_broken_config_stops_before_the_session_file` |
+
+### S34 端点模型清单
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-111 | 刷新的触发时机 | 启动时对配置过的动态 provider 后台刷新，结果写 `ModelsStore`（`models.ts:283-288`） | 只有 `--refresh-models` 联网，启动只读缓存 | 启动延迟不该由供应商的可用性决定，离线测试也不该因为一份缓存去碰网络；显式命令让"什么时候花钱、什么时候联网"由用户决定。代价：目录会随供应商换代而过期，需要手动刷 | `test_cached_models_are_available_without_the_endpoint`、`test_refresh_adds_endpoint_models_and_marks_their_origin` |
+| P-112 | 哪些 provider 可被发现 | 所有动态 provider；OpenRouter 这类端点自带元数据 | 配置里 `discover = true` 的端点；内置只有 DeepSeek | OpenAI 的 `/models` 只回 id 清单，靠它补进来的模型只能套用一组共用数字；内置目录保留人为维护的那一份，把发现留给元数据完整的端点。代价：OpenAI 用户要自己打开并给两个兜底值 | `test_builtin_deepseek_is_discoverable_but_openai_is_not`、`test_only_discover_providers_are_contacted` |
+| P-113 | 条件请求 | 存 `etag` / `lastModified`，下次带 `If-None-Match`，304 时只更新 `checkedAt`（`models-store.ts:3-15`） | 每次全量拉 `GET /models`，缓存里只记 `fetched_at` | `/models` 响应是几 KB，条件请求要多存两个字段与一条 304 分支，收益只在频繁刷新时成立。代价：每次都走完整响应体 | `test_cache_round_trip_feeds_the_next_start`（缓存里只有 `version` / `fetched_at` / `providers`） |
+| P-114 | 手写条目与端点条目的优先级 | 静态目录与动态目录按 provider 合并，静态优先 | 同一个 `provider/id` 以手写为准，端点条目只补新 id | 用户写下的数值是他对端点的判断，一次刷新把它改回去等于让配置失效。代价：端点把某个模型的上下文改大之后，手写的那条不会自动跟上 | `test_configured_values_win_over_the_endpoint` |
+| P-115 | 端点不给上下文与输出上限 | 静态目录保证这两项有值，动态目录只覆盖 id | 回落到 provider 的 `discover_context_window` / `discover_max_tokens`；两者都没有就跳过该条并写明原因 | 猜一个上下文长度会让压缩阈值与输出预算同时算错，而"少列一个模型"只是少一个选项。代价：只回 id 清单的端点需要用户先声明两个兜底值 | `test_refresh_uses_provider_fallbacks_for_a_bare_list`、`test_refresh_skips_models_without_metadata` |
 
 ## 2. 保留但未建模的字段（PLAN §2.6）
 

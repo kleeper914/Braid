@@ -75,8 +75,33 @@ uv run python examples/s20_tui.py         # 差分渲染六幕演示
 ```bash
 # 单发模式问一个问题（流式输出到终端）
 uv run --env-file .env python -m pi_coding_agent.cli -p \
-    --model deepseek/deepseek-chat "用一句话解释什么是差分渲染"
+    --model deepseek/deepseek-flash "用一句话解释什么是差分渲染"
+
+# 拉一次端点自己的模型清单，再进交互模式用 /models 看
+uv run --env-file .env python -m pi_coding_agent.cli --repl --refresh-models
 ```
+
+内置目录只有 DeepSeek 与 OpenAI 两组核对过官方文档的条目。接别的端点（Qwen、Moonshot、
+本地 vLLM…）在 `~/.pi/agent/config.toml` 或 `<仓库>/.pi/config.toml` 里声明，不用改代码：
+
+```toml
+[providers.local]
+base_url = "http://127.0.0.1:8000/v1"       # 免密端点省掉 env_key
+env_key = "LOCAL_API_KEY"
+discover = true                             # 允许 --refresh-models 拉它的 /models
+
+[[providers.local.models]]
+id = "qwen2.5-coder-32b"
+context_window = 32768                       # 必填：压缩阈值按它算
+max_tokens = 4096                            # 必填：请求体的输出上限
+reasoning = true
+thinking_levels = ["off", "low", "high"]     # 端点真正接受的档位
+```
+
+`/models` 会按"上下文窗口 · 输出上限 · 输入能力 · 思考档位"列出全部条目；`--model` 可以写
+`provider/id`，也可以只写裸 id（在整份目录里找，命中多家就报错）。`--refresh-models` 拉到的
+条目在 `/models` 里带 `· 端点刷新`，缓存落在 `~/.pi/agent/models-cache.json`，下次启动
+离线复用。
 
 ### 2.3 Python API 三种深度
 
@@ -89,9 +114,10 @@ from pi_ai import (
     SimpleStreamOptions, TranscriptContext, UserMessage, TextDeltaEvent,
 )
 
-model = Model(id="deepseek-chat", name="DeepSeek Chat", api="openai-completions",
+model = Model(id="deepseek-flash", name="DeepSeek V4.1 Flash", api="openai-completions",
               provider="deepseek", base_url="https://api.deepseek.com/v1",
-              context_window=64_000, max_tokens=8192, cost=ModelCost(input=0.27, output=1.1))
+              context_window=1_048_576, max_tokens=393_216,
+              cost=ModelCost(input=0.15, output=0.6))
 provider = OpenAICompatProvider(OpenAICompatConfig(base_url=model.base_url))
 
 async def main() -> None:
@@ -155,7 +181,8 @@ pi-py [options] [--] [@files...] [message...]
   -p, --print            单发模式：处理完提示就退出
   --repl                 交互模式（与 -p / --mode 互斥）
   --mode text|json|rpc   输出模式（text 默认；json=事件 JSONL；rpc=长驻协议）
-  --model provider/id    模型（faux/faux-1、deepseek/deepseek-chat、…）
+  --model provider/id    模型（provider/id 或裸 id；目录见 ~/.pi/agent/config.toml）
+  --provider NAME        提供商名（配合裸模型 id）
   --thinking LEVEL       off/minimal/low/medium/high/xhigh/max
   --max-tokens N         单次回答的输出 token 上限（默认取模型目录值；实测用它压成本）
   --max-turns N          单次 run 的回合上限（默认 200；超限以错误结束，写明用了几回合）
@@ -165,6 +192,7 @@ pi-py [options] [--] [@files...] [message...]
   --extension PATH       加载 Python 扩展文件（可重复）
   --mcp NAME             只启用指定的 MCP 服务器（配置文件里定义，可重复）
   --no-mcp               不连接任何 MCP 服务器
+  --refresh-models       拉取 discover 端点的模型清单并写入缓存
   --script PATH          faux 响应脚本（testing-only）
 ```
 
@@ -185,6 +213,10 @@ MCP 服务器写在 `~/.pi/agent/mcp.json`（全局）与 `<cwd>/.pi/mcp.json`�
 
 服务器声明的工具以 `mcp__<服务器>__<工具>` 出现在模型面前，进程退出（`session_shutdown`）
 时子进程一起关掉。远程（`url`）传输不在当前范围内，写进去会在读配置阶段报错。
+
+模型目录写在 `~/.pi/agent/config.toml`（全局）与 `<cwd>/.pi/config.toml`（项目），
+项目文件按字段覆盖全局文件与内置条目；`PI_CODING_AGENT_DIR` 可以把整个全局目录搬走。
+写法见 §2.2。
 
 ---
 
@@ -295,7 +327,7 @@ MCP 服务器写在 `~/.pi/agent/mcp.json`（全局）与 `<cwd>/.pi/mcp.json`�
 ## 5. 测试与验证
 
 ```bash
-make verify      # ruff check / ruff format --check / pyright (strict) / pytest —— 1002 passed
+make verify      # ruff check / ruff format --check / pyright (strict) / pytest，当前 1208 passed
 uv run pytest -q # 只跑测试（默认离线）
 ```
 
