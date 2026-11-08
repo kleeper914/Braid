@@ -8,7 +8,7 @@
 
 Python 侧合成两个协议：
 
-- :class:`FileOperations`：本机文件系统的七个原语，七个文件工具共用；
+- :class:`FileOperations`：本机文件系统的读写原语，七个文件工具共用；
 - :class:`ShellOperations`：执行一条命令并流式交出输出。
 
 **为什么工具不直接 ``open()``**：工具的行为要能在临时目录、内存 FS、远端主机之间
@@ -64,6 +64,10 @@ class FileOperations(Protocol):
         """以 UTF-8 写入整个文件（覆盖）。父目录必须已存在。"""
         ...
 
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        """按调用方给定的字节覆盖整个文件，不做编码与换行转换。"""
+        ...
+
     async def mkdir(self, path: str) -> None:
         """递归创建目录；已存在视为成功。"""
         ...
@@ -97,6 +101,9 @@ class LocalFileOperations:
     async def write_text(self, path: str, content: str) -> None:
         await asyncio.to_thread(_write_text, path, content)
 
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        await asyncio.to_thread(_write_bytes, path, data)
+
     async def mkdir(self, path: str) -> None:
         await asyncio.to_thread(os.makedirs, path, exist_ok=True)
 
@@ -117,10 +124,15 @@ def _read_bytes(path: str) -> bytes:
 
 
 def _write_text(path: str, content: str) -> None:
-    # newline="" 保留内容里原有的换行符：edit 已经按原文件的换行风格还原过，
-    # 这里再做一次平台转换会把 CRLF 改回 LF（或者反过来）。
+    # newline="" 保留内容里原有的换行符：做一次平台转换会把 CRLF 改回 LF（或者反过来）。
     with open(path, "w", encoding="utf-8", newline="") as handle:
         handle.write(content)
+
+
+def _write_bytes(path: str, data: bytes) -> None:
+    # edit 已经完成编码、BOM 与换行还原；二进制写不再引入任何平台转换。
+    with open(path, "wb") as handle:
+        handle.write(data)
 
 
 def _check_access(path: str, mode: int) -> None:

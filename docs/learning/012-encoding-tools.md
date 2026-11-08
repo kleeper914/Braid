@@ -90,6 +90,10 @@ flowchart TD
 - **diff 是两套**：给人看的展示型（`+2 line` / `-2 line` / ` 3 context`，变化之间折叠成
   `...`）与给工具链的 unified patch（`--- / +++ / @@`）。
 
+S29 之后，ppi 侧的 `edit` 在「读文件」这一步加了严格解码、NUL 保护与 `encoding`
+参数，写回改用同一编码的字节写。上游形状不变，完整链路见
+`docs/learning/034-edit-non-utf8-safety.md`。
+
 ### 1.4 `bash`：输出累积器是真正的核心（`bash.ts:243-415`、`output-accumulator.ts`）
 
 命令输出有两个矛盾的要求：**只有尾部重要**（错误、统计、结果都在结尾），但**完整输出不能丢**
@@ -236,13 +240,13 @@ uv run pytest packages/pi-coding-agent/tests/tools -q
 | `test_truncate.py` | 12 | 两条上限、UTF-8 字节（中文/emoji）、不返回半行、尾部半行例外 |
 | `test_read.py` | 11 | 四种继续提示、首行超限的 `sed` 回退、图片占位、二进制替换字符、错误带绝对路径 |
 | `test_write.py` | 6 | 建父目录、整篇覆盖、字节保真、只读文件失败 |
-| `test_edit.py` | 18 | 多段对同一原文、重叠/重复/未命中/无变化、CRLF、BOM、diff/patch、参数修补 |
+| `test_edit.py` | 33 | 多段对同一原文、重叠/重复/未命中/无变化、CRLF、BOM、diff/patch、参数修补、非 UTF-8 与编码边界（S29） |
 | `test_bash.py` | 14 | 合并输出、非 0 退出、超时、取消杀进程组、尾部截断 + 完整输出文件、流式 update |
 | `test_grep.py` | 14 | `path:line:` 形状、上下文 `-` 分隔、`ignoreCase`/`literal`/`glob`、`.gitignore`（含否定与嵌套）、二进制跳过 |
 | `test_find.py` | 6 | 文件名 vs 路径 glob、`**` 跨层、忽略规则、上限 |
 | `test_ls.py` | 6 | 排序、目录后缀、点文件、空目录、错误 |
 | `test_mutation_queue.py` | 5 | 同路径串行、不同路径并行（barrier 证明）、异常释放、锁表不增长 |
-| `test_operations.py` | 4 | 换内存文件系统后六个工具照样工作（证明没有绕过协议） |
+| `test_operations.py` | 5 | 换内存文件系统后六个工具照样工作（证明没有绕过协议），含 GBK 字节穿过协议 |
 | `test_tools_in_loop.py` | 6 | Faux Provider 驱动：read→edit→bash 的转录、非法参数变 `is_error`、声明与可执行工具一致 |
 
 全量回归：

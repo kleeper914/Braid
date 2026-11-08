@@ -272,6 +272,15 @@
 | P-124 | 退避的两层实现 | 会话层 2s 起、指数、60s 封顶；Provider 层另有 `retryProviderRequest`（0.5s 起、8s 封顶、jitter、解析 `Retry-After`，`provider-retry.ts:24-128`） | 会话层 2s 起、指数、60s 封顶；Provider 不做 HTTP 重试，没有 jitter 与 `Retry-After` 解析 | `pi_ai.retry` 的分类器只看助手消息的错误文本，拿不到响应头；随机 jitter 会让离线 golden 断言不确定。Provider 层保持单次请求，会话层因此是唯一一层重试循环。代价：服务端给出的等待时间不会被采用，多个客户端可能同步重试 | `test_default_base_delay_is_two_seconds`、`test_project_config_controls_budget_and_delay` |
 | P-125 | 重试的用户可见性 | 交互式模式用 `RetryStatusIndicator` 显示 `Retrying in Ns · attempt x/y`，Esc 可以打断退避（`interactive-mode.ts:3701-3725`）；JSON 文档定义 `auto_retry_*` 与 `agent_end.willRetry` | `auto_retry_start` / `auto_retry_end` / `willRetry` 进 JSON 与 RPC；行式 REPL 打印"自动重试 1/3（1ms 后）…"与"重试成功（第 2 次）"；没有 Esc 打断退避的绑定 | 事件形状与协议保持一致，程序化客户端不需要改解析器。代价：REPL 里退避期间用户只能用两次 Ctrl+C 退出，无法单独放弃重试 | `test_repl_renders_retry_notices_and_the_final_answer`、`test_agent_end_carries_will_retry_and_retry_events_serialize` |
 
+### S29 edit 的非 UTF-8 文件保护
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-126 | 解码严格度 | `edit.ts:187` 用 `buffer.toString("utf-8")`，非法字节换成 `U+FFFD`；`read.ts:156` 同样宽松 | `edit` 用 `raw.decode(encoding)` 严格解码，失败抛 `EditError`，消息带路径、坏字节、偏移与编码建议 | 宽松解码接持久写入会静默破坏用户文件；`read` 保持宽松，因为只影响展示。代价：非 UTF-8 文件默认拒绝编辑，模型要显式给编码或转换文件 | `test_gbk_file_is_rejected_by_default_and_bytes_are_unchanged`、`test_invalid_utf8_byte_reports_its_offset_and_leaves_file_untouched` |
+| P-127 | 编码参数 | `editSchema`（`edit.ts:21-41`）只有 `path` 与 `edits`；读写固定 UTF-8 | 可选 `encoding`（默认 `utf-8`）进 schema 与工具描述，读写同源；`details.encoding` 记录本次取值 | Aider 的 `--encoding` 是同一形状（PR #58）。代价：模型要自己给出编码名，写错由 `LookupError` 转成可操作的错误；不做统计式编码识别 | `test_explicit_gbk_decodes_and_writes_back_as_gbk`、`test_schema_accepts_an_optional_encoding`、`test_unknown_encoding_is_reported_without_writing` |
+| P-128 | 二进制判定 | `edit` 无判定；`grep` 交给 `rg`，由 `rg` 遇 NUL 跳过文件 | `edit` 扫全篇 NUL 字节直接拒绝；本仓库 `grep.py` 仍只读前 8KB | `edit` 已经把整篇读进内存且要写回，扫全篇没有额外 I/O；`grep` 遍历时性能要紧。代价：含 NUL 的 UTF-16 文本也被拒绝，需要先转成 UTF-8 | `test_nul_byte_file_is_rejected_as_binary` |
+| P-129 | 写回原语 | `fsWriteFile(path, content, "utf-8")` 文本覆盖写（`edit.ts:94`、`:198`） | `FileOperations.write_bytes` 二进制覆盖写；`content.encode(encoding)` 在打开写句柄之前完成 | 文本模式遇到 `UnicodeEncodeError` 会先截断文件，一次失败的编辑会留下空文件。代价：协议多一个方法，所有 `FileOperations` 实现都要同步 | `test_replacement_that_cannot_be_encoded_leaves_file_untouched`、`test_edit_preserves_non_utf8_bytes_through_the_protocol` |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：

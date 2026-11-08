@@ -22,7 +22,7 @@ wire 格式、会话文件格式都有 golden fixture 钉住。
 |---|---|
 | 流式对话 | OpenAI 兼容端点（DeepSeek / OpenAI / Qwen / Moonshot / vLLM…）的 SSE 流式响应，text / thinking / toolCall 三类内容统一事件协议 |
 | 工具闭环 | 助手发起工具调用 → 参数校验 → 执行（可并发）→ 结果消息回传 → 下一回合；失败一律变 `is_error` 结果，不抛穿循环 |
-| 内建编码工具 | `read` / `write` / `edit`（diff/patch）/ `bash`（进程组）/ `grep` / `find` / `ls`，遵守 `.gitignore`，同路径修改串行；大输出的完整内容按会话落盘（每会话留 20 个、7 天后清扫） |
+| 内建编码工具 | `read` / `write` / `edit`（diff/patch）/ `bash`（进程组）/ `grep` / `find` / `ls`，遵守 `.gitignore`，同路径修改串行；`edit` 严格按 UTF-8 解码、可传 `encoding` 改写 GBK 等文件，非 UTF-8 与含 NUL 的文件拒绝写入；大输出的完整内容按会话落盘（每会话留 20 个、7 天后清扫） |
 | 有状态 Agent | 长期持有转录，支持 `steer`（运行中插入）、`follow_up`（停下接着跑）、`abort`、订阅事件 |
 | 会话树 | 追加式 JSONL 树：分支、fork/clone、context_edit、跨版本迁移、按路径恢复 |
 | 上下文压缩 | token 预算、安全切点（不落 toolResult）、LLM 摘要、压缩后重建转录 |

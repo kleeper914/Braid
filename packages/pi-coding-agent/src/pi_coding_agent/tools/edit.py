@@ -24,16 +24,24 @@
 匹配在 LF 归一化、无 BOM 的文本上做；写回时按**原文件**的换行风格与 BOM 还原。
 一个 CRLF 文件不能因为一次编辑变成混合换行——那样整篇文件的 diff 都会变脏，
 后续的 ``git diff`` 也看不出真实改动。
+
+## 编码与二进制保护
+
+读到的字节按 ``encoding``（默认 ``utf-8``）严格解码，写回用同一个编码。宽松解码会把
+无法识别的字节变成 ``U+FFFD``，一次成功报告背后是整篇文件被改写。解码、编码两步都在
+**打开写句柄之前**完成：任何一步失败都抛 :class:`EditError`，文件字节保持原样。含 NUL
+字节的文件按二进制拒绝，避免把编译产物、UTF-16 数据当文本重写。
 """
 
 from __future__ import annotations
 
 import json
+from typing import Final
 
 from pi_agent.tools import AgentTool, AgentToolResult, ToolUpdateSink
 from pi_ai.cancel import CancelToken
 from pi_ai.types import JsonValue, TextContent
-from pi_coding_agent.tools.args import object_list_arg, string_arg
+from pi_coding_agent.tools.args import object_list_arg, optional_string_arg, string_arg
 from pi_coding_agent.tools.edit_diff import (
     Edit,
     EditError,
@@ -51,12 +59,23 @@ from pi_coding_agent.tools.operations import (
 )
 from pi_coding_agent.tools.path_utils import resolve_to_cwd
 
+#: 不传 ``encoding`` 时使用的文本编码。写回时用同一个值。
+DEFAULT_EDIT_ENCODING: Final[str] = "utf-8"
+
 EDIT_PARAMETERS: dict[str, JsonValue] = {
     "type": "object",
     "properties": {
         "path": {
             "type": "string",
             "description": "Path to the file to edit (relative or absolute)",
+        },
+        "encoding": {
+            "type": "string",
+            "description": (
+                "Text encoding of the file (default: utf-8). The file is decoded strictly "
+                "with this encoding and written back with the same one. Use gbk, shift_jis "
+                "or latin-1 for files that are not UTF-8."
+            ),
         },
         "edits": {
             "type": "array",
@@ -91,6 +110,43 @@ EDIT_PARAMETERS: dict[str, JsonValue] = {
 }
 
 
+def decode_edit_source(raw: bytes, path: str, encoding: str) -> str:
+    """把待编辑的字节严格解码成文本；失败时抛 ``EditError``，调用方不会写文件。"""
+    if b"\x00" in raw:
+        raise EditError(
+            f"Could not edit file: {path}. The file contains NUL bytes and appears to be binary. "
+            "edit only writes text files. Convert it to a text encoding before editing."
+        )
+    try:
+        return raw.decode(encoding)
+    except UnicodeDecodeError as error:
+        bad_byte = raw[error.start : error.start + 1].hex() or "end of file"
+        raise EditError(
+            f"Could not edit file: {path}. The file is not valid {encoding}: "
+            f"byte 0x{bad_byte} at offset {error.start} ({error.reason}). "
+            "The file was left unchanged. Pass the matching encoding "
+            '(for example encoding="gbk") or convert the file to UTF-8 before editing.'
+        ) from error
+    except LookupError as error:
+        raise EditError(
+            f"Could not edit file: {path}. Unknown encoding {encoding!r}. "
+            "Use a Python codec name such as utf-8, gbk, shift_jis or latin-1."
+        ) from error
+
+
+def encode_edit_content(content: str, path: str, encoding: str) -> bytes:
+    """按读时相同的编码写回；编码失败时抛 ``EditError``，文件保持原样。"""
+    try:
+        return content.encode(encoding)
+    except UnicodeEncodeError as error:
+        raise EditError(
+            f"Could not edit file: {path}. The replacement text cannot be encoded as "
+            f"{encoding} (character {error.object[error.start]!r} at position {error.start}). "
+            "The file was left unchanged. Use characters representable in this encoding, "
+            "or convert the file to UTF-8 first."
+        ) from error
+
+
 def create_edit_tool(
     cwd: str,
     *,
@@ -112,6 +168,8 @@ def create_edit_tool(
             Edit(string_arg(item, "oldText"), string_arg(item, "newText"))
             for item in object_list_arg(args, "edits")
         ]
+        encoding_arg = optional_string_arg(args, "encoding")
+        encoding = DEFAULT_EDIT_ENCODING if encoding_arg is None else encoding_arg
         absolute_path = resolve_to_cwd(path, cwd)
 
         async def edit() -> AgentToolResult:
@@ -121,15 +179,17 @@ def create_edit_tool(
             except OSError as error:
                 raise EditError(f"Could not edit file: {path}. {error}.") from error
 
-            raw = (await ops.read_bytes(absolute_path)).decode("utf-8", errors="replace")
+            raw = await ops.read_bytes(absolute_path)
             ensure_not_cancelled(signal)
+            source = decode_edit_source(raw, path, encoding)
 
-            bom, content = split_bom(raw)
+            bom, content = split_bom(source)
             ending = detect_line_ending(content)
             applied = apply_edits(normalize_to_lf(content), edits, path)
             final_content = bom + restore_line_endings(applied.new_content, ending)
+            final_bytes = encode_edit_content(final_content, path, encoding)
 
-            await ops.write_text(absolute_path, final_content)
+            await ops.write_bytes(absolute_path, final_bytes)
             ensure_not_cancelled(signal)
             return AgentToolResult(
                 content=[
@@ -140,6 +200,7 @@ def create_edit_tool(
                     "diff": applied.diff,
                     "patch": applied.patch,
                     "first_changed_line": applied.first_changed_line,
+                    "encoding": encoding,
                 },
             )
 
@@ -153,7 +214,8 @@ def create_edit_tool(
             "a unique, non-overlapping region of the original file. If two changes affect the "
             "same block or nearby lines, merge them into one edit instead of emitting "
             "overlapping edits. Do not include large unchanged regions just to connect distant "
-            "changes."
+            "changes. Files are decoded strictly as UTF-8 by default; pass encoding for "
+            "text files in other encodings."
         ),
         parameters=EDIT_PARAMETERS,
         execute=execute,
@@ -224,10 +286,13 @@ PROMPT_GUIDELINES: tuple[str, ...] = (
 
 
 __all__ = [
+    "DEFAULT_EDIT_ENCODING",
     "EDIT_PARAMETERS",
     "PROMPT_GUIDELINES",
     "PROMPT_SNIPPET",
     "create_edit_tool",
+    "decode_edit_source",
+    "encode_edit_content",
     "is_single_edit",
     "prepare_edit_arguments",
 ]

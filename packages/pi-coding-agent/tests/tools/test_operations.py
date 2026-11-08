@@ -26,7 +26,7 @@ Call = Callable[..., Awaitable[AgentToolResult]]
 
 
 class MemoryFileOperations:
-    """纯内存文件系统。只实现协议声明的八个方法。"""
+    """纯内存文件系统。只实现协议声明的方法。"""
 
     def __init__(self, files: dict[str, str] | None = None, dirs: set[str] | None = None) -> None:
         self.files: dict[str, bytes] = {
@@ -50,6 +50,9 @@ class MemoryFileOperations:
 
     async def write_text(self, path: str, content: str) -> None:
         self.files[path] = content.encode("utf-8")
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        self.files[path] = data
 
     async def mkdir(self, path: str) -> None:
         current = path
@@ -104,6 +107,25 @@ async def test_write_and_edit_work_against_an_in_memory_filesystem(
 
     await call(edit, path="notes.txt", edits=[{"oldText": "TODO", "newText": "DONE"}])
     assert memory_ops.files["/ws/notes.txt"] == "DONE: 写文档\n第二行\n".encode()
+
+
+async def test_edit_preserves_non_utf8_bytes_through_the_protocol(
+    memory_ops: MemoryFileOperations, call: Call
+) -> None:
+    """内存实现只搬字节：按 GBK 编辑的文件写回仍是 GBK。"""
+    memory_ops.files["/ws/gbk.txt"] = "状态：待办\n".encode("gbk")
+    edit = create_edit_tool("/ws", operations=memory_ops)
+
+    result = await call(
+        edit,
+        path="gbk.txt",
+        encoding="gbk",
+        edits=[{"oldText": "待办", "newText": "完成"}],
+    )
+
+    assert result.details is not None
+    assert result.details["encoding"] == "gbk"
+    assert memory_ops.files["/ws/gbk.txt"] == "状态：完成\n".encode("gbk")
 
 
 async def test_search_tools_walk_the_in_memory_tree(

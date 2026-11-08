@@ -3,7 +3,7 @@
 > 检查日期：2026-10-30  
 > 检查范围：S00–S20 已交付代码、测试、学习文档、PARITY 台账与 CLI 实际进程行为  
 > 证据来源：当前仓库源码、离线测试、只读进程检查；本文不引用未完成的外部审查结果  
-> 状态：S21–S28、S32–S34 已修复；S29–S31 待处理
+> 状态：S21–S29、S32–S34 已修复；S30–S31 待处理
 
 ## 检查基线
 
@@ -889,6 +889,43 @@ uv run pytest packages/pi-coding-agent/tests/tools/test_edit.py -q
 ```
 
 用一份 GBK 编码文件执行编辑，默认路径必须失败且原文件字节完全不变。
+
+### 修复记录（2026-11-08 完成）
+
+1. `edit.py`：`DEFAULT_EDIT_ENCODING`（`utf-8`）；`encoding` 进 `EDIT_PARAMETERS` 与工具描述；
+   新增 `decode_edit_source()`（NUL 拒绝 + 严格解码 + 字节偏移/编码建议）与
+   `encode_edit_content()`（写回编码 + 不可编码字符位置）；`execute` 改用
+   `read_bytes` → 严格解码 → 精确替换 → 同编码编码 → `write_bytes`；`details.encoding`
+   记录本次使用的编码。
+2. `operations.py`：`FileOperations` 增加 `write_bytes`，`LocalFileOperations` 用
+   `open(path, "wb")` 覆盖写。`write_text` 仍留给 `write` 工具，语义不变。
+3. 严格解码与写回编码都发生在打开写句柄之前；四类失败统一抛出 `EditError`，由 Agent 循环
+   转成 `is_error=True` 工具结果，文件字节保持原样。
+4. 测试：`test_edit.py` 新增 15 条（共 33 条）、`test_operations.py` 新增 1 条（共 5 条），
+   覆盖 UTF-8/BOM/CRLF/GBK/Shift-JIS/Latin-1/非法字节/NUL/未知编码/不可编码替换文本；
+   `tests/cli/test_edit_utf8_live.py` 真实端点 2 条用例。
+5. 学习文档 `docs/learning/034-edit-non-utf8-safety.md`，索引、PARITY P-126 至 P-129、
+   `README.md` 能力表与 `012` 的用例数同步；`graphify extract . --code-only` 后
+   6478 节点 / 19699 边、`fresh: yes`。
+
+验证结果：
+
+```text
+uv run pytest -q packages/pi-coding-agent/tests/tools/test_edit.py \
+  packages/pi-coding-agent/tests/tools/test_operations.py        38 passed
+uv run pytest -q                                                 1310 passed, 38 deselected
+make verify                                                       ruff / format / pyright 全通过
+uv run --env-file .env pytest tests/cli/test_edit_utf8_live.py -m network -q -s
+                                                                  2 passed（4 次真实请求，硬上限 5）
+```
+
+真实端点：`deepseek/deepseek-flash` 编辑 GBK 文件时拿到 `isError=true` 与
+`byte 0xa3 at offset 4 (invalid start byte)`，20 字节原文件完全不变；显式传
+`encoding="gbk"` 后编辑成功，`details.encoding=gbk`，写回按 GBK 解码为
+`状态：完成 / 编号：A1`。
+
+反向实验：`decode_edit_source` 改回 `errors="replace"` 让 3 条用例变红；撤掉 NUL 检查
+让 1 条变红。两处改动均已手动恢复。
 
 ## S30 会话跨进程并发与 RPC 信号收尾缺失
 
