@@ -1,0 +1,14 @@
+{
+  "description": "S31 并发工具脚本：一条消息里两个 read 调用，验证并发状态行与两条独立摘要",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        { "id": "call_a", "name": "read", "arguments": { "path": "a.txt" } },
+        { "id": "call_b", "name": "read", "arguments": { "path": "b.txt" } }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "两个文件都读完了。", "stop_reason": "stop" }
+  ]
+}

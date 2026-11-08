@@ -22,6 +22,7 @@ from pi_ai.types import (
     TextContent,
     TextDeltaEvent,
     TextEndEvent,
+    TextStartEvent,
     ThinkingDeltaEvent,
     ThinkingEndEvent,
     ThinkingStartEvent,
@@ -293,7 +294,7 @@ def test_live_mode_overwrites_the_status_line() -> None:
         )
     )
     raw = out.getvalue()
-    assert raw.startswith("· read a.txt ")
+    assert raw.startswith("· 1 个工具运行中：read a.txt ⠋ ")
     assert "\r\x1b[K" in raw
     assert raw.endswith("✓ read a.txt · 3ms · 1B\n")
 
@@ -305,7 +306,202 @@ def test_live_status_is_closed_before_other_output() -> None:
         ToolExecutionStartEvent(tool_call_id="c1", tool_name="bash", args={"command": "sleep 9"})
     )
     renderer.notice("用户又输入了一行")
-    assert out.getvalue() == "· bash sleep 9 \n· 用户又输入了一行\n"
+    assert out.getvalue() == "· 1 个工具运行中：bash sleep 9 ⠋ \n· 用户又输入了一行\n"
+
+
+# ------------------------------------------------------- S31 并发工具状态行
+
+
+def test_second_concurrent_tool_rewrites_the_same_status_line() -> None:
+    """两个工具同时跑：第二行不追加新行，而是把同一行改成"2 个工具运行中"。"""
+    renderer, out = make_renderer(width=80, live=True)
+    renderer.handle(
+        ToolExecutionStartEvent(tool_call_id="a", tool_name="read", args={"path": "a.txt"})
+    )
+    renderer.handle(
+        ToolExecutionStartEvent(tool_call_id="b", tool_name="bash", args={"command": "ls"})
+    )
+    raw = out.getvalue()
+    assert raw == (
+        "· 1 个工具运行中：read a.txt ⠋ \r\x1b[K· 2 个工具运行中：read a.txt、bash ls ⠋ "
+    )
+    assert "\n" not in raw
+
+
+def test_first_tool_end_keeps_the_second_on_the_status_line() -> None:
+    """第一个工具结束时不能连带擦掉第二个：摘要之后要重画只剩它的状态行。"""
+    renderer, out = make_renderer(width=80, live=True)
+    renderer.handle(
+        ToolExecutionStartEvent(tool_call_id="a", tool_name="read", args={"path": "a.txt"})
+    )
+    renderer.handle(
+        ToolExecutionStartEvent(tool_call_id="b", tool_name="bash", args={"command": "ls"})
+    )
+    renderer.handle(
+        ToolExecutionEndEvent(
+            tool_call_id="a",
+            tool_name="read",
+            result=AgentToolResult(content=[TextContent(text="x")]),
+            is_error=False,
+            duration_ms=2,
+        )
+    )
+    raw = out.getvalue()
+    assert raw.endswith("✓ read a.txt · 2ms · 1B\n· 1 个工具运行中：bash ls ⠋ ")
+    # 摘要独占一行：擦掉状态行之后才写它。
+    assert "\r\x1b[K✓ read a.txt · 2ms · 1B\n" in raw
+
+    # b 也结束时状态行收干净，屏幕最后一行是 b 的摘要。
+    renderer.handle(
+        ToolExecutionEndEvent(
+            tool_call_id="b",
+            tool_name="bash",
+            result=AgentToolResult(content=[TextContent(text="ls")]),
+            is_error=False,
+            duration_ms=5,
+        )
+    )
+    assert out.getvalue().endswith("\r\x1b[K✓ bash ls · 5ms · 2B\n")
+
+
+def test_status_line_lists_only_the_two_most_recent_tools() -> None:
+    """三个工具一起跑：数量是 3，名字只留最近启动的两个（一行放不下更多）。"""
+    renderer, out = make_renderer(width=80, live=True)
+    for call_id, path in (("a", "a.txt"), ("b", "b.txt"), ("c", "c.txt")):
+        renderer.handle(
+            ToolExecutionStartEvent(tool_call_id=call_id, tool_name="read", args={"path": path})
+        )
+    assert out.getvalue().endswith("· 3 个工具运行中：read b.txt、read c.txt ⠋ ")
+
+
+def test_tick_advances_the_spinner_only_while_tools_run() -> None:
+    """spinner 的节拍由调用方给：没有工具在跑时推进它不该写任何东西。"""
+    renderer, out = make_renderer(width=80, live=True)
+    renderer.tick()
+    assert out.getvalue() == ""
+
+    renderer.handle(
+        ToolExecutionStartEvent(tool_call_id="a", tool_name="bash", args={"command": "sleep 1"})
+    )
+    renderer.tick()
+    renderer.tick()
+    assert out.getvalue().endswith("\r\x1b[K· 1 个工具运行中：bash sleep 1 ⠹ ")
+
+
+def test_concurrent_tools_stay_silent_outside_a_tty() -> None:
+    """非交互终端：状态行一个字都不写，只有每个工具自己的摘要（完成顺序）。"""
+    renderer, out = make_renderer(width=80, live=False)
+    renderer.handle(
+        ToolExecutionStartEvent(tool_call_id="a", tool_name="read", args={"path": "a.txt"})
+    )
+    renderer.handle(
+        ToolExecutionStartEvent(tool_call_id="b", tool_name="read", args={"path": "b.txt"})
+    )
+    renderer.tick()
+    assert out.getvalue() == ""
+
+    for call_id, path in (("b", "b.txt"), ("a", "a.txt")):
+        renderer.handle(
+            ToolExecutionEndEvent(
+                tool_call_id=call_id,
+                tool_name="read",
+                result=AgentToolResult(content=[TextContent(text=path)]),
+                is_error=False,
+                duration_ms=1,
+            )
+        )
+    assert lines(out) == ["✓ read b.txt · 1ms · 5B", "✓ read a.txt · 1ms · 5B"]
+    assert "\r" not in out.getvalue() and "\x1b" not in out.getvalue()
+
+
+# ------------------------------------------------------- S31 多文本块边界
+
+
+def test_each_text_block_starts_on_its_own_line() -> None:
+    """协议允许一条消息有多个文本块：块之间必须在行边界上分开。"""
+    renderer, out = make_renderer(width=80)
+    message = AssistantMessage(
+        timestamp=T0,
+        content=[TextContent(text=""), TextContent(text="")],
+        stop_reason="pending",
+    )
+    renderer.handle(MessageStartEvent(message=message))
+    for index, text in ((0, "第一段。"), (1, "第二段。")):
+        block = message.content[index]
+        assert isinstance(block, TextContent)
+        renderer.handle(
+            MessageUpdateEvent(
+                message=message,
+                assistant_message_event=TextStartEvent(content_index=index, partial=message),
+            )
+        )
+        block.text = text
+        renderer.handle(
+            MessageUpdateEvent(
+                message=message,
+                assistant_message_event=TextDeltaEvent(
+                    content_index=index, delta=text, partial=message
+                ),
+            )
+        )
+        renderer.handle(
+            MessageUpdateEvent(
+                message=message,
+                assistant_message_event=TextEndEvent(
+                    content_index=index, content=text, partial=message
+                ),
+            )
+        )
+    message.stop_reason = "stop"
+    renderer.handle(MessageEndEvent(message=message))
+    assert lines(out) == ["第一段。", "第二段。"]
+
+
+def test_text_end_leaves_a_finished_line_for_what_follows() -> None:
+    """块结束就是行结束：紧随其后的工具摘要不能挂在半句回答后面。"""
+    renderer, out = make_renderer(width=80)
+    message = AssistantMessage(timestamp=T0, content=[TextContent(text="")], stop_reason="pending")
+    block = message.content[0]
+    assert isinstance(block, TextContent)
+    renderer.handle(MessageStartEvent(message=message))
+    renderer.handle(
+        MessageUpdateEvent(
+            message=message,
+            assistant_message_event=TextStartEvent(content_index=0, partial=message),
+        )
+    )
+    block.text = "我先读一下"
+    renderer.handle(
+        MessageUpdateEvent(
+            message=message,
+            assistant_message_event=TextDeltaEvent(
+                content_index=0, delta="我先读一下", partial=message
+            ),
+        )
+    )
+    renderer.handle(
+        MessageUpdateEvent(
+            message=message,
+            assistant_message_event=TextEndEvent(
+                content_index=0, content="我先读一下", partial=message
+            ),
+        )
+    )
+    message.stop_reason = "stop"
+    renderer.handle(MessageEndEvent(message=message))
+    renderer.handle(
+        ToolExecutionStartEvent(tool_call_id="c1", tool_name="read", args={"path": "a.txt"})
+    )
+    renderer.handle(
+        ToolExecutionEndEvent(
+            tool_call_id="c1",
+            tool_name="read",
+            result=AgentToolResult(content=[TextContent(text="x")]),
+            is_error=False,
+            duration_ms=1,
+        )
+    )
+    assert lines(out) == ["我先读一下", "✓ read a.txt · 1ms · 1B"]
 
 
 # -------------------------------------------------------------------- 快照

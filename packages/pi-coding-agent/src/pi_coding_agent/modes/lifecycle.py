@@ -9,7 +9,8 @@ stdout → 以 143 / 129 退出。Python 侧把"信号"与"关闭序列"抽成�
 ## 退出码
 
 ``128 + 信号编号``：``SIGTERM``(15) → 143，``SIGHUP``(1) → 129。这是 shell 与
-进程管理器共同认的约定，与上游逐字一致。
+进程管理器共同认的约定，与上游逐字一致。管道读端关闭时同样是 ``128 + 信号编号``，
+只不过那是 ``SIGPIPE``(13) → 141：写已经没人读的流，本质上就是被那个信号打断的。
 
 ## 为什么不做"信号里直接动作"
 
@@ -28,18 +29,20 @@ import signal
 import sys
 import threading
 from collections.abc import Awaitable, Callable
-from typing import Final, NoReturn
+from typing import Final, NoReturn, TextIO
 
 from pi_coding_agent.session.agent_session import AgentSession
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "BROKEN_PIPE_EXIT_CODE",
     "TERMINATION_SIGNALS",
     "TerminationHandler",
     "exit_code_for",
     "exit_process",
     "shutdown_session",
+    "silence_broken_pipe",
 ]
 
 
@@ -59,6 +62,24 @@ TERMINATION_SIGNALS: Final[tuple[int, ...]] = _termination_signals()
 def exit_code_for(signum: int) -> int:
     """信号驱动的退出码：``128 + 信号编号``（``SIGTERM`` → 143、``SIGHUP`` → 129）。"""
     return 128 + signum
+
+
+#: 管道读端关闭时的退出码：``128 + SIGPIPE``。Windows 没有 ``SIGPIPE``，按编号 13 算。
+BROKEN_PIPE_EXIT_CODE: Final[int] = 128 + getattr(signal, "SIGPIPE", 13)
+
+
+def silence_broken_pipe(stream: TextIO) -> None:
+    """把已经断开的输出流指到 ``/dev/null``，让剩下的写入落在空设备上。
+
+    Python 启动时把 ``SIGPIPE`` 设成忽略，写没人读的管道因此变成
+    ``BrokenPipeError``。异常本身可以捕获，麻烦在解释器退出时还会再刷一次缓冲：
+    那一次发生在 ``sys.excepthook`` 之后，只能看到 ``Exception ignored`` 和一串
+    追踪，退出码也被改写成 120。换掉文件描述符之后进程安静退出，退出码仍是调用方
+    指定的那个（141）。做法取自 Python 文档 ``signal`` 模块里关于 ``SIGPIPE`` 的说明。
+    """
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, stream.fileno())
+    os.close(devnull)
 
 
 class TerminationHandler:

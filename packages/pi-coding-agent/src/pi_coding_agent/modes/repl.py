@@ -119,6 +119,10 @@ type InterruptAction = Literal["abort", "exit"]
 #: 不关心 Agent 是怎么接上 Provider 与提示词的。
 type SessionFactory = Callable[[SessionManager], AgentSession]
 
+#: 聚合状态行里 spinner 的推进间隔（秒）。取上游 ``Loader`` 的 ``DEFAULT_INTERVAL_MS``
+#: （``packages/tui/src/components/loader.ts:13``，80ms）：再快只是白刷屏，再慢像卡住。
+STATUS_TICK_SECONDS = 0.08
+
 
 # ------------------------------------------------------------------ 中断状态机
 
@@ -431,16 +435,43 @@ class Repl:
         """跑一次 prompt。异常在这里收口，绝不让 traceback 冲出 REPL。"""
         self._router.begin()
         self._install_interrupt()
+        ticker = self._start_status_ticker()
         try:
             await self._session.prompt(text)
+        except BrokenPipeError:
+            # 输出没人读了：这不是"这一轮失败"，继续跑只会白花模型请求。
+            raise
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # 交互界面必须把失败变成一行提示，不能吐 traceback
             self._renderer.error(str(exc) or type(exc).__name__)
         finally:
+            await self._stop_status_ticker(ticker)
             self._remove_interrupt()
             self._router.end()
             await self._drain_aborts()
+
+    def _start_status_ticker(self) -> asyncio.Task[None] | None:
+        """工具运行期间按固定节拍推进状态行的 spinner（S31）。
+
+        渲染器只消费事件，自己不读时钟。没有这个节拍，一个跑了 30 秒的 ``bash``
+        会停在同一个帧上，看起来像卡死。非交互终端不写状态行，也就不必起任务。
+        """
+        if not self._renderer.live:
+            return None
+
+        async def tick() -> None:
+            while True:
+                await asyncio.sleep(STATUS_TICK_SECONDS)
+                self._renderer.tick()
+
+        return asyncio.create_task(tick())
+
+    async def _stop_status_ticker(self, ticker: asyncio.Task[None] | None) -> None:
+        if ticker is None:
+            return
+        ticker.cancel()
+        await asyncio.gather(ticker, return_exceptions=True)
 
     # ------------------------------------------------------------ 事件转发
 

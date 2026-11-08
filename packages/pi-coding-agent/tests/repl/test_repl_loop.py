@@ -33,7 +33,8 @@ from pi_ai.cancel import CancelToken
 from pi_ai.types import AssistantMessage, JsonValue, TextContent
 from pi_coding_agent.compaction.prepare import DEFAULT_COMPACTION_SETTINGS
 from pi_coding_agent.messages import convert_to_llm
-from pi_coding_agent.modes.repl import Repl, ReplOptions
+from pi_coding_agent.modes.repl import STATUS_TICK_SECONDS, Repl, ReplOptions
+from pi_coding_agent.render import RenderStyle, StreamRenderer
 from pi_coding_agent.session import AgentSession, PromptBuilder, SessionManager
 from pi_coding_agent.session.entries import ModelChangeEntry, SessionMessageEntry
 
@@ -204,7 +205,11 @@ class Harness:
         )
 
     def build_repl(
-        self, lines: Sequence[str], *, width: int = 80
+        self,
+        lines: Sequence[str],
+        *,
+        width: int = 80,
+        renderer: StreamRenderer | None = None,
     ) -> tuple[Repl, ScriptedInput, io.StringIO]:
         scripted = ScriptedInput(list(lines))
         out = io.StringIO()
@@ -214,6 +219,7 @@ class Harness:
             models=self.models,
             input=scripted,
             output=out,
+            renderer=renderer,
             options=ReplOptions(width=width, color=False, banner=True),
             clock=self.clock,
         )
@@ -464,3 +470,32 @@ async def test_prompt_error_is_a_line_not_a_traceback(workdir: Path) -> None:
     assert "Traceback" not in output
     # 出错之后循环还在：第二问也被处理了。
     assert output.count("No more faux responses") >= 2
+
+
+# ------------------------------------------------------------- S31 状态行节拍
+
+
+async def test_status_ticker_animates_while_a_tool_runs(workdir: Path) -> None:
+    """交互终端里工具跑着的时候，状态行的 spinner 要真的在动。
+
+    渲染器自己不读时钟，节拍由 REPL 起任务推动。工具卡在 gate 上不动、屏幕上的
+    帧号仍然在变，就证明那份接线存在——一条跑了半分钟的命令看起来才不会像卡死。
+    """
+    started = asyncio.Event()
+    gate = asyncio.Event()
+    harness = Harness.build(workdir, tools=[read_tool(gate=gate, started=started)], persisted=False)
+    harness.respond_with_tool("notes.txt", "读完了。")
+    out = io.StringIO()
+    renderer = StreamRenderer(out, style=RenderStyle(width=80, color=False), live=True)
+    repl, _, _ = harness.build_repl(["读一下", "/quit"], renderer=renderer)
+
+    run = asyncio.create_task(repl.run())
+    await asyncio.wait_for(started.wait(), timeout=5)
+    await asyncio.sleep(STATUS_TICK_SECONDS * 4)
+    gate.set()
+    assert await asyncio.wait_for(run, timeout=5) == 0
+
+    output = out.getvalue()
+    assert output.count("个工具运行中：read notes.txt") >= 2
+    # 帧号推进过：至少出现过第二个字形（第一帧固定是 ⠋）。
+    assert any(frame in output for frame in ("⠙", "⠹", "⠸", "⠼"))

@@ -19,10 +19,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 REPL_SCRIPT = ROOT / "fixtures" / "scripts" / "repl.json"
+TEXT_BLOCKS = ROOT / "fixtures" / "scripts" / "text_blocks.json"
+PARALLEL_TOOLS = ROOT / "fixtures" / "scripts" / "parallel_tools.json"
 
 
 def run_repl(
-    *args: str, stdin: str = "", timeout: float = 60.0, cwd: Path | None = None
+    *args: str,
+    stdin: str = "",
+    timeout: float = 60.0,
+    cwd: Path | None = None,
+    script: Path = REPL_SCRIPT,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
@@ -33,7 +39,7 @@ def run_repl(
             "--model",
             "faux/faux-1",
             "--script",
-            str(REPL_SCRIPT),
+            str(script),
             *args,
         ],
         input=stdin,
@@ -123,6 +129,32 @@ def test_session_is_persisted_and_resumable() -> None:
         assert resumed.returncode == 0, resumed.stderr
         # banner 里的路径会按 80 列折行，所以先去掉换行再比对。
         assert files[0].name in resumed.stdout.replace("\n", "")
+
+
+# ------------------------------------------------------- S31 输出边界
+
+
+def test_text_blocks_are_rendered_on_separate_lines() -> None:
+    """一条消息里的两个文本块：REPL 里各占一行，不能连成一句。"""
+    result = run_repl("--no-session", stdin="说说你的做法\n/quit\n", script=TEXT_BLOCKS)
+    assert result.returncode == 0, result.stderr
+    assert "第一段：我先看目录结构。\n第二段：再看测试怎么跑。\n" in result.stdout
+
+
+def test_concurrent_tool_calls_each_get_their_own_summary() -> None:
+    """两个工具并发跑：各自一行摘要，非 TTY 不写聚合状态行。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        Path(tmp, "a.txt").write_text("甲\n", encoding="utf-8")
+        Path(tmp, "b.txt").write_text("乙\n", encoding="utf-8")
+        result = run_repl(
+            "--cwd", tmp, "--no-session", stdin="读两个文件\n/quit\n", script=PARALLEL_TOOLS
+        )
+    assert result.returncode == 0, result.stderr
+    assert "✓ read a.txt ·" in result.stdout
+    assert "✓ read b.txt ·" in result.stdout
+    assert "两个文件都读完了。" in result.stdout
+    assert "个工具运行中" not in result.stdout
+    assert "\r" not in result.stdout
 
 
 def test_clear_switches_to_a_new_session_file() -> None:

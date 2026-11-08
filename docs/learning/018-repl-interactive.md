@@ -151,12 +151,14 @@ flowchart TB
 2. **校正只在 `message_end` 做，且只做一次**。`text_end` 也带权威 `content`，但它只覆盖单个块；`message_end` 才是整条消息的终态。两处都校正会让"同一个块被打印两遍"。
 3. **折行优先在空格处断**。`Ctrl+C` 被劈成 `Ct` / `rl+C` 是英文文本里最刺眼的折行 bug；CJK 没有空格可用，自然退化成按列硬断——与终端自己的行为一致。
 
-### 2.3 工具状态：一行状态 + 一行摘要，靠 `toolCallId` 对上参数
+### 2.3 工具状态：聚合状态行 + 每工具一行摘要，靠 `toolCallId` 对上参数
 
-工具执行有两条顺序（S07）：`tool_execution_start` 按调用顺序、`tool_execution_end` 按完成顺序。所以：
+工具执行有两条顺序（S07）：`tool_execution_start` 按调用顺序、`tool_execution_end` 按完成顺序。行式渲染只有一行可以原地改写（S31），所以并发工具共用一行聚合状态：
 
-- `start` 时把 `toolCallId → "read notes.txt"` 记进字典，**只**在 TTY 下写一行不带换行的状态（`· read notes.txt `）；
-- `end` 时按 id 取回标签，写 `✓ read notes.txt · 7ms · 225B`，TTY 下先用 `\r\x1b[K` 覆盖掉状态行。
+- `start` 时把 `toolCallId → "read notes.txt"` 记进 `_running_tools`，TTY 下重画状态行 `· 2 个工具运行中：read a.txt、bash ls ⠋`（数量 + 最近两个标签 + spinner）；
+- `end` 时按 id 取回标签，`\r\x1b[K` 擦掉状态行、写 `✓ read notes.txt · 7ms · 225B`，再为还在跑的工具重画一行。
+
+spinner 的节拍由 REPL 给（`STATUS_TICK_SECONDS = 0.08`，与上游 `Loader` 的间隔同值）：渲染器不读时钟，`tick()` 由 `_turn` 起的任务推进。
 
 非 TTY（管道、日志、CI）**不写状态行**：每个工具两行是噪音，而且 `\r` 落在文件里是无意义的控制字符。这条差异被 `tests/cli/test_repl.py` 用"输出里不含 `\x1b`/`\r`"钉住。
 
@@ -268,10 +270,10 @@ uv run pytest tests/cli/test_repl.py -q
 | 文件 | 用例数 | 覆盖 |
 |---|---:|---|
 | `tests/repl/test_commands.py` | 24 | 别名归一、大小写、参数保留内部空格、空命令/未知命令/多余参数三类错误 |
-| `tests/repl/test_render.py` | 17 | 显示宽度（CJK/emoji）、词优先折行、流式缓冲、思考折叠、工具摘要（含并发 id 对齐）、权威校正、aborted/length 状态行、`live` 覆盖、80 列快照 |
+| `tests/repl/test_render.py` | 34 | 显示宽度（CJK/emoji）、词优先折行、流式缓冲、思考折叠、工具摘要（含并发 id 对齐与聚合状态行）、多文本块行边界、权威校正、aborted/length 状态行、`live` 覆盖、80 列快照 |
 | `tests/repl/test_interrupt.py` | 6 | 运行中 abort / 空闲 exit / Ctrl+D / 忽略其他键 / 嵌套 run / 失衡 end |
-| `tests/repl/test_repl_loop.py` | 15 | 单轮 + 退出清理、启动提示、`/help` 不进模型、未知命令继续、`/model` 写条目、`/compact` 只报一次、`/clear` 新会话、`/resume` 恢复与拒绝缺失文件、Ctrl+C 取消但不退出、落盘与屏幕一致、错误成行不吐 traceback |
-| `tests/cli/test_repl.py` | 6 | 管道驱动 + 无 ANSI、`/help`、命令错误后继续、`-p`/`--mode json` 互斥、`--session` 落盘恢复、`/clear` 换文件 |
+| `tests/repl/test_repl_loop.py` | 17 | 单轮 + 退出清理、启动提示、`/help` 不进模型、未知命令继续、`/model` 写条目、`/compact` 只报一次、`/clear` 新会话、`/resume` 恢复与拒绝缺失文件、Ctrl+C 取消但不退出、落盘与屏幕一致、错误成行不吐 traceback、spinner 节拍 |
+| `tests/cli/test_repl.py` | 8 | 管道驱动 + 无 ANSI、`/help`、命令错误后继续、`-p`/`--mode json` 互斥、`--session` 落盘恢复、`/clear` 换文件、多文本块分行、并发工具各得摘要 |
 
 ### 4.2 全量测试
 

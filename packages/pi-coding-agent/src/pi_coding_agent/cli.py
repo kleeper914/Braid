@@ -185,7 +185,11 @@ from pi_coding_agent.modes import (
     Stdout,
     run_print_mode,
 )
-from pi_coding_agent.modes.lifecycle import exit_process
+from pi_coding_agent.modes.lifecycle import (
+    BROKEN_PIPE_EXIT_CODE,
+    exit_process,
+    silence_broken_pipe,
+)
 from pi_coding_agent.modes.repl import (
     PromptToolkitInput,
     Repl,
@@ -503,9 +507,10 @@ def _faux_provider(script_path: str, clock: FakeClock) -> FauxProvider:
     """读 faux 脚本并造出 provider（脚本格式见 fixtures/scripts/hello.json）。
 
     测试专用入口：只在这里把 JSON 翻译成 ``FauxProvider`` 的响应队列，
-    不渗进 Provider 或 Agent（PLAN S13 契约）。步骤有两种形态：
+    不渗进 Provider 或 Agent（PLAN S13 契约）。步骤有三种形态：
 
     - ``{"text": ..., "tool_calls": [...]}``：既定助手消息；
+    - ``{"text": [第一段, 第二段], ...}``：同一条消息里的多个文本块（S31 的块边界）；
     - ``{"echo_max_tokens": true}``：把收到的输出预算写进回答（见 :func:`_echo_max_tokens`）。
     """
     try:
@@ -530,7 +535,8 @@ def _faux_provider(script_path: str, clock: FakeClock) -> FauxProvider:
         if step.get("echo_max_tokens"):
             responses.append(_echo_max_tokens)
             continue
-        # 助手消息的内容块只有两种：工具调用与文本。
+        # 助手消息的内容块只有两种：工具调用与文本。``text`` 给列表就是同一条
+        # 消息里的多个文本块——真实端点很少这么回，但协议允许，渲染必须分开。
         blocks: list[TextContent | ToolCall] = []
         tool_calls = step.get("tool_calls") or []
         assert isinstance(tool_calls, list)
@@ -540,8 +546,11 @@ def _faux_provider(script_path: str, clock: FakeClock) -> FauxProvider:
             assert isinstance(arguments, dict)
             blocks.append(faux_tool_call(str(raw_call["name"]), arguments, id=str(raw_call["id"])))
         text = step.get("text")
-        if isinstance(text, str) and text:
-            blocks.append(TextContent(text=text))
+        texts = [text] if isinstance(text, str) else text if isinstance(text, list) else []
+        for piece in texts:
+            assert isinstance(piece, str)
+            if piece:
+                blocks.append(TextContent(text=piece))
         error_message = step.get("error_message")
         stop_reason = str(step.get("stop_reason", "stop"))
         if error_message is not None and stop_reason in ("error", "aborted"):
@@ -1171,7 +1180,7 @@ async def run_cli(argv: Sequence[str]) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """进程入口：CLI 错误打印 stderr 返回 1；Ctrl+C 返回 130。"""
+    """进程入口：CLI 错误打印 stderr 返回 1；Ctrl+C 返回 130；管道断开返回 141。"""
     values = list(sys.argv[1:]) if argv is None else list(argv)
 
     async def guarded() -> int:
@@ -1180,11 +1189,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         except CliError as exc:
             print(f"{APP_NAME}: {exc}", file=sys.stderr)
             return 1
+        except BrokenPipeError:
+            silence_broken_pipe(sys.stdout)
+            return BROKEN_PIPE_EXIT_CODE
         except KeyboardInterrupt:
             return SIGINT_EXIT_CODE
 
     try:
         return asyncio.run(guarded())
+    except BrokenPipeError:
+        # 事件循环收尾时的刷写也可能撞上已经关闭的管道。
+        silence_broken_pipe(sys.stdout)
+        return BROKEN_PIPE_EXIT_CODE
     except KeyboardInterrupt:
         return SIGINT_EXIT_CODE
 

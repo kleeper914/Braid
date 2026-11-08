@@ -112,8 +112,11 @@ docs/json.md 里给了协议的完整事件表。设计动机写在函数 docstr
 4. **`FauxProvider` 加了 `chunk_delay_ms` 构造参数**（S02 模块的最小增强）。
    SIGINT 测试需要"确定慢"的流：每块之间 `sleep(delay)`，信号才能可靠落在流中。
    默认 0 等价于原来的 `sleep(0)`，既有测试不受影响。
-5. **退出码集合**：0 成功；1 解析错误/请求失败/截断/模型未知；130 SIGINT。
-   上游的 129/143（SIGHUP/SIGTERM）不在本切片。
+5. **退出码集合**：0 成功；1 解析错误/请求失败/截断/模型未知；130 SIGINT；
+   129/143 SIGHUP/SIGTERM（S30）；141 管道读端关闭（S31）。
+6. **每条提示都输出**。上游在全部 `prompt` 跑完之后只读转录最后一条，`pi -p "A" "B"`
+   的第一条回答不会出现在 stdout。S31 把输出挪进循环，退出码取第一条非零，
+   见 [036](./036-terminal-output-boundaries.md)。
 
 ### 2.3 SIGINT 测试为什么用 JSON 模式
 

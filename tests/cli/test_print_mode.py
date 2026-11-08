@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -27,6 +28,8 @@ HELLO = ROOT / "fixtures" / "scripts" / "hello.json"
 SLOW = ROOT / "fixtures" / "scripts" / "slow.json"
 TOOLS = ROOT / "fixtures" / "scripts" / "tool_roundtrip.json"
 TWO_PROMPTS = ROOT / "fixtures" / "scripts" / "two_prompts.json"
+TRUNCATED = ROOT / "fixtures" / "scripts" / "two_prompts_truncated.json"
+TEXT_BLOCKS = ROOT / "fixtures" / "scripts" / "text_blocks.json"
 ERROR_SCRIPT = ROOT / "fixtures" / "scripts" / "error.json"
 
 BASE_ARGS = ["--model", "faux/faux-1", "--no-session"]
@@ -398,3 +401,71 @@ def test_no_prompt_reports_usage_error() -> None:
     # 无提示且 stdin 为空（pytest 的子进程 stdin 未给内容时读到 EOF）
     assert result.returncode == 1
     assert "没有提供提示" in result.stderr
+
+
+# --------------------------------------------------- S31 text 模式的多条提示
+
+
+def test_text_mode_prints_every_prompt_answer() -> None:
+    """``-p "A" "B"``：两轮回答都要出现，只留最后一条等于丢掉前面的工作。"""
+    result = run_cli("-p", "第一问", "第二问", "--script", str(TWO_PROMPTS), *BASE_ARGS)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "第一条回答。\n第二条回答。\n"
+    assert result.stderr == ""
+
+
+def test_text_mode_keeps_the_first_failure_as_the_exit_code() -> None:
+    """第一条撞上输出上限、第二条正常：两条都输出，进程整体仍算失败。"""
+    result = run_cli("-p", "第一问", "第二问", "--script", str(TRUNCATED), *BASE_ARGS)
+    assert result.returncode == 1
+    assert result.stdout == "半句话就停了。\n第二条回答。\n"
+    assert "truncated" in result.stderr
+
+
+def test_text_mode_prints_each_text_block_on_its_own_line() -> None:
+    """同一条消息里的两个文本块：各占一行，不能拼成一句。"""
+    result = run_cli("-p", "hello", "--script", str(TEXT_BLOCKS), *BASE_ARGS)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "第一段：我先看目录结构。\n第二段：再看测试怎么跑。\n"
+
+
+# ------------------------------------------------------------ S31 管道断开
+
+
+def _written_into_a_closed_pipe(*args: str) -> subprocess.CompletedProcess[bytes]:
+    """把 CLI 的 stdout 接到一个没有读者的管道上（``head -c 0`` 已经退出）。"""
+    read_fd, write_fd = os.pipe()
+    head = subprocess.Popen(["head", "-c", "0"], stdin=read_fd)
+    os.close(read_fd)
+    try:
+        assert head.wait(timeout=30) == 0
+        return subprocess.run(
+            [sys.executable, "-m", "pi_coding_agent.cli", *args],
+            stdout=write_fd,
+            stderr=subprocess.PIPE,
+            cwd=ROOT,
+            timeout=60,
+        )
+    finally:
+        os.close(write_fd)
+
+
+def test_closed_pipe_exits_141_without_traceback() -> None:
+    """读端关了就是没人在看：退出码 141，stderr 里没有 Python 的追踪。"""
+    result = _written_into_a_closed_pipe("-p", "hello", "--script", str(HELLO), *BASE_ARGS)
+    assert result.returncode == 141, result.stderr
+    stderr = result.stderr.decode()
+    assert "Traceback" not in stderr
+    assert "BrokenPipeError" not in stderr
+    assert "Exception ignored" not in stderr
+
+
+def test_closed_pipe_in_json_mode_fails_before_the_model_runs() -> None:
+    """JSON 的会话头是第一次写：它失败就没必要再发请求。"""
+    result = _written_into_a_closed_pipe(
+        "--mode", "json", "hello", "--script", str(HELLO), *BASE_ARGS
+    )
+    assert result.returncode == 141, result.stderr
+    stderr = result.stderr.decode()
+    assert "Traceback" not in stderr
+    assert "BrokenPipeError" not in stderr

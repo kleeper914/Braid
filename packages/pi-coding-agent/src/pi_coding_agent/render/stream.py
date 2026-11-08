@@ -7,11 +7,26 @@
 重画实现"原地更新"。PLAN S16 明确不做全屏 TUI，所以渲染策略退化成三条规则：
 
 1. **只追加**：助手文本、思考提示、工具摘要都编译成"一次写一行"，不用光标上移；
-2. **状态行可以原地覆盖**：工具执行开始时写一行不带换行的状态，结束时用
-   ``\\r`` + ``\\x1b[K`` 覆盖它——终端里看到的是"一行从 ``…`` 变成 ``✓``"；
-   输出被重定向到文件时（``live=False``）不写状态行，只留最终的摘要行；
+2. **状态行可以原地覆盖**：工具执行期间写一行不带换行的聚合状态（几个工具在跑、
+   最近两个的名字、spinner），每次重画都用 ``\\r`` + ``\\x1b[K`` 覆盖同一行；
+   输出被重定向到文件时（``live=False``）不写状态行，只留每个工具结束时的摘要行；
 3. **权威校正**：流式阶段按 delta 追加，``message_end`` 到达的官方消息才是事实；
    两者文本不一致时补一条校正行，而不是假装流式内容就是最终内容。
+
+## 为什么状态行是聚合的
+
+一批工具调用是并发执行的（见 ``pi_agent.loop`` 的并发执行器），``tool_execution_end``
+按完成顺序到达。上游给每个 ``ToolExecutionComponent`` 分一块自己的区域，靠差分渲染
+重画整片屏幕；行式渲染只有**一行**可以原地改写。于是并发的工具共用一行聚合状态：
+数量 + 最近两个标签 + spinner，每个工具结束时擦掉这行、追加它自己的摘要、再画回
+剩下的。这样第二个工具开始时不会把第一个的状态挤到同一行，第一个结束时也不会
+连带擦掉第二个。
+
+## 为什么 spinner 由调用方推进
+
+渲染器不读时钟（它只消费事件），测试才能对着确定的一帧断言。真实终端里一个跑了
+30 秒的 ``bash`` 需要看得见的进展，所以 :meth:`StreamRenderer.tick` 由交互模式按固定
+节拍调一次；非 TTY 下它是空操作。
 
 ## 为什么折行要按显示宽度
 
@@ -98,6 +113,12 @@ _COLORS: dict[str, str] = {
 
 #: 工具参数里最值得显示给用户的键，按优先级排列（与 S10 的七个工具对齐）。
 _ARG_KEYS: tuple[str, ...] = ("path", "command", "pattern", "file_path", "query", "url")
+
+#: 聚合状态行的 spinner 帧。只在交互终端里出现，纯文本输出里不存在。
+_SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+#: 聚合状态行里单个工具标签的最大显示宽度。两个标签加上前缀要能落在一行里。
+_STATUS_LABEL_WIDTH = 28
 
 #: 压缩开始的提示语。三种触发原因的说法不同：手动是"我在等"，阈值是"快满了"，
 #: 溢出是"已经撞上了，压缩后重试"。
@@ -315,10 +336,29 @@ class StreamRenderer:
         self._streamed: dict[int, str] = {}
         self._thinking_chars = 0
         self._status_open = False
-        #: ``toolCallId`` → 状态行标签。并发执行时只有 id 能对回参数。
-        self._tool_labels: dict[str, str] = {}
+        #: ``toolCallId`` → 标签，按启动顺序排列。并发执行时只有 id 能对回参数，
+        #: 聚合状态行也靠它算"现在有几个在跑、最近两个是谁"。
+        self._running_tools: dict[str, str] = {}
+        #: spinner 当前帧。只有 :meth:`tick` 推进它，事件渲染永远落在同一帧上。
+        self._spinner = 0
 
     # ------------------------------------------------------------ 外部入口
+
+    @property
+    def live(self) -> bool:
+        """是否在交互终端里原地改写状态行。交互模式据此决定要不要起 spinner 任务。"""
+        return self._live
+
+    def tick(self) -> None:
+        """让聚合状态行的 spinner 走一格。没有工具在跑时什么都不做。
+
+        节拍由调用方给（交互模式按固定间隔调）：渲染器自己不读时钟，否则每一帧
+        输出都带上"什么时候渲染的"这个不可复现的输入，快照测试就没法写。
+        """
+        if not self._live or not self._running_tools:
+            return
+        self._spinner = (self._spinner + 1) % len(_SPINNER_FRAMES)
+        self._render_status()
 
     def handle(self, event: SessionEvent) -> None:
         """一条会话事件 → 输出。未知事件（未来的扩展事件）静默忽略。"""
@@ -451,9 +491,15 @@ class StreamRenderer:
 
     def _on_update(self, event: MessageUpdateEvent) -> None:
         inner = event.assistant_message_event
-        if isinstance(inner, (TextStartEvent, TextEndEvent)):
-            if isinstance(inner, TextEndEvent):
-                self._streamed[inner.content_index] = inner.content
+        if isinstance(inner, TextStartEvent):
+            # 新的文本块从新的一行开始：上一个块可能停在半行（没有以换行结尾），
+            # 不先收尾两个块会在终端里连成一句。
+            self._finish_text()
+            return
+        if isinstance(inner, TextEndEvent):
+            self._streamed[inner.content_index] = inner.content
+            # 块结束就是行结束：后面无论是第二个文本块还是工具摘要，都不该接在这行后面。
+            self._finish_text()
             return
         if isinstance(inner, TextDeltaEvent):
             self._streamed[inner.content_index] = (
@@ -504,17 +550,15 @@ class StreamRenderer:
     # ------------------------------------------------------------- 工具状态
 
     def _on_tool_start(self, tool_call_id: str, name: str, args: Mapping[str, JsonValue]) -> None:
-        """记住这次调用的标签；交互终端里再写一行"正在跑"的状态。
+        """记下这次调用，交互终端里再重画聚合状态行。
 
         标签按 ``toolCallId`` 存：执行阶段是并发的，``tool_execution_end`` 按完成
         顺序到达，只有 id 能把摘要对回它自己的参数。
         """
         self._finish_text()
         label = f"{name} {summarize_args(args)}".strip()
-        self._tool_labels[tool_call_id] = label
-        if self._live:
-            self._write(self._paint(f"· {label} ", "dim"))
-            self._status_open = True
+        self._running_tools[tool_call_id] = label
+        self._render_status()
 
     def _on_tool_end(
         self,
@@ -528,20 +572,23 @@ class StreamRenderer:
 
         摘要带参数（而不是只有工具名）：这一行是用户回头翻记录时唯一的线索，
         ``✓ read`` 后面不跟路径就等于什么都没说。
+
+        顺序是"擦掉聚合状态行 → 写摘要 → 重画剩下那些"。反过来会先写摘要再擦，
+        擦的时候连摘要一起擦掉；只擦不重画，则还在跑的第二个工具就没有状态了。
         """
-        label = self._tool_labels.pop(tool_call_id, name)
+        label = self._running_tools.pop(tool_call_id, name)
         mark = "✗" if is_error else "✓"
         color = "red" if is_error else "green"
         metrics = [_result_size(result)]
         if duration_ms is not None:
             metrics.insert(0, f"{duration_ms}ms")
         line = self._paint(f"{mark} {label} · " + " · ".join(metrics), color)
-        if self._status_open and self._live:
-            # 覆盖刚才那行状态：\r 回到行首，\x1b[K 清到行尾。
-            self._write("\r\x1b[K" + line + "\n")
-        else:
-            self._write(line + "\n")
-        self._status_open = False
+        if self._status_open:
+            # \r 回到行首，\x1b[K 清到行尾：这一行本来就是状态，用完就该消失。
+            self._write("\r\x1b[K")
+            self._status_open = False
+        self._write(line + "\n")
+        self._render_status()
 
     def _on_compaction_end(self, event: CompactionEndEvent) -> None:
         if event.aborted:
@@ -580,6 +627,28 @@ class StreamRenderer:
         if self._status_open:
             self._write("\n")
             self._status_open = False
+
+    def _render_status(self) -> None:
+        """重画聚合状态行。非交互终端不写（重定向到文件时 ``\\r`` 是乱码）。
+
+        已经有一行状态时用 ``\\r\\x1b[K`` 原地替换，否则新起一行——两种情况写出的
+        东西必须让用户看到"同一行在变"，而不是每来一个工具就多一行。
+        """
+        if not self._live or not self._running_tools:
+            return
+        prefix = "\r\x1b[K" if self._status_open else ""
+        self._write(prefix + self._paint(f"· {self._status_text()} ", "dim"))
+        self._status_open = True
+
+    def _status_text(self) -> str:
+        """状态行正文：``2 个工具运行中：read a.txt、bash ls ⠋``。
+
+        只列最近启动的两个：行式渲染只有一行，工具再多也只能挑最相关的两个；
+        总数放在最前面，用户仍然知道"还有几个没结束"。
+        """
+        labels = list(self._running_tools.values())
+        shown = "、".join(_clip(label, _STATUS_LABEL_WIDTH) for label in labels[-2:])
+        return f"{len(labels)} 个工具运行中：{shown} {_SPINNER_FRAMES[self._spinner]}"
 
     def _write_stream_line(self, line: str) -> None:
         self._write(line + "\n")

@@ -1,0 +1,7 @@
+{
+  "description": "S31 多文本块脚本：同一条助手消息里两个 text 块，验证渲染在块边界强制换行",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    { "text": ["第一段：我先看目录结构。", "第二段：再看测试怎么跑。"], "stop_reason": "stop" }
+  ]
+}

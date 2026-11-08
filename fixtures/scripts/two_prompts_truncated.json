@@ -1,0 +1,8 @@
+{
+  "description": "S31 退出码聚合：第一条回答撞上输出上限（length），第二条正常，进程整体返回 1",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    { "text": "半句话就停了。", "stop_reason": "length" },
+    { "text": "第二条回答。", "stop_reason": "stop" }
+  ]
+}

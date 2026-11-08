@@ -3,7 +3,7 @@
 > 检查日期：2026-10-30  
 > 检查范围：S00–S20 已交付代码、测试、学习文档、PARITY 台账与 CLI 实际进程行为  
 > 证据来源：当前仓库源码、离线测试、只读进程检查；本文不引用未完成的外部审查结果  
-> 状态：S21–S30、S32–S34 已修复；S31 待处理
+> 状态：S21–S34 已修复
 
 ## 检查基线
 
@@ -1083,6 +1083,59 @@ uv run pytest packages/pi-coding-agent/tests/repl/test_render.py \
 ```
 
 渲染测试必须同时覆盖 TTY 与非 TTY 两种 `live` 值。
+
+### 修复记录（2026-11-08 完成）
+
+1. `render/stream.py`：状态行改为聚合。`_running_tools`（`toolCallId` → 标签，插入有序）
+   取代原来的 `_tool_labels`，`_render_status()` 用 `\r\x1b[K` 原地重画
+   `· N 个工具运行中：最近两个标签 ⠋`，`_on_tool_end` 的顺序是"擦状态行 → 写摘要 →
+   为余下的重画"。标签截到 28 列，只列最近启动的两个。
+2. `tick()` 推进 spinner 帧。渲染器继续不读时钟；节拍由 `Repl._turn` 起的任务给
+   （`STATUS_TICK_SECONDS = 0.08`，与上游 `Loader` 的 `DEFAULT_INTERVAL_MS` 同值），
+   非 TTY 不起任务。
+3. `TextStartEvent` / `TextEndEvent` 各调一次 `_finish_text()`，块边界落在行边界上；
+   不加空行，与 text 模式的输出形状一致（PARITY P-134）。
+4. text 模式改为每轮输出：`_run_one` 先记 `len(messages)`，`prompt` 之后只在这一段里
+   找最后一条助手消息，`print(..., flush=True)` 让管道断开当场暴露。退出码取第一条
+   非零（P-135）。
+5. `modes/lifecycle.py` 新增 `silence_broken_pipe()` 与 `BROKEN_PIPE_EXIT_CODE = 141`
+   （`128 + SIGPIPE`）。捕获点三处：`run_print_mode`（含 JSON 会话头那次写）、
+   `Repl._turn`（否则被 `except Exception` 收成一行错误）、`cli.main`（P-136）。
+6. faux 脚本的 `text` 支持列表，用来构造同一条消息里的多个文本块；新增
+   `fixtures/scripts/text_blocks.json`、`parallel_tools.json`、`two_prompts_truncated.json`。
+7. 测试：`tests/repl/test_render.py` +8（共 34）、`tests/repl/test_repl_loop.py` +1（共 17）、
+   `tests/cli/test_print_mode.py` +5（共 19）、`tests/cli/test_repl.py` +2（共 8）、
+   `tests/cli/test_print_mode_live.py`（2 次真实请求，硬上限 5）。
+8. 学习文档 `docs/learning/036-terminal-output-boundaries.md`，索引、PARITY P-132–P-136、
+   P-59 改写、`015` §2.2 与 `018` §2.3 同步。
+
+验证结果：
+
+```text
+uv run pytest packages/pi-coding-agent/tests/repl/test_render.py \
+  tests/cli/test_print_mode.py -q                          53 passed
+uv run pytest packages/pi-coding-agent/tests/repl/ tests/cli/test_repl.py -q
+                                                           96 passed
+uv run pytest -q                                           1351 passed, 40 deselected
+make verify                                                ruff / format / pyright 全通过
+uv run --env-file .env pytest tests/cli/test_print_mode_live.py -m network -q -s
+                                                           1 passed（2 次请求）
+```
+
+真实端点：`deepseek/deepseek-flash` 两条提示各要一个词的回答，stdout 依次是
+`苹果` 与 `香蕉`，退出码 0；同一台机器上四条提示的命令行实测也两行齐全。
+管道实测：`... | head -c 0` 的退出码为 141、stderr 为空。
+
+反向实验：`TextStart`/`TextEnd` 不调 `_finish_text()` 让块边界用例打出
+`['第一段。第二段。'] != ['第一段。', '第二段。']`；状态行改回"追加 + 结束不重画"
+让 2 条并发电平用例变红（屏幕上两个状态片段挤在一行后被一刀擦掉）；输出挪回
+"全部跑完只打印一次"让 2 条用例变红（stdout 只剩 `第二条回答。`、退出码 0）；
+撤掉两处 `except BrokenPipeError` 让退出码从 141 变成 120 并打出追踪；
+`_start_status_ticker` 恒返回 `None` 让节拍用例在 `assert 1 >= 2` 变红。
+
+未纳入本切片：`tests/cli/test_rpc_live.py` 等 7 个实测文件仍写
+`deepseek/deepseek-chat`（S30 记录里已标注），S34 换过内置目录后这个名字在装配阶段
+就会退出。它们属于实测基线维护，与本切片的输出边界无关。
 
 ## S32 bash 完整输出临时文件没有清理策略
 

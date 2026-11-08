@@ -41,6 +41,7 @@
 | 033 | [自动重试进产品装配：让库层能力变成用户默认得到的行为](./033-auto-retry-product-wiring.md) | S28 | 完成 |
 | 034 | [edit 不再破坏非 UTF-8 文件：读写共用同一份编码](./034-edit-non-utf8-safety.md) | S29 | 完成 |
 | 035 | [会话文件的跨进程独占与终止信号收尾：把"两个进程写同一个会话"和"SIGTERM 直接打死"都变成可诊断的状态](./035-session-lock-and-signal-shutdown.md) | S30 | 完成 |
+| 036 | [终端输出的四个边界：并发状态行、文本块、多条提示与管道断开](./036-terminal-output-boundaries.md) | S31 | 完成 |
 
 相关文档：
 

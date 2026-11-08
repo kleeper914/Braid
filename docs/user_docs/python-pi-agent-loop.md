@@ -163,7 +163,7 @@ Python 的 `asyncio` 只有 `Task.cancel()` 与标志位两种取消手段。ppi
 
 `_turn()` 把 `session.prompt` 的异常收成一行提示，绝不让 traceback 冲出交互界面。
 
-print 模式（`modes/print_mode.py`）更简单：`run_print_mode()` 逐条 `session.prompt()`，text 模式最后从转录读最后一条助手消息输出文本块；JSON 模式订阅会话事件，每条序列化成一行 JSONL 写 stdout。两种模式共用同一条纪律：**stdout 是协议通道，诊断一律走 stderr**。
+print 模式（`modes/print_mode.py`）更简单：`run_print_mode()` 逐条 `session.prompt()`，text 模式在每条提示结束时就输出这一轮的文本块（退出码取第一条非零）；JSON 模式订阅会话事件，每条序列化成一行 JSONL 写 stdout。两种模式共用同一条纪律：**stdout 是协议通道，诊断一律走 stderr**。管道读端提前关闭时进程安静退出，退出码 141。
 
 ---
 
