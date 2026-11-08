@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import queue
+import signal
 import subprocess
 import sys
 import threading
@@ -31,15 +32,18 @@ RECORD_TIMEOUT = 30.0
 
 
 class RpcProcess:
-    """一个 ``--mode rpc`` 子进程。
+    """一个以 ``--mode`` 驱动的 CLI 子进程（默认 RPC）。
 
-    ``args`` 是传给 CLI 的额外参数，会排在 ``--mode rpc`` 之后；模型与脚本由调用方
-    决定，因为这个驱动同时服务 faux 用例与真实端点用例。
+    ``args`` 是传给 CLI 的额外参数，会排在 ``--mode <mode>`` 之后；模型与脚本由
+    调用方决定，因为这个驱动同时服务 faux 用例与真实端点用例。
+
+    ``mode="json"`` 时同一个驱动也能测 print 模式：stdout 依旧是"一行一条 JSON"，
+    只是不接受命令，提示从命令行给。
     """
 
-    def __init__(self, *args: str, timeout: float = RECORD_TIMEOUT) -> None:
+    def __init__(self, *args: str, timeout: float = RECORD_TIMEOUT, mode: str = "rpc") -> None:
         self.process = subprocess.Popen(
-            [sys.executable, "-m", "pi_coding_agent.cli", "--mode", "rpc", *args],
+            [sys.executable, "-m", "pi_coding_agent.cli", "--mode", mode, *args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -109,7 +113,44 @@ class RpcProcess:
         """关 stdin（= 请求退出）并等进程结束，返回退出码。"""
         assert self.process.stdin is not None
         self.process.stdin.close()
-        return self.process.wait(timeout=self.timeout * 2)
+        code = self.process.wait(timeout=self.timeout * 2)
+        self._drain()
+        return code
+
+    def close_stdin(self) -> None:
+        """只关 stdin、不等退出。
+
+        print 模式在 ``sys.stdin`` 不是终端时会先把它读到 EOF 再发请求，管道一直
+        开着就永远等不到那次请求。
+        """
+        assert self.process.stdin is not None
+        self.process.stdin.close()
+
+    def signal(self, signum: int = signal.SIGTERM) -> None:
+        """给子进程发一个信号。真实信号只能由操作系统投递，进程内测试替代不了。"""
+        self.process.send_signal(signum)
+
+    def wait(self, timeout: float | None = None) -> int:
+        """等进程退出并返回退出码（不关 stdin），顺手把管道里剩下的记录读完。
+
+        进程退出与读线程把最后几行塞进队列之间有一个时间差：信号退出时最后写出的
+        恰好是 ``agent_settled`` 这类收尾事件，不等就断言会漏。
+        """
+        code = self.process.wait(timeout=self.timeout if timeout is None else timeout)
+        self._drain()
+        return code
+
+    def _drain(self) -> None:
+        """把 stdout 泵线程剩下的行读完（遇到 EOF 哨兵或超时为止）。"""
+        deadline = time.monotonic() + self.timeout
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                line = self._lines.get(timeout=remaining)
+            except queue.Empty:
+                return
+            if line is None:
+                return
+            self.records.append(json.loads(line))
 
     def kill(self) -> None:
         self.process.kill()

@@ -185,6 +185,7 @@ from pi_coding_agent.modes import (
     Stdout,
     run_print_mode,
 )
+from pi_coding_agent.modes.lifecycle import exit_process
 from pi_coding_agent.modes.repl import (
     PromptToolkitInput,
     Repl,
@@ -195,7 +196,7 @@ from pi_coding_agent.modes.repl import (
 from pi_coding_agent.modes.repl_commands import SPECS
 from pi_coding_agent.prompt import load_project_context_files, strip_bom
 from pi_coding_agent.render.stream import RenderStyle, StreamRenderer
-from pi_coding_agent.session import AgentSession, PromptBuilder, SessionManager
+from pi_coding_agent.session import AgentSession, PromptBuilder, SessionLockedError, SessionManager
 from pi_coding_agent.tools import (
     ENCODING_TOOL_NAMES,
     PROMPT_GUIDELINES,
@@ -813,17 +814,29 @@ def _write_line(stream: TextIO, line: str) -> None:
 async def _run_rpc(
     *, session: AgentSession, new_session: NewSessionFn, mcp: McpRuntime | None = None
 ) -> int:
-    """跑到 stdin 关闭。退出码恒 0：协议内的失败都是响应，不是进程失败。
+    """跑到 stdin 关闭或收到终止信号。协议内的失败都是响应，不是进程失败。
 
     ``redirect_stdout`` 对应上游 ``takeOverStdout()``：任何"顺手 print 一句"的代码
     （将来的扩展、某个依赖的调试输出）会写到 stderr，而不是把一行非 JSON 混进
     协议流。协议自己的写出绑定在进入重定向之前抓到的 ``sys.stdout`` 上。
+
+    退出码只在信号驱动的退出上非零（143 / 129），见
+    :class:`~pi_coding_agent.modes.lifecycle.TerminationHandler`。那种情况下函数
+    不返回，收尾后直接结束进程：stdin 的读泵是一个阻塞在管道上的守护线程，
+    解释器收尾会卡在它的缓冲锁上（``Fatal Python error: _enter_buffered_busy``）。
+    MCP 子进程已经由 ``dispose`` 里的 ``session_shutdown`` 关掉，跳过外层
+    ``finally`` 不会留下孤儿。
     """
     stdout = sys.stdout
     with contextlib.redirect_stdout(sys.stderr):
         server = RpcServer(session=session, new_session=new_session, mcp=mcp)
-        await server.run(_stdin_chunks(), _record_writer(stdout))
-    return 0
+        code = await server.run(
+            _stdin_chunks(), _record_writer(stdout), flush=lambda: stdout.flush()
+        )
+    if code != 0:
+        stdout.flush()
+        exit_process(code)
+    return code
 
 
 async def _connect_mcp(args: CliArgs, cwd: str) -> McpRuntime | None:
@@ -912,6 +925,9 @@ async def run_cli(argv: Sequence[str]) -> int:
     if args.session is not None:
         try:
             resumed = SessionManager.open(args.session)
+        except SessionLockedError as exc:
+            # 另一个进程正写着这份会话：并发追加会造出恢复不了的树（S30）。
+            raise CliError(str(exc)) from exc
         except (OSError, ValueError) as exc:
             raise CliError(f"无法打开会话 {args.session}: {exc}") from exc
         recorded = resumed.build_context().model

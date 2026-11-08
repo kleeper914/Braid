@@ -87,8 +87,14 @@ class Trace:
             convert_to_llm=convert_to_llm,
         )
 
-    def open_session(self, *, cwd: str | None = None) -> AgentSession:
-        """按当前 trace 造一个会话；``cwd`` 变了就换一个新的 PromptBuilder。"""
+    def open_session(
+        self, *, cwd: str | None = None, manager: SessionManager | None = None
+    ) -> AgentSession:
+        """按当前 trace 造一个会话；``cwd`` 变了就换一个新的 PromptBuilder。
+
+        ``manager`` 省略时用 trace 自己那份。会话文件同一时刻只能有一个写入者
+        （S30），所以"恢复"之后要把新的管理器显式传进来。
+        """
         builder = self.builder
         if cwd is not None:
             builder = PromptBuilder(
@@ -101,7 +107,7 @@ class Trace:
             )
         return AgentSession(
             agent=self.agent(),
-            session=self.manager,
+            session=manager if manager is not None else self.manager,
             models=self.models,
             prompt_builder=builder,
             clock=self.clock,
@@ -314,11 +320,16 @@ async def play(trace: Trace) -> list[dict[str, JsonValue]]:
     for line in lines:
         print(f"  {line}")
 
-    section("2. 恢复：重新打开文件，新建一个 AgentSession")
-    resumed_manager = SessionManager.open(path, clock=trace.clock)
-    projected = resumed_manager.build_context()
+    section("2. 恢复：先放掉这个会话，再从文件里新建一个 AgentSession")
+    # 同一个会话文件同一时刻只能有一个写入者（S30）。真实场景里是"进程退出后另一个
+    # 进程打开它"，这里用 dispose 模拟那一刻：落盘收尾 + 交出文件锁。
+    await session.dispose()
+    manager = SessionManager.open(path, clock=trace.clock)
+    projected = manager.build_context()
     print(f"投影出的消息：{_roles(projected.messages)}")
     print(f"记录里的模型：{projected.model}，思考级别：{projected.thinking_level}")
+    session = trace.open_session(manager=manager)
+    session.subscribe(lambda event: recorded.append(describe(event)))
 
     section("3. 换模型与思考级别：写成条目，下一次请求生效")
     await session.set_model("faux", trace.second_model)
@@ -336,7 +347,7 @@ async def play(trace: Trace) -> list[dict[str, JsonValue]]:
 
     section("4. 提示词补丁：cwd 变了，只发一条含 cwd 节的系统消息")
     moved_cwd = trace.spec.get("moved_cwd", "/elsewhere")
-    moved = trace.open_session(cwd=str(moved_cwd))
+    moved = trace.open_session(cwd=str(moved_cwd), manager=manager)
     moved.subscribe(lambda event: recorded.append(describe(event)))
     await moved.prompt(trace.prompts[2])
     patches = [

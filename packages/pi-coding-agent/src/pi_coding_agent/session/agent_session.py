@@ -1096,7 +1096,11 @@ class AgentSession:
     # ---------------------------------------------------------------- 释放
 
     async def dispose(self) -> None:
-        """取消运行、取消退避、取消压缩、取消订阅、通知扩展、丢掉监听器。可重复调用。"""
+        """取消运行、取消退避、取消压缩、取消订阅、通知扩展、丢掉监听器。可重复调用。
+
+        最后释放会话文件的跨进程锁（S30）：此前的 ``wait_for_idle`` 保证不会再有
+        条目要写，锁交出去之后别的进程才能打开同一个会话。
+        """
         if self._disposed:
             return
         self._disposed = True
@@ -1116,6 +1120,7 @@ class AgentSession:
         if self._tool_outputs is not None:
             # 放在最后：dispose 之前可能还有一次 bash 在收尾（已完成 wait_for_idle）。
             self._tool_outputs.release()
+        self._session.release_lock()
 
     # -------------------------------------------------------------- 内部
 

@@ -321,6 +321,8 @@ async def test_restored_history_stays_in_the_totals(workdir: Path) -> None:
     before = first.session.context_status().totals
     path = first.manager.get_session_file()
     assert path is not None
+    # 交接：同一个会话文件同一时刻只能有一个写入者（S30）。
+    first.manager.release_lock()
 
     restored = Harness.build(compaction=CompactionSettings(), manager=SessionManager.open(path))
     after = restored.session.context_status().totals

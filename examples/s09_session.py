@@ -164,6 +164,9 @@ def run_demo() -> None:
     )
 
     print("== 5. 重载恢复：磁盘 → 全新的 SessionManager")
+    # 会话文件同一时刻只能有一个写入者（S30）：交接之前把锁放掉。进程退出时内核也
+    # 会释放，这里显式放手是为了让示例在同一进程里演示"重启后重新打开"。
+    manager.release_lock()
     resumed = SessionManager.open(session_file, clock=FakeClock(now=START_MS))
     print(f"    条目数一致？{resumed.get_entry_count() == manager.get_entry_count()}")
     print(f"    叶子一致？{resumed.leaf_id == manager.leaf_id}")

@@ -40,6 +40,7 @@
 | 032 | [上下文占用与会话状态：把"模型为什么变慢"变成可读的数字](./032-session-context-status.md) | S27 | 完成 |
 | 033 | [自动重试进产品装配：让库层能力变成用户默认得到的行为](./033-auto-retry-product-wiring.md) | S28 | 完成 |
 | 034 | [edit 不再破坏非 UTF-8 文件：读写共用同一份编码](./034-edit-non-utf8-safety.md) | S29 | 完成 |
+| 035 | [会话文件的跨进程独占与终止信号收尾：把"两个进程写同一个会话"和"SIGTERM 直接打死"都变成可诊断的状态](./035-session-lock-and-signal-shutdown.md) | S30 | 完成 |
 
 相关文档：
 
@@ -203,6 +204,11 @@
   §1.2 把 Aider 的 `--encoding` 与 `isbinaryfile` 的 NUL 判定放在一张表里；§2.3 是
   「失败分支全部汇到写句柄之前」的流程图。改 `edit` 的解码、`encoding` 参数或
   `FileOperations.write_bytes` 之前先读 §2.5 与 §3.3。
+- `035` 的 §1.1 列出**上游用了 `proper-lockfile` 却唯独没锁会话文件**的四处位置，
+  §1.2 是三份信号实现的对照表，§1.3 是 `flock` 与 `mkdir+心跳` 两种锁语义的取舍；
+  §2.3 是取锁点的流程图，§2.6 记了一处**顺序错误如何吞掉收尾事件**（先退订的代价），
+  §2.7 解释为什么 RPC 与 REPL 收尾后必须直接结束进程。改 `SessionManager` 的落盘路径、
+  `shutdown_session` 的顺序或任何信号处理器之前先读 §2.3、§2.6、§2.7。
 
 ## 阅读顺序
 

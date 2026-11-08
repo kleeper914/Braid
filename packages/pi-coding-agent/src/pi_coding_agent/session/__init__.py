@@ -45,6 +45,7 @@ from pi_coding_agent.session.entries import (
     ms_from_iso,
     session_entry_to_context_messages,
 )
+from pi_coding_agent.session.lock import SessionFileLock, SessionLockedError
 from pi_coding_agent.session.manager import (
     SessionManager,
     SessionTreeNode,
@@ -188,10 +189,12 @@ __all__ = [
     "SessionContext",
     "SessionEntry",
     "SessionEvent",
+    "SessionFileLock",
     "SessionFormatError",
     "SessionHeader",
     "SessionInfoEntry",
     "SessionListener",
+    "SessionLockedError",
     "SessionManager",
     "SessionMessageEntry",
     "SessionProjection",

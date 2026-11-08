@@ -350,6 +350,8 @@ async def test_resume_switches_to_an_existing_file(workdir: Path) -> None:
     await other.session.prompt("旧对话")
     target = other.manager.get_session_file()
     assert target is not None
+    # 这份文件代表"另一个进程写完就退出了"：锁随进程消失，这里显式交接（S30）。
+    other.manager.release_lock()
 
     harness = Harness.build(workdir)
     repl, _, out = harness.build_repl([f"/resume {target}", "/quit"])
@@ -365,6 +367,25 @@ async def test_resume_switches_to_an_existing_file(workdir: Path) -> None:
     ]
     assert "被恢复会话里的一句历史。" in texts
     assert "会话：" in out.getvalue()
+
+
+async def test_resume_reports_a_locked_session_file(workdir: Path) -> None:
+    """另一个进程正占着这份会话时，``/resume`` 拒绝切换并说明原因（S30）。"""
+    other = Harness.build(workdir)
+    other.respond_text("旧对话的回答。")
+    await other.session.prompt("旧对话")
+    target = other.manager.get_session_file()
+    assert target is not None
+    assert other.manager.is_locked is True
+
+    harness = Harness.build(workdir)
+    original = harness.manager.get_session_file()
+    repl, _, out = harness.build_repl([f"/resume {target}", "/quit"])
+
+    assert await repl.run() == 0
+    assert "同一个会话文件同一时刻只能有一个写入者" in out.getvalue()
+    # 拒绝之后仍在原来的会话里，没有一半切过去的状态。
+    assert repl.session.session.get_session_file() == original
 
 
 async def test_resume_rejects_missing_file(workdir: Path) -> None:

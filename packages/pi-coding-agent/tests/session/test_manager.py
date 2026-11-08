@@ -114,6 +114,8 @@ def test_append_and_reload_round_trip() -> None:
         append_exchange(manager, "q2", "a2")
         session_file = manager.get_session_file()
         assert session_file is not None
+        # 同一个文件同一时刻只允许一个写入者（S30）：交接前先释放。
+        manager.release_lock()
 
         resumed = SessionManager.open(session_file, entry_id_factory=counter_ids())
         assert roles_of(resumed) == ["user", "assistant", "user", "assistant"]
@@ -153,6 +155,7 @@ def test_truncated_tail_is_ignored_and_repaired() -> None:
         broken = "\n".join(original_lines[:-1]) + "\n" + original_lines[-1][:40]
         Path(session_file).write_text(broken, encoding="utf-8")
 
+        manager.release_lock()
         resumed = SessionManager.open(session_file, entry_id_factory=counter_ids())
         assert resumed.get_entry_count() == 1  # 只丢坏尾行：剩头 + 用户消息
         assert Path(session_file).read_text(encoding="utf-8").endswith("\n")  # 补了换行
@@ -170,6 +173,8 @@ def test_terminated_bad_line_in_the_middle_raises() -> None:
         lines = Path(session_file).read_text(encoding="utf-8").splitlines()
         lines.append('{"type":"message","id":"broken"')  # 有换行符结尾的坏行 = 真实损坏
         Path(session_file).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        # 锁在读文件之前取（S30），所以先交接再重开，否则撞上的是锁错误。
+        manager.release_lock()
         with pytest.raises(SessionFormatError):
             SessionManager.open(session_file, entry_id_factory=counter_ids())
 
@@ -434,6 +439,7 @@ def test_labels_set_clear_and_survive_reload() -> None:
         manager.append_label(q1, "checkpoint")
         assert manager.get_label(q1) == "checkpoint"
 
+        manager.release_lock()
         resumed = SessionManager.open(path, entry_id_factory=counter_ids())
         assert resumed.get_label(q1) == "checkpoint"
 
@@ -664,6 +670,7 @@ def test_unknown_entry_type_loaded_from_file_keeps_tree_intact() -> None:
             "\n".join([*lines, json.dumps(future_entry)]) + "\n", encoding="utf-8"
         )
 
+        manager.release_lock()
         resumed = SessionManager.open(session_file, entry_id_factory=counter_ids())
         assert resumed.get_entry_count() == 3
         assert resumed.leaf_id == "f1f2f3f4"

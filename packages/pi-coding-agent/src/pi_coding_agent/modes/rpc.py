@@ -33,6 +33,9 @@ Python 侧保持同样的三段划分，只是把类型联合换成一次 ``matc
 - **任何异常都变成错误响应**，异常信息只进日志（stderr 侧），stdout 上永远只有协议记录。
 - **关掉 stdin 就是优雅退出**：退订事件、``dispose`` 会话（取消在跑的 run）、
   等后台任务收尾，然后返回。
+- **``SIGTERM`` / ``SIGHUP`` 也走同一条收尾**（S30）：停止读循环，取消在跑的
+  run，等它把 ``aborted`` 消息写进会话，刷 stdout，返回 143 / 129。服务化部署时
+  进程管理器发的就是 ``SIGTERM``，客户端因此仍能收到 ``agent_settled``。
 """
 
 from __future__ import annotations
@@ -54,6 +57,8 @@ from pi_coding_agent.modes.json_mode import (
 )
 from pi_coding_agent.session.agent_session import AgentSession, SessionEvent
 from pi_coding_agent.session.status import status_wire_parts
+
+from .lifecycle import TerminationHandler, shutdown_session
 
 logger = logging.getLogger(__name__)
 
@@ -266,36 +271,82 @@ class RpcServer:
 
     # ---------------------------------------------------------------- 主循环
 
-    async def run(self, stdin: AsyncIterator[bytes], stdout: Stdout) -> None:
-        """读到 stdin 结束为止。
+    async def run(
+        self,
+        stdin: AsyncIterator[bytes],
+        stdout: Stdout,
+        *,
+        flush: Callable[[], None] | None = None,
+    ) -> int:
+        """读到 stdin 结束或收到终止信号为止，返回进程退出码。
 
         读循环是单消费者：命令按到达顺序处理。``prompt`` 会起一个后台任务跑整次
         run，因此"发一条 prompt 再发 abort"在同一个连接上成立——这正是响应必须
         早于 run 结束发出的原因。
+
+        退出码只区分"正常结束"（0）与"被信号打断"（143 / 129）：协议内部的失败
+        都是响应，不是进程失败。
+
+        :param flush: 收尾时刷新 stdout。协议通道丢了半行，客户端会一直等下去。
         """
         if self._stdout is not None:
             raise RuntimeError("RpcServer.run() 只能调用一次")
         self._stdout = stdout
         self._write_lock = asyncio.Lock()
         self._unsubscribe = self._session.subscribe(self._on_event)
+        handler = TerminationHandler()
+        handler.install()
+        reader = asyncio.create_task(self._read_loop(stdin))
+        exit_code = 0
         try:
-            try:
-                async for line in iter_json_lines(stdin):
-                    await self._handle_line(line)
-            except BrokenPipeError:
-                # 客户端把读端关了：没有接收方，继续读下去也只会在下一次写时炸。
-                logger.debug("RPC 客户端关闭了 stdout，停止读循环")
-            except UnicodeDecodeError as exc:
-                await self._emit(_error(None, "parse", f"Failed to parse command: {exc}"))
+            if handler.installed:
+                watcher = asyncio.create_task(handler.wait())
+                try:
+                    await asyncio.wait({reader, watcher}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
+                if reader.done():
+                    # 读循环里未预期的异常照常抛出：那是代码缺陷，不是协议数据。
+                    reader.result()
+                else:
+                    exit_code = handler.exit_code
+            else:
+                await reader
         finally:
-            if self._unsubscribe is not None:
-                self._unsubscribe()
-                self._unsubscribe = None
-            # 先释放会话：它会取消在跑的 run，后台任务才有机会收尾。
-            await self._session.dispose()
-            await self._drain_run_tasks()
+            handler.close()
+            # 先停读循环再释放会话：新的命令不该在收尾途中被接受。
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+            await shutdown_session(
+                self._session,
+                unsubscribe=self._detach_events,
+                drain=self._drain_run_tasks,
+                flush=flush,
+            )
             self._stdout = None
             self._write_lock = None
+        return exit_code
+
+    def _detach_events(self) -> None:
+        """退订会话事件。收尾路径与 ``new_session`` 共用。"""
+        if self._unsubscribe is not None:
+            self._unsubscribe()
+            self._unsubscribe = None
+
+    async def _read_loop(self, stdin: AsyncIterator[bytes]) -> None:
+        """一行一条命令，直到 stdin 结束。
+
+        客户端把读端关了（``BrokenPipeError``）就没有接收方，继续读下去也只会在
+        下一次写时炸；非法 UTF-8 是一条协议数据，回错误响应后继续。
+        """
+        try:
+            async for line in iter_json_lines(stdin):
+                await self._handle_line(line)
+        except BrokenPipeError:
+            logger.debug("RPC 客户端关闭了 stdout，停止读循环")
+        except UnicodeDecodeError as exc:
+            await self._emit(_error(None, "parse", f"Failed to parse command: {exc}"))
 
     async def _handle_line(self, line: str) -> None:
         """一行 → 解析 → 处理 → 写响应。解析失败不打断循环。"""
@@ -482,9 +533,7 @@ class RpcServer:
         parent = _opt_str(command, "parentSession", kind)
         current = self._session
         replacement = await self._new_session_factory(current, parent)
-        if self._unsubscribe is not None:
-            self._unsubscribe()
-            self._unsubscribe = None
+        self._detach_events()
         await current.dispose()
         self._session = replacement
         if self._stdout is not None:

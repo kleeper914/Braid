@@ -261,6 +261,9 @@ class Harness:
     def reload(self) -> SessionManager:
         path = self.manager.get_session_file()
         assert path is not None
+        # 模拟"进程重启后重新打开"：同一个文件只能有一个写入者（S30），
+        # 交接之前把旧管理器的锁放掉。
+        self.manager.release_lock()
         return SessionManager.open(path, clock=self.clock)
 
 
@@ -307,6 +310,24 @@ async def test_tool_results_are_persisted_and_survive_reload(workdir: Path) -> N
     assert tool_result.is_error is False
     # 第 2 次请求里模型看得到工具结果
     assert harness.requests[1].roles == ["system", "user", "assistant", "toolResult"]
+
+
+async def test_dispose_hands_the_session_file_back(workdir: Path) -> None:
+    """``dispose()`` 是会话文件的交接点：锁要在它返回时已经放开（S30）。"""
+    harness = Harness.build(workdir / "sessions")
+    harness.respond(faux_message("答一句"))
+
+    await harness.prompt("问一句")
+    path = harness.manager.get_session_file()
+    assert path is not None
+    assert harness.manager.is_locked is True
+
+    await harness.session.dispose()
+
+    assert harness.manager.is_locked is False
+    reopened = SessionManager.open(path, clock=harness.clock)
+    assert reopened.get_entry_count() == harness.manager.get_entry_count()
+    reopened.release_lock()
 
 
 async def test_usage_totals_follow_the_assistant_messages(workdir: Path) -> None:

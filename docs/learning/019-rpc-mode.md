@@ -196,7 +196,7 @@ def _start_run(self, text, images):
 
 ### 2.4 后台 run 与关闭顺序
 
-关闭顺序是这个切片里最容易写反的地方：
+关闭顺序是这个切片里最容易写反的地方。S30 之后的形状：
 
 ```mermaid
 sequenceDiagram
@@ -204,21 +204,37 @@ sequenceDiagram
     participant SV as RpcServer
     participant S as AgentSession
     participant T as prompt 任务
-    RD->>RD: stdin EOF
-    RD->>SV: finally
-    SV->>SV: 退订事件（旧 run 的尾巴不再发出）
+    RD->>RD: stdin EOF 或终止信号
+    RD->>SV: 停止读循环
     SV->>S: dispose()
     S->>S: abort() + wait_for_idle()
-    Note over S: 转录里留下 aborted，agent_settled 被 dispatch
-    SV->>T: gather（此时任务已收尾）
-    SV->>SV: 清掉 stdout/锁
+    Note over S: 转录里留下 aborted，message_end / turn_end / agent_settled 被 dispatch
+    SV->>T: drain（此时任务已收尾）
+    SV->>SV: 退订事件（会话已经清空监听器，这一步对早退的订阅者生效）
+    SV->>SV: flush stdout → 清掉 stdout/锁
 ```
 
 三处细节：
 
-- **先退订再 dispose**：与上游一致。关 stdin 的语义是"结束"，客户端不再期待事件；
 - **先 dispose 再 drain**：`dispose` 会取消在跑的 run，任务才有机会结束；反过来 `gather` 会一直等到模型自己说完；
-- **stdout 在两个之后才清**：`agent_settled` 是在 `dispose` 期间 dispatch 的，早清就会在写事件时抛"未在运行"。
+- **先 dispose 再退订**：`agent_settled` 是在 `dispose` 期间 dispatch 的，先退订等于把收尾事件丢掉——客户端靠它判断"这一轮结束了"；
+- **stdout 在最后才清**：早清就会在写事件时抛"未在运行"。
+
+这里有一条容易踩的坑："先退订再 dispose"读起来更自然——连接都要断了，谁还听事件？实际效果是信号退出时客户端一条收尾事件都收不到。信号退出时客户端并没有断开，它等的是 `agent_settled`；同一段代码服务两条退出路径，就必须按"最需要事件的那条"来排。对应的回归用例是 `test_shutdown_keeps_the_subscription_until_the_session_settles` 与 `test_sigterm_mid_run_settles_the_session_and_still_reports_settled`。
+
+### 2.4.1 终止信号（S30）
+
+`SIGTERM` / `SIGHUP` 与 stdin EOF 走同一条收尾序列，差别只在"怎么打断读循环"：
+
+```text
+读循环任务  ─┐
+             ├─ asyncio.wait(FIRST_COMPLETED) → 谁先完成
+signal 任务 ─┘
+```
+
+信号赢时取消读循环任务、把退出码记为 `128 + 信号编号`，然后进 `finally` 收尾。信号本身只是"记录编号 + 唤醒等待者"（`modes/lifecycle.py` 的 `TerminationHandler`）：`loop.add_signal_handler` 的回调不能 `await`，真正的取消与落盘必须在主循环里做。
+
+收尾结束后不返回退出码，而是 `exit_process(code)`。原因是 stdin 的守护读线程（§2.6）在信号退出时仍阻塞在 `read1` 上，解释器收尾会撞上它的缓冲锁并以 `SIGABRT` 结束；`asyncio.run()` 还要 join 默认线程池 300 秒。上游在这里同样是 `dispose` 之后 `process.exit(143)`。
 
 ### 2.5 写锁与反压：谁在等谁
 

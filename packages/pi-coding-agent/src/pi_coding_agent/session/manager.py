@@ -13,6 +13,10 @@
 - **分支**：:meth:`SessionManager.move_to` 把叶子拨回早前条目，下次追加自然长出新
   分支；旧分支原样保留。:meth:`SessionManager.fork` / :meth:`SessionManager.clone`
   把一条路径复制成新文件（返回新对象，原会话不动——见 PARITY 差异条目）。
+- **跨进程独占**：一个会话文件同一时刻只允许一个写入者（S30）。锁在
+  :meth:`SessionManager.open` 读文件之前、以及第一次真正落盘之前取得，
+  ``release_lock()`` 或进程退出时释放；第二个持有者拿到
+  :class:`~pi_coding_agent.session.lock.SessionLockedError` 而不是写坏文件。
 - **上下文是投影**：发给模型的消息由 :mod:`pi_coding_agent.session.projection`
   从树上现算，压缩/编辑都不改原始条目。
 
@@ -73,6 +77,7 @@ from pi_coding_agent.session.entries import (
     iso_from_ms,
     ms_from_iso,
 )
+from pi_coding_agent.session.lock import SessionFileLock
 from pi_coding_agent.session.projection import (
     UNSET,
     LeafArg,
@@ -271,8 +276,12 @@ class SessionManager:
         entry_id_factory: Callable[[], str] | None = None,
         session_id_factory: Callable[[], str] | None = None,
         fsync: bool = True,
+        lock: SessionFileLock | None = None,
     ) -> None:
-        """内部构造器：外部代码请用 :meth:`create` / :meth:`open` / :meth:`in_memory`。"""
+        """内部构造器：外部代码请用 :meth:`create` / :meth:`open` / :meth:`in_memory`。
+
+        ``lock`` 是 :meth:`open` 已经取到的锁（它必须早于读文件），其余路径不传。
+        """
         self._cwd = os.path.abspath(cwd)
         self._session_dir = os.path.abspath(session_dir)
         self._persist = persist
@@ -291,6 +300,7 @@ class SessionManager:
         self._leaf_id: str | None = None
         self._flushed = False
         self._session_file: str | None = None
+        self._lock: SessionFileLock | None = lock
 
         if persist and self._session_dir:
             os.makedirs(self._session_dir, exist_ok=True)
@@ -345,30 +355,47 @@ class SessionManager:
         session_id_factory: Callable[[], str] | None = None,
         fsync: bool = True,
     ) -> SessionManager:
-        """打开一个会话文件（不存在则之后写到这个路径）。cwd 取头里的值。"""
+        """打开一个会话文件（不存在则之后写到这个路径）。cwd 取头里的值。
+
+        锁在读文件**之前**取：读到一半被另一个进程追加的话，"当前叶子"从打开那一刻
+        就是错的，而错在内存里的树比错在磁盘上的文件更难发现。同一个会话文件只能有
+        一个持有者，第二个调用拿到
+        :class:`~pi_coding_agent.session.lock.SessionLockedError`。
+        """
         resolved = os.path.abspath(path)
-        raw: list[dict[str, JsonValue]] | None = None
-        header_cwd: str | None = None
-        if os.path.exists(resolved):
-            raw = load_entries_from_file(resolved)
-            first = raw[0] if raw else None
-            if first is not None and first.get("type") == "session":
-                candidate = first.get("cwd")
-                if isinstance(candidate, str) and candidate:
-                    header_cwd = candidate
-        cwd = cwd_override or header_cwd or os.getcwd()
-        dir_path = session_dir if session_dir is not None else os.path.dirname(resolved)
-        return cls(
-            cwd=cwd,
-            session_dir=dir_path,
-            persist=True,
-            session_file=resolved,
-            preloaded_entries=raw,
-            clock=clock,
-            entry_id_factory=entry_id_factory,
-            session_id_factory=session_id_factory,
-            fsync=fsync,
-        )
+        # 锁文件要与会话文件同目录，所以目录得先存在。构造器里对 session_dir 也做
+        # 同一件事，取锁提前到读文件之前，这一步就得跟着提前。
+        os.makedirs(os.path.dirname(resolved), exist_ok=True)
+        lock = SessionFileLock(resolved)
+        lock.acquire()
+        try:
+            raw: list[dict[str, JsonValue]] | None = None
+            header_cwd: str | None = None
+            if os.path.exists(resolved):
+                raw = load_entries_from_file(resolved)
+                first = raw[0] if raw else None
+                if first is not None and first.get("type") == "session":
+                    candidate = first.get("cwd")
+                    if isinstance(candidate, str) and candidate:
+                        header_cwd = candidate
+            cwd = cwd_override or header_cwd or os.getcwd()
+            dir_path = session_dir if session_dir is not None else os.path.dirname(resolved)
+            return cls(
+                cwd=cwd,
+                session_dir=dir_path,
+                persist=True,
+                session_file=resolved,
+                preloaded_entries=raw,
+                lock=lock,
+                clock=clock,
+                entry_id_factory=entry_id_factory,
+                session_id_factory=session_id_factory,
+                fsync=fsync,
+            )
+        except BaseException:
+            # 构造失败时锁要还回去，否则这个进程会一直占着一条它没能打开的会话。
+            lock.release()
+            raise
 
     @classmethod
     def in_memory(
@@ -446,6 +473,10 @@ class SessionManager:
     ) -> None:
         self._session_file = os.path.abspath(session_file)
         if os.path.exists(self._session_file):
+            # 锁必须在读文件之前就在手：``open()`` 已经在调用本方法之前取好并传进来，
+            # 直接构造的情况在这里补取。读到一半被另一个进程追加的话，"当前叶子"
+            # 从打开那一刻就是错的，而错在内存里的树比错在磁盘上的文件更难发现。
+            self._ensure_lock()
             raw = preloaded if preloaded is not None else load_entries_from_file(self._session_file)
             if not raw:
                 # 空文件：初始化成合法会话。非空但读不出头：不是会话文件，拒绝修改。
@@ -461,6 +492,9 @@ class SessionManager:
         else:
             self._new_session()
             self._session_file = os.path.abspath(session_file)
+            # 这个路径将要由本进程创建：现在占住它，第二个进程在 open 阶段就会失败，
+            # 而不是等到第一次追加撞上 O_EXCL。
+            self._ensure_lock()
 
     def _load_raw_entries(
         self,
@@ -530,6 +564,35 @@ class SessionManager:
 
     # ------------------------------------------------------------- 持久化
 
+    def _ensure_lock(self) -> None:
+        """取会话文件的独占锁。已持有或不需要落盘时什么都不做。
+
+        ``open()`` 在读文件之前就把锁取好了（它必须早于读，见 :meth:`open`），这里
+        补的是另外两个写入口：第一次真正落盘之前（:meth:`_persist_entry`）与整份
+        重写之前（:meth:`_rewrite_file`）。首次落盘才取锁让"建了会话但一句话没说"
+        的进程不留下锁文件——那种会话连会话文件本身都还没创建。
+
+        :raises SessionLockedError: 另一个写入者正持有这个会话文件。
+        """
+        if not self._persist or self._session_file is None or self._lock is not None:
+            return
+        lock = SessionFileLock(self._session_file)
+        lock.acquire()
+        self._lock = lock
+
+    def release_lock(self) -> None:
+        """释放会话文件锁（幂等）。进程退出时内核也会释放。"""
+        lock = self._lock
+        if lock is None:
+            return
+        self._lock = None
+        lock.release()
+
+    @property
+    def is_locked(self) -> bool:
+        """是否持有该会话文件的独占锁。"""
+        return self._lock is not None
+
     def _has_conversation(self) -> bool:
         """只有出现过 user/assistant 消息才值得落盘：纯设置条目留在内存。"""
         return any(
@@ -544,7 +607,8 @@ class SessionManager:
         if not self._flushed:
             if not self._has_conversation():
                 return
-            # 首次落盘：独占创建，把头和目前所有条目一次写全。
+            # 首次落盘：先占住文件，再独占创建（O_EXCL 撞车只会发生在没抢到锁的时候）。
+            self._ensure_lock()
             descriptor = os.open(self._session_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
             with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
                 for item in self._file_entries:
@@ -559,6 +623,8 @@ class SessionManager:
     def _rewrite_file(self) -> None:
         if not self._persist or self._session_file is None:
             return
+        # 整份重写是最危险的一类写：没锁住就写，会把另一个进程刚追加的行抹掉。
+        self._ensure_lock()
         with open(self._session_file, "w", encoding="utf-8", newline="\n") as handle:
             for item in self._file_entries:
                 handle.write(_dumps(item) + "\n")

@@ -36,6 +36,13 @@
 
 状态判定集中在 :class:`InterruptRouter`——它不碰终端，因此可以被假键事件直接测试。
 
+## 终止信号
+
+``SIGTERM`` / ``SIGHUP`` 与 Ctrl+C 不同：它们不是"用户想停一下"，而是"这个进程
+现在就得走"。处理器装在 ``run()`` 的整个生命周期上（不是每次 run 临时装），到达
+时取消在跑的 run、走共用收尾、然后以 143 / 129 结束进程。为什么不在 ``run()``
+里返回退出码，见 :meth:`Repl._on_termination`。
+
 ## 会话切换（``/resume``、``/clear``）
 
 REPL 不负责装配 ``AgentSession``（那是组合根的职责，见 ``cli.py``）：它拿一个
@@ -78,9 +85,11 @@ from pi_coding_agent import __version__
 from pi_coding_agent.mcp import McpRuntime
 from pi_coding_agent.render.stream import RenderStyle, StreamRenderer
 from pi_coding_agent.session.agent_session import AgentSession, SessionEvent
+from pi_coding_agent.session.lock import SessionLockedError
 from pi_coding_agent.session.manager import SessionManager
 from pi_coding_agent.session.status import ContextStatus
 
+from .lifecycle import TerminationHandler, exit_code_for, exit_process, shutdown_session
 from .repl_commands import (
     ALIASES,
     SPECS,
@@ -349,10 +358,22 @@ class Repl:
     # ---------------------------------------------------------------- 主循环
 
     async def run(self, initial: str | None = None) -> int:
-        """跑到 EOF / ``/quit`` / 空闲 Ctrl+C。返回进程退出码（恒 0）。
+        """跑到 EOF / ``/quit`` / 空闲 Ctrl+C。正常退出返回 0。
+
+        ``SIGTERM`` / ``SIGHUP`` 不走返回值：收尾做完直接结束进程（见
+        :meth:`_on_termination`）。
 
         :param initial: 启动时先发的一句话（``--repl "问题"`` 用）。
         """
+        # 先装信号处理器再打 banner：banner 一出现，调用方（进程管理器、测试）就可能
+        # 认为"进程已经起来了"并直接投递 SIGTERM。
+        termination = TerminationHandler()
+        termination.install()
+        watcher = (
+            asyncio.create_task(self._on_termination(termination))
+            if termination.installed
+            else None
+        )
         self._show_banner()
         try:
             if initial:
@@ -382,8 +403,29 @@ class Repl:
                     continue
                 await self._turn(text)
         finally:
+            if watcher is not None:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+            termination.close()
             await self._shutdown()
         return 0
+
+    async def _on_termination(self, handler: TerminationHandler) -> None:
+        """``SIGTERM`` / ``SIGHUP``：收尾，然后结束进程（S30）。
+
+        ``_shutdown()`` 里的 ``dispose()`` 会取消在跑的 run 并等它把 ``aborted``
+        写进会话文件。这里不额外调 ``abort()``：``dispose`` 做的正是同一件事。
+
+        为什么不在 ``run()`` 里返回退出码：此刻主协程停在 ``read_line`` 上，而它
+        没有"取消"这个动作可以等——``prompt_toolkit`` 在读键盘，管道的 ``readline``
+        阻塞在一条不会再来的数据上。上游在这里同样是 ``dispose`` 之后直接
+        ``process.exit()``。收尾本身与另外两种模式共用同一个函数。
+        """
+        signum = await handler.wait()
+        self._exit_requested = True
+        self._renderer.notice(f"收到 {handler.signal_name}，正在收尾")
+        await self._shutdown()
+        exit_process(exit_code_for(signum))
 
     async def _turn(self, text: str) -> None:
         """跑一次 prompt。异常在这里收口，绝不让 traceback 冲出 REPL。"""
@@ -600,6 +642,10 @@ class Repl:
             return
         try:
             manager = SessionManager.open(path)
+        except SessionLockedError as exc:
+            # 另一个进程正写着这份会话：切过去只会两边互相覆盖（S30）。
+            self._renderer.error(str(exc))
+            return
         except (OSError, ValueError) as exc:
             self._renderer.error(f"无法打开会话 {args}：{exc}")
             return
@@ -683,11 +729,14 @@ class Repl:
         await asyncio.gather(*pending, return_exceptions=True)
 
     async def _shutdown(self) -> None:
-        """退出前退订并释放会话：``dispose`` 会取消在跑的动作并让会话落盘收尾。"""
-        self._unsubscribe()
+        """退出前退订并释放会话：``dispose`` 会取消在跑的动作并让会话落盘收尾。
+
+        收尾序列与 print / RPC 共用（:func:`~pi_coding_agent.modes.lifecycle.shutdown_session`）：
+        取消在跑的 run 并等它落盘 → 退订 → 刷输出。会话文件的跨进程锁在这里交出去。
+        """
         self._input.close()
         await self._drain_aborts()
-        await self._session.dispose()
+        await shutdown_session(self._session, unsubscribe=self._unsubscribe, flush=self._out.flush)
 
     # ---------------------------------------------------------------- 输出
 

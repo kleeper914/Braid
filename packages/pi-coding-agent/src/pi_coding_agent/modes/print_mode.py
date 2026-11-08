@@ -19,15 +19,18 @@ Python 的 ``print(..., flush=True)`` 阻塞写天然形成同样的反压，两
 
 ## 信号
 
-SIGINT 的注册与 130 退出码在 :mod:`pi_coding_agent.cli`（进程边界）；
-这里只保证 ``finally`` 里 ``dispose``——已产生的事件先落 stdout 再退出。
+SIGINT 的注册与 130 退出码在 :mod:`pi_coding_agent.cli`（进程边界）；SIGTERM 与
+SIGHUP 在本模块：信号到达时取消当前 run、让会话把 ``aborted`` 消息写完，然后按
+``128 + 信号编号`` 退出（143 / 129）。收尾动作与其余两种模式共用
+:func:`pi_coding_agent.modes.lifecycle.shutdown_session`。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TextIO
 
 from pi_ai.types import AssistantMessage, ImageContent
@@ -35,6 +38,7 @@ from pi_coding_agent.session.agent_session import AgentSession, SessionEvent
 from pi_coding_agent.session.manager import SessionManager
 
 from .json_mode import session_event_to_wire, session_header_to_wire
+from .lifecycle import TerminationHandler, shutdown_session
 
 __all__ = ["PrintModeOptions", "run_print_mode"]
 
@@ -70,7 +74,11 @@ async def run_print_mode(
     stdout: TextIO = sys.stdout,
     stderr: TextIO = sys.stderr,
 ) -> int:
-    """跑完所有提示，返回退出码。``session.dispose`` 保证在返回前执行。"""
+    """跑完所有提示，返回退出码。退出前一定 ``dispose``（含释放会话文件锁）。
+
+    正常情况下退出码来自最后一条回答（0 或 1）；收到 ``SIGTERM`` / ``SIGHUP`` 时
+    是 143 / 129，且不再输出最终回答——run 已经被取消了。
+    """
     manager: SessionManager = session.session
     if options.mode == "json":
         header = session_header_to_wire(manager)
@@ -82,21 +90,63 @@ async def run_print_mode(
 
         session.subscribe(on_event)
 
-    exit_code = 0
+    handler = TerminationHandler()
+    handler.install()
+    watcher = asyncio.create_task(handler.wait()) if handler.installed else None
     try:
-        if options.initial_message is not None:
+        run = asyncio.create_task(
+            _run_prompts(
+                session,
+                options,
+                stdout,
+                stderr,
+                stopped=lambda: handler.signum is not None,
+            )
+        )
+        exit_code = 0
+        if watcher is None:
+            exit_code = await run
+        else:
+            await asyncio.wait({run, watcher}, return_when=asyncio.FIRST_COMPLETED)
+            if run.done():
+                exit_code = run.result()
+            else:
+                # 信号先到：先取消当前 run 并等它把 aborted 消息写完，再按信号退出。
+                exit_code = handler.exit_code
+                await session.abort()
+                await run
+    finally:
+        handler.close()
+        if watcher is not None:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+        await shutdown_session(session, flush=stdout.flush)
+    return exit_code
+
+
+async def _run_prompts(
+    session: AgentSession,
+    options: PrintModeOptions,
+    stdout: TextIO,
+    stderr: TextIO,
+    *,
+    stopped: Callable[[], bool],
+) -> int:
+    """按顺序发提示并在 text 模式输出最终回答。``stopped`` 为真就不再开新的 run。"""
+    try:
+        if options.initial_message is not None and not stopped():
             await session.prompt(options.initial_message, images=options.initial_images or None)
         for message in options.messages:
+            if stopped():
+                break
             await session.prompt(message)
 
-        if options.mode == "text":
-            exit_code = _print_final_text(session, stdout, stderr)
+        if options.mode == "text" and not stopped():
+            return _print_final_text(session, stdout, stderr)
     except Exception as exc:
         print(str(exc), file=stderr)
-        exit_code = 1
-    finally:
-        await session.dispose()
-    return exit_code
+        return 1
+    return 0
 
 
 def _print_final_text(session: AgentSession, stdout: TextIO, stderr: TextIO) -> int:

@@ -3,7 +3,7 @@
 > 检查日期：2026-10-30  
 > 检查范围：S00–S20 已交付代码、测试、学习文档、PARITY 台账与 CLI 实际进程行为  
 > 证据来源：当前仓库源码、离线测试、只读进程检查；本文不引用未完成的外部审查结果  
-> 状态：S21–S29、S32–S34 已修复；S30–S31 待处理
+> 状态：S21–S30、S32–S34 已修复；S31 待处理
 
 ## 检查基线
 
@@ -971,6 +971,66 @@ uv run pytest tests/cli/test_rpc_mode.py packages/pi-coding-agent/tests/session/
 ```
 
 并发锁测试需要真实子进程，不能用进程内任务替代。
+
+### 修复记录（2026-11-08 完成）
+
+1. 新增 `session/lock.py`：`SessionFileLock` 在 `<会话文件>.lock` 上取非阻塞独占锁
+   （POSIX `fcntl.flock`，Windows `msvcrt.locking`），失败抛 `SessionLockedError`，
+   消息里带占用者 pid。锁文件不删：`flock` 锁在打开文件描述上，删文件会让后来者
+   锁住另一个 inode；也不用 `O_EXCL` + 退出删除，那种写法被 `SIGKILL` 之后会永久
+   锁死会话。描述符包在 `io.FileIO` 里，对象被回收即释放。
+2. `SessionManager` 新增 `_ensure_lock()` / `release_lock()` / `is_locked`。取锁点三处：
+   `open()` 读文件之前、`create()` 第一次真正落盘之前（懒落盘，一句话没说的会话
+   不留下锁文件）、`_rewrite_file()` 整份重写之前。`AgentSession.dispose()` 末尾
+   释放锁——会话文件的交接点是 `dispose`。
+3. 新增 `modes/lifecycle.py`：`TerminationHandler`（SIGTERM/SIGHUP → 一次可等待的
+   退出请求）、`shutdown_session()`（三种模式共用：dispose → drain → unsubscribe →
+   flush）、`exit_process()`、`exit_code_for()`（`128 + signum`）。
+4. RPC `run()` 返回退出码，读循环抽成 `_read_loop()`，与 `handler.wait()` 赛跑；
+   print 模式把提示序列放进任务与 `wait()` 赛跑；REPL 装处理器（banner 之前装），
+   `_on_termination` 走共用收尾（`dispose` 会取消在跑的 run）。三条路径的退出码
+   分别是 0 / 143 / 129。
+5. 计划里"REPL 与 print 复用同一信号收尾函数"落在 `shutdown_session()`。RPC 与
+   REPL 在信号路径上不返回退出码，收尾后直接 `exit_process()`：两者的输入都阻塞在
+   没有取消句柄的读上，且 RPC 的守护读线程会让解释器收尾以 `SIGABRT` 结束（实测 `-6`）。
+6. 收尾顺序由"退订 → dispose"改成"dispose → drain → 退订"：先退订会把
+   `message_end` / `turn_end` / `agent_settled` 全部丢掉，客户端看不到收尾。
+7. 撞锁的可读错误接进 CLI（`--session` 退出码 1）、REPL `/resume`（提示后留在原会话）。
+   `examples/s09_session.py` 与 `examples/s12_session.py` 的重开改成先交接锁。
+8. 测试：`packages/pi-coding-agent/tests/session/test_lock.py`（9 条）、
+   `tests/modes/test_lifecycle.py`（5 条）、`tests/cli/test_session_lock.py`（4 条，
+   真子进程）、`tests/cli/test_signal_shutdown.py`（6 条，真信号）、
+   REPL 与 AgentSession 各 +1 条；`tests/cli/test_signal_shutdown_live.py`（3 次请求）。
+9. 学习文档 `docs/learning/035-session-lock-and-signal-shutdown.md`，索引、
+   `011` 与 `019` 的对应小节、PARITY P-66 改写 + P-130/P-131 同步。
+
+验证结果：
+
+```text
+uv run pytest packages/pi-coding-agent/tests/session/test_lock.py -q      9 passed
+uv run pytest packages/pi-coding-agent/tests/modes/test_lifecycle.py -q   5 passed
+uv run pytest tests/cli/test_session_lock.py -q                           4 passed
+uv run pytest tests/cli/test_signal_shutdown.py -q                        6 passed
+uv run pytest -q                                                          1336 passed, 39 deselected
+make verify                                                               ruff / format / pyright 全通过
+uv run --env-file .env pytest tests/cli/test_signal_shutdown_live.py -m network -q -s
+                                                                          1 passed（3 次请求）
+```
+
+真实端点：`deepseek/deepseek-flash` 三次请求。第一轮完整问答
+`stop input=213 output=45`；第二轮流到第一条增量时收到 `SIGTERM`，退出码 143、
+客户端收到 `agent_settled(aborted=true)`，会话文件里那条助手消息
+`stopReason=aborted` 且 `usage` 为 `0/0`；第三个进程用 `--session` 恢复同一份文件
+并追问成功（`stop input=243 output=796`），文件 6 行 → 8 行。
+
+反向实验：撤掉 `open()` 里的 `lock.acquire()` 让 5 条锁用例变红（失败信息一律
+`DID NOT RAISE SessionLockedError`）；`shutdown_session` 改回"先退订"让 2 条变红
+（事件序列停在 `message_update`）；撤掉 `_run_rpc` 的 `exit_process` 让 3 条 RPC 用例
+的退出码从 143/129 变成 `-6`。三处均已恢复。
+
+实测中顺带发现（不在本切片范围）：`tests/cli/test_rpc_live.py`、`test_max_tokens_live.py`、
+`test_tool_outputs_live.py`、`test_project_context_live.py` 仍写 `deepseek/deepseek-chat`，
+而 S34 换过内置目录后这个名字不在目录里，四个文件现在会在装配阶段退出。
 
 ## S31 终端输出边界缺陷
 

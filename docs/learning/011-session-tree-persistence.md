@@ -162,6 +162,11 @@ label 是真实树节点，后继条目可能以 label 为父，直接复制会�
    `compactionSummary`——上游只是 docstring 说"不允许"，运行时不拦；这两种消息
    是投影产物，混进 `message` 条目会破坏"摘要只由条目生成"的单一来源
    （PARITY P-37 的另一半：读入侧遇到未知 role 直接抛错，不静默透传）。
+7. **单写者由文件锁强制**（S30）：`open()` 在读文件之前取锁，`create()` 在第一次
+   真正落盘之前取锁，`_rewrite_file()` 在整份重写之前确保已持有；锁是
+   `<会话文件>.lock` 上的非阻塞 `flock`，第二个持有者拿到 `SessionLockedError`，
+   文件本身不会被写坏。`AgentSession.dispose()` 与进程退出是两条释放路径。
+   细节见 [`035`](./035-session-lock-and-signal-shutdown.md)。
 
 ### 2.3 与上游的行为差异（详见 PARITY.md）
 
@@ -185,8 +190,10 @@ label 是真实树节点，后继条目可能以 label 为父，直接复制会�
    线性存储做到同样的事要么复制整个前缀，要么丢掉旧分支；旧分支保留才有
    `branch_summary`（离开分支时对被放弃路径的概括）这种"带着教训走"的机制。
 3. **追加式 + 行级原子性 = 崩溃安全的最小实现**。崩溃只会留下"最后半行"，
-   尾行修复（补换行）后文件仍然成立；单写者假设下不需要锁、不需要日志。
-   一旦多进程追加，这套保证全部失效——所以并发写会话必须先收敛到单写者。
+   尾行修复（补换行）后文件仍然成立；这套保证建立在"写入者只有一个"上：
+   `parentId` 必须相对同一份内存快照才好接，多进程各持一份快照就会长出两棵树。
+   所以并发写会话要在写入之前收敛到单写者（S30 用文件锁做到了这一点），
+   写完再检查已经晚了。
 4. **两套时间戳是有意的**：条目时间是"人在看"的（ISO 带毫秒，方便 diff 和排序），
    消息时间是"协议在用"的（毫秒整数，与 wire 一致）。入口各只有一个换算函数
    （`iso_from_ms` / `ms_from_iso`），让"哪个字段该是哪种时间"可以被类型检查逼问。
@@ -255,5 +262,6 @@ uv run --env-file .env pytest packages/pi-coding-agent/tests/session/test_sessio
   转换在 `core/messages.ts:148-196`，S12 接 `AgentSession` 时随 `convert_to_llm`
   一起移植（含 `COMPACTION_SUMMARY_PREFIX/SUFFIX` 的包裹文本）。
 - **BashExecutionMessage**：`!` 命令的产物，等 REPL（S16）。
-- **多进程并发追加**：单写者是当前前提（PLAN S09"坑"一节）；跨进程需要文件锁或
-  单进程服务，本切片明确不做。
+- **多进程并发追加**：S30 起由 `<会话文件>.lock` 上的 `flock` 独占锁保护，第二个
+  写入者在打开阶段拿到 `SessionLockedError`（见
+  [`035`](./035-session-lock-and-signal-shutdown.md)）。
