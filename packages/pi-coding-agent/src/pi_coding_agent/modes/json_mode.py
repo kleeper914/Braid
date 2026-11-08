@@ -72,6 +72,7 @@ from pi_coding_agent.session.agent_session import (
     CompactionEndEvent,
     CompactionStartEvent,
     CompletionEvidenceEvent,
+    ContextWarningEvent,
     ExtensionErrorEvent,
     ModelChangedEvent,
     QueueUpdateEvent,
@@ -83,6 +84,7 @@ from pi_coding_agent.session.agent_session import (
     ThinkingLevelChangedEvent,
 )
 from pi_coding_agent.session.entries import agent_message_to_wire
+from pi_coding_agent.session.status import usage_wire
 
 __all__ = [
     "compaction_result_to_wire",
@@ -191,7 +193,19 @@ def session_event_to_wire(event: SessionEvent) -> dict[str, Any]:
         case SummarizationRetryFinishedEvent():
             return {"type": "summarization_retry_finished"}
         case AgentSettledEvent():
-            return {"type": "agent_settled", "aborted": event.aborted}
+            settled: dict[str, Any] = {"type": "agent_settled", "aborted": event.aborted}
+            if event.usage is not None:
+                settled["usage"] = usage_wire(event.usage)
+            return settled
+        case ContextWarningEvent():
+            return {
+                "type": "context_warning",
+                "contextWindow": event.context_window,
+                "tokens": event.tokens,
+                "threshold": event.threshold,
+                "remainingTokens": event.remaining_tokens,
+                "remainingPercent": round(event.remaining_percent, 2),
+            }
         case TurnStartEvent():
             return {"type": "turn_start"}
         case TurnEndEvent():

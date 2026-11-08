@@ -710,6 +710,62 @@ RPC `get_state` 只有模型、思考级别、运行状态、队列数量、消�
 3. RPC `get_state` 返回字段有类型稳定的 golden 测试。
 4. 非 TTY 输出不含 ANSI 控制字符。
 
+### 修复记录（2026-11-08 完成）
+
+1. 新增 `session/status.py`：`SessionTotals`（遍历全部会话条目累计用量与费用）、
+   `ContextStatus`（窗口、usage/估算/总估算、触发线与剩余空间、累计、工具与队列）、
+   五个 wire 函数。取数集中在 `AgentSession.context_status()`，数据源是模型目录、
+   会话投影、压缩设置、工具表与待注入队列。
+2. `SessionTotals` 与既有的 `SessionRecorder.usage` 口径分开：前者覆盖恢复进来的历史，
+   后者只覆盖本进程。工具结果内联的 usage 不计入主对话。
+3. REPL 命令表增加 `/status`（全量）与 `/context`（只上下文与压缩），别名 `ctx`；
+   `StreamRenderer.status_line()` 在 `message_end` 后写一行 `model · tokens/window · cost`，
+   只在 TTY 出现，写成已收尾的普通行以避免与工具状态行争屏幕最后一行。
+4. RPC `get_state` 在既有字段之后追加 `usage` / `context` / `cost` / `tools` 四组；
+   JSON 与 RPC 的 `agent_settled` 带 `usage`，客户端不必自己累加 `message_end`。
+5. 新增 `ContextWarningEvent`：剩余空间占触发线不足 20% 时按状态边沿发一次，
+   压缩后剩余恢复会自动复位。事件进 REPL 渲染、JSON 与 RPC 事件流，压缩策略不变。
+6. 阈值口径与 `should_compact()` 共用 `window - reserve_tokens`；上下文体积与压缩触发
+   共用 `estimate_projected_context_tokens()`，压缩后没有新的助手 usage 时退回纯字符估算。
+7. 测试：`packages/pi-coding-agent/tests/session/test_context_status.py`（15 条）、
+   `tests/repl/test_commands.py` 与 `test_render.py`（命令解析 + 4 条渲染）、
+   `tests/cli/test_session_status.py`（6 条进程级）、
+   `tests/cli/test_session_status_protocol.py`（2 条 RPC/JSON 进程级）、
+   `tests/cli/test_session_status_live.py`（2 条真实端点，3 次请求，硬上限 5）。
+8. 文档 `docs/learning/032-session-context-status.md`，索引与 PARITY P-116 至 P-121、
+   `README.md` 的能力表与命令速查同步；`graphify extract . --code-only` 后图谱
+   `fresh: yes`（6362 节点 / 19283 边）。
+
+验证结果：
+
+```text
+TMPDIR=/Users/roy/Workspace/ppi-tmp/sandbox uv run pytest -q \
+  packages/pi-coding-agent/tests/session/test_context_status.py \
+  packages/pi-coding-agent/tests/repl/test_commands.py \
+  packages/pi-coding-agent/tests/repl/test_render.py \
+  tests/cli/test_session_status.py tests/cli/test_session_status_protocol.py
+                                                              80 passed
+TMPDIR=/Users/roy/Workspace/ppi-tmp/sandbox uv run pytest -q  1263 passed, 34 deselected
+TMPDIR=/Users/roy/Workspace/ppi-tmp/sandbox make verify        ruff / format / pyright 全通过
+uv run --env-file .env pytest tests/cli/test_session_status_live.py -m network -q -s
+                                                              2 passed（3 次请求）
+```
+
+真实端点：`deepseek/deepseek-flash` 两轮对话 `input=2025 output=120 cacheRead=1792
+total=3937`，`agent_settled.usage` 与两条 `message_end` 逐项相等；RPC 一轮
+`input=221 output=63 cacheRead=1664 cost=$0.000076`，`context=1948/1048576`、
+`threshold=1032192` 正好是窗口减去 16384 预留。
+
+反向实验：`near_limit` 恒为假让 3 条用例变红（含终端上的上下文告警）；
+撤掉 `get_state` 的四组字段让 RPC golden 变红；`agent_settled` 不带 usage 让 2 条
+累计断言变红（`KeyError: 'usage'`）。三处改动均已手动恢复，恢复后 22 条相关用例全绿。
+
+环境说明：`TMPDIR` 指向工作区同级的临时根。沙箱拦截系统临时目录里 `pytest-of-root`
+的创建；临时目录落在项目内部时，`load_project_context_files` 会沿父目录读到工作区的
+`AGENTS.md`，让 7 条上下文文件用例拿到多余输入。同一个临时根只能跑一次，pytest
+再次创建已存在的 `pytest-of-unknown` 时沙箱会回 `FileExistsError`，因此全量测试与
+`make verify` 各用一个新建目录。
+
 ## S28 产品装配没有启用自动重试
 
 ### 现象与证据

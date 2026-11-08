@@ -70,14 +70,16 @@ from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.history import FileHistory, InMemoryHistory
 
+from pi_agent.types import MessageEndEvent
 from pi_ai.models import Models
-from pi_ai.types import Model
+from pi_ai.types import AssistantMessage, Model
 from pi_ai.utils.clock import Clock, SystemClock
 from pi_coding_agent import __version__
 from pi_coding_agent.mcp import McpRuntime
 from pi_coding_agent.render.stream import RenderStyle, StreamRenderer
 from pi_coding_agent.session.agent_session import AgentSession, SessionEvent
 from pi_coding_agent.session.manager import SessionManager
+from pi_coding_agent.session.status import ContextStatus
 
 from .repl_commands import (
     ALIASES,
@@ -401,8 +403,14 @@ class Repl:
     # ------------------------------------------------------------ 事件转发
 
     def _on_event(self, event: SessionEvent) -> None:
-        """会话事件 → 渲染器。REPL 不解释事件，只转交。"""
+        """会话事件 → 渲染器；助手消息落盘后补一行状态（S27）。
+
+        状态行放在 ``handle`` 之后：``message_end`` 的渲染会先收尾流式文本，
+        顺序反了会把状态行插进半句回答里。
+        """
         self._renderer.handle(event)
+        if isinstance(event, MessageEndEvent) and isinstance(event.message, AssistantMessage):
+            self._renderer.status_line(self._status_line_text())
 
     # -------------------------------------------------------------- 命令
 
@@ -415,6 +423,10 @@ class Repl:
                 await self._cmd_model(command.args)
             case "mcp":
                 self._cmd_mcp()
+            case "status":
+                self._cmd_status()
+            case "context":
+                self._cmd_context()
             case "compact":
                 await self._cmd_compact(command.args)
             case "resume":
@@ -529,6 +541,44 @@ class Repl:
                 line += f"  最近错误：{' '.join(status.error.split())}"
             self._renderer.notice(line)
         self._renderer.notice("工具名形如 mcp__<服务器>__<工具>；断开的服务器会在下次调用时重连")
+
+    def _cmd_status(self) -> None:
+        """全量状态：模型、运行、转录、上下文、累计用量与费用、工具。"""
+        session = self._session
+        status = session.context_status()
+        self._renderer.write_line("会话状态：")
+        self._renderer.notice(
+            f"模型 {status.model} · 思考 {session.thinking_level} · "
+            f"运行中 {'是' if session.is_streaming else '否'} · "
+            f"压缩中 {'是' if session.is_compacting else '否'} · "
+            f"转录 {len(session.agent.state.messages)} 条 · 队列 {status.queue_length} 条"
+        )
+        self._renderer.notice(self._session_line())
+        for line in _context_lines(status):
+            self._renderer.notice(line)
+        totals = status.totals
+        self._renderer.notice(
+            f"累计用量：输入 {totals.input} · 输出 {totals.output} · "
+            f"缓存读 {totals.cache_read} · 缓存写 {totals.cache_write} · "
+            f"合计 {totals.total_tokens} tokens"
+        )
+        self._renderer.notice(f"累计费用：${totals.cost_total:.4f}")
+        names = "、".join(status.tool_names) or "无"
+        self._renderer.notice(f"工具：{status.tool_count} 个（{names}）")
+
+    def _cmd_context(self) -> None:
+        """只显示上下文占用与自动压缩状态，不含账单与装配信息。"""
+        self._renderer.write_line("上下文状态：")
+        for line in _context_lines(self._session.context_status()):
+            self._renderer.notice(line)
+
+    def _status_line_text(self) -> str:
+        """TTY 状态行：``model · context/window · cost``。"""
+        status = self._session.context_status()
+        return (
+            f"{status.model} · {status.tokens}/{status.context_window} · "
+            f"${status.totals.cost_total:.4f}"
+        )
 
     async def _cmd_compact(self, args: str) -> None:
         """手动压缩。成功与失败的输出都归 ``compaction_end`` 事件，这里不重复打印。"""
@@ -655,6 +705,27 @@ class Repl:
         path = manager.get_session_file()
         where = path if path is not None else "内存（不落盘）"
         return f"会话：{where} · cwd {manager.get_cwd()}"
+
+
+def _context_lines(status: ContextStatus) -> list[str]:
+    """``/status`` 与 ``/context`` 共用的三行：窗口、占用、压缩阈值与剩余空间。
+
+    压缩关闭时明确写"关"，并把三个数字一并省略：显示一条不存在的触发线会让用户
+    以为系统还在盯着上下文。
+    """
+    lines = [
+        f"上下文：{status.model} · 窗口 {status.context_window} tokens",
+        f"占用：{status.tokens} tokens（usage {status.usage_tokens} + 估算 "
+        f"{status.trailing_tokens}） · {status.percent:.1f}%",
+    ]
+    if status.threshold is None:
+        lines.append("自动压缩：关（本次进程不设触发线）")
+    else:
+        lines.append(
+            f"自动压缩：开 · 预留 {status.reserve_tokens} · 触发线 {status.threshold} tokens"
+            f" · 剩余 {status.remaining_tokens} tokens"
+        )
+    return lines
 
 
 def _model_label(model: Model) -> str:

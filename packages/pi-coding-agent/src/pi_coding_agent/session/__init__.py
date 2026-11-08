@@ -62,6 +62,16 @@ from pi_coding_agent.session.projection import (
     build_session_context,
     build_session_projection,
 )
+from pi_coding_agent.session.status import (
+    CONTEXT_WARNING_RATIO,
+    ContextStatus,
+    SessionTotals,
+    context_wire,
+    cost_wire,
+    status_wire_parts,
+    tools_wire,
+    usage_wire,
+)
 
 if TYPE_CHECKING:
     from pi_coding_agent.session.agent_session import (
@@ -75,6 +85,7 @@ if TYPE_CHECKING:
         CompactionReason,
         CompactionStartEvent,
         CompletionEvidenceEvent,
+        ContextWarningEvent,
         ExtensionErrorEvent,
         ModelChangedEvent,
         OverflowRecoveryHook,
@@ -106,6 +117,7 @@ _LAZY_AGENT_SESSION: dict[str, str] = {
         "CompactionReason",
         "CompactionStartEvent",
         "CompletionEvidenceEvent",
+        "ContextWarningEvent",
         "ExtensionErrorEvent",
         "ModelChangedEvent",
         "OverflowRecoveryHook",
@@ -137,6 +149,7 @@ def __getattr__(name: str) -> object:
 
 
 __all__ = [
+    "CONTEXT_WARNING_RATIO",
     "CURRENT_SESSION_VERSION",
     "AgentEndWithRetryEvent",
     "AgentSession",
@@ -154,6 +167,8 @@ __all__ = [
     "CompletionEvidenceEvent",
     "ContextEditEntry",
     "ContextReplacement",
+    "ContextStatus",
+    "ContextWarningEvent",
     "CustomEntry",
     "CustomMessage",
     "CustomMessageEntry",
@@ -181,6 +196,7 @@ __all__ = [
     "SessionMessageEntry",
     "SessionProjection",
     "SessionRecorder",
+    "SessionTotals",
     "SessionTreeNode",
     "SessionUsage",
     "StorableMessage",
@@ -197,6 +213,8 @@ __all__ = [
     "build_context_entries",
     "build_session_context",
     "build_session_projection",
+    "context_wire",
+    "cost_wire",
     "default_session_dir",
     "entry_from_wire",
     "entry_to_wire",
@@ -205,4 +223,7 @@ __all__ = [
     "migrate_session_entries",
     "ms_from_iso",
     "session_entry_to_context_messages",
+    "status_wire_parts",
+    "tools_wire",
+    "usage_wire",
 ]

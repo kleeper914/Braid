@@ -26,6 +26,7 @@ wire 格式、会话文件格式都有 golden fixture 钉住。
 | 有状态 Agent | 长期持有转录，支持 `steer`（运行中插入）、`follow_up`（停下接着跑）、`abort`、订阅事件 |
 | 会话树 | 追加式 JSONL 树：分支、fork/clone、context_edit、跨版本迁移、按路径恢复 |
 | 上下文压缩 | token 预算、安全切点（不落 toolResult）、LLM 摘要、压缩后重建转录 |
+| 状态呈现 | `/status` 与 `/context` 给出上下文占用、压缩触发线与剩余空间、累计用量与费用；TTY 状态行、`get_state` 四组字段、`agent_settled.usage`、接近阈值时的 `context_warning` 事件 |
 | 失败恢复 | 可重试错误自动退避重试；上下文溢出自动触发压缩 |
 | 长任务护栏 | 回合上限（默认 200）、请求预算、连续相同工具调用拦截；三者都发 `loop_guard_triggered` 说明卡在哪一步 |
 | 完成证据 | 改了文件却没跑验证命令时追问模型一次；最终回答随 `completion_evidence` 事件标记"未验证" |
@@ -196,9 +197,14 @@ pi-py [options] [--] [@files...] [message...]
   --script PATH          faux 响应脚本（testing-only）
 ```
 
-REPL 内 slash 命令：`/help` `/model` `/mcp` `/compact` `/resume` `/clear` `/quit`
-（别名 `?` `h` `q` `exit` `new` `models`）。进程契约：stdout 永远是协议通道，
+REPL 内 slash 命令：`/help` `/model` `/mcp` `/status` `/context` `/compact` `/resume` `/clear`
+`/quit`（别名 `?` `h` `q` `exit` `new` `models` `ctx`）。`/status` 显示全部状态，
+`/context` 只显示上下文占用与压缩阈值。进程契约：stdout 永远是协议通道，
 诊断走 stderr；SIGINT 取消当前 run（退出码 130）。
+
+RPC `get_state` 在原有字段之外返回 `usage`、`context`、`cost`、`tools` 四组；
+`--mode json` 的 `agent_settled` 带整段会话的累计 `usage`，客户端不必自己累加
+`message_end`。
 
 MCP 服务器写在 `~/.pi/agent/mcp.json`（全局）与 `<cwd>/.pi/mcp.json`（项目），
 形状是其它 MCP 客户端共用的 `mcpServers` 对象：

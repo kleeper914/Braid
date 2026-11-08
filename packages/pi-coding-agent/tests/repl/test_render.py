@@ -33,7 +33,10 @@ from pi_coding_agent.render import (
     summarize_args,
     wrap_text,
 )
-from pi_coding_agent.session.agent_session import CompletionEvidenceEvent
+from pi_coding_agent.session.agent_session import (
+    CompletionEvidenceEvent,
+    ContextWarningEvent,
+)
 
 T0 = 1_760_000_000_000
 
@@ -402,3 +405,56 @@ def test_unverified_with_many_files_lists_the_count() -> None:
         )
     )
     assert "a.py、b.py、c.py 等 4 个文件" in lines(out)[0]
+
+
+# ------------------------------------------------------------------ S27 状态呈现
+
+
+def test_status_line_is_silent_outside_a_tty() -> None:
+    """非 TTY 完全不写状态行：管道消费方只该看到回答与命令输出。"""
+    renderer, out = make_renderer(live=False)
+    renderer.status_line("faux/faux-1 · 1234/128000 · $0.0000")
+    assert out.getvalue() == ""
+
+
+def test_status_line_writes_one_line_on_a_tty() -> None:
+    """TTY 下写一条已经收尾的状态行，带暗色但不带光标控制字符。"""
+    out = io.StringIO()
+    renderer = StreamRenderer(out, style=RenderStyle(width=80, color=True), live=True)
+    renderer.status_line("faux/faux-1 · 1234/128000 · $0.0000")
+    value = out.getvalue()
+    assert value.startswith("\x1b[2m· faux/faux-1")
+    assert value.endswith("\x1b[0m\n")
+    assert "\r" not in value
+    assert "1234/128000" in value
+    assert "$0.0000" in value
+
+
+def test_status_line_closes_an_open_tool_status() -> None:
+    """工具状态还没换行时，状态行先把它收起来，不接在同一行后面。"""
+    renderer, out = make_renderer(live=True)
+    renderer.handle(
+        ToolExecutionStartEvent(tool_call_id="c1", tool_name="read", args={"path": "notes.txt"})
+    )
+    renderer.status_line("faux/faux-1 · 10/128000 · $0.0000")
+    value = out.getvalue()
+    assert "\n" in value
+    assert value.count("\x1b") == 0  # color=False，纯文本
+
+
+def test_context_warning_is_reported() -> None:
+    renderer, out = make_renderer()
+    renderer.handle(
+        ContextWarningEvent(
+            context_window=128000,
+            tokens=100000,
+            threshold=111616,
+            remaining_tokens=11616,
+            remaining_percent=10.4,
+        )
+    )
+    expected = (
+        "[注意] 上下文接近自动压缩：已用 100000/128000 tokens，"
+        "距触发线 111616 还剩 11616 tokens（10.4%）"
+    )
+    assert lines(out) == [expected]

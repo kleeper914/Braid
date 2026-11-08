@@ -252,6 +252,17 @@
 | P-114 | 手写条目与端点条目的优先级 | 静态目录与动态目录按 provider 合并，静态优先 | 同一个 `provider/id` 以手写为准，端点条目只补新 id | 用户写下的数值是他对端点的判断，一次刷新把它改回去等于让配置失效。代价：端点把某个模型的上下文改大之后，手写的那条不会自动跟上 | `test_configured_values_win_over_the_endpoint` |
 | P-115 | 端点不给上下文与输出上限 | 静态目录保证这两项有值，动态目录只覆盖 id | 回落到 provider 的 `discover_context_window` / `discover_max_tokens`；两者都没有就跳过该条并写明原因 | 猜一个上下文长度会让压缩阈值与输出预算同时算错，而"少列一个模型"只是少一个选项。代价：只回 id 清单的端点需要用户先声明两个兜底值 | `test_refresh_uses_provider_fallbacks_for_a_bare_list`、`test_refresh_skips_models_without_metadata` |
 
+### S27 上下文占用与会话状态呈现
+
+| ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
+|---|---|---|---|---|---|
+| P-116 | 状态信息的入口 | `/session` 给详单，常驻 footer 给百分比，RPC 另有 `get_session_stats` 返回 `SessionStats`（`slash-commands.ts:31`、`footer.ts:157-212`、`rpc-mode.ts:593-595`） | REPL 的 `/status` 与 `/context`、TTY 状态行、RPC `get_state` 新增 `usage`/`context`/`cost`/`tools`，既有字段一个不少 | 缺陷计划要求 `/status` 与 `/context` 两个入口，并把四组数据并进 `get_state`。一次查询就能拿到模型、上下文与账单。代价：按上游 `get_session_stats` 解析的客户端要改写 | `test_status_and_context_are_registered_commands`、`test_get_state_fields_are_type_stable_and_accumulate` |
+| P-117 | 压缩阈值与剩余空间 | footer 只显示 `xx.x%/window (auto)`，没有剩余 token 数值（`footer.ts:200-204`） | `/context` 给出预留、触发线与剩余 token；`context.threshold`/`remainingTokens` 进 wire | 触发线是 `window - reserve`，预留可能占窗口三成；只给窗口百分比会高估可用空间。代价：多两个数字要向用户解释 | `test_60k_context_shows_the_threshold_and_the_remaining_space`、`test_disabled_compaction_has_no_threshold_or_remaining_space` |
+| P-118 | 压缩后没有新的助手 usage | `getContextUsage()` 返回 `tokens: null, percent: null`，界面显示 `?`（`agent-session.ts:4329`） | `estimate_projected_context_tokens()` 退回纯字符估算，始终给数值 | 压缩触发与状态查询共用同一份投影估算，两处不分开就不会分叉。代价：压缩刚结束时的字符估算偏高 | `test_60k_context_reports_the_threshold_and_the_remaining_space`、`test_status_wire_parts_have_stable_types` |
+| P-119 | 接近上限的提示 | 没有专门事件，只有 footer 的 70/90 颜色分级（`footer.ts:205-211`） | 新增 `context_warning` 事件，剩余空间占触发线不足 20% 时按状态边沿发一次，进 REPL/JSON/RPC | 事件能进协议，程序化客户端可以据此提示；颜色做不到。代价：20% 是本仓库自定值，与 Claude Code 的 13K buffer、Codex 的 90% 上限都不同 | `test_context_warning_is_printed_when_the_threshold_is_near`、`test_context_warning_fires_once_until_the_state_resets` |
+| P-120 | 常驻状态行 | 全屏 TUI 把 `FooterComponent` 钉在固定一行 | 行式 REPL 在 `message_end` 后输出一条已收尾的普通行，非 TTY 整行省略 | 状态行与工具状态行共用屏幕最后一行，原地覆盖会把状态文本并进模型回答。代价：每轮多一行，画面不如全屏 TUI 稳定 | `test_status_line_writes_one_line_on_a_tty`、`test_non_tty_output_has_no_ansi_and_no_status_line` |
+| P-121 | 累计用量在事件流里的位置 | 客户端自己累加 `message_end`，`agent_settled` 只有 `aborted` | `agent_settled.usage` 带整段会话累计，与 `get_state.usage` 取同一份快照 | 客户端不必自己累计；恢复出来的历史也计入。代价：每条收尾事件要多算一次条目遍历，事件体积多五个整数 | `test_json_agent_settled_carries_the_cumulative_usage`、`test_agent_settled_carries_the_cumulative_usage`、`test_session_status_live.py::test_json_settled_usage_matches_the_real_message_end_totals` |
+
 ## 2. 保留但未建模的字段（PLAN §2.6）
 
 这些字段**读得进、写得出**，但不参与任何语义，也不会被发送给 Provider：

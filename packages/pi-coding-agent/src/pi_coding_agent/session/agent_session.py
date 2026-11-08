@@ -165,6 +165,11 @@ from pi_coding_agent.session.entries import (
 from pi_coding_agent.session.evidence import RunEvidence
 from pi_coding_agent.session.manager import SessionManager
 from pi_coding_agent.session.projection import ModelRef
+from pi_coding_agent.session.status import (
+    CONTEXT_WARNING_RATIO,
+    ContextStatus,
+    SessionTotals,
+)
 from pi_coding_agent.tools.output_store import ToolOutputStore
 
 logger = logging.getLogger(__name__)
@@ -376,6 +381,8 @@ class AgentSettledEvent:
     """
 
     aborted: bool = False
+    #: 整段会话的累计用量快照。放在收尾事件里，客户端不必自己累加 message_end。
+    usage: SessionTotals | None = None
 
     type: ClassVar[Literal["agent_settled"]] = "agent_settled"
 
@@ -585,6 +592,25 @@ class CompletionEvidenceEvent:
     type: ClassVar[Literal["completion_evidence"]] = "completion_evidence"
 
 
+@dataclass(slots=True, kw_only=True)
+class ContextWarningEvent:
+    """上下文接近自动压缩触发线（S27）。
+
+    ``remaining_percent`` 的分母是触发线本身，不是整个上下文窗口：用户要知道的是
+    "离下一次压缩还剩多少可用空间"。这条事件只播报事实，不改变压缩策略；
+    阈值、预留与触发时机全部由 :class:`~pi_coding_agent.compaction.prepare.CompactionSettings`
+    决定。
+    """
+
+    context_window: int
+    tokens: int
+    threshold: int
+    remaining_tokens: int
+    remaining_percent: float
+
+    type: ClassVar[Literal["context_warning"]] = "context_warning"
+
+
 #: 会话对外发出的事件：Agent 事件原样转发，外加会话级事件、重试事件与压缩事件。
 type SessionEvent = (
     AgentEvent
@@ -595,6 +621,7 @@ type SessionEvent = (
     | CompactionEndEvent
     | CompactionStartEvent
     | CompletionEvidenceEvent
+    | ContextWarningEvent
     | ExtensionErrorEvent
     | QueueUpdateEvent
     | ModelChangedEvent
@@ -700,6 +727,9 @@ class AgentSession:
         # 与 run 同生命周期：prompt() 开头清零，agent_settled 之前结算。
         self._evidence = RunEvidence()
         self._completion_evidence: CompletionEvidenceEvent | None = None
+        # ---- 上下文提示（S27）------------------------------------------
+        # 只在"从不告警变成告警"时发一次；压缩之后剩余空间恢复，状态跟着复位。
+        self._context_warned = False
 
         self._refresh_tools()
         self._restore_or_initialize()
@@ -790,6 +820,51 @@ class AgentSession:
     def compaction_settings(self) -> CompactionSettings | None:
         """压缩设置。``None`` 表示整个压缩系统不参与本会话（自动压缩因此为关）。"""
         return self._compaction_settings
+
+    def context_status(self) -> ContextStatus:
+        """一份只读的会话状态快照（S27）。
+
+        数字全部来自会话自己持有的事实：模型窗口取当前选中的模型；上下文体积取
+        **会话投影**，压缩与 ``context_edit`` 已经体现在里面；累计用量遍历会话树的
+        全部条目。刻意不读 :attr:`usage`：那份只覆盖本进程，恢复出来的历史会凭空
+        消失。这也是上游 ``getSessionStats()`` 遍历 ``getEntries()`` 的口径。
+
+        ``near_limit`` 的判据是"剩余空间占触发线不足 20%"：它回答的是"离下一次
+        压缩还有多少空间"，与上游 footer 按窗口百分比上色的口径不同。
+        """
+        model = self.model
+        window = model.context_window or 0
+        settings = self._compaction_settings
+        enabled = settings is not None and settings.enabled
+        reserve = settings.reserve_tokens if enabled and settings is not None else None
+        threshold = max(window - reserve, 0) if reserve is not None and window > 0 else None
+
+        projection = self._session.build_projection()
+        estimate = estimate_projected_context_tokens(projection, self._session.get_branch())
+        percent = estimate.tokens / window * 100.0 if window > 0 else 0.0
+        remaining = threshold - estimate.tokens if threshold is not None else None
+        near_limit = (
+            threshold is not None
+            and threshold > 0
+            and remaining is not None
+            and remaining <= threshold * CONTEXT_WARNING_RATIO
+        )
+        return ContextStatus(
+            model=f"{model.provider}/{model.id}",
+            context_window=window,
+            tokens=estimate.tokens,
+            usage_tokens=estimate.usage_tokens,
+            trailing_tokens=estimate.trailing_tokens,
+            percent=percent,
+            auto_compaction_enabled=enabled,
+            reserve_tokens=reserve,
+            threshold=threshold,
+            remaining_tokens=remaining,
+            near_limit=near_limit,
+            totals=SessionTotals.from_entries(self._session.get_entries()),
+            tool_names=tuple(tool.name for tool in self._effective_tools()),
+            queue_length=len(self._steering_texts) + len(self._follow_up_texts),
+        )
 
     def get_steering_messages(self) -> list[str]:
         """待注入的 steering 文本，按入队顺序。"""
@@ -1109,7 +1184,11 @@ class AgentSession:
                 await self._finish_cancelled_retry()
             self._failed_response = None
             await self._dispatch_completion_evidence()
-            await self._dispatch(AgentSettledEvent(aborted=self._abort_requested))
+            status = self.context_status()
+            await self._dispatch_context_warning(status)
+            await self._dispatch(
+                AgentSettledEvent(aborted=self._abort_requested, usage=status.totals)
+            )
 
     async def _on_agent_event(self, event: AgentEvent, signal: CancelToken | None) -> None:
         """Agent 事件 → 落盘 → 重试记账 → 转发。
@@ -1299,6 +1378,30 @@ class AgentSession:
         )
         self._completion_evidence = event
         await self._dispatch(event)
+
+    async def _dispatch_context_warning(self, status: ContextStatus) -> None:
+        """上下文接近触发线时发一次提示（S27）。
+
+        状态边沿触发：连续两次 run 都接近时只在第一次发；压缩之后剩余空间恢复，
+        ``_context_warned`` 复位，再接近时还能再发一次。它不修改压缩设置，也不
+        触发压缩本身，只让 REPL、JSON 与 RPC 的订阅者看见同一个事实。
+        """
+        if (
+            status.near_limit
+            and not self._context_warned
+            and status.threshold is not None
+            and status.remaining_tokens is not None
+        ):
+            await self._dispatch(
+                ContextWarningEvent(
+                    context_window=status.context_window,
+                    tokens=status.tokens,
+                    threshold=status.threshold,
+                    remaining_tokens=status.remaining_tokens,
+                    remaining_percent=status.remaining_tokens / status.threshold * 100.0,
+                )
+            )
+        self._context_warned = status.near_limit
 
     async def _prepare_retry(self, message: AssistantMessage) -> bool:
         """为一次自动重试做三件事，返回是否真的要重试。
@@ -2015,6 +2118,7 @@ __all__ = [
     "CompactionEndEvent",
     "CompactionReason",
     "CompactionStartEvent",
+    "ContextWarningEvent",
     "ExtensionErrorEvent",
     "ModelChangedEvent",
     "OverflowRecoveryHook",

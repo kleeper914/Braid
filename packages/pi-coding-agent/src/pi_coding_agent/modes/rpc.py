@@ -53,6 +53,7 @@ from pi_coding_agent.modes.json_mode import (
     transcript_message_to_wire,
 )
 from pi_coding_agent.session.agent_session import AgentSession, SessionEvent
+from pi_coding_agent.session.status import status_wire_parts
 
 logger = logging.getLogger(__name__)
 
@@ -493,7 +494,13 @@ class RpcServer:
     # ---------------------------------------------------------------- 状态
 
     def _state(self) -> JsonRecord:
-        """``get_state`` 的数据体（字段与上游 ``RpcSessionState`` 一致）。"""
+        """``get_state`` 的数据体。
+
+        上半份与上游 ``RpcSessionState`` 一致；下半份（``usage``/``context``/
+        ``cost``/``tools``）是 S27 新增。上游把这类数据放在单独的
+        ``get_session_stats`` 命令里，本仓库按缺陷计划合并进 ``get_state``：
+        客户端一次查询就能拿到模型、上下文与账单，且既有字段一个不少。
+        """
         session = self._session
         manager = session.session
         settings = session.compaction_settings
@@ -510,6 +517,7 @@ class RpcServer:
             + len(session.get_follow_up_messages()),
             "sessionId": manager.get_session_id(),
         }
+        state.update(status_wire_parts(session.context_status()))
         session_file = manager.get_session_file()
         if session_file is not None:
             state["sessionFile"] = session_file

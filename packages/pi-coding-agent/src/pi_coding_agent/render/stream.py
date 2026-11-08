@@ -69,6 +69,7 @@ from pi_coding_agent.session.agent_session import (
     CompactionEndEvent,
     CompactionStartEvent,
     CompletionEvidenceEvent,
+    ContextWarningEvent,
     ExtensionErrorEvent,
     ModelChangedEvent,
     QueueUpdateEvent,
@@ -385,6 +386,13 @@ class StreamRenderer:
         if isinstance(event, CompletionEvidenceEvent):
             self._on_completion_evidence(event)
             return
+        if isinstance(event, ContextWarningEvent):
+            self.warning(
+                f"上下文接近自动压缩：已用 {event.tokens}/{event.context_window} tokens，"
+                f"距触发线 {event.threshold} 还剩 {event.remaining_tokens} tokens"
+                f"（{event.remaining_percent:.1f}%）"
+            )
+            return
 
     # ------------------------------------------------------------ 普通输出
 
@@ -419,6 +427,19 @@ class StreamRenderer:
         self._write(self._paint(f"pi> {first}", "cyan") + "\n")
         for line in rest:
             self._write("    " + line + "\n")
+
+    def status_line(self, text: str) -> None:
+        """TTY 下输出一行状态；非 TTY 完全不写（S27）。
+
+        行式 REPL 没有上游 footer 那样的固定区域：状态行与工具状态行共用屏幕最后
+        一行。这里写成一条已经收尾的普通行，由 ``message_end`` 触发，因此不会与流式
+        文本、工具状态或命令输出争同一行。非 TTY 时整行省略，管道消费者拿到的是
+        回答本身，而不是每轮重复的进度信息。
+        """
+        self._close_status()
+        if not self._live:
+            return
+        self._write(self._paint(f"· {text}", "dim") + "\n")
 
     # --------------------------------------------------------- 消息内部状态
 
