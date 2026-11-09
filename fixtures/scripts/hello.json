@@ -2,6 +2,6 @@
   "description": "S13 CLI 冒烟脚本：一句固定文本。chunk_size 固定 4 字符、时钟固定，事件流可逐字段比对",
   "provider": { "seed": 0, "chunk_size": [4, 4] },
   "script": [
-    { "text": "你好！我是 ppi 的 faux 模型。", "stop_reason": "stop" }
+    { "text": "你好！我是 Braid 的 faux 模型。", "stop_reason": "stop" }
   ]
 }

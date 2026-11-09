@@ -1,4 +1,4 @@
-"""S17 RPC：真实端点实测（DeepSeek ``deepseek-chat``）。
+"""RPC：真实端点实测（DeepSeek ``deepseek-chat``）。
 
 会花真钱，默认被 ``-m "not network"`` 排除。运行方式::
 

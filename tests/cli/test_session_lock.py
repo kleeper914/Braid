@@ -1,6 +1,6 @@
-"""S30 会话文件锁：两个真实进程抢同一个会话文件。
+"""会话文件锁：两个真实进程抢同一个会话文件。
 
-进程内用例在 ``packages/pi-coding-agent/tests/session/test_lock.py``；这里只验
+进程内用例在 ``packages/braid-coding-agent/tests/session/test_lock.py``；这里只验
 **真子进程**才能观察到的事：
 
 1. 一个进程占着会话文件时，第二个进程（print / RPC 两种入口）在装配阶段退出码 1，
@@ -19,8 +19,8 @@ from pathlib import Path
 
 from _rpc_process import HELLO, ROOT
 
-from pi_ai.types import UserMessage
-from pi_coding_agent.session import SessionManager
+from braid_ai.types import UserMessage
+from braid_coding_agent.session import SessionManager
 
 HOLDER = Path(__file__).resolve().parent / "_session_holder.py"
 
@@ -75,7 +75,7 @@ def run_print(session_file: Path, prompt: str = "追加一句") -> subprocess.Co
         [
             sys.executable,
             "-m",
-            "pi_coding_agent.cli",
+            "braid_coding_agent.cli",
             "--session",
             str(session_file),
             "-p",
@@ -124,7 +124,7 @@ def test_rpc_mode_is_refused_at_startup(tmp_path: Path) -> None:
             [
                 sys.executable,
                 "-m",
-                "pi_coding_agent.cli",
+                "braid_coding_agent.cli",
                 "--mode",
                 "rpc",
                 "--session",

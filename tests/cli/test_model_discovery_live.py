@@ -1,4 +1,4 @@
-"""S34 真实端点实测：从 DeepSeek 的 ``GET /models`` 拉清单，再用拉到的模型发一次请求。
+"""真实端点实测：从 DeepSeek 的 ``GET /models`` 拉清单，再用拉到的模型发一次请求。
 
 ```bash
 uv run --env-file .env pytest tests/cli/test_model_discovery_live.py -m network -q -s
@@ -52,7 +52,7 @@ def run_cli(
     *args: str, home: Path, project: Path, stdin: str | None = None
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-m", "pi_coding_agent.cli", *args],
+        [sys.executable, "-m", "braid_coding_agent.cli", *args],
         input=stdin,
         capture_output=True,
         text=True,
@@ -60,7 +60,7 @@ def run_cli(
         env={
             **os.environ,
             "HOME": str(home),
-            "PI_CODING_AGENT_DIR": str(home / ".pi" / "agent"),
+            "BRAID_AGENT_DIR": str(home / ".braid" / "agent"),
         },
         timeout=300.0,
     )
@@ -76,7 +76,7 @@ def run_chat(*args: str, home: Path, project: Path) -> subprocess.CompletedProce
 def test_refresh_pulls_and_then_serves_a_real_request(tmp_path: Path) -> None:
     project = tmp_path / "project"
     home = tmp_path / "home"
-    config = project / ".pi" / "config.toml"
+    config = project / ".braid" / "config.toml"
     config.parent.mkdir(parents=True, exist_ok=True)
     config.write_text(CONFIG.lstrip(), encoding="utf-8")
 
@@ -98,7 +98,9 @@ def test_refresh_pulls_and_then_serves_a_real_request(tmp_path: Path) -> None:
     ), refresh.stdout
     assert "端点刷新" in refresh.stdout
 
-    cache = json.loads((home / ".pi" / "agent" / "models-cache.json").read_text(encoding="utf-8"))
+    cache = json.loads(
+        (home / ".braid" / "agent" / "models-cache.json").read_text(encoding="utf-8")
+    )
     assert [m["id"] for m in cache["providers"]["ds-alt"]["models"]] == [
         "deepseek-flash",
         "deepseek-v4-pro",

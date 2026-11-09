@@ -1,4 +1,4 @@
-"""S28 真实端点实测：产品装配的自动重试在 DeepSeek 上生效。
+"""真实端点实测：产品装配的自动重试在 DeepSeek 上生效。
 
 ```bash
 uv run --env-file .env pytest tests/cli/test_auto_retry_live.py -m network -q -s
@@ -90,7 +90,7 @@ def run_cli(*args: str, project: Path, timeout: float = 300.0) -> subprocess.Com
         [
             sys.executable,
             "-m",
-            "pi_coding_agent.cli",
+            "braid_coding_agent.cli",
             "--model",
             MODEL,
             "--max-tokens",
@@ -104,7 +104,7 @@ def run_cli(*args: str, project: Path, timeout: float = 300.0) -> subprocess.Com
         capture_output=True,
         text=True,
         cwd=ROOT,
-        env={**os.environ, "PI_CODING_AGENT_DIR": str(project / "agent-dir")},
+        env={**os.environ, "BRAID_AGENT_DIR": str(project / "agent-dir")},
         timeout=timeout,
     )
 
@@ -209,7 +209,7 @@ def test_product_retry_recovers_from_a_transient_503_with_the_real_key(tmp_path:
     api_key = require_key()
     state = _RelayState(api_key)
     project = tmp_path / "project"
-    config = project / ".pi" / "config.toml"
+    config = project / ".braid" / "config.toml"
     config.parent.mkdir(parents=True)
     with relay_endpoint(state) as port:
         config.write_text(PROJECT_CONFIG.format(port=port).lstrip(), encoding="utf-8")

@@ -1,11 +1,11 @@
-"""S03 离线演示：把一段**录制好的 SSE** 喂给真实的 Provider 适配器。
+"""把一段**录制好的 SSE** 喂给真实的 Provider 适配器。
 
     uv run python examples/s03_stream.py --fixture fixtures/sse/tool_single.sse
 
 不联网、不需要 API Key：HTTP 层用 ``httpx.MockTransport`` 换成"读文件"，其余
 （请求构造、SSE 分帧、增量 JSON、事件序列、停止原因映射）全是生产代码。
 
-演示四件事：
+这条命令演示：
 
 1. **请求形状**：``messages`` / ``tools`` / ``stream_options`` 实际长什么样；
 2. **事件序列**：``start`` → 各块的 ``*_start/*_delta/*_end`` → ``done|error``；
@@ -28,7 +28,7 @@ from pathlib import Path
 
 import httpx
 
-from pi_ai import (
+from braid_ai import (
     AssistantMessage,
     AssistantMessageEvent,
     DoneEvent,

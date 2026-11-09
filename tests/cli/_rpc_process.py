@@ -43,7 +43,7 @@ class RpcProcess:
 
     def __init__(self, *args: str, timeout: float = RECORD_TIMEOUT, mode: str = "rpc") -> None:
         self.process = subprocess.Popen(
-            [sys.executable, "-m", "pi_coding_agent.cli", "--mode", mode, *args],
+            [sys.executable, "-m", "braid_coding_agent.cli", "--mode", mode, *args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

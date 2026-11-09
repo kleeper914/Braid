@@ -1,6 +1,6 @@
-"""S19 跨包契约：MCP 工具经适配层进入 Agent 循环（faux 离线）。
+"""跨包契约：MCP 工具经适配层进入 Agent 循环（faux 离线）。
 
-pi-mcp 按约定不依赖 pi-agent，"McpTool → AgentTool" 的适配层属于使用方。
+braid-mcp 按约定不依赖 braid-agent，"McpTool → AgentTool" 的适配层属于使用方。
 这份测试固定适配层的三个语义：
 
 1. **声明**：MCP 工具的 ``inputSchema`` 原样成为 AgentTool 的 ``parameters``
@@ -15,8 +15,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from pi_agent import Agent, AgentTool, AgentToolResult
-from pi_ai import (
+from braid_agent import Agent, AgentTool, AgentToolResult
+from braid_ai import (
     FakeClock,
     FauxProvider,
     JsonValue,
@@ -26,9 +26,9 @@ from pi_ai import (
     faux_message,
     faux_tool_call,
 )
-from pi_ai.cancel import CancelToken
-from pi_ai.types import ImageContent, TextContent
-from pi_mcp import (
+from braid_ai.cancel import CancelToken
+from braid_ai.types import ImageContent, TextContent
+from braid_mcp import (
     McpClient,
     McpClientOptions,
     McpRequestOptions,
@@ -64,8 +64,8 @@ def mcp_tool_to_agent_tool(
 ) -> AgentTool:
     """适配层：MCP 工具 → Agent 工具。
 
-    这段代码属于使用方（PLAN S19：pi-mcp 不依赖 pi-agent）。上游在
-    coding-agent 的扩展运行时里做同样的事（``mcp__<server>__<tool>`` 命名）。
+    这段代码属于使用方（braid-mcp 不依赖 braid-agent），工具命名沿用
+    ``mcp__<server>__<tool>`` 约定。
     """
 
     async def execute(

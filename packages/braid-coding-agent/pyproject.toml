@@ -1,0 +1,25 @@
+[project]
+name = "braid-coding-agent"
+version = "0.1.0"
+description = "产品组装层：会话、编码工具、提示词与命令行入口"
+requires-python = ">=3.12"
+dependencies = [
+    "braid-ai",
+    "braid-agent",
+    "braid-mcp",
+    "pathspec>=0.12",
+    "prompt-toolkit>=3.0",
+    "wcwidth>=0.2",
+]
+
+[project.scripts]
+braid = "braid_coding_agent.cli:main"
+
+[tool.uv.sources]
+braid-ai = { workspace = true }
+braid-agent = { workspace = true }
+braid-mcp = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"

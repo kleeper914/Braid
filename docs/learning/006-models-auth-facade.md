@@ -2,9 +2,9 @@
 
 > 对应 PLAN.md：**S04 模型注册、凭证与 Stream Facade**
 > 上游基线：Pi 1.4.0（见 [source-baseline.md](./source-baseline.md)）
-> 本次提交范围：`pi_ai/auth.py`、`pi_ai/models.py`、
-> `pi_ai/providers/faux.py` 与 `pi_ai/providers/openai_compat.py` 的协议适配、
-> `packages/pi-ai/tests/test_auth.py`、`test_models.py`、`conftest.py`、
+> 本次提交范围：`braid_ai/auth.py`、`braid_ai/models.py`、
+> `braid_ai/providers/faux.py` 与 `braid_ai/providers/openai_compat.py` 的协议适配、
+> `packages/braid-ai/tests/test_auth.py`、`test_models.py`、`conftest.py`、
 > `examples/s04_models.py`、PARITY P-17/P-18
 
 ---
@@ -146,15 +146,15 @@ terminate the stream with an error event."* 三件事被这层包装统一了：
 
 | 上游 | Python | 说明 |
 |---|---|---|
-| `models.ts` 的 `Models` / `Provider` | `pi_ai/models.py`（470 行） | 注册表、分发、错误类型、钳制函数 |
-| `auth/types.ts` + `auth/resolve.ts` + `auth/helpers.ts` | `pi_ai/auth.py`（148 行） | 协议 + 三个解析器，OAuth 与凭证存储不移植 |
+| `models.ts` 的 `Models` / `Provider` | `braid_ai/models.py`（470 行） | 注册表、分发、错误类型、钳制函数 |
+| `auth/types.ts` + `auth/resolve.ts` + `auth/helpers.ts` | `braid_ai/auth.py`（148 行） | 协议 + 三个解析器，OAuth 与凭证存储不移植 |
 | `auth/credential-store.ts` | 无 | 登录流不移植（PLAN §2.6） |
 | `models-store.ts`（目录持久化） | 无 | 目录刷新是 S04 非目标 |
 | `api/simple-options.ts` 的 `clampThinkingLevel` 调用 | `models.py` 的 `clamp_thinking_level` + `Models.stream_simple` | 钳制放在分发前，见 §2.2-3 |
 | `providers/deepseek.ts` 的 `envApiKeyAuth` | `Provider.env_keys` + `EnvAuthResolver` | 声明与解析分开 |
 
 改动的现有文件：`providers/faux.py`（补 `id`/`env_keys`/`get_models`）、
-`providers/openai_compat.py`（补三个构造参数与同名属性）、`pi_ai/__init__.py`（导出面）。
+`providers/openai_compat.py`（补三个构造参数与同名属性）、`braid_ai/__init__.py`（导出面）。
 
 ### 2.2 五个关键决策
 
@@ -231,8 +231,8 @@ Agent Loop 要"错误是数据"，应用代码要"启动前就知道配错了"�
 
 | 文件 | 行数 | 构成 |
 |---|---|---|
-| `pi_ai/models.py` | 470 | 模块文档 40 + 错误 24 + 钳制 55 + Provider 协议 45 + `Models` 227 + 内部函数 55 + 导出 |
-| `pi_ai/auth.py` | 148 | 模块文档 30 + 两个协议 + 三个解析器 |
+| `braid_ai/models.py` | 470 | 模块文档 40 + 错误 24 + 钳制 55 + Provider 协议 45 + `Models` 227 + 内部函数 55 + 导出 |
+| `braid_ai/auth.py` | 148 | 模块文档 30 + 两个协议 + 三个解析器 |
 | `test_models.py` | 544 | 33 个用例（含 8 个钳制参数化） |
 | `test_auth.py` | 144 | 11 个用例 |
 | `examples/s04_models.py` | 307 | 六个可独立阅读的演示段落 |
@@ -314,11 +314,11 @@ Python 侧没有 `thinkingLevelMap`，`xhigh`/`max` 永远不可用，向上分�
 ### 4.1 命令与真实输出
 
 ```bash
-$ uv run pytest packages/pi-ai/tests/test_models.py -q
+$ uv run pytest packages/braid-ai/tests/test_models.py -q
 .................................                                        [100%]
 33 passed in 0.14s
 
-$ uv run pytest packages/pi-ai/tests/test_auth.py -q
+$ uv run pytest packages/braid-ai/tests/test_auth.py -q
 ...........                                                              [100%]
 11 passed in 0.23s
 

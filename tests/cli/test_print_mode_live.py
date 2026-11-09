@@ -1,4 +1,4 @@
-"""S31 真实端点实测：text 模式的多条提示是否都落到 stdout。
+"""真实端点实测：text 模式的多条提示是否都落到 stdout。
 
 ```bash
 uv run --env-file .env pytest tests/cli/test_print_mode_live.py -m network -q -s
@@ -42,7 +42,7 @@ def test_live_text_mode_prints_every_prompt_answer() -> None:
         [
             sys.executable,
             "-m",
-            "pi_coding_agent.cli",
+            "braid_coding_agent.cli",
             "-p",
             "只回复这一个词：苹果",
             "只回复这一个词：香蕉",

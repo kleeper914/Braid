@@ -1,7 +1,7 @@
 # 004 — `EventStream` 逐方法拆解：一个 135 行的原语如何定义"一次响应"
 
 > 性质：**专题文档**（纯文档，无代码改动），不是新的功能切片。
-> 对应实现：`packages/pi-ai/src/pi_ai/event_stream.py:58-195`
+> 对应实现：`packages/braid-ai/src/braid_ai/event_stream.py:58-195`
 > 上游实现：`pi/packages/ai/src/utils/event-stream.ts:26-89`
 > 关联阅读：[003 §1.2](./003-event-stream-faux.md)（结构图）、[003 §5](./003-event-stream-faux.md)（设计动机）。
 > 本文回答"每个方法怎么写、为什么这么写"；003 §5 回答"为什么需要这个类"。
@@ -749,12 +749,12 @@ class Stream[T, R]:
 ## 9. 如何验证
 
 ```bash
-$ uv run pytest packages/pi-ai/tests/test_event_stream.py -q
+$ uv run pytest packages/braid-ai/tests/test_event_stream.py -q
 .....................                                                    [100%]
 21 passed in 0.22s
 ```
 
-方法 → 测试映射（名称指 `packages/pi-ai/tests/test_event_stream.py` 里的用例）：
+方法 → 测试映射（名称指 `packages/braid-ai/tests/test_event_stream.py` 里的用例）：
 
 | 方法 | 覆盖测试 |
 |---|---|
@@ -766,7 +766,7 @@ $ uv run pytest packages/pi-ai/tests/test_event_stream.py -q
 | `_wake_waiters` | `test_end_wakes_all_waiting_consumers`、`test_terminal_event_wakes_remaining_consumers_without_end` |
 | `AssistantMessageEventStream._time` | `test_done_event_times_the_final_message`、`test_error_event_times_the_final_message`、`test_end_with_result_times_it`、`test_existing_duration_is_kept_so_forwarding_does_not_retime`、`test_message_started_before_the_stream_is_left_untimed`、`test_message_pushed_after_completion_is_not_timed`、`test_assistant_result_wakes_on_done_event_without_end` |
 
-真实端点上的同一条路径由 `packages/pi-ai/tests/test_event_stream_live.py` 覆盖
+真实端点上的同一条路径由 `packages/braid-ai/tests/test_event_stream_live.py` 覆盖
 （两个用例各发一次请求，见该文件头部说明）。
 
 **未覆盖**：

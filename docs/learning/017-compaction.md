@@ -135,7 +135,7 @@ DeepSeek 对"summary(user) 之后紧跟两条 assistant"的请求序列会拒绝
 ### 4.1 离线测试
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/compaction -q
+uv run pytest packages/braid-coding-agent/tests/compaction -q
 ```
 
 结果：**40 passed**。覆盖：token 估算（中英文/空消息/图片占位）、切点（toolResult 前移、split turn、重复压缩从上次保留边界恢复、恢复省略尾缀前移、元数据回退、Nothing-to-compact 三情形）、摘要协议（序列化格式、截断、失败判定、split turn 合并、文件清单）、会话级编排（阈值自动压缩、请求前检查、手动压缩 + 自定义指令、重复压缩报错、内建溢出恢复、取消无落盘、压缩期间拒发 prompt、JSON wire 形状）。
@@ -156,7 +156,7 @@ uv run python examples/s15_compaction.py --script fixtures/traces/s15_compaction
 
 ```bash
 uv run --no-sync --env-file .env pytest \
-    packages/pi-coding-agent/tests/compaction/test_live_compaction.py -m network -q -s
+    packages/braid-coding-agent/tests/compaction/test_live_compaction.py -m network -q -s
 ```
 
 **最终一次运行：5 次请求，全部成功**（预算由 `RequestBudget(5)` 强制，符合"每次实测 ≤ 5 次"）：

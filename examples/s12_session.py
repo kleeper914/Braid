@@ -1,11 +1,11 @@
-"""S12 离线演示：把 Agent、会话树、提示词与模型选择组装成一个会话对象。
+"""把 Agent、会话树、提示词与模型选择组装成一个会话对象。
 
     uv run python examples/s12_session.py
     uv run python examples/s12_session.py --script fixtures/traces/s12_session/input.json
 
 不联网、不需要 API Key：Faux Provider + FakeClock + 临时目录里的真实会话文件。
 
-演示五件事：
+演示的内容：
 
 1. **落盘时机**：用户消息在请求之前进文件，助手消息与工具结果在 ``message_end`` 进；
    跑完打印整个 JSONL，并和 golden 对拍事件类型序列；
@@ -26,8 +26,8 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from pi_agent import Agent, AgentTool, AgentToolResult
-from pi_ai import (
+from braid_agent import Agent, AgentTool, AgentToolResult
+from braid_ai import (
     AssistantMessage,
     EnvAuthResolver,
     FakeClock,
@@ -42,9 +42,9 @@ from pi_ai import (
     faux_message,
     faux_tool_call,
 )
-from pi_ai.types import AssistantMessageEvent
-from pi_coding_agent.messages import convert_to_llm
-from pi_coding_agent.session import (
+from braid_ai.types import AssistantMessageEvent
+from braid_coding_agent.messages import convert_to_llm
+from braid_coding_agent.session import (
     AgentSession,
     AgentSettledEvent,
     ModelChangedEvent,
@@ -56,7 +56,7 @@ from pi_coding_agent.session import (
     ThinkingLevelChangedEvent,
     ThinkingLevelChangeEntry,
 )
-from pi_coding_agent.session.agent_session import SessionEvent
+from braid_coding_agent.session.agent_session import SessionEvent
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SCRIPT = ROOT / "fixtures" / "traces" / "s12_session" / "input.json"
@@ -92,8 +92,8 @@ class Trace:
     ) -> AgentSession:
         """按当前 trace 造一个会话；``cwd`` 变了就换一个新的 PromptBuilder。
 
-        ``manager`` 省略时用 trace 自己那份。会话文件同一时刻只能有一个写入者
-        （S30），所以"恢复"之后要把新的管理器显式传进来。
+        ``manager`` 省略时用 trace 自己那份。会话文件同一时刻只能有一个写入者，
+        所以"恢复"之后要把新的管理器显式传进来。
         """
         builder = self.builder
         if cwd is not None:
@@ -321,7 +321,7 @@ async def play(trace: Trace) -> list[dict[str, JsonValue]]:
         print(f"  {line}")
 
     section("2. 恢复：先放掉这个会话，再从文件里新建一个 AgentSession")
-    # 同一个会话文件同一时刻只能有一个写入者（S30）。真实场景里是"进程退出后另一个
+    # 同一个会话文件同一时刻只能有一个写入者。真实场景里是"进程退出后另一个
     # 进程打开它"，这里用 dispose 模拟那一刻：落盘收尾 + 交出文件锁。
     await session.dispose()
     manager = SessionManager.open(path, clock=trace.clock)
@@ -382,7 +382,7 @@ def _roles(messages: list[object]) -> list[str]:
 
 
 async def main() -> None:
-    parser = argparse.ArgumentParser(description="S12 AgentSession 编排演示（离线）")
+    parser = argparse.ArgumentParser(description="AgentSession 编排演示（离线）")
     parser.add_argument(
         "--script",
         type=Path,

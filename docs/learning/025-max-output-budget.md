@@ -1,9 +1,9 @@
 # 025 — 输出预算：把"回答多长"交回模型目录
 
 > 对应切片：S23（`plan/2026-10-30-existing-defects.md`）
-> 实现：`packages/pi-coding-agent/src/pi_coding_agent/cli.py:66-76,328-337,397-410,441-442,802-803`、
-> `packages/pi-agent/src/pi_agent/agent.py:189-196`、
-> `packages/pi-coding-agent/src/pi_coding_agent/session/agent_session.py:1247-1257,1395,1752`
+> 实现：`packages/braid-coding-agent/src/braid_coding_agent/cli.py:66-76,328-337,397-410,441-442,802-803`、
+> `packages/braid-agent/src/braid_agent/agent.py:189-196`、
+> `packages/braid-coding-agent/src/braid_coding_agent/session/agent_session.py:1247-1257,1395,1752`
 > 上游：`pi/packages/ai/src/api/openai-completions.ts:827-834`、
 > `ai/src/utils/overflow.ts:184-186`、`coding-agent/src/core/model-config.ts:62-63`、
 > `core/model-runtime.ts:740-749`、`core/agent-session.ts:3069`
@@ -90,7 +90,7 @@ flowchart LR
 
 缺陷版本里 CLI 把 `MAX_OUTPUT_TOKENS = 200` 塞进每个真实端点的 `Agent`。后果在三个
 地方可见：text 模式打截断告警并退出码 1；REPL 显示"回答被输出长度上限截断"；工具
-调用批次被整批拒绝（`pi_agent/loop.py` 对 `length` 停的批次不执行）。更隐蔽的一条是
+调用批次被整批拒绝（`braid_agent/loop.py` 对 `length` 停的批次不执行）。更隐蔽的一条是
 1.2 节的判定：200 永远小于目录里的 8192，于是**每次**长回答都被判成"可恢复截断"，
 多跑一次压缩摘要请求，然后再截一次，最后报一句"恢复失败"。
 
@@ -251,9 +251,9 @@ harness 要不要为这次停摆再花一次钱。两者读的不是同一个值
 
 ```bash
 uv run pytest tests/cli/test_max_tokens.py \
-  packages/pi-ai/tests/providers/test_openai_compat.py \
-  packages/pi-coding-agent/tests/session/test_agent_session_retry.py \
-  packages/pi-coding-agent/tests/compaction/test_agent_session_compaction.py -q
+  packages/braid-ai/tests/providers/test_openai_compat.py \
+  packages/braid-coding-agent/tests/session/test_agent_session_retry.py \
+  packages/braid-coding-agent/tests/compaction/test_agent_session_compaction.py -q
 ```
 
 实际结果：
@@ -315,7 +315,7 @@ uv run --env-file .env pytest tests/cli/test_max_tokens_live.py -m network -q -s
 第 3 次单独跑了一次 JSON 模式看请求侧的账：
 
 ```bash
-uv run --env-file .env python -m pi_coding_agent.cli --mode json \
+uv run --env-file .env python -m braid_coding_agent.cli --mode json \
   "写一段介绍会话树的中文说明，不少于600字，不要使用任何工具。" \
   --model deepseek/deepseek-chat --no-session --no-context-files --max-tokens 120
 ```

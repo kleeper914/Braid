@@ -1,4 +1,4 @@
-"""S04 离线演示：模型注册表、凭证解析链与 Stream Facade。
+"""模型注册表、凭证解析链与 Stream Facade。
 
     uv run python examples/s04_models.py
 
@@ -6,7 +6,7 @@
 假环境与临时配置文件。演示的都是生产代码路径——``Models`` 的注册、查找、
 凭证优先级、能力校验、思考级别钳制、两种流入口的错误纪律。
 
-演示六件事：
+演示的内容：
 
 1. **注册与替换**：``set_provider`` 幂等，同 id 再注册 = 替换；模型按
    ``provider/model`` 查找；
@@ -30,7 +30,7 @@ import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
-from pi_ai import (
+from braid_ai import (
     AssistantMessage,
     AssistantMessageEventStream,
     ChainedAuthResolver,
@@ -56,8 +56,8 @@ from pi_ai import (
 
 # --------------------------------------------------------------------- 演示道具
 
-#: 手写的 deepseek 目录（真实目录由上游脚本生成，这里只需要几条代表性条目）。
-#: 参数含义见 ``pi_ai.types.Model``；reasoning=True 的那条用来演示钳制。
+#: 手写的 deepseek 目录，这里只需要几条代表性条目。
+#: 参数含义见 ``braid_ai.types.Model``；reasoning=True 的那条用来演示钳制。
 DEEPSEEK_MODELS: tuple[Model, ...] = (
     Model(
         id="deepseek-chat",

@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import sys
 
-from pi_coding_agent.session import SessionManager
+from braid_coding_agent.session import SessionManager
 
 
 def main() -> int:

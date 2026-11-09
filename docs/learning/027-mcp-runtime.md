@@ -1,10 +1,10 @@
 # 027 — MCP 进产品装配：把外部工具服务器变成"用户能打开的一个开关"
 
 > 对应切片：S25（`plan/2026-10-30-existing-defects.md`）
-> 实现：`packages/pi-coding-agent/src/pi_coding_agent/mcp/config.py`（读配置）、
+> 实现：`packages/braid-coding-agent/src/braid_coding_agent/mcp/config.py`（读配置）、
 > `mcp/runtime.py`（连接状态机、工具适配、扩展装配）、
 > `mcp/__init__.py`（对外面）、
-> `packages/pi-coding-agent/src/pi_coding_agent/cli.py:79-90,194-196,732-755,817-828,1008-1010`
+> `packages/braid-coding-agent/src/braid_coding_agent/cli.py:79-90,194-196,732-755,817-828,1008-1010`
 > （`--mcp` / `--no-mcp`、连接时机、清理）
 > 上游：`pi/packages/coding-agent/src/extensions/mcp/config.ts`（两个配置文件的合并）、
 > `extensions/mcp/runtime.ts:139-454`（`McpServerConnection` 的状态机与惰性重连）、
@@ -50,8 +50,8 @@ flowchart LR
 
 ### 1.2 配置：两个文件，按名字覆盖
 
-`loadMcpConfig()`（`config.ts:146-166`）读 `~/.pi/agent/mcp.json` 与
-`<cwd>/.pi/mcp.json`，形状是其它 MCP 客户端共用的 `mcpServers` 对象。项目条目
+`loadMcpConfig()`（`config.ts:146-166`）读 `~/.braid/agent/mcp.json` 与
+`<cwd>/.braid/mcp.json`，形状是其它 MCP 客户端共用的 `mcpServers` 对象。项目条目
 **整体替换**同名全局条目；只有 `enabled` / `exposure` / `toolExposure` 三个键可以
 单独覆盖（`isOverride`，`config.ts:78-81`）。
 
@@ -128,7 +128,7 @@ sequenceDiagram
   participant Runtime as McpRuntime
   participant Runner as ExtensionRunner
   participant Session as AgentSession
-  CLI->>Config: load_mcp_config(~/.pi/agent, cwd)
+  CLI->>Config: load_mcp_config(~/.braid/agent, cwd)
   Config-->>CLI: servers + errors（错误写 stderr）
   CLI->>Runtime: McpRuntime(selected, cwd)
   CLI->>Runtime: await connect()（并发，逐台记账）
@@ -208,7 +208,7 @@ flowchart TD
 ```
 
 第三条才是对的：取消的产物是一条 `is_error` 的工具结果，由工具结果承载。
-`pi_mcp` 的 `CancelToken` 没有回调，只能轮询，代价是 20ms 的检测间隔。
+`braid_mcp` 的 `CancelToken` 没有回调，只能轮询，代价是 20ms 的检测间隔。
 实测取消耗时 21ms（三次取样，见 §4.3）。
 
 反向实验（§4.4）证明这条接线是可测的：把 `cancel=signal` 换成 `cancel=None`，
@@ -257,7 +257,7 @@ MCP 服务端是不可信输入源。三条上限各自防一种事故：
 ### 4.1 离线：包级契约
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/mcp -q
+uv run pytest packages/braid-coding-agent/tests/mcp -q
 ```
 
 覆盖：配置解析（15 条）、运行时（19 条）。其中：

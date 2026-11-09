@@ -20,7 +20,7 @@
 
 ```json
 "@anthropic-ai/sdk": "0.129.0",
-"@earendil-works/pi-ai": "1.4.0",
+"@earendil-works/braid-ai": "1.4.0",
 ```
 
 包与包之间同版本发布，仓库里没有 vendor 目录，也没有 submodule。上游要固定的是**自己发布出去的
@@ -199,7 +199,7 @@ graphify 的扫描规则一致（隐藏目录、`graphify-out`、`__pycache__`�
 ### 3.1 追溯信息是模型的输入
 
 系统提示词、`AGENTS.md`、学习文档、代码图谱，最终都变成模型上下文里的一段文本。这段文本
-正确与否，模型无从校验：它看到"`pi_agent/loop.py:322` 是回合循环"，就会去那里读，读到的
+正确与否，模型无从校验：它看到"`braid_agent/loop.py:322` 是回合循环"，就会去那里读，读到的
 内容与描述不符时，它倾向于相信描述。文档与索引的准确性属于**上下文质量**问题，归到工程
 纪律里最容易被忽略，因为它不影响任何一次测试通过。
 
@@ -293,11 +293,11 @@ AssertionError: 指纹表与本地快照不一致，先按 source-baseline.md §
 记录 {... 'codemode': (17, 3037) ...}，实际 {... 'codemode': (19, 3094) ...}
 ```
 
-**碰时间戳**：`touch packages/pi-ai/src/pi_ai/types.py` 之后，第 4 条断言变红，指名最新
+**碰时间戳**：`touch packages/braid-ai/src/braid_ai/types.py` 之后，第 4 条断言变红，指名最新
 的那个文件：
 
 ```text
-1 个源码文件比图谱新，其中最新的是 packages/pi-ai/src/pi_ai/types.py；
+1 个源码文件比图谱新，其中最新的是 packages/braid-ai/src/braid_ai/types.py；
 先运行 `graphify update .`（报 EEXIST 时改用 `graphify extract . --code-only`），再重跑本文件
 ```
 
@@ -321,7 +321,7 @@ uv run --env-file .env pytest tests/cli/test_provenance_live.py -m network -q -s
 用同一条提示手工跑一遍，取真实用量：
 
 ```bash
-uv run --env-file .env python -m pi_coding_agent.cli --mode json \
+uv run --env-file .env python -m braid_coding_agent.cli --mode json \
   "读 docs/learning/source-baseline.md，只回答其中『参考 commit』那 40 位十六进制，不要解释。" \
   --model deepseek/deepseek-chat --no-context-files
 ```

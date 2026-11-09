@@ -1,7 +1,7 @@
 # 023 — 终值定稿：让 `result()` 在终态事件那一刻醒来
 
 > 对应切片：S21（`plan/2026-10-30-existing-defects.md`）
-> 实现：`packages/pi-ai/src/pi_ai/event_stream.py:75-195`
+> 实现：`packages/braid-ai/src/braid_ai/event_stream.py:75-195`
 > 上游：`pi/packages/ai/src/utils/event-stream.ts:26-89`
 > 前置阅读：[003 §1.3](./003-event-stream-faux.md)（`done` 与"关闭"为什么必须分开）、
 > [004](./004-event-stream-design.md)（逐方法与状态机）
@@ -102,7 +102,7 @@ async def result(self) -> R:
 
 ### 2.2 改动（一个文件，六处）
 
-`packages/pi-ai/src/pi_ai/event_stream.py`：
+`packages/braid-ai/src/braid_ai/event_stream.py`：
 
 | 改动 | 内容 |
 |---|---|
@@ -213,12 +213,12 @@ asyncio 会丢弃这个结果（L-02）。终值通道没有这个问题：它�
 ### 4.1 针对性测试
 
 ```bash
-$ uv run pytest packages/pi-ai/tests/test_event_stream.py -q
+$ uv run pytest packages/braid-ai/tests/test_event_stream.py -q
 .....................                                                    [100%]
 21 passed in 0.30s
 ```
 
-新增 4 条离线用例（`packages/pi-ai/tests/test_event_stream.py`）：
+新增 4 条离线用例（`packages/braid-ai/tests/test_event_stream.py`）：
 
 | 用例 | 钉住的性质 |
 |---|---|
@@ -232,9 +232,9 @@ $ uv run pytest packages/pi-ai/tests/test_event_stream.py -q
 **实验一**：注释掉 `_resolve_result` 里的 `_settled.set()`。
 
 ```bash
-$ timeout 30 uv run pytest packages/pi-ai/tests/test_event_stream.py -v
+$ timeout 30 uv run pytest packages/braid-ai/tests/test_event_stream.py -v
 ...
-packages/pi-ai/tests/test_event_stream.py::test_drains_buffered_events_in_order_and_ignores_events_after_completion
+packages/braid-ai/tests/test_event_stream.py::test_drains_buffered_events_in_order_and_ignores_events_after_completion
 EXIT=124
 ```
 
@@ -244,8 +244,8 @@ EXIT=124
 **实验二**：把 `push` 里的 `_wake_waiters()` 去掉。
 
 ```bash
-$ timeout 60 uv run pytest packages/pi-ai/tests/test_event_stream.py -q
-FAILED packages/pi-ai/tests/test_event_stream.py::test_terminal_event_wakes_remaining_consumers_without_end
+$ timeout 60 uv run pytest packages/braid-ai/tests/test_event_stream.py -q
+FAILED packages/braid-ai/tests/test_event_stream.py::test_terminal_event_wakes_remaining_consumers_without_end
 1 failed, 20 passed in 0.39s
 E   TimeoutError
 ```
@@ -255,7 +255,7 @@ E   TimeoutError
 ### 4.3 真实端点实测
 
 ```bash
-$ uv run --env-file .env pytest packages/pi-ai/tests/test_event_stream_live.py -m network -q -s
+$ uv run --env-file .env pytest packages/braid-ai/tests/test_event_stream_live.py -m network -q -s
 
 [直接路径] stop_reason=stop duration_ms=1543
 [直接路径] 回答：1 加 1 等于 2。

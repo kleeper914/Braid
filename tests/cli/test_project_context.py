@@ -1,6 +1,6 @@
-"""S22 CLI 项目上下文：``AGENTS.md`` / ``CLAUDE.md`` 真的进了请求（faux 离线）。
+"""CLI 项目上下文：``AGENTS.md`` / ``CLAUDE.md`` 真的进了请求（faux 离线）。
 
-缺陷的形状是"库层有完整实现，产品装配没调用它"，所以断言点必须落在进程之外：
+断言点必须落在进程之外：
 
 - **会话文件**：第一条系统消息的 ``sections.project_context``。JSON 模式的事件流里
   没有系统消息（它是转录的基线，不是事件），落盘文件才是"模型实际收到什么"的证据；
@@ -8,7 +8,7 @@
   这一节——说明差异计算把它当成一次真实变化，而不是重发整份提示词；
 - **REPL**：同一条装配路径，落盘内容与 print 模式一致。
 
-所有用例把 ``HOME`` 指到临时目录：``~/.pi/agent/AGENTS.md`` 属于用户个人偏好，
+所有用例把 ``HOME`` 指到临时目录：``~/.braid/agent/AGENTS.md`` 属于用户个人偏好，
 让它参与断言会让测试依赖跑测试那个人的 dotfiles。
 """
 
@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from pi_ai import SystemMessage, system_message_text
+from braid_ai import SystemMessage, system_message_text
 
 ROOT = Path(__file__).resolve().parents[2]
 HELLO = ROOT / "fixtures" / "scripts" / "hello.json"
@@ -37,7 +37,7 @@ def run_cli(
 ) -> subprocess.CompletedProcess[str]:
     """跑一次 CLI 进程。``HOME`` 必须显式给出，理由见模块文档。"""
     return subprocess.run(
-        [sys.executable, "-m", "pi_coding_agent.cli", *args],
+        [sys.executable, "-m", "braid_coding_agent.cli", *args],
         input=stdin,
         capture_output=True,
         text=True,
@@ -57,7 +57,7 @@ def prompt_once(
     """faux 单发一次提示，返回落盘的会话文件。
 
     ``cwd_flag=False`` 时不传 ``--cwd``，由进程工作目录决定项目根——这条路径同样
-    要覆盖，因为绝大多数用户就是 ``cd 仓库 && pi-py -p ...``。
+    要覆盖，因为绝大多数用户就是 ``cd 仓库 && braid -p ...``。
     """
     args = ["-p", "hi", "--model", "faux/faux-1", "--script", str(HELLO)]
     args += ["--session-dir", str(sessions)]
@@ -89,7 +89,7 @@ def rendered_request(sections: dict[str, str]) -> str:
     """把一条系统消息渲染成 Provider 实际发出的提示词文本。
 
     分节是存储形态，Provider 看到的是重放后的整段字符串；两者用同一个函数渲染
-    （``pi_ai.wire.system_message_text``），所以这里断言的就是"请求文本包含规则"。
+    （``braid_ai.wire.system_message_text``），所以这里断言的就是"请求文本包含规则"。
     """
     return system_message_text(SystemMessage(timestamp=0, content="", sections=sections))
 
@@ -104,11 +104,11 @@ def write(path: Path, text: str) -> Path:
 
 
 def test_agents_md_reaches_the_first_system_message() -> None:
-    """默认工作目录（``cd 仓库 && pi-py``）也要加载：这是最常见的用法。"""
+    """默认工作目录（``cd 仓库 && braid``）也要加载：这是最常见的用法。"""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         project = root / "project"
-        write(project / "AGENTS.md", "# 项目规则\n\n- 回答必须提到 S22-SMOKE。\n")
+        write(project / "AGENTS.md", "# 项目规则\n\n- 回答必须提到 CONTEXT-SMOKE。\n")
 
         session = prompt_once(
             project, home=root / "home", sessions=root / "sessions", cwd_flag=False
@@ -117,11 +117,11 @@ def test_agents_md_reaches_the_first_system_message() -> None:
         assert len(sections) == 1
         context = sections[0]["project_context"]
         assert f'<project_instructions path="{project.resolve() / "AGENTS.md"}">' in context
-        assert "S22-SMOKE" in context
+        assert "CONTEXT-SMOKE" in context
 
         # 渲染成请求文本之后规则仍在，并且排在工具规则之后（越具体的越靠后）。
         request = rendered_request(sections[0])
-        assert "S22-SMOKE" in request
+        assert "CONTEXT-SMOKE" in request
         assert request.index("<rules>") < request.index("<project_context>")
 
 
@@ -143,7 +143,7 @@ def test_order_is_global_then_outer_then_inner() -> None:
         home = root / "home"
         project = root / "repo"
         package = project / "pkg"
-        global_file = write(home / ".pi" / "agent" / "AGENTS.md", "全局规则\n")
+        global_file = write(home / ".braid" / "agent" / "AGENTS.md", "全局规则\n")
         outer = write(project / "AGENTS.md", "仓库规则\n")
         inner = write(package / "AGENTS.md", "包规则\n")
 
@@ -160,7 +160,7 @@ def test_order_is_global_then_outer_then_inner() -> None:
 
 @pytest.mark.parametrize("flag", ["--no-context-files", "-nc", "--no-project-context"])
 def test_disable_flags_remove_the_section(flag: str) -> None:
-    """三种写法是同一个开关：上游的 ``--no-context-files`` 与计划文档里的名字。"""
+    """三种写法是同一个开关：``--no-context-files`` 及其别名。"""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         project = root / "project"
@@ -204,7 +204,7 @@ def test_append_system_prompt_takes_text_and_file() -> None:
 
 
 def test_missing_append_prompt_file_is_literal_text() -> None:
-    """路径不存在时按字面文本处理（上游同一语义）：选项的取值首先是文本。"""
+    """路径不存在时按字面文本处理：选项的取值首先是文本。"""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         project = root / "project"

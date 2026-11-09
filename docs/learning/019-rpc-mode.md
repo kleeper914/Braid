@@ -352,7 +352,7 @@ Python 侧的两个具体坑：
 ### 4.1 本阶段测试
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/modes/test_rpc.py -q
+uv run pytest packages/braid-coding-agent/tests/modes/test_rpc.py -q
 uv run pytest tests/cli/test_rpc_mode.py -q
 ```
 
@@ -427,18 +427,18 @@ uv run --env-file .env pytest tests/cli/test_rpc_live.py -m network -q -s
 
 新增：
 
-- `packages/pi-coding-agent/src/pi_coding_agent/modes/rpc.py`（544 行）：`RpcServer`、`iter_json_lines`、记录构造函数
-- `packages/pi-coding-agent/tests/modes/test_rpc.py`（748 行）：26 条进程内契约测试
+- `packages/braid-coding-agent/src/braid_coding_agent/modes/rpc.py`（544 行）：`RpcServer`、`iter_json_lines`、记录构造函数
+- `packages/braid-coding-agent/tests/modes/test_rpc.py`（748 行）：26 条进程内契约测试
 - `tests/cli/_rpc_process.py`（135 行）：子进程驱动（线程泵 + 超时）
 - `tests/cli/test_rpc_mode.py`（238 行）：8 条进程级用例
 - `tests/cli/test_rpc_live.py`（160 行）：真实端点实测（3 次请求的预算）
 
 修改：
 
-- `packages/pi-coding-agent/src/pi_coding_agent/modes/json_mode.py`：`_message` → `transcript_message_to_wire`、`_compaction_result_to_wire` → `compaction_result_to_wire` 并导出
-- `packages/pi-coding-agent/src/pi_coding_agent/modes/__init__.py`：导出 `RpcServer` 等
-- `packages/pi-coding-agent/src/pi_coding_agent/session/agent_session.py`：新增 `is_compacting`、`compaction_settings`；`steer`/`follow_up` 收 `images`
-- `packages/pi-coding-agent/src/pi_coding_agent/cli.py`：`--mode rpc`、`_stdin_chunks`、`_record_writer`、`_run_rpc`、`_rpc_new_session`；REPL 复用同一个会话
+- `packages/braid-coding-agent/src/braid_coding_agent/modes/json_mode.py`：`_message` → `transcript_message_to_wire`、`_compaction_result_to_wire` → `compaction_result_to_wire` 并导出
+- `packages/braid-coding-agent/src/braid_coding_agent/modes/__init__.py`：导出 `RpcServer` 等
+- `packages/braid-coding-agent/src/braid_coding_agent/session/agent_session.py`：新增 `is_compacting`、`compaction_settings`；`steer`/`follow_up` 收 `images`
+- `packages/braid-coding-agent/src/braid_coding_agent/cli.py`：`--mode rpc`、`_stdin_chunks`、`_record_writer`、`_run_rpc`、`_rpc_new_session`；REPL 复用同一个会话
 - `README.md`：进度打勾、新增 RPC 能力与演示命令
 - `PARITY.md`：P-64…P-67 与范围表一行
 - `docs/learning/README.md`：本文件入索引

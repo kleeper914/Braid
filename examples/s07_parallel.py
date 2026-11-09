@@ -1,4 +1,4 @@
-"""S07 离线演示：并行工具执行与 before/after 钩子。
+"""并行工具执行与 before/after 钩子。
 
     uv run python examples/s07_parallel.py
 
@@ -6,7 +6,7 @@
 消息时间戳固定（FakeClock 的墙上时间），工具耗时是真实测量——两者分开，是因为并发下
 "共享一个假时钟"会让第二个工具读到前面工具推过的读数，反而不如实测。
 
-演示三件事：
+演示的内容：
 
 1. **两套顺序**：三个工具同时开始，``tool_execution_end`` 按**完成**顺序（快的先），
    工具结果消息按**源**顺序（模型写的顺序）。把两者混成一套，不是 UI 失去实时性，
@@ -22,7 +22,7 @@ import asyncio
 import json
 import time
 
-from pi_agent import (
+from braid_agent import (
     AfterToolCallContext,
     AfterToolCallResult,
     AgentContext,
@@ -44,7 +44,7 @@ from pi_agent import (
     TurnStartEvent,
     agent_loop,
 )
-from pi_ai import (
+from braid_ai import (
     AssistantMessage,
     AssistantMessageEvent,
     EnvAuthResolver,

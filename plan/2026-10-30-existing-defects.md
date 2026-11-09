@@ -24,7 +24,7 @@ REPL 状态命令检查：
 
 ```bash
 printf '%s\n' '/models' '/status' '/context' '/quit' | \
-uv run python -m pi_coding_agent.cli --repl \
+uv run python -m braid_coding_agent.cli --repl \
   --model faux/faux-1 --script fixtures/scripts/repl.json --no-session
 ```
 
@@ -44,12 +44,12 @@ uv run python -m pi_coding_agent.cli --repl \
 
 | 切片 | 优先级 | 缺陷 | 主要位置 |
 |---|---|---|---|
-| S21 | P0 | `EventStream.result()` 在已挂起后收到终态事件不唤醒 | `pi_ai/event_stream.py` |
-| S22 | P0 | CLI 不加载 `AGENTS.md` / `CLAUDE.md`，项目规则没有进入模型 | `pi_coding_agent/cli.py` |
-| S23 | P0 | 真实模型输出上限固定为 200 token | `pi_coding_agent/cli.py` |
-| S24 | P0 | 回合循环没有步数上限、重复调用护栏与完成证据检查 | `pi_agent/loop.py` |
-| S25 | P0 | MCP 客户端没有接入 CLI 与 AgentSession | `pi_mcp`、`cli.py` |
-| S26 | P1 | CLI 只注册 faux 与 DeepSeek，模型目录不可配置 | `pi_coding_agent/cli.py` |
+| S21 | P0 | `EventStream.result()` 在已挂起后收到终态事件不唤醒 | `braid_ai/event_stream.py` |
+| S22 | P0 | CLI 不加载 `AGENTS.md` / `CLAUDE.md`，项目规则没有进入模型 | `braid_coding_agent/cli.py` |
+| S23 | P0 | 真实模型输出上限固定为 200 token | `braid_coding_agent/cli.py` |
+| S24 | P0 | 回合循环没有步数上限、重复调用护栏与完成证据检查 | `braid_agent/loop.py` |
+| S25 | P0 | MCP 客户端没有接入 CLI 与 AgentSession | `braid_mcp`、`cli.py` |
+| S26 | P1 | CLI 只注册 faux 与 DeepSeek，模型目录不可配置 | `braid_coding_agent/cli.py` |
 | S27 | P1 | 没有上下文占用、成本与会话状态命令 | REPL、RPC |
 | S28 | P1 | 产品装配没有启用自动重试 | `cli.py`、`agent_session.py` |
 | S29 | P1 | `edit` 会把非 UTF-8 文件改写成替换字符 | `tools/edit.py` |
@@ -66,8 +66,8 @@ uv run python -m pi_coding_agent.cli --repl \
 
 `EventStream.result()` 先检查 `_has_result`，再在未关闭时等待 `_closed`：
 
-- `packages/pi-ai/src/pi_ai/event_stream.py:142-153`
-- `packages/pi-ai/src/pi_ai/event_stream.py:166-170`
+- `packages/braid-ai/src/braid_ai/event_stream.py:142-153`
+- `packages/braid-ai/src/braid_ai/event_stream.py:166-170`
 
 生产者只 `push(终态事件)`、不调用 `end(result)` 时，`push()` 会执行 `_resolve_result()`，但不会置位 `_closed`。已经挂起的 `result()` 继续等待 `_closed`，永久不醒。
 
@@ -92,7 +92,7 @@ uv run python -m pi_coding_agent.cli --repl \
 ### 验收
 
 ```bash
-uv run pytest packages/pi-ai/tests/test_event_stream.py -q
+uv run pytest packages/braid-ai/tests/test_event_stream.py -q
 uv run pytest -q
 ```
 
@@ -110,10 +110,10 @@ uv run pytest -q
 验证结果：
 
 ```text
-uv run pytest packages/pi-ai/tests/test_event_stream.py -q   21 passed
+uv run pytest packages/braid-ai/tests/test_event_stream.py -q   21 passed
 uv run pytest -q                                             1006 passed, 19 deselected
 make verify                                                  ruff / format / pyright 全通过
-uv run --env-file .env pytest packages/pi-ai/tests/test_event_stream_live.py -m network -q -s
+uv run --env-file .env pytest packages/braid-ai/tests/test_event_stream_live.py -m network -q -s
                                                              2 passed（真实 DeepSeek，2 次请求）
 ```
 
@@ -123,13 +123,13 @@ uv run --env-file .env pytest packages/pi-ai/tests/test_event_stream_live.py -m 
 
 项目已经实现了完整的上下文文件发现与预算逻辑：
 
-- `packages/pi-coding-agent/src/pi_coding_agent/prompt/context_files.py:43-53` 定义候选名
+- `packages/braid-coding-agent/src/braid_coding_agent/prompt/context_files.py:43-53` 定义候选名
 - `context_files.py:85-124` 实现全局、父目录、当前目录的收集顺序
 - `system_prompt.py:139-145` 渲染 `project_context` 节
 
 CLI 装配 `PromptBuilder` 时没有传 `context_files`：
 
-- `packages/pi-coding-agent/src/pi_coding_agent/cli.py:653-661`
+- `packages/braid-coding-agent/src/braid_coding_agent/cli.py:653-661`
 
 搜索结果显示，`load_project_context_files` 只在示例与测试中使用，没有任何 CLI 调用点。
 
@@ -139,7 +139,7 @@ CLI 装配 `PromptBuilder` 时没有传 `context_files`：
 
 ### 修复方案
 
-1. 在 `run_cli()` 解析 `cwd` 后调用 `load_project_context_files(cwd, agent_dir=~/.pi/agent)`。
+1. 在 `run_cli()` 解析 `cwd` 后调用 `load_project_context_files(cwd, agent_dir=~/.braid/agent)`。
 2. 把结果传入 `PromptBuilder(context_files=...)`，空会话基线自动带上 `project_context` 节。
 3. 增加 `--no-project-context`，用于调试与最小上下文场景。
 4. 增加 `--append-system-prompt`，复用 `PromptBuilder.append_system_prompt`。
@@ -155,7 +155,7 @@ CLI 装配 `PromptBuilder` 时没有传 `context_files`：
 
 ### 修复记录（2026-10-30 完成）
 
-1. `run_cli()` 解析 `cwd` 后调用 `load_project_context_files(cwd, agent_dir=~/.pi/agent)`，
+1. `run_cli()` 解析 `cwd` 后调用 `load_project_context_files(cwd, agent_dir=~/.braid/agent)`，
    结果传入 `PromptBuilder(context_files=...)`。空会话的 `baseline()` 自动带上
    `project_context` 节，恢复会话时由 `patch_for` 补发只含该节的系统消息。
 2. 新增 `--no-context-files`（别名 `-nc`、`--no-project-context`）。上游名为主，
@@ -163,7 +163,7 @@ CLI 装配 `PromptBuilder` 时没有传 `context_files`：
 3. 新增可重复的 `--append-system-prompt`：取值是已存在的文件时读正文（去 BOM），
    否则当字面文本；多次给出按 `\n\n` 拼进 `addendum` 节，排在 `project_context` 之前。
    读文件失败直接报错退出（上游是警告后退回原字符串，差异记 PARITY P-86）。
-4. `_agent_dir()` 抽出 `~/.pi/agent`，`_history_path()` 复用它；全局目录暂不可配置
+4. `_agent_dir()` 抽出 `~/.braid/agent`，`_history_path()` 复用它；全局目录暂不可配置
    （PARITY P-84），运行中不重读文件（P-85），`--system-prompt` 未实现（P-87）。
 5. 新增 `tests/cli/test_project_context.py`（12 条进程级用例，其中第一条把落盘分节用
    `system_message_text` 渲染回请求文本，覆盖验收第 5 条）与
@@ -188,7 +188,7 @@ uv run --env-file .env pytest tests/cli/test_project_context_live.py -m network 
 
 `MAX_OUTPUT_TOKENS = 200` 写在 CLI：
 
-- `packages/pi-coding-agent/src/pi_coding_agent/cli.py:182-183`
+- `packages/braid-coding-agent/src/braid_coding_agent/cli.py:182-183`
 
 所有真实端点的 Agent 都使用它：
 
@@ -200,7 +200,7 @@ DeepSeek 模型目录声明 `max_tokens=8192`：
 
 请求构造规则是“调用方给了 `options.max_tokens` 就优先使用”：
 
-- `packages/pi-ai/src/pi_ai/providers/openai_compat.py:688-692`
+- `packages/braid-ai/src/braid_ai/providers/openai_compat.py:688-692`
 
 ### 影响
 
@@ -208,7 +208,7 @@ DeepSeek 模型目录声明 `max_tokens=8192`：
 
 - text 模式输出截断告警并返回退出码 1（`modes/print_mode.py:120-123`）
 - REPL 显示“回答被输出长度上限截断”（`render/stream.py:449-450`）
-- 工具调用批次会被整体拒绝执行（`pi_agent/loop.py:384-394`）
+- 工具调用批次会被整体拒绝执行（`braid_agent/loop.py:384-394`）
 
 这个数值来自早期真实实测的费用保护，现在变成了产品默认上限。用户没有任何参数可以调整它。
 
@@ -223,7 +223,7 @@ DeepSeek 模型目录声明 `max_tokens=8192`：
 ### 验收
 
 ```bash
-uv run pytest packages/pi-ai/tests/providers/test_openai_compat.py \
+uv run pytest packages/braid-ai/tests/providers/test_openai_compat.py \
   tests/cli/test_print_mode.py -q
 ```
 
@@ -272,7 +272,7 @@ uv run --env-file .env pytest tests/cli/test_max_tokens_live.py -m network -q -s
 
 回合循环是无限 `while True`：
 
-- `packages/pi-agent/src/pi_agent/loop.py:322-431`
+- `packages/braid-agent/src/braid_agent/loop.py:322-431`
 
 循环退出只依赖四类语义事件：模型停止、错误或取消、钩子要求结束、整批工具要求终止。没有：
 
@@ -291,7 +291,7 @@ uv run --env-file .env pytest tests/cli/test_max_tokens_live.py -m network -q -s
 
 系统提示词只要求回答简洁与显示文件路径：
 
-- `packages/pi-coding-agent/src/pi_coding_agent/prompt/system_prompt.py:291-321`
+- `packages/braid-coding-agent/src/braid_coding_agent/prompt/system_prompt.py:291-321`
 
 它没有要求模型在声称“测试通过”前真的运行测试，也没有要求最终回答引用工具输出。回合循环在模型发出普通文本后直接结束，不检查本次 run 是否发生过文件修改、是否执行过验证命令。
 
@@ -313,8 +313,8 @@ uv run --env-file .env pytest tests/cli/test_max_tokens_live.py -m network -q -s
 ### 验收
 
 ```bash
-uv run pytest packages/pi-agent/tests/test_agent_loop_tools.py \
-  packages/pi-agent/tests/test_agent_loop_text.py -q
+uv run pytest packages/braid-agent/tests/test_agent_loop_tools.py \
+  packages/braid-agent/tests/test_agent_loop_text.py -q
 ```
 
 新增用例必须证明无限 faux 脚本会在有限时间内结束，并且转录中有可诊断的终止原因。
@@ -350,9 +350,9 @@ uv run pytest packages/pi-agent/tests/test_agent_loop_tools.py \
 验证结果：
 
 ```text
-uv run pytest packages/pi-agent/tests/test_agent_loop_guards.py -q      19 passed
-uv run pytest packages/pi-coding-agent/tests/session/test_completion_evidence.py \
-  packages/pi-coding-agent/tests/repl/test_render.py -q                 56 passed
+uv run pytest packages/braid-agent/tests/test_agent_loop_guards.py -q      19 passed
+uv run pytest packages/braid-coding-agent/tests/session/test_completion_evidence.py \
+  packages/braid-coding-agent/tests/repl/test_render.py -q                 56 passed
 uv run pytest tests/cli/test_loop_guard.py -q                           12 passed
 uv run pytest -q                                                        1098 passed, 24 deselected
 make verify                                                             ruff / format / pyright 全通过
@@ -371,9 +371,9 @@ uv run --env-file .env pytest tests/cli/test_loop_guard_live.py -m network -q -s
 
 ### 现象与证据
 
-`pi_mcp` 实现了从握手与工具列表到调用、超时和取消，再到 stdio 传输与进程清理的完整链路：
+`braid_mcp` 实现了从握手与工具列表到调用、超时和取消，再到 stdio 传输与进程清理的完整链路：
 
-- `packages/pi-mcp/src/pi_mcp/client.py:147-354`
+- `packages/braid-mcp/src/braid_mcp/client.py:147-354`
 
 跨包测试验证了 MCP 工具可以进入 Agent 循环：
 
@@ -382,7 +382,7 @@ uv run --env-file .env pytest tests/cli/test_loop_guard_live.py -m network -q -s
 
 CLI 参数表没有 `--mcp`，`run_cli()` 没有任何 `McpClient` 构造、连接、关闭或工具注册逻辑：
 
-- `packages/pi-coding-agent/src/pi_coding_agent/cli.py:126-178`
+- `packages/braid-coding-agent/src/braid_coding_agent/cli.py:126-178`
 - `cli.py:616-727`
 
 测试与示例中的适配层直接丢弃取消令牌：
@@ -396,7 +396,7 @@ CLI 参数表没有 `--mcp`，`run_cli()` 没有任何 `McpClient` 构造、连�
 
 ### 修复方案
 
-1. 在 `pi-coding-agent` 新增 `mcp/runtime.py`：
+1. 在 `braid-coding-agent` 新增 `mcp/runtime.py`：
    - 读取 MCP 配置
    - 创建 `StdioTransport` 与 `McpClient`
    - 执行 `connect()` 与 `list_tools()`
@@ -413,7 +413,7 @@ CLI 参数表没有 `--mcp`，`run_cli()` 没有任何 `McpClient` 构造、连�
 ### 验收
 
 ```bash
-uv run pytest tests/test_mcp_agent.py packages/pi-mcp/tests -q
+uv run pytest tests/test_mcp_agent.py packages/braid-mcp/tests -q
 uv run python examples/s19_mcp.py
 ```
 
@@ -427,7 +427,7 @@ uv run python examples/s19_mcp.py
 
 ### 修复记录（2026-11-01 完成）
 
-1. 新增 `mcp/config.py`：读 `~/.pi/agent/mcp.json` 与 `<cwd>/.pi/mcp.json`，形状是
+1. 新增 `mcp/config.py`：读 `~/.braid/agent/mcp.json` 与 `<cwd>/.braid/mcp.json`，形状是
    `mcpServers`；项目同名条目整体替换全局条目。条目级校验失败只丢那一条并进
    `errors`，由 CLI 写 stderr。支持 `command` / `args` / `env` / `cwd` / `timeout` /
    `description` / `enabled`，`env` 与 `args` 里的 `${NAME}` 从进程环境展开；
@@ -448,7 +448,7 @@ uv run python examples/s19_mcp.py
 4. REPL 增加 `/mcp`（状态、工具数、最近错误），RPC 增加 `mcp_status`
    （`name` / `state` / `toolCount` / `tools` / 可选 `error`）。
 5. `tests/test_mcp_agent.py` 与 `examples/s19_mcp.py` 的适配层补上取消令牌传递。
-6. 测试：`packages/pi-coding-agent/tests/mcp/`（配置 15 条 + 运行时 19 条）、
+6. 测试：`packages/braid-coding-agent/tests/mcp/`（配置 15 条 + 运行时 19 条）、
    `tests/cli/test_mcp_cli.py`（14 条进程级）、`tests/cli/test_mcp_cli_live.py`
    （1 次进程 / 2 次请求，硬上限 3）。`fixtures/mcp/fake_server.py` 增加
    `FAKE_MCP_PID_FILE`、`FAKE_MCP_DYNAMIC_TOOLS`（`set_tools` 发
@@ -458,7 +458,7 @@ uv run python examples/s19_mcp.py
 验证结果：
 
 ```text
-uv run pytest packages/pi-coding-agent/tests/mcp -q          34 passed
+uv run pytest packages/braid-coding-agent/tests/mcp -q          34 passed
 uv run pytest tests/cli/test_mcp_cli.py -q                   14 passed
 uv run pytest -q                                             1147 passed, 25 deselected
 make verify                                                  ruff / format / pyright 全通过
@@ -495,7 +495,7 @@ README 声称支持 DeepSeek、OpenAI、Qwen 等多家厂商，但 `/models` 实
 
 ### 修复方案
 
-1. 新增 `pi_coding_agent/config.py`，支持 `~/.pi/agent/config.toml` 与 `<cwd>/.pi/config.toml`。
+1. 新增 `braid_coding_agent/config.py`，支持 `~/.braid/agent/config.toml` 与 `<cwd>/.braid/config.toml`。
 2. 配置结构包含：
    - provider：`id`、`base_url`、`env_key`、`max_tokens_field`
    - model：`id`、`name`、`context_window`、`max_tokens`、`input`、`cost`、`reasoning`
@@ -516,7 +516,7 @@ README 声称支持 DeepSeek、OpenAI、Qwen 等多家厂商，但 `/models` 实
 ### 修复记录（2026-11-07 完成）
 
 1. 新增 `config.py`：内置 DeepSeek 与 OpenAI 的条目（出处写进注释），叠加
-   `~/.pi/agent/config.toml` 与 `<cwd>/.pi/config.toml`，后者**按字段**覆盖前者与内置条目
+   `~/.braid/agent/config.toml` 与 `<cwd>/.braid/config.toml`，后者**按字段**覆盖前者与内置条目
    （模型按 `id` 对齐）。provider 名是表键，没有单独的 `id` 字段：计划里的 `provider.id`
    因此没有对应的配置项。内置条目的具体模型在 S34 换成了端点当前列出的那一批。
 2. `context_window` 与 `max_tokens` 改为必填。上游给 128000 / 16384 默认值
@@ -531,14 +531,14 @@ README 声称支持 DeepSeek、OpenAI、Qwen 等多家厂商，但 `/models` 实
    `faux/faux-1`。目录里的两个数字直接进会话层持有的模型对象：压缩阈值按
    `should_compact(tokens, model.context_window, …)` 算，请求体的输出预算在
    `--max-tokens` 缺省时取 `model.max_tokens`。
-5. `PI_CODING_AGENT_DIR` 生效（关闭 S22 留下的一半缺口，PARITY P-84 同步改写）。
+5. `BRAID_AGENT_DIR` 生效（关闭 S22 留下的一半缺口，PARITY P-84 同步改写）。
 6. 会话的模型来源按 `--model` → 会话记录 → `[defaults] model` → faux 排序：会话记录压过
    配置默认，否则改一次配置会把所有旧会话迁移到另一个模型（P-108）。`--session` 的打开
    因此提前到模型解析之前。显式 `--model` 与恢复出的旧模型不同时写 `model_change` 条目，
    之后不带参数的恢复沿用它。
 7. `/models` 每行给出 `provider/id · 名称 · 上下文 · 输出上限 · 输入能力 · 推理`，
    对齐上游 `list-models.ts` 的六列（P-105 至 P-109 记录其余差异）。
-8. 测试：`packages/pi-coding-agent/tests/test_model_config.py`（25 条）、
+8. 测试：`packages/braid-coding-agent/tests/test_model_config.py`（25 条）、
    `tests/cli/test_model_catalog.py`（11 条进程级）、
    `tests/cli/test_model_catalog_live.py`（2 次请求，硬上限 3）。
 9. 学习文档 `docs/learning/030-configurable-model-catalog.md`，索引、PARITY P-105–P-110、
@@ -547,7 +547,7 @@ README 声称支持 DeepSeek、OpenAI、Qwen 等多家厂商，但 `/models` 实
 验证结果：
 
 ```text
-uv run pytest packages/pi-coding-agent/tests/test_model_config.py -q      25 passed
+uv run pytest packages/braid-coding-agent/tests/test_model_config.py -q      25 passed
 uv run pytest tests/cli/test_model_catalog.py -q                          11 passed
 uv run pytest -q                                                          1208 passed, 30 deselected
 make verify                                                               ruff / format / pyright 全通过
@@ -622,13 +622,13 @@ curl -s https://api.deepseek.com/v1/models -H "Authorization: Bearer $DEEPSEEK_A
 
 ### 修复记录（2026-11-08 完成）
 
-1. `pi_ai.types.Model` 增加 `thinking_levels`，`get_supported_thinking_levels` 优先用它；
+1. `braid_ai.types.Model` 增加 `thinking_levels`，`get_supported_thinking_levels` 优先用它；
    没声明时保持旧规则（`off` 加 `minimal`…`high`）。RPC `get_state` 同步暴露该字段。
 2. `config.py`：模型条目支持 `thinking_levels`（校验取值、去重、与 `reasoning` 的一致性）；
    provider 支持 `discover` 三个字段；内置目录按端点与 models.dev 的当前数据重写。
 3. 新增 `discovery.py`：`GET /models`、三级补齐、缓存读写、合并与来源标记，错误只进摘要。
 4. `cli.py`：`--refresh-models`、启动时 `merge_cached`、摘要写 stderr（stdout 是协议通道）。
-5. 测试：`packages/pi-coding-agent/tests/test_model_discovery.py`（9 条，MockTransport）、
+5. 测试：`packages/braid-coding-agent/tests/test_model_discovery.py`（9 条，MockTransport）、
    `tests/cli/test_refresh_models.py`（6 条，本地 HTTP 服务）、
    `tests/cli/test_model_discovery_live.py`（真实 DeepSeek，2 次对话上限）。
 6. 文档 `docs/learning/031-endpoint-model-discovery.md`，PARITY P-109 改写 + P-111 至 P-115，
@@ -639,7 +639,7 @@ curl -s https://api.deepseek.com/v1/models -H "Authorization: Bearer $DEEPSEEK_A
 ```text
 uv run pyright                                                            0 errors
 uv run ruff check --no-cache .                                             All checks passed!
-PI_CODING_AGENT_DIR=.scratch/s34/agent … --refresh-models
+BRAID_AGENT_DIR=.scratch/s34/agent … --refresh-models
   模型目录已刷新：新增 2 个模型（缓存 …/models-cache.json）
     deepseek：新增 0 个
     ds-alt：新增 2 个（deepseek-flash、deepseek-v4-pro）
@@ -669,17 +669,17 @@ pytest（`tmp_path`）与 ruff 的磁盘缓存都无法运行。改用两条替�
 
 REPL 命令表只有 help、model、compact、resume、clear、quit：
 
-- `packages/pi-coding-agent/src/pi_coding_agent/modes/repl_commands.py:60-80`
+- `packages/braid-coding-agent/src/braid_coding_agent/modes/repl_commands.py:60-80`
 
 实测 `/status` 与 `/context` 都是未知命令。
 
 RPC `get_state` 只有模型、思考级别、运行状态、队列数量、消息数量与会话文件：
 
-- `packages/pi-coding-agent/src/pi_coding_agent/modes/rpc.py:467-491`
+- `packages/braid-coding-agent/src/braid_coding_agent/modes/rpc.py:467-491`
 
 `AgentSession` 有 `usage` 属性：
 
-- `packages/pi-coding-agent/src/pi_coding_agent/session/agent_session.py:707-710`
+- `packages/braid-coding-agent/src/braid_coding_agent/session/agent_session.py:707-710`
 
 压缩模块已经能计算上下文 token：
 
@@ -727,7 +727,7 @@ RPC `get_state` 只有模型、思考级别、运行状态、队列数量、消�
    压缩后剩余恢复会自动复位。事件进 REPL 渲染、JSON 与 RPC 事件流，压缩策略不变。
 6. 阈值口径与 `should_compact()` 共用 `window - reserve_tokens`；上下文体积与压缩触发
    共用 `estimate_projected_context_tokens()`，压缩后没有新的助手 usage 时退回纯字符估算。
-7. 测试：`packages/pi-coding-agent/tests/session/test_context_status.py`（15 条）、
+7. 测试：`packages/braid-coding-agent/tests/session/test_context_status.py`（15 条）、
    `tests/repl/test_commands.py` 与 `test_render.py`（命令解析 + 4 条渲染）、
    `tests/cli/test_session_status.py`（6 条进程级）、
    `tests/cli/test_session_status_protocol.py`（2 条 RPC/JSON 进程级）、
@@ -740,9 +740,9 @@ RPC `get_state` 只有模型、思考级别、运行状态、队列数量、消�
 
 ```text
 TMPDIR=/Users/roy/Workspace/ppi-tmp/sandbox uv run pytest -q \
-  packages/pi-coding-agent/tests/session/test_context_status.py \
-  packages/pi-coding-agent/tests/repl/test_commands.py \
-  packages/pi-coding-agent/tests/repl/test_render.py \
+  packages/braid-coding-agent/tests/session/test_context_status.py \
+  packages/braid-coding-agent/tests/repl/test_commands.py \
+  packages/braid-coding-agent/tests/repl/test_render.py \
   tests/cli/test_session_status.py tests/cli/test_session_status_protocol.py
                                                               80 passed
 TMPDIR=/Users/roy/Workspace/ppi-tmp/sandbox uv run pytest -q  1263 passed, 34 deselected
@@ -797,7 +797,7 @@ README 的“失败恢复”写着“可重试错误自动退避重试”，但 
 ### 验收
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/session/test_agent_session_retry.py \
+uv run pytest packages/braid-coding-agent/tests/session/test_agent_session_retry.py \
   tests/cli/test_print_mode.py -q
 ```
 
@@ -806,8 +806,8 @@ CLI 端到端测试证明第三次请求成功时用户收到完整回答，进�
 ### 修复记录（2026-11-08 完成）
 
 1. `config.py` 新增 `RetrySettings` 与四个默认值常量，数值逐项取自上游
-   `SETTINGS_DEFAULTS.retry`；`[retry]` 与模型目录共用 `~/.pi/agent/config.toml` 和
-   `<cwd>/.pi/config.toml`，全局 → 项目按字段覆盖。类型、取值、未知字段都在读配置
+   `SETTINGS_DEFAULTS.retry`；`[retry]` 与模型目录共用 `~/.braid/agent/config.toml` 和
+   `<cwd>/.braid/config.toml`，全局 → 项目按字段覆盖。类型、取值、未知字段都在读配置
    阶段报错。`ModelCatalog.retry` 由 `merge_cached` / `refresh_catalog` 的
    `dataclasses.replace` 保留。
 2. `cli.py` 新增 `--no-retry` 与 `--max-retries N`（非负整数，0 等于关闭），
@@ -815,7 +815,7 @@ CLI 端到端测试证明第三次请求成功时用户收到完整回答，进�
    `AgentSession`。库层 `retry_policy=None` 的缺省不变。
 3. print、JSON、REPL、RPC 共用同一个 `build_session` 闭包，RPC 的 `new_session`
    与 REPL 的 `/clear` 换会话树时复用同一个策略对象。
-4. 测试：`packages/pi-coding-agent/tests/test_retry_settings.py`（17 条）、
+4. 测试：`packages/braid-coding-agent/tests/test_retry_settings.py`（17 条）、
    `tests/cli/test_auto_retry.py`（14 条进程级）、
    `tests/cli/test_auto_retry_live.py`（2 条真实端点，2 次请求，硬上限 5）；
    新增 `fixtures/scripts/retry_then_success.json` 与 `retry_twice.json`。
@@ -827,10 +827,10 @@ CLI 端到端测试证明第三次请求成功时用户收到完整回答，进�
 验证结果（每条 pytest 命令都用工作区同级的新建 `TMPDIR`，原因见 S27 记录）：
 
 ```text
-uv run pytest packages/pi-coding-agent/tests/session/test_agent_session_retry.py \
-  tests/cli/test_print_mode.py packages/pi-coding-agent/tests/test_retry_settings.py \
+uv run pytest packages/braid-coding-agent/tests/session/test_agent_session_retry.py \
+  tests/cli/test_print_mode.py packages/braid-coding-agent/tests/test_retry_settings.py \
   tests/cli/test_auto_retry.py -q                          59 passed
-uv run pytest packages/pi-coding-agent/tests/test_retry_settings.py \
+uv run pytest packages/braid-coding-agent/tests/test_retry_settings.py \
   tests/cli/test_auto_retry.py -q                           31 passed
 uv run pytest -q                                          1294 passed, 36 deselected
 make verify                                               ruff / format / pyright 全通过
@@ -864,11 +864,11 @@ raw = (await ops.read_bytes(absolute_path)).decode("utf-8", errors="replace")
 
 位置：
 
-- `packages/pi-coding-agent/src/pi_coding_agent/tools/edit.py:124-132`
+- `packages/braid-coding-agent/src/braid_coding_agent/tools/edit.py:124-132`
 
 写回使用 UTF-8：
 
-- `packages/pi-coding-agent/src/pi_coding_agent/tools/operations.py:119-123`
+- `packages/braid-coding-agent/src/braid_coding_agent/tools/operations.py:119-123`
 
 ### 影响
 
@@ -885,7 +885,7 @@ GBK、Shift-JIS、Latin-1 或含有非法 UTF-8 字节的文件会被解码成 `
 ### 验收
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/tools/test_edit.py -q
+uv run pytest packages/braid-coding-agent/tests/tools/test_edit.py -q
 ```
 
 用一份 GBK 编码文件执行编辑，默认路径必须失败且原文件字节完全不变。
@@ -911,8 +911,8 @@ uv run pytest packages/pi-coding-agent/tests/tools/test_edit.py -q
 验证结果：
 
 ```text
-uv run pytest -q packages/pi-coding-agent/tests/tools/test_edit.py \
-  packages/pi-coding-agent/tests/tools/test_operations.py        38 passed
+uv run pytest -q packages/braid-coding-agent/tests/tools/test_edit.py \
+  packages/braid-coding-agent/tests/tools/test_operations.py        38 passed
 uv run pytest -q                                                 1310 passed, 38 deselected
 make verify                                                       ruff / format / pyright 全通过
 uv run --env-file .env pytest tests/cli/test_edit_utf8_live.py -m network -q -s
@@ -933,14 +933,14 @@ uv run --env-file .env pytest tests/cli/test_edit_utf8_live.py -m network -q -s
 
 会话加载与追加没有文件锁：
 
-- `packages/pi-coding-agent/src/pi_coding_agent/session/manager.py:125-171`
+- `packages/braid-coding-agent/src/braid_coding_agent/session/manager.py:125-171`
 - `manager.py:337-371`
 
 两个进程都可以用 `--session` 打开同一文件，各自维护内存叶节点并追加，父子关系会交错。
 
 RPC 只在 stdin EOF 时执行清理：
 
-- `packages/pi-coding-agent/src/pi_coding_agent/modes/rpc.py:246-275`
+- `packages/braid-coding-agent/src/braid_coding_agent/modes/rpc.py:246-275`
 
 没有 SIGTERM/SIGHUP 处理。PARITY P-66 已记录该差异。
 
@@ -967,7 +967,7 @@ RPC 只在 stdin EOF 时执行清理：
 ### 验收
 
 ```bash
-uv run pytest tests/cli/test_rpc_mode.py packages/pi-coding-agent/tests/session/test_manager.py -q
+uv run pytest tests/cli/test_rpc_mode.py packages/braid-coding-agent/tests/session/test_manager.py -q
 ```
 
 并发锁测试需要真实子进程，不能用进程内任务替代。
@@ -997,7 +997,7 @@ uv run pytest tests/cli/test_rpc_mode.py packages/pi-coding-agent/tests/session/
    `message_end` / `turn_end` / `agent_settled` 全部丢掉，客户端看不到收尾。
 7. 撞锁的可读错误接进 CLI（`--session` 退出码 1）、REPL `/resume`（提示后留在原会话）。
    `examples/s09_session.py` 与 `examples/s12_session.py` 的重开改成先交接锁。
-8. 测试：`packages/pi-coding-agent/tests/session/test_lock.py`（9 条）、
+8. 测试：`packages/braid-coding-agent/tests/session/test_lock.py`（9 条）、
    `tests/modes/test_lifecycle.py`（5 条）、`tests/cli/test_session_lock.py`（4 条，
    真子进程）、`tests/cli/test_signal_shutdown.py`（6 条，真信号）、
    REPL 与 AgentSession 各 +1 条；`tests/cli/test_signal_shutdown_live.py`（3 次请求）。
@@ -1007,8 +1007,8 @@ uv run pytest tests/cli/test_rpc_mode.py packages/pi-coding-agent/tests/session/
 验证结果：
 
 ```text
-uv run pytest packages/pi-coding-agent/tests/session/test_lock.py -q      9 passed
-uv run pytest packages/pi-coding-agent/tests/modes/test_lifecycle.py -q   5 passed
+uv run pytest packages/braid-coding-agent/tests/session/test_lock.py -q      9 passed
+uv run pytest packages/braid-coding-agent/tests/modes/test_lifecycle.py -q   5 passed
 uv run pytest tests/cli/test_session_lock.py -q                           4 passed
 uv run pytest tests/cli/test_signal_shutdown.py -q                        6 passed
 uv run pytest -q                                                          1336 passed, 39 deselected
@@ -1038,7 +1038,7 @@ uv run --env-file .env pytest tests/cli/test_signal_shutdown_live.py -m network 
 
 并发工具状态行只有一个 `_status_open`：
 
-- `packages/pi-coding-agent/src/pi_coding_agent/render/stream.py:456-494`
+- `packages/braid-coding-agent/src/braid_coding_agent/render/stream.py:456-494`
 
 第一个工具运行中时第二个工具开始，两个状态片段会追加在同一行；第一个工具结束时 `\r\x1b[K` 清掉整行，第二个工具的运行中状态消失。
 
@@ -1051,7 +1051,7 @@ uv run --env-file .env pytest tests/cli/test_signal_shutdown_live.py -m network 
 
 text 模式多条提示只输出最后一条助手消息：
 
-- `packages/pi-coding-agent/src/pi_coding_agent/modes/print_mode.py:86-99`
+- `packages/braid-coding-agent/src/braid_coding_agent/modes/print_mode.py:86-99`
 - `print_mode.py:102-123`
 
 print 写 stdout 没有 BrokenPipe 处理：
@@ -1078,7 +1078,7 @@ CLI 主入口只捕获 `CliError` 与 `KeyboardInterrupt`：
 ### 验收
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/repl/test_render.py \
+uv run pytest packages/braid-coding-agent/tests/repl/test_render.py \
   tests/cli/test_print_mode.py -q
 ```
 
@@ -1112,9 +1112,9 @@ uv run pytest packages/pi-coding-agent/tests/repl/test_render.py \
 验证结果：
 
 ```text
-uv run pytest packages/pi-coding-agent/tests/repl/test_render.py \
+uv run pytest packages/braid-coding-agent/tests/repl/test_render.py \
   tests/cli/test_print_mode.py -q                          53 passed
-uv run pytest packages/pi-coding-agent/tests/repl/ tests/cli/test_repl.py -q
+uv run pytest packages/braid-coding-agent/tests/repl/ tests/cli/test_repl.py -q
                                                            96 passed
 uv run pytest -q                                           1351 passed, 40 deselected
 make verify                                                ruff / format / pyright 全通过
@@ -1143,17 +1143,17 @@ uv run --env-file .env pytest tests/cli/test_print_mode_live.py -m network -q -s
 
 `OutputAccumulator.close()` 只关闭文件句柄：
 
-- `packages/pi-coding-agent/src/pi_coding_agent/tools/output_accumulator.py:198-203`
+- `packages/braid-coding-agent/src/braid_coding_agent/tools/output_accumulator.py:198-203`
 
 bash 工具把 `full_output_path` 写进工具结果与 `details`：
 
-- `packages/pi-coding-agent/src/pi_coding_agent/tools/bash.py:127-141`
+- `packages/braid-coding-agent/src/braid_coding_agent/tools/bash.py:127-141`
 
 没有任何删除或生命周期管理逻辑。
 
 ### 影响
 
-长会话中每次超过 50KB 的命令输出都会留下一个 `pi-bash-*.log`。文件路径还会进入模型上下文，模型可能在后续回合继续读取。会话结束后这些文件成为孤儿，磁盘占用持续增长。
+长会话中每次超过 50KB 的命令输出都会留下一个 `braid-bash-*.log`。文件路径还会进入模型上下文，模型可能在后续回合继续读取。会话结束后这些文件成为孤儿，磁盘占用持续增长。
 
 ### 修复方案
 
@@ -1169,7 +1169,7 @@ bash 工具把 `full_output_path` 写进工具结果与 `details`：
 ### 验收
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/tools/test_bash.py -q
+uv run pytest packages/braid-coding-agent/tests/tools/test_bash.py -q
 ```
 
 测试需要断言文件系统状态，不能只断言返回文本中的路径。
@@ -1180,7 +1180,7 @@ uv run pytest packages/pi-coding-agent/tests/tools/test_bash.py -q
    数量裁剪（`prune`，默认留 20 个）、启动清扫（`sweep_expired_outputs`，默认 7 天）、
    退出释放（`release`，只对内存会话生效）。`for_session()` 按会话落盘与否选目录：
    落盘会话 `<会话目录>/<会话 id>/outputs/`，内存会话
-   `<系统临时目录>/pi-session-outputs/<会话 id>/outputs/`。
+   `<系统临时目录>/braid-session-outputs/<会话 id>/outputs/`。
 2. `OutputAccumulator` 不再自己 `mkstemp`，改为向仓库要路径与描述符；`create_bash_tool`
    与 `create_encoding_tools` 的 `output_store` 是必填参数，漏接线在类型检查阶段就失败。
 3. `AgentSession` 新增 `tool_outputs` 参数，`dispose()` 末尾调用 `release()`。位置在
@@ -1193,7 +1193,7 @@ uv run pytest packages/pi-coding-agent/tests/tools/test_bash.py -q
    再加一种 entry 类型要升会话格式版本并为旧文件写迁移，收益不足（PARITY P-101）。
    计划里"会话退出时删除未被引用的文件"没有采用：它与同一条验收里的"会话恢复后仍能找到
    存在的文件"冲突，按时间清是两处成熟实现的共同选择（PARITY P-102）。
-7. 测试：`packages/pi-coding-agent/tests/tools/test_output_store.py`（13 条）、
+7. 测试：`packages/braid-coding-agent/tests/tools/test_output_store.py`（13 条）、
    `test_bash.py` 新增 2 条（落盘目录归属、绝对路径与 `0o600`）、
    `tests/cli/test_tool_outputs.py`（7 条进程级）、
    `tests/cli/test_tool_outputs_live.py`（2 个进程 / 4 次请求，进程上限 3）。
@@ -1203,8 +1203,8 @@ uv run pytest packages/pi-coding-agent/tests/tools/test_bash.py -q
 验证结果：
 
 ```text
-uv run pytest packages/pi-coding-agent/tests/tools/test_output_store.py -q   13 passed
-uv run pytest packages/pi-coding-agent/tests/tools/test_bash.py -q           15 passed
+uv run pytest packages/braid-coding-agent/tests/tools/test_output_store.py -q   13 passed
+uv run pytest packages/braid-coding-agent/tests/tools/test_bash.py -q           15 passed
 uv run pytest tests/cli/test_tool_outputs.py -q                              7 passed
 uv run pytest -q                                                             1168 passed, 27 deselected
 make verify                                                                  ruff / format / pyright 全通过
@@ -1213,14 +1213,14 @@ uv run --env-file .env pytest tests/cli/test_tool_outputs_live.py -m network -q 
 ```
 
 真实端点：DeepSeek 执行 `seq 1 20000`，完整输出落在
-`.scratch/s32-live/sessions/<会话 id>/outputs/pi-bash-d5nc3gqj.log`，108894 字节、20000 行、
+`.scratch/s32-live/sessions/<会话 id>/outputs/braid-bash-d5nc3gqj.log`，108894 字节、20000 行、
 权限 `-rw-------`；第二次请求 `input=6097 output=2`，模型答出最后一行 `20000`。
 把该目录的修改时间改成 30 天前再启动一次进程，目录与空掉的会话目录一起消失，两份 `.jsonl`
 原样保留。
 
 反向实验：`prune` 恒返回空让 4 条用例变红（进程级那条打出"上限是 20，实际 25"）；
 撤掉 `sweep_expired_outputs` 调用让 2 条变红；`release` 恒返回让 2 条变红（打出残留在
-`pi-session-outputs/<uuid>/outputs` 下的路径）。
+`braid-session-outputs/<uuid>/outputs` 下的路径）。
 
 ## S33 工程追溯信息落后
 
@@ -1303,7 +1303,7 @@ graph_status.py /Users/roy/Workspace/ppi                       fresh: yes（6047
 `input=270 cacheRead=1920 output=24`，回答为 `911fbab32f2b4f98214c9043e788ad8aeb81c96e`。
 
 反向实验：把 `codemode` 改回 `17 / 3,037` 让指纹断言变红并打出两个字典的差异；
-`touch packages/pi-ai/src/pi_ai/types.py` 让新鲜度断言变红并指名那个文件；把 `graph.json`
+`touch packages/braid-ai/src/braid_ai/types.py` 让新鲜度断言变红并指名那个文件；把 `graph.json`
 临时改名，该断言走跳过分支。
 
 ## 实施顺序

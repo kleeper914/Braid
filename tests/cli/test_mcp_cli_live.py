@@ -1,4 +1,4 @@
-"""S25 真实端点实测：模型真的会去调一个来自 MCP 服务器的工具。
+"""真实端点实测：模型真的会去调一个来自 MCP 服务器的工具。
 
 ```bash
 uv run --env-file .env pytest tests/cli/test_mcp_live.py -m network -q -s
@@ -47,8 +47,8 @@ def project() -> Iterator[tuple[Path, Path]]:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         project_dir = root / "project"
-        (project_dir / ".pi").mkdir(parents=True)
-        (project_dir / ".pi" / "mcp.json").write_text(
+        (project_dir / ".braid").mkdir(parents=True)
+        (project_dir / ".braid" / "mcp.json").write_text(
             json.dumps(
                 {"mcpServers": {"fake": {"command": sys.executable, "args": [str(FIXTURE)]}}},
                 ensure_ascii=False,
@@ -64,7 +64,7 @@ def run_cli(*args: str, home: Path) -> subprocess.CompletedProcess[str]:
     runs["n"] += 1
     assert runs["n"] <= MAX_RUNS, f"实测进程数超过上限 {MAX_RUNS}，已中止"
     return subprocess.run(
-        [sys.executable, "-m", "pi_coding_agent.cli", *args],
+        [sys.executable, "-m", "braid_coding_agent.cli", *args],
         capture_output=True,
         text=True,
         cwd=ROOT,

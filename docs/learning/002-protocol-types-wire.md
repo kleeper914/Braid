@@ -2,7 +2,7 @@
 
 > 对应 PLAN.md：**S01 协议类型与 JSON 往返**
 > 上游基线：Pi 1.4.0（见 [source-baseline.md](./source-baseline.md)）
-> 本次提交范围：`pi_ai/types.py`、`pi_ai/wire.py`、13 份 wire fixture、`test_wire.py`、
+> 本次提交范围：`braid_ai/types.py`、`braid_ai/wire.py`、13 份 wire fixture、`test_wire.py`、
 > `tests/test_import_boundary.py`、`examples/s01_wire.py`、`PARITY.md`（首版）
 
 ---
@@ -130,11 +130,11 @@ Python 侧没有这个"免费午餐"：dataclass 不会自动认识 JSON 键名�
 
 | 上游 | ppi | 说明 |
 |---|---|---|
-| `ai/src/types.ts`（消息子集） | `pi_ai/types.py` | 内容块、Usage/Cost、四角色消息、Tool；`Model` 留到 S03/S04 |
-| 隐式 `JSON.stringify` / `JSON.parse` | `pi_ai/wire.py` | `message_to_wire` / `message_from_wire` / `WireError` |
-| `ai/src/utils/text.ts` | `pi_ai/wire.py` 的 `content_text` / `system_message_text` | 见 §2.3 ③ |
+| `ai/src/types.ts`（消息子集） | `braid_ai/types.py` | 内容块、Usage/Cost、四角色消息、Tool；`Model` 留到 S03/S04 |
+| 隐式 `JSON.stringify` / `JSON.parse` | `braid_ai/wire.py` | `message_to_wire` / `message_from_wire` / `WireError` |
+| `ai/src/utils/text.ts` | `braid_ai/wire.py` 的 `content_text` / `system_message_text` | 见 §2.3 ③ |
 | — | `fixtures/messages/*.json`（13 份） | 上游 `JSON.stringify` 输出的形状，往返的 golden |
-| — | `packages/pi-ai/tests/test_wire.py`（63 例） | 往返 / 形态 / 前向兼容 / 失败路径 |
+| — | `packages/braid-ai/tests/test_wire.py`（63 例） | 往返 / 形态 / 前向兼容 / 失败路径 |
 | — | `tests/test_import_boundary.py` | 子进程断言依赖方向（S00 欠下的债） |
 | — | `examples/s01_wire.py` | 离线演示：13 份 fixture 往返 + 提示词重放 |
 | — | `PARITY.md` | 差异台账首版（6 条差异 + 未建模字段清单） |
@@ -172,7 +172,7 @@ Python 侧没有这个"免费午餐"：dataclass 不会自动认识 JSON 键名�
 
 PLAN 的 S01 上游源码清单里有 `Model`，但没有任何消息 wire 形状包含模型目录项——它属于
 S03/S04 的 Provider 边界。`AgentMessage` 的可扩展角色在 Python 里更适合用 `Protocol`
-表达（`pi_agent`，S05），`DeferredHandle` 在 PLAN §2.6 明确不移植。三者都不出现在本
+表达（`braid_agent`，S05），`DeferredHandle` 在 PLAN §2.6 明确不移植。三者都不出现在本
 切片，避免"提前为未来切片搭抽象"。
 
 ### 2.3 与 PLAN 草图的差异
@@ -223,7 +223,7 @@ Harness 里到处都有这种"宽进严出"的结构：内部表示尽量宽（�
 - **失败可以定位**：消息进不了 Provider，说明是转换层的问题，而不是"某处拼错了 body"；
 - **演进可以不破坏兼容**：新增一种内部消息角色，不需要动任何 Provider 适配器。
 
-PLAN §3.2 的包边界（`pi_ai` 不认识 Agent）是同一原则在模块粒度上的体现。
+PLAN §3.2 的包边界（`braid_ai` 不认识 Agent）是同一原则在模块粒度上的体现。
 
 ### 3.3 前向兼容的三种策略，以及为什么选"原样保留"
 
@@ -261,7 +261,7 @@ PLAN §3.2 的包边界（`pi_ai` 不认识 Agent）是同一原则在模块粒�
 ### 4.1 命令与真实输出
 
 ```bash
-$ uv run pytest packages/pi-ai/tests/test_wire.py -q
+$ uv run pytest packages/braid-ai/tests/test_wire.py -q
 ...............................................................          [100%]
 63 passed in 0.68s
 ```

@@ -1,6 +1,6 @@
-"""S16 REPL：进程级端到端（faux 离线）。
+"""REPL：进程级端到端（faux 离线）。
 
-进程内测试（``packages/pi-coding-agent/tests/repl/``）覆盖命令分发与渲染的细节；
+进程内测试（``packages/braid-coding-agent/tests/repl/``）覆盖命令分发与渲染的细节；
 这里只验四件只有**真进程**才能观察到的事：
 
 1. stdin 是管道时 REPL 逐行驱动，退出码 0，输出没有 ANSI 控制字符；
@@ -34,7 +34,7 @@ def run_repl(
         [
             sys.executable,
             "-m",
-            "pi_coding_agent.cli",
+            "braid_coding_agent.cli",
             "--repl",
             "--model",
             "faux/faux-1",
@@ -61,10 +61,10 @@ def test_piped_stdin_drives_turns_and_exits_cleanly() -> None:
         # 非 TTY：不染色、不做光标操作（日志里出现 \x1b 就是渲染层判断错了）。
         assert "\x1b" not in out
         assert "\r" not in out
-        assert "pi-py 0.1.0 · faux/faux-1" in out
+        assert "braid 0.1.0 · faux/faux-1" in out
         assert "会话：内存（不落盘）" in out
         # 输入被回显（管道没有终端回显，由 StdinInput 补）
-        assert "pi> 读一下 notes.txt" in out
+        assert "braid> 读一下 notes.txt" in out
         # 工具折叠成一行摘要，并带着参数
         assert "✓ read notes.txt ·" in out
         assert "notes.txt 第一行是：REPL 会话笔记。" in out
@@ -131,7 +131,7 @@ def test_session_is_persisted_and_resumable() -> None:
         assert files[0].name in resumed.stdout.replace("\n", "")
 
 
-# ------------------------------------------------------- S31 输出边界
+# ------------------------------------------------------------ 输出边界
 
 
 def test_text_blocks_are_rendered_on_separate_lines() -> None:
@@ -160,7 +160,7 @@ def test_concurrent_tool_calls_each_get_their_own_summary() -> None:
 def test_clear_switches_to_a_new_session_file() -> None:
     """``/clear`` 之后写的是另一个文件。
 
-    新会话是**懒落盘**的（只有系统基线时不建文件，S09 的约定），所以这里在
+    新会话是**懒落盘**的（只有系统基线时不建文件），所以这里在
     ``/clear`` 之后还要问一句，第二个文件才会出现。
     """
     with tempfile.TemporaryDirectory() as tmp:

@@ -1,4 +1,4 @@
-"""S19 实测：MCP 工具经 Agent 循环被真实模型调用（DeepSeek ``deepseek-chat``）。
+"""实测：MCP 工具经 Agent 循环被真实模型调用（DeepSeek ``deepseek-chat``）。
 
 会花真钱，默认被 ``-m "not network"`` 排除。运行方式::
 
@@ -22,8 +22,8 @@ from pathlib import Path
 
 import pytest
 
-from pi_agent import Agent, AgentTool, AgentToolResult
-from pi_ai import (
+from braid_agent import Agent, AgentTool, AgentToolResult
+from braid_ai import (
     JsonValue,
     Model,
     ModelCost,
@@ -33,14 +33,14 @@ from pi_ai import (
     SimpleStreamOptions,
     TextContent,
 )
-from pi_ai.cancel import CancelToken
-from pi_ai.types import (
+from braid_ai.cancel import CancelToken
+from braid_ai.types import (
     AssistantMessage,
     ImageContent,
     SystemMessage,
     ToolResultMessage,
 )
-from pi_mcp import (
+from braid_mcp import (
     McpClient,
     McpClientOptions,
     McpTool,

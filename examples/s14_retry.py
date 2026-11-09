@@ -1,10 +1,10 @@
-"""S14 离线演示：自动重试与溢出恢复。
+"""自动重试与溢出恢复。
 
     uv run python examples/s14_retry.py
 
 不联网、不需要 API Key：Faux Provider（脚本化响应）+ FakeClock + 注入的假退避睡眠。
 
-演示四件事：
+演示的内容：
 
 1. **瞬时错误自动重试**：第一次请求 503，按指数退避重发后成功。打印
    ``auto_retry_start``/``auto_retry_end`` 事件、每次退避的毫秒数，以及
@@ -12,7 +12,7 @@
 2. **配额错误快速失败**：``insufficient_quota`` 一次请求直接终态，零重试。
 3. **退避中取消**：退避等待里取消，得到 ``auto_retry_end(success=False)``，
    序列以 "Retry cancelled" 收尾，没有第二次请求。
-4. **溢出恢复钩子**：识别显式溢出错误 → 调一次恢复钩子（S15 的压缩将接住它）
+4. **溢出恢复钩子**：识别显式溢出错误 → 调一次恢复钩子（由压缩接住它）
    → 续跑被打断的回合。
 """
 
@@ -23,8 +23,8 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
-from pi_agent import Agent
-from pi_ai import (
+from braid_agent import Agent
+from braid_ai import (
     AssistantMessage,
     CancelToken,
     EnvAuthResolver,
@@ -37,8 +37,8 @@ from pi_ai import (
     RetryPolicy,
     faux_message,
 )
-from pi_coding_agent.messages import convert_to_llm
-from pi_coding_agent.session import (
+from braid_coding_agent.messages import convert_to_llm
+from braid_coding_agent.session import (
     AgentEndWithRetryEvent,
     AgentSession,
     AutoRetryEndEvent,
@@ -219,7 +219,7 @@ async def demo_overflow_recovery(tmp: str) -> None:
             f"  [恢复钩子] kind={request.kind} will_retry={request.will_retry}"
             f" error={request.message.error_message!r}"
         )
-        print("  [恢复钩子] 这里在 S15 会执行真正的压缩；演示里直接返回成功")
+        print("  [恢复钩子] 这里会执行真正的压缩；演示里直接返回成功")
         return True
 
     with tempfile.TemporaryDirectory() as sessions:

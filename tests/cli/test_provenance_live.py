@@ -1,4 +1,4 @@
-"""S33 真实端点实测：产品在真实端点上仍然完成一次带工具的往返，基线文档对模型可读。
+"""真实端点实测：产品在真实端点上完成一次带工具的往返。
 
 ```bash
 uv run --env-file .env pytest tests/cli/test_provenance_live.py -m network -q -s
@@ -6,10 +6,8 @@ uv run --env-file .env pytest tests/cli/test_provenance_live.py -m network -q -s
 
 **请求预算：1 个进程 / 2 次请求（进程上限 2）。**
 
-本切片没有改运行时行为，实测的作用有两个：确认装配后的产品在真实端点上仍然能走完
-"工具调用 → 结果进转录 → 第二回合作答"这条链路；确认 `source-baseline.md` 里记的
-参考 commit 真的能被 `read` 读到、被模型复述出来。提示词要求只回答 SHA，回答里出现
-的 40 位十六进制只能来自文件内容。
+确认装配后的产品在真实端点上能走完「工具调用 → 结果进转录 → 第二回合作答」这条链路：
+提示词要求模型读取 `README.md` 并只回答标题行，回答里的内容只能来自工具结果。
 """
 
 from __future__ import annotations
@@ -31,24 +29,23 @@ MODEL = "deepseek/deepseek-chat"
 #: 进程数硬上限。超过直接断言失败，宁可测试红也不要继续花钱。
 MAX_PROCS = 2
 
-BASELINE = ROOT / "docs" / "learning" / "source-baseline.md"
+README = ROOT / "README.md"
 
 runs = {"n": 0}
 
 
-def expected_sha() -> str:
-    """从基线文档里取参考 commit，作为实测的比对基准。"""
-    for line in BASELINE.read_text(encoding="utf-8").splitlines():
-        if line.startswith("| 参考 commit |"):
-            return line.split("`")[1]
-    raise AssertionError("source-baseline.md 里没有『参考 commit』一行")
+def expected_title() -> str:
+    """从 README 取标题行，作为实测的比对基准。"""
+    first = README.read_text(encoding="utf-8").splitlines()[0]
+    assert first.startswith("# "), "README.md 首行不是一级标题"
+    return first[2:].strip()
 
 
 def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     runs["n"] += 1
     assert runs["n"] <= MAX_PROCS, f"实测进程数超过上限 {MAX_PROCS}，已中止"
     return subprocess.run(
-        [sys.executable, "-m", "pi_coding_agent.cli", *args],
+        [sys.executable, "-m", "braid_coding_agent.cli", *args],
         capture_output=True,
         text=True,
         cwd=ROOT,
@@ -71,17 +68,14 @@ def text_blocks(value: object) -> str:
     return ""
 
 
-PROMPT = (
-    "读 docs/learning/source-baseline.md，告诉我里面记录的『参考 commit』是哪一个。"
-    "只回答这个 40 位十六进制字符串，不要解释，不要补充别的字段。"
-)
+PROMPT = "读 README.md，告诉我第一行的标题是什么。只回答标题本身，不要解释，不要补充别的字段。"
 
 
-def test_the_recorded_commit_survives_a_real_tool_round_trip() -> None:
+def test_the_readme_title_survives_a_real_tool_round_trip() -> None:
     if not os.environ.get(API_KEY_ENV):
         pytest.skip(f"没有 {API_KEY_ENV}：用 uv run --env-file .env ... -m network 运行")
 
-    sha = expected_sha()
+    title = expected_title()
     result = run_cli(
         "--mode",
         "json",
@@ -98,8 +92,8 @@ def test_the_recorded_commit_survives_a_real_tool_round_trip() -> None:
     calls = [item for item in items if item["type"] == "tool_execution_end"]
     assert calls, f"模型没有调用任何工具；stderr={result.stderr}"
     tool_text = "".join(text_blocks(item["result"]) for item in calls)
-    assert sha in tool_text, (
-        f"工具结果里没有参考 commit，说明模型没读到基线文档；"
+    assert title in tool_text, (
+        f"工具结果里没有 README 标题，说明模型没读到文件；"
         f"调用过 {[item['toolName'] for item in calls]}"
     )
 
@@ -110,7 +104,7 @@ def test_the_recorded_commit_survives_a_real_tool_round_trip() -> None:
     ]
     assert answers, "没有助手消息"
     answer = text_blocks(answers[-1]["message"])
-    assert sha in answer, f"回答里没有参考 commit：{answer[:200]!r}"
+    assert title in answer, f"回答里没有 README 标题：{answer[:200]!r}"
 
     used = [str(item["toolName"]) for item in calls]
-    print(f"\n[live] 工具调用 {used} · 助手消息 {len(answers)} 条 · commit {sha}")
+    print(f"\n[live] 工具调用 {used} · 助手消息 {len(answers)} 条 · 标题 {title}")

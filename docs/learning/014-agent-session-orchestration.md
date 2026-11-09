@@ -171,11 +171,11 @@ uv run pytest -q             # 619 passed, 11 deselected
 
 ### 4.2 本切片新增的测试
 
-- `packages/pi-coding-agent/tests/test_messages.py`（6 项）：`convert_to_llm` 的直通、
+- `packages/braid-coding-agent/tests/test_messages.py`（6 项）：`convert_to_llm` 的直通、
   转换、包裹与丢弃。
-- `packages/pi-coding-agent/tests/session/test_agent_session.py`（20 项）：落盘时机、
+- `packages/braid-coding-agent/tests/session/test_agent_session.py`（20 项）：落盘时机、
   恢复、模型/思考级别条目、提示词补丁、会话事件、队列、释放、监听器异常、压缩后恢复。
-- `packages/pi-ai/tests/test_models.py`（+2 项）：`stream` 也要翻译
+- `packages/braid-ai/tests/test_models.py`（+2 项）：`stream` 也要翻译
   `SimpleStreamOptions.reasoning`——这条是 S12 实测时发现的边界缺陷，详见 §4.5。
 
 ### 4.3 golden
@@ -213,7 +213,7 @@ uv run python examples/s12_session.py
 
 ```bash
 uv run --env-file .env pytest \
-    packages/pi-coding-agent/tests/session/test_agent_session_live.py -m network -q -s
+    packages/braid-coding-agent/tests/session/test_agent_session_live.py -m network -q -s
 ```
 
 输出（一次通过，4/4 次请求）：

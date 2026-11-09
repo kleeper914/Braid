@@ -1,0 +1,232 @@
+"""会话树与持久化、会话编排。条目与 wire 映射在 :mod:`.entries`，
+上下文投影在 :mod:`.projection`，管理器在 :mod:`.manager`，编排对象在
+:mod:`.agent_session`。对外只暴露稳定面：条目类型、SessionManager、投影类型、
+AgentSession 与它的事件。
+
+``agent_session`` 通过模块级 ``__getattr__``（PEP 562）惰性加载：它依赖
+:mod:`braid_coding_agent.compaction`，而压缩的准备模块又依赖本包的投影模块，
+两侧的模块级引用会在"先导入 compaction"时形成包初始化循环。除它之外的
+子模块都没有这个问题，保持急切导入（导入即完整可用）。
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from braid_coding_agent.session.entries import (
+    CURRENT_SESSION_VERSION,
+    BranchSummaryEntry,
+    BranchSummaryMessage,
+    CompactionEntry,
+    CompactionSummaryMessage,
+    ContextEditEntry,
+    ContextReplacement,
+    CustomEntry,
+    CustomMessage,
+    CustomMessageEntry,
+    FileEntry,
+    LabelEntry,
+    ModelChangeEntry,
+    ProjectedMessage,
+    SessionEntry,
+    SessionFormatError,
+    SessionHeader,
+    SessionInfoEntry,
+    SessionMessageEntry,
+    StorableMessage,
+    ThinkingLevelChangeEntry,
+    UnknownEntry,
+    UsageEntry,
+    agent_message_from_wire,
+    agent_message_to_wire,
+    entry_from_wire,
+    entry_to_wire,
+    iso_from_ms,
+    ms_from_iso,
+    session_entry_to_context_messages,
+)
+from braid_coding_agent.session.lock import SessionFileLock, SessionLockedError
+from braid_coding_agent.session.manager import (
+    SessionManager,
+    SessionTreeNode,
+    assert_valid_session_id,
+    default_session_dir,
+    load_entries_from_file,
+    migrate_session_entries,
+)
+from braid_coding_agent.session.projection import (
+    ModelRef,
+    ProjectedSessionEntry,
+    SessionContext,
+    SessionProjection,
+    build_context_entries,
+    build_session_context,
+    build_session_projection,
+)
+from braid_coding_agent.session.status import (
+    CONTEXT_WARNING_RATIO,
+    ContextStatus,
+    SessionTotals,
+    context_wire,
+    cost_wire,
+    status_wire_parts,
+    tools_wire,
+    usage_wire,
+)
+
+if TYPE_CHECKING:
+    from braid_coding_agent.session.agent_session import (
+        AgentEndWithRetryEvent,
+        AgentSession,
+        AgentSettledEvent,
+        AutoRetryEndEvent,
+        AutoRetryStartEvent,
+        CompactionCancelledByExtension,
+        CompactionEndEvent,
+        CompactionReason,
+        CompactionStartEvent,
+        CompletionEvidenceEvent,
+        ContextWarningEvent,
+        ExtensionErrorEvent,
+        ModelChangedEvent,
+        OverflowRecoveryHook,
+        OverflowRecoveryRequest,
+        PromptBuilder,
+        QueuedDisposition,
+        QueueUpdateEvent,
+        SessionEvent,
+        SessionListener,
+        SessionRecorder,
+        SessionUsage,
+        SummarizationRetryAttemptStartEvent,
+        SummarizationRetryFinishedEvent,
+        SummarizationRetryScheduledEvent,
+        ThinkingLevelChangedEvent,
+    )
+
+#: 惰性名字 → 所在模块。首次访问时才导入 ``agent_session``。
+_LAZY_AGENT_SESSION: dict[str, str] = {
+    name: "braid_coding_agent.session.agent_session"
+    for name in (
+        "AgentEndWithRetryEvent",
+        "AgentSession",
+        "AgentSettledEvent",
+        "AutoRetryEndEvent",
+        "AutoRetryStartEvent",
+        "CompactionCancelledByExtension",
+        "CompactionEndEvent",
+        "CompactionReason",
+        "CompactionStartEvent",
+        "CompletionEvidenceEvent",
+        "ContextWarningEvent",
+        "ExtensionErrorEvent",
+        "ModelChangedEvent",
+        "OverflowRecoveryHook",
+        "OverflowRecoveryRequest",
+        "PromptBuilder",
+        "QueuedDisposition",
+        "QueueUpdateEvent",
+        "SessionEvent",
+        "SessionListener",
+        "SessionRecorder",
+        "SessionUsage",
+        "SummarizationRetryAttemptStartEvent",
+        "SummarizationRetryFinishedEvent",
+        "SummarizationRetryScheduledEvent",
+        "ThinkingLevelChangedEvent",
+    )
+}
+
+
+def __getattr__(name: str) -> object:
+    module = _LAZY_AGENT_SESSION.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    value = getattr(importlib.import_module(module), name)
+    globals()[name] = value  # 缓存：后续访问直接命中模块属性。
+    return value
+
+
+__all__ = [
+    "CONTEXT_WARNING_RATIO",
+    "CURRENT_SESSION_VERSION",
+    "AgentEndWithRetryEvent",
+    "AgentSession",
+    "AgentSettledEvent",
+    "AutoRetryEndEvent",
+    "AutoRetryStartEvent",
+    "BranchSummaryEntry",
+    "BranchSummaryMessage",
+    "CompactionCancelledByExtension",
+    "CompactionEndEvent",
+    "CompactionEntry",
+    "CompactionReason",
+    "CompactionStartEvent",
+    "CompactionSummaryMessage",
+    "CompletionEvidenceEvent",
+    "ContextEditEntry",
+    "ContextReplacement",
+    "ContextStatus",
+    "ContextWarningEvent",
+    "CustomEntry",
+    "CustomMessage",
+    "CustomMessageEntry",
+    "ExtensionErrorEvent",
+    "FileEntry",
+    "LabelEntry",
+    "ModelChangeEntry",
+    "ModelChangedEvent",
+    "ModelRef",
+    "OverflowRecoveryHook",
+    "OverflowRecoveryRequest",
+    "ProjectedMessage",
+    "ProjectedSessionEntry",
+    "PromptBuilder",
+    "QueueUpdateEvent",
+    "QueuedDisposition",
+    "SessionContext",
+    "SessionEntry",
+    "SessionEvent",
+    "SessionFileLock",
+    "SessionFormatError",
+    "SessionHeader",
+    "SessionInfoEntry",
+    "SessionListener",
+    "SessionLockedError",
+    "SessionManager",
+    "SessionMessageEntry",
+    "SessionProjection",
+    "SessionRecorder",
+    "SessionTotals",
+    "SessionTreeNode",
+    "SessionUsage",
+    "StorableMessage",
+    "SummarizationRetryAttemptStartEvent",
+    "SummarizationRetryFinishedEvent",
+    "SummarizationRetryScheduledEvent",
+    "ThinkingLevelChangeEntry",
+    "ThinkingLevelChangedEvent",
+    "UnknownEntry",
+    "UsageEntry",
+    "agent_message_from_wire",
+    "agent_message_to_wire",
+    "assert_valid_session_id",
+    "build_context_entries",
+    "build_session_context",
+    "build_session_projection",
+    "context_wire",
+    "cost_wire",
+    "default_session_dir",
+    "entry_from_wire",
+    "entry_to_wire",
+    "iso_from_ms",
+    "load_entries_from_file",
+    "migrate_session_entries",
+    "ms_from_iso",
+    "session_entry_to_context_messages",
+    "status_wire_parts",
+    "tools_wire",
+    "usage_wire",
+]

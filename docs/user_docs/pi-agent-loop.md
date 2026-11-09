@@ -19,11 +19,11 @@ flowchart TB
         B["AgentSession<br/>预处理、持久化、压缩、重试、扩展钩子"]
         C["SessionManager<br/>JSONL 会话树的读写"]
     end
-    subgraph Core["内核层（pi-agent-core）"]
+    subgraph Core["内核层（braid-agent-core）"]
         D["Agent<br/>转录、队列、事件订阅"]
         E["agent-loop.ts<br/>回合状态机"]
     end
-    subgraph Boundary["模型边界（pi-ai）"]
+    subgraph Boundary["模型边界（braid-ai）"]
         F["ModelRuntime / Provider<br/>HTTP 请求、SSE 流、事件归一化"]
     end
     subgraph FS["本机"]
@@ -115,7 +115,7 @@ flowchart TB
 装配的顺序是：
 
 1. **解析参数与配置**：读命令行 flag、全局设置、项目信任状态。
-2. **创建会话管理器**：`createSessionManager()`，默认目录是 `~/.pi/agent/sessions/<编码后的cwd>/`，文件名形如 `2026-11-04T15-30-00_<会话ID>.jsonl`（时间戳加会话 ID）。如果带了 `--resume` 则载入既有文件。
+2. **创建会话管理器**：`createSessionManager()`，默认目录是 `~/.braid/agent/sessions/<编码后的cwd>/`，文件名形如 `2026-11-04T15-30-00_<会话ID>.jsonl`（时间戳加会话 ID）。如果带了 `--resume` 则载入既有文件。
 3. **创建模型运行时**：`ModelRuntime`（`core/model-runtime.ts`）持有全部模型目录与凭证解析逻辑。凭证来源按优先级排列：本次请求显式传入的 Key、运行时 Key（`--api-key`）、OAuth 登录态、`auth.json` 里存储的 Key、环境变量里的 Key。
 4. **创建 Agent**：`core/sdk.ts` 第 403 行附近，`new Agent({...})` 时传入几样关键的东西：
    - `initialState`：模型、思考级别、空工具表、从会话文件恢复的历史消息（`Agent` 构造时若消息数组开头没有 system 消息，会根据 `systemPrompt` 与工具表自动生成一条初始 system 消息插在最前）；
@@ -393,7 +393,7 @@ flowchart TB
 
 ### 10.1 自动重试（可重试错误）
 
-判断标准在 `_isRetryableError()`（第 3769 行）：它调用 `pi-ai` 的 `isRetryableAssistantError()`（`ai/src/utils/retry.ts`），按错误消息里的正则模式判断。可重试的是**暂时性**错误：过载（overloaded）、限流（429 / too many requests）、服务器错误（500 / 502 / 503 / 504 等）、流被中断等；配额耗尽、账户欠费这类不可恢复的 429 被单独排除在外；上下文溢出属于另一条路径，不在这里重试。
+判断标准在 `_isRetryableError()`（第 3769 行）：它调用 `braid-ai` 的 `isRetryableAssistantError()`（`ai/src/utils/retry.ts`），按错误消息里的正则模式判断。可重试的是**暂时性**错误：过载（overloaded）、限流（429 / too many requests）、服务器错误（500 / 502 / 503 / 504 等）、流被中断等；配额耗尽、账户欠费这类不可恢复的 429 被单独排除在外；上下文溢出属于另一条路径，不在这里重试。
 
 重试流程（`_prepareRetry()`，第 3822 行）：
 

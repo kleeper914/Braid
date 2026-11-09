@@ -1,14 +1,14 @@
 # 026 — 长任务护栏与完成证据：让"停不下来"和"没验证就说通过"都变成可诊断的状态
 
 > 对应切片：S24（`plan/2026-10-30-existing-defects.md`）
-> 实现：`packages/pi-agent/src/pi_agent/loop.py:327-455`（护栏状态与签名）、
+> 实现：`packages/braid-agent/src/braid_agent/loop.py:327-455`（护栏状态与签名）、
 > `loop.py:459-580`（三道闸门）、`loop.py:925-985`（重复调用分派）、
-> `loop.py:1252-1284`（护栏收尾）、`packages/pi-agent/src/pi_agent/types.py:284-300,501-530`
+> `loop.py:1252-1284`（护栏收尾）、`packages/braid-agent/src/braid_agent/types.py:284-300,501-530`
 > （默认值、配置字段、事件）、
-> `packages/pi-coding-agent/src/pi_coding_agent/session/evidence.py`（改动与验证的判定）、
-> `packages/pi-coding-agent/src/pi_coding_agent/session/agent_session.py:562-586,1238-1296`
+> `packages/braid-coding-agent/src/braid_coding_agent/session/evidence.py`（改动与验证的判定）、
+> `packages/braid-coding-agent/src/braid_coding_agent/session/agent_session.py:562-586,1238-1296`
 > （事件、追问与结算）、
-> `packages/pi-coding-agent/src/pi_coding_agent/prompt/system_prompt.py:291-330`（规则）
+> `packages/braid-coding-agent/src/braid_coding_agent/prompt/system_prompt.py:291-330`（规则）
 > 上游：`pi/packages/agent/src/agent-loop.ts:172-329`（`runLoop` 的全部出口）
 > 参考实现：Claude Code 的 `maxTurns` 与 Stop hook、OpenHands 的 Stuck Detector 与
 > goal 判据（见 §1.3，链接与结论来自 2026-10-31 的公开文档）
@@ -161,7 +161,7 @@ Previous attempts:
 ### 2.4 完成证据：为什么在会话层
 
 内核不认识 `write`、`edit`、`bash`，也不知道"改了文件要跑测试"。判定与追问都放在
-`pi_coding_agent.session`：
+`braid_coding_agent.session`：
 
 ```mermaid
 sequenceDiagram
@@ -293,7 +293,7 @@ turn_end → agent_end`，最后那条助手消息的 `stop_reason` 是 `error`�
 ### 4.1 最小相关测试
 
 ```bash
-uv run pytest packages/pi-agent/tests/test_agent_loop_guards.py -q
+uv run pytest packages/braid-agent/tests/test_agent_loop_guards.py -q
 ```
 
 ```text
@@ -305,8 +305,8 @@ uv run pytest packages/pi-agent/tests/test_agent_loop_guards.py -q
 计数、顺序模式、单批三次调用、事件字段快照、配置校验（含 ``Agent`` 构造期的校验）。
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/session/test_completion_evidence.py \
-  packages/pi-coding-agent/tests/repl/test_render.py -q
+uv run pytest packages/braid-coding-agent/tests/session/test_completion_evidence.py \
+  packages/braid-coding-agent/tests/repl/test_render.py -q
 ```
 
 ```text
@@ -384,7 +384,7 @@ Report what is done and what is left; the remaining work needs a new run.
   OpenHands 的 Stuck Detector 有专门的 alternating 检测（6 个来回），这里没做：
   多模型轮换参数重试是正常行为，误伤成本高于收益。
 - **验证判定是"看起来像"**。`./scripts/check.sh` 这种项目自带脚本不会被识别，模型会
-  收到一次追问，然后在回答里说明它跑的是什么。把识别规则做成项目配置（`.pi/config.toml`
+  收到一次追问，然后在回答里说明它跑的是什么。把识别规则做成项目配置（`.braid/config.toml`
   里的 `verify_commands`）要等 S26 的配置模型。
 - **追问不检查工具集之外的验证方式**。没有 `bash` 时不追问，但也不会有别的证据来源；
   这种情况下 `unverified` 恒为真，用户需要自己判断。

@@ -11,9 +11,9 @@ Python 侧交付三个文件：
 
 | 上游 | Python | 职责 |
 |---|---|---|
-| `cli/args.ts` + `main.ts` | `pi_coding_agent/cli.py` | 参数解析、装配、SIGINT |
-| `modes/print-mode.ts` | `pi_coding_agent/modes/print_mode.py` | 订阅、发提示、输出与退出码 |
-| `modes/json-event.ts` | `pi_coding_agent/modes/json_mode.py` | `SessionEvent` → JSONL wire dict |
+| `cli/args.ts` + `main.ts` | `braid_coding_agent/cli.py` | 参数解析、装配、SIGINT |
+| `modes/print-mode.ts` | `braid_coding_agent/modes/print_mode.py` | 订阅、发提示、输出与退出码 |
+| `modes/json-event.ts` | `braid_coding_agent/modes/json_mode.py` | `SessionEvent` → JSONL wire dict |
 
 ---
 
@@ -82,7 +82,7 @@ docs/json.md 里给了协议的完整事件表。设计动机写在函数 docstr
   与 `session_header_to_wire(SessionManager) -> dict | None`，不碰 I/O。这样
   S17 的 RPC 可以直接复用（RPC 用同一套事件形状、没有 header）。字段名转
   camelCase（`toolCallId`/`toolResults`/`contentIndex`…），与会话文件 wire 格式
-  与上游 JSON 协议逐字段对齐；消息序列化直接走 `pi_ai.wire.message_to_wire`，
+  与上游 JSON 协议逐字段对齐；消息序列化直接走 `braid_ai.wire.message_to_wire`，
   `ToolCall` 单块的 wire 用"包一条单块助手消息"借道同一路径生成，保证 JSON 模式
   与会话文件对同一调用的编码永远一致。
 - **`print_mode.py` 收敛为三件事**：订阅、逐条 prompt、输出与退出码。
@@ -172,7 +172,7 @@ deselected 的 11 个是 `network` 标记的真实端点测试，默认离线（
 实测 1 —— text 模式单发（1 次请求，exit 0）：
 
 ```bash
-uv run --no-sync --env-file .env python -m pi_coding_agent.cli \
+uv run --no-sync --env-file .env python -m braid_coding_agent.cli \
     -p "用一句话解释什么是 Agent Harness。" --model deepseek/deepseek-chat --no-session
 # stdout:
 # Agent Harness 是包在大模型外面的一层运行框架，负责把模型、工具、上下文、权限和
@@ -182,7 +182,7 @@ uv run --no-sync --env-file .env python -m pi_coding_agent.cli \
 实测 2 —— JSON 模式事件流（1 次请求，exit 0，stdout 重定向到文件）：
 
 ```bash
-uv run --no-sync --env-file .env python -m pi_coding_agent.cli \
+uv run --no-sync --env-file .env python -m braid_coding_agent.cli \
     --mode json "用一句话介绍会话树。" --model deepseek/deepseek-chat --no-session \
     > .scratch/pi-live/json_stream.jsonl
 # 首行: {"type": "session", "id": "9234f731-…", "timestamp": "2026-10-28T08:30:27.058Z",
@@ -198,7 +198,7 @@ uv run --no-sync --env-file .env python -m pi_coding_agent.cli \
 ```bash
 printf 'ppi 是 Pi 的 Python 渐进式重构工作区，目标是学习 Agent Harness 的架构与关键机制。\n' \
     > .scratch/pi-live/notes.txt
-uv run --no-sync --env-file /Users/roy/Workspace/ppi/.env python -m pi_coding_agent.cli \
+uv run --no-sync --env-file /Users/roy/Workspace/ppi/.env python -m braid_coding_agent.cli \
     -p "读一下 notes.txt，用一句话概括内容。" --model deepseek/deepseek-chat \
     --tools read --cwd /Users/roy/Workspace/ppi/.scratch/pi-live --no-session
 # stdout:

@@ -2,8 +2,8 @@
 
 > 对应 PLAN.md：**S07 并行工具与钩子**
 > 上游基线：Pi 1.4.0（见 [source-baseline.md](./source-baseline.md)）
-> 本次范围：`pi_agent/tools.py`（执行方式、`terminate`）、`pi_agent/types.py`（两个钩子的
-> 输入与返回值、配置字段）、`pi_agent/loop.py`（预检/执行两段式、并发批次、早停）、
+> 本次范围：`braid_agent/tools.py`（执行方式、`terminate`）、`braid_agent/types.py`（两个钩子的
+> 输入与返回值、配置字段）、`braid_agent/loop.py`（预检/执行两段式、并发批次、早停）、
 > `examples/s07_parallel.py`、三份测试、PARITY P-25 / P-26
 
 ---
@@ -168,10 +168,10 @@ finalizedCalls.length > 0 && finalizedCalls.every(f => f.result.terminate === tr
 
 | 上游 | Python | 说明 |
 |---|---|---|
-| `types.ts:47` `ToolExecutionMode` | `pi_agent/tools.py` 的 `ToolExecutionMode` | 与 `execute.ts` 的取值一致 |
+| `types.ts:47` `ToolExecutionMode` | `braid_agent/tools.py` 的 `ToolExecutionMode` | 与 `execute.ts` 的取值一致 |
 | `types.ts:466-499` `AgentTool.executionMode` | `AgentTool.execution_mode` | 单工具覆盖 |
 | `types.ts:423-446` `AgentToolResult.terminate` | `AgentToolResult.terminate` | 早停建议 |
-| `types.ts:66-132` 钩子的上下文与返回值 | `pi_agent/types.py` 六个类型 | 见 §2.2-② |
+| `types.ts:66-132` 钩子的上下文与返回值 | `braid_agent/types.py` 六个类型 | 见 §2.2-② |
 | `types.ts:308-341` `toolExecution` / 两个钩子 | `AgentLoopConfig` 三个字段 | 默认 `"parallel"` |
 | `agent-loop.ts:518-533` `executeToolCalls` | `_execute_tool_calls` + `_requires_sequential` | 分派 |
 | `agent-loop.ts:540-594` `executeToolCallsSequential` | `_execute_tool_calls_sequential` | 复用 `run_tool_call` |
@@ -250,9 +250,9 @@ Python 侧让未开始的调用直接得到 `is_error=True` 的 `Operation abort
 
 | 文件 | 行数 | 构成 |
 |---|---:|---|
-| `pi_agent/loop.py` | 1064（+425 / -46） | 预检/执行/收尾三段 + 两条批次路径 + 早停判定 + 原有回合循环 |
-| `pi_agent/types.py` | 449（+137 / -13） | 六个钩子类型 + 三个配置字段 + 事件注释 |
-| `pi_agent/tools.py` | 143（+24 / -1） | 执行方式、`execution_mode`、`terminate` |
+| `braid_agent/loop.py` | 1064（+425 / -46） | 预检/执行/收尾三段 + 两条批次路径 + 早停判定 + 原有回合循环 |
+| `braid_agent/types.py` | 449（+137 / -13） | 六个钩子类型 + 三个配置字段 + 事件注释 |
+| `braid_agent/tools.py` | 143（+24 / -1） | 执行方式、`execution_mode`、`terminate` |
 | `test_agent_loop_parallel.py` | 714 | 20 个用例 + 装配 |
 | `test_agent_loop_parallel_live.py` | 357 | 2 个真实端点用例（3 次请求） |
 | `examples/s07_parallel.py` | 375 | 并发 / 钩子 / 早停三段演示 |
@@ -361,7 +361,7 @@ sequenceDiagram
 ### 4.1 命令与真实输出
 
 ```bash
-$ uv run pytest packages/pi-agent/tests/test_agent_loop_parallel.py -q
+$ uv run pytest packages/braid-agent/tests/test_agent_loop_parallel.py -q
 ....................                                                     [100%]
 20 passed in 0.39s
 ```
@@ -411,7 +411,7 @@ end   顺序（执行并发）：['fast', 'medium', 'slow']
 真实端点（DeepSeek `deepseek-chat`，`max_tokens=256`，共 3 次请求）：
 
 ```bash
-$ uv run --env-file .env pytest packages/pi-agent/tests/test_agent_loop_parallel_live.py -m network -q -s
+$ uv run --env-file .env pytest packages/braid-agent/tests/test_agent_loop_parallel_live.py -m network -q -s
 
 [live] events=62 overlap=[True, True] prompt_tokens=362+473 (cache_read 0+256) output=67+18 answer='北京现在 21°C，上海也是 21°C，两地气温相同。'
 .

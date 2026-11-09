@@ -1,9 +1,9 @@
-"""S09 离线演示：会话树与持久化。
+"""会话树与持久化。
 
     uv run python examples/s09_session.py
     uv run python examples/s09_session.py --replay fixtures/sessions/basic.jsonl
 
-不联网、不需要 API Key。默认模式演示六件事：
+不联网、不需要 API Key。默认模式演示的内容：
 
 1. **追加即建树**：每次 append 都成为当前叶子的孩子，会话文件逐行生长；
 2. **纯设置条目不落盘**：出现 user/assistant 消息之前文件不存在；
@@ -21,15 +21,15 @@ from __future__ import annotations
 import argparse
 import os
 
-from pi_ai.types import (
+from braid_ai.types import (
     AssistantMessage,
     SystemMessage,
     TextContent,
     Usage,
     UserMessage,
 )
-from pi_ai.utils.clock import FakeClock
-from pi_coding_agent.session import (
+from braid_ai.utils.clock import FakeClock
+from braid_coding_agent.session import (
     BranchSummaryMessage,
     CompactionEntry,
     CompactionSummaryMessage,
@@ -164,7 +164,7 @@ def run_demo() -> None:
     )
 
     print("== 5. 重载恢复：磁盘 → 全新的 SessionManager")
-    # 会话文件同一时刻只能有一个写入者（S30）：交接之前把锁放掉。进程退出时内核也
+    # 会话文件同一时刻只能有一个写入者：交接之前把锁放掉。进程退出时内核也
     # 会释放，这里显式放手是为了让示例在同一进程里演示"重启后重新打开"。
     manager.release_lock()
     resumed = SessionManager.open(session_file, clock=FakeClock(now=START_MS))
@@ -193,7 +193,7 @@ def run_replay(path: str) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="S09 会话树与持久化演示")
+    parser = argparse.ArgumentParser(description="会话树与持久化演示")
     parser.add_argument("--replay", help="打开一个会话 JSONL 文件并打印其树与上下文")
     args = parser.parse_args()
     if args.replay:

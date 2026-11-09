@@ -1,4 +1,4 @@
-"""S29 真实端点实测：edit 在 GBK 文件上拒绝默认编辑、按 encoding 成功编辑。
+"""真实端点实测：edit 在 GBK 文件上拒绝默认编辑、按 encoding 成功编辑。
 
 ```bash
 uv run --env-file .env pytest tests/cli/test_edit_utf8_live.py -m network -q -s
@@ -112,7 +112,7 @@ def run_cli(prompt: str, project: Path) -> subprocess.CompletedProcess[str]:
         [
             sys.executable,
             "-m",
-            "pi_coding_agent.cli",
+            "braid_coding_agent.cli",
             "--model",
             MODEL,
             "--max-tokens",
@@ -133,7 +133,7 @@ def run_cli(prompt: str, project: Path) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
         cwd=ROOT,
-        env={**os.environ, "PI_CODING_AGENT_DIR": str(project / "agent-dir")},
+        env={**os.environ, "BRAID_AGENT_DIR": str(project / "agent-dir")},
         timeout=300.0,
     )
     real_requests["n"] += len(assistant_messages(records(result)))

@@ -1,4 +1,4 @@
-"""S05 离线演示：最小 Agent Loop（无工具）。
+"""最小 Agent Loop（无工具）。
 
     uv run python examples/s05_text.py
     uv run python examples/s05_text.py --script fixtures/traces/s05_text/input.json
@@ -6,11 +6,11 @@
 不联网、不需要 API Key：模型用 Faux Provider（脚本化响应），时钟用 FakeClock，
 所以事件里的时间戳与耗时都是固定值，整条流可以和 golden 逐字段对上。
 
-演示三件事：
+演示的内容：
 
 1. **一次 prompt 的完整事件序列**：``agent_start → turn_start → 用户消息 →
    助手消息（流式）→ turn_end → agent_end``。边收边打印，看得见增量；
-   跑完再和 ``events.jsonl`` 的类型序列对拍——这是 M0 的手工验收路径。
+   跑完再和 ``events.jsonl`` 的类型序列对拍。
 2. **失败是消息**：Provider 报错时不留异常，转录里多一条 ``stop_reason="error"``
    的助手消息，``error_message`` 写清原因。
 3. **取消是消息**：第一个 delta 之后取消，最终消息变成 ``aborted``，已产出的
@@ -29,7 +29,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from pi_agent import (
+from braid_agent import (
     AgentContext,
     AgentEndEvent,
     AgentEvent,
@@ -42,7 +42,7 @@ from pi_agent import (
     TurnStartEvent,
     agent_loop,
 )
-from pi_ai import (
+from braid_ai import (
     AssistantMessage,
     CancelToken,
     EnvAuthResolver,
@@ -59,7 +59,7 @@ from pi_ai import (
     UserMessage,
     faux_message,
 )
-from pi_ai.types import StopReason
+from braid_ai.types import StopReason
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SCRIPT = ROOT / "fixtures" / "traces" / "s05_text" / "input.json"
@@ -304,7 +304,7 @@ async def demo_abort() -> None:
 
 
 async def main() -> None:
-    parser = argparse.ArgumentParser(description="S05 最小 Agent Loop 演示（离线）")
+    parser = argparse.ArgumentParser(description="最小 Agent Loop 演示（离线）")
     parser.add_argument(
         "--script",
         type=Path,

@@ -1,0 +1,15 @@
+[project]
+name = "braid-ai"
+version = "0.1.0"
+description = "模型边界层：消息协议、流式事件与 Provider 适配"
+requires-python = ">=3.12"
+dependencies = [
+    # Provider 需要异步 HTTP、流式读取与 MockTransport。
+    "httpx>=0.28",
+    # 工具参数校验直接使用原始 JSON Schema。
+    "jsonschema>=4.23",
+]
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"

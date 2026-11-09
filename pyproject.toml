@@ -1,37 +1,27 @@
-# ppi —— Pi（Agent Harness）的 Python 渐进式重构工作区
-#
-# 本文件是 uv workspace 的根：它本身不是可安装包（package = false），只负责
-#   1. 固定解释器版本（见 .python-version）；
-#   2. 声明唯一的开发工具链（pytest / ruff / pyright）；
-#   3. 聚合 packages/ 下的成员包，让 `uv sync` 一次装好全部可编辑安装。
-#
-# 设计依据：PLAN.md §3.1（目录）、§3.3（技术选型）、§3.6（可复现性）。
-# 与 PLAN.md 的差异及理由见 docs/learning/001-workspace-skeleton.md。
+# Braid 工作区根配置：固定解释器版本、聚合五个成员包、集中管理工具链。
 
 [project]
-name = "ppi"
-version = "0.0.0"
-description = "Pi Agent Harness 的 Python 渐进式重构（学习项目）"
+name = "braid"
+version = "0.1.0"
+description = "基于 Python 的 Agent Harness 客户端工具"
 readme = "README.md"
 requires-python = ">=3.12"
-# 根聚合成员包，是为了让普通 `uv sync` 就把所有可编辑安装装进同一个 .venv。
-# 否则 uv 默认只装根项目自身的依赖，还要额外记住 --all-packages。
+# 根聚合成员包，让普通 `uv sync` 就把全部可编辑安装装进同一个 .venv。
 dependencies = [
-    "pi-ai",
-    "pi-agent",
-    "pi-coding-agent",
-    "pi-mcp",
-    "pi-tui",
+    "braid-ai",
+    "braid-agent",
+    "braid-coding-agent",
+    "braid-mcp",
+    "braid-tui",
 ]
 
 [tool.uv.sources]
-pi-ai = { workspace = true }
-pi-agent = { workspace = true }
-pi-coding-agent = { workspace = true }
-pi-mcp = { workspace = true }
-pi-tui = { workspace = true }
+braid-ai = { workspace = true }
+braid-agent = { workspace = true }
+braid-coding-agent = { workspace = true }
+braid-mcp = { workspace = true }
+braid-tui = { workspace = true }
 
-# 开发工具链集中放根，成员包不重复声明，避免版本漂移。
 [dependency-groups]
 dev = [
     "pytest>=8.3",
@@ -41,91 +31,82 @@ dev = [
 ]
 
 [tool.uv]
-# 根项目不参与构建，只作为 workspace 与工具配置的容器。
+# 根项目只作为 workspace 与工具配置的容器，不参与构建。
 package = false
 default-groups = ["dev"]
 
 [tool.uv.workspace]
 members = ["packages/*"]
 
-# ---------------------------------------------------------------- lint / format
-
 [tool.ruff]
 target-version = "py312"
 line-length = 100
 src = [
-    "packages/pi-ai/src",
-    "packages/pi-agent/src",
-    "packages/pi-coding-agent/src",
-    "packages/pi-mcp/src",
-    "packages/pi-tui/src",
+    "packages/braid-ai/src",
+    "packages/braid-agent/src",
+    "packages/braid-coding-agent/src",
+    "packages/braid-mcp/src",
+    "packages/braid-tui/src",
     "tests",
 ]
-# pi/ 是只读的 TypeScript 参考实现，任何检查都不应进入。
-# Markdown 里是给人读的代码草图与图示，交给 ruff 重排只会破坏文档可读性。
-extend-exclude = ["pi", "**/*.md"]
+# Markdown 里是给人读的代码草图与图示，交给 ruff 重排会破坏文档可读性。
+extend-exclude = ["**/*.md"]
 
 [tool.ruff.lint]
 select = [
-    "E",   # pycodestyle errors
-    "W",   # pycodestyle warnings
-    "F",   # pyflakes
-    "I",   # isort
-    "UP",  # pyupgrade
-    "B",   # flake8-bugbear
-    "SIM", # flake8-simplify
-    "RUF", # ruff 自有规则
-    "ANN", # 全量类型标注（PLAN §3.5）
+    "E",
+    "W",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "RUF",
+    "ANN",
 ]
 ignore = [
-    # JSON / Schema / 第三方边界允许 Any，其余一律具体类型（PLAN §3.5）。
+    # JSON、Schema 与第三方边界允许 Any，其余位置一律具体类型。
     "ANN401",
-    # 项目要求中文注释与文档，全角标点是正常书写，不属于"歧义 Unicode"。
+    # 中文注释与文档中的全角标点属于正常书写。
     "RUF001",
     "RUF002",
     "RUF003",
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["pi_ai", "pi_agent", "pi_coding_agent", "pi_mcp", "pi_tui"]
+known-first-party = ["braid_ai", "braid_agent", "braid_coding_agent", "braid_mcp", "braid_tui"]
 
-# 压缩摘要的三段提示词必须逐字对齐上游（SUMMARIZATION_PROMPT 等），
-# 单行超长是上游原文的形状，不允许为了 lint 改写内容。
+# 压缩摘要提示词包含需要逐字保留的长文本，单行长度不受 lint 限制。
 [tool.ruff.lint.per-file-ignores]
-"packages/pi-coding-agent/src/pi_coding_agent/compaction/summarize.py" = ["E501"]
-
-# ---------------------------------------------------------------- type checking
+"packages/braid-coding-agent/src/braid_coding_agent/compaction/summarize.py" = ["E501"]
 
 [tool.pyright]
 # 只对 src 做 strict：测试大量依赖 fixture 与动态构造，strict 收益低、噪音高。
 include = [
-    "packages/pi-ai/src",
-    "packages/pi-agent/src",
-    "packages/pi-coding-agent/src",
-    "packages/pi-mcp/src",
-    "packages/pi-tui/src",
+    "packages/braid-ai/src",
+    "packages/braid-agent/src",
+    "packages/braid-coding-agent/src",
+    "packages/braid-mcp/src",
+    "packages/braid-tui/src",
 ]
-exclude = ["**/__pycache__", "pi"]
+exclude = ["**/__pycache__"]
 typeCheckingMode = "strict"
 pythonVersion = "3.12"
 venvPath = "."
 venv = ".venv"
-# uv 的可编辑安装只在 site-packages 里放一个 .pth，pyright 不读 .pth，
-# 于是 `import pi_ai.types` 会被当成"没有 stub 的第三方库"。显式给出源码目录，
-# 跨模块导入才会被当作第一方代码解析（S01 引入第一个跨模块导入时暴露的问题）。
+# 可编辑安装只在 site-packages 放 .pth，pyright 不读 .pth；显式给出源码目录，
+# 跨模块导入才会被当成第一方代码解析。
 extraPaths = [
-    "packages/pi-ai/src",
-    "packages/pi-agent/src",
-    "packages/pi-coding-agent/src",
-    "packages/pi-mcp/src",
-    "packages/pi-tui/src",
+    "packages/braid-ai/src",
+    "packages/braid-agent/src",
+    "packages/braid-coding-agent/src",
+    "packages/braid-mcp/src",
+    "packages/braid-tui/src",
 ]
-
-# ---------------------------------------------------------------- pytest
 
 [tool.pytest.ini_options]
 minversion = "8.0"
-# 根 tests/ 放跨包契约（冒烟、导入边界、CLI 端到端）；包内测试跟随包放。
+# 根 tests/ 放跨包契约与 CLI 端到端，包内测试跟随包放。
 testpaths = ["tests", "packages"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
@@ -134,7 +115,7 @@ addopts = [
     "-ra",
     "--strict-markers",
     "--strict-config",
-    # PLAN §2.3-5 / §3.6-7：默认离线；需要联网时显式 -m network 覆盖。
+    # 默认离线运行，需要联网时显式 -m network 覆盖。
     "-m",
     "not network",
 ]

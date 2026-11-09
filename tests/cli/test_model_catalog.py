@@ -1,4 +1,4 @@
-"""S26 模型目录：配置声明、覆盖、解析与错误文案（进程级，全部离线）。
+"""模型目录：配置声明、覆盖、解析与错误文案（进程级，全部离线）。
 
 缺陷的形状是"真实端点只有一家、加一家就得改代码"，所以断言点在进程边界上：
 
@@ -8,8 +8,8 @@
 - 项目配置是否按字段覆盖全局配置；
 - 会话记录的模型是否在恢复时被用上，显式 ``--model`` 是否写进会话文件。
 
-所有用例把 ``HOME`` 与 ``PI_CODING_AGENT_DIR`` 都指到临时目录：开发机上的
-``~/.pi/agent/config.toml`` 会改变目录内容，让它参与断言等于让测试依赖个人的 dotfiles。
+所有用例把 ``HOME`` 与 ``BRAID_AGENT_DIR`` 都指到临时目录：开发机上的
+``~/.braid/agent/config.toml`` 会改变目录内容，让它参与断言等于让测试依赖个人的 dotfiles。
 """
 
 from __future__ import annotations
@@ -21,8 +21,8 @@ import sys
 import textwrap
 from pathlib import Path
 
-from pi_ai.types import UserMessage
-from pi_coding_agent.session import SessionManager
+from braid_ai.types import UserMessage
+from braid_coding_agent.session import SessionManager
 
 ROOT = Path(__file__).resolve().parents[2]
 HELLO = ROOT / "fixtures" / "scripts" / "hello.json"
@@ -56,10 +56,10 @@ def run_cli(
         **os.environ,
         "HOME": str(home),
         # 全局配置目录显式指到临时位置：开发机上设过同名变量时测试也要自洽。
-        "PI_CODING_AGENT_DIR": str(agent_dir if agent_dir is not None else home / ".pi" / "agent"),
+        "BRAID_AGENT_DIR": str(agent_dir if agent_dir is not None else home / ".braid" / "agent"),
     }
     return subprocess.run(
-        [sys.executable, "-m", "pi_coding_agent.cli", *args],
+        [sys.executable, "-m", "braid_coding_agent.cli", *args],
         input=stdin,
         capture_output=True,
         text=True,
@@ -131,7 +131,7 @@ def make_session(project: Path, sessions: Path) -> Path:
 
 def test_models_lists_the_config_declared_catalog(tmp_path: Path) -> None:
     project = tmp_path / "project"
-    write_config(project / ".pi" / "config.toml", LOCAL_PROVIDER)
+    write_config(project / ".braid" / "config.toml", LOCAL_PROVIDER)
 
     result = repl(project, tmp_path / "home", "--model", "local/coder-32b")
 
@@ -145,7 +145,7 @@ def test_models_lists_the_config_declared_catalog(tmp_path: Path) -> None:
 
 def test_project_config_overrides_a_global_entry(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    agent_dir = home / ".pi" / "agent"
+    agent_dir = home / ".braid" / "agent"
     write_config(
         agent_dir / "config.toml",
         """
@@ -160,7 +160,7 @@ def test_project_config_overrides_a_global_entry(tmp_path: Path) -> None:
     )
     project = tmp_path / "project"
     write_config(
-        project / ".pi" / "config.toml",
+        project / ".braid" / "config.toml",
         """
         [[providers.local.models]]
         id = "coder-32b"
@@ -201,7 +201,7 @@ def test_global_config_dir_env_var_moves_the_catalog(tmp_path: Path) -> None:
 def test_defaults_choose_the_model_and_thinking_level(tmp_path: Path) -> None:
     project = tmp_path / "project"
     write_config(
-        project / ".pi" / "config.toml",
+        project / ".braid" / "config.toml",
         """
         [defaults]
         model = "local/thinker"
@@ -254,7 +254,7 @@ def test_unknown_provider_names_the_available_ones(tmp_path: Path) -> None:
 
 def test_unknown_model_names_the_available_ones(tmp_path: Path) -> None:
     project = tmp_path / "project"
-    write_config(project / ".pi" / "config.toml", LOCAL_PROVIDER)
+    write_config(project / ".braid" / "config.toml", LOCAL_PROVIDER)
 
     result = run_cli(
         "-p",
@@ -280,12 +280,12 @@ def test_bare_model_id_is_resolved_across_providers(tmp_path: Path) -> None:
     result = repl(project, tmp_path / "home", "--model", "gpt-6.1-sol", stdin="/quit\n")
 
     assert result.returncode == 0, result.stderr
-    assert "pi-py 0.1.0 · openai/gpt-6.1-sol" in result.stdout
+    assert "braid 0.1.0 · openai/gpt-6.1-sol" in result.stdout
 
 
 def test_provider_flag_takes_a_bare_model_id(tmp_path: Path) -> None:
     project = tmp_path / "project"
-    write_config(project / ".pi" / "config.toml", LOCAL_PROVIDER)
+    write_config(project / ".braid" / "config.toml", LOCAL_PROVIDER)
 
     result = repl(
         project,
@@ -298,14 +298,14 @@ def test_provider_flag_takes_a_bare_model_id(tmp_path: Path) -> None:
     )
 
     assert result.returncode == 0, result.stderr
-    assert "pi-py 0.1.0 · local/coder-32b" in result.stdout
+    assert "braid 0.1.0 · local/coder-32b" in result.stdout
 
 
 def test_broken_config_stops_before_the_session_file(tmp_path: Path) -> None:
     project = tmp_path / "project"
     sessions = project / "sessions"
     path = write_config(
-        project / ".pi" / "config.toml",
+        project / ".braid" / "config.toml",
         """
         [providers.local]
         baseUrl = "http://127.0.0.1:8000/v1"
@@ -334,7 +334,7 @@ def test_explicit_model_on_resume_is_recorded_and_reused(tmp_path: Path) -> None
     project = tmp_path / "project"
     sessions = tmp_path / "sessions"
     write_config(
-        project / ".pi" / "config.toml",
+        project / ".braid" / "config.toml",
         """
         [providers.local]
         base_url = "http://127.0.0.1:8000/v1"

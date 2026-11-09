@@ -2,7 +2,7 @@
 
 用法（需要 .env 里的 DEEPSEEK_API_KEY）：
 
-    uv run --env-file .env python -m pi_coding_agent.cli -p "用一句话介绍会话树" \\
+    uv run --env-file .env python -m braid_coding_agent.cli -p "用一句话介绍会话树" \\
         --model deepseek/deepseek-chat --extension examples/extensions/style_rules.py --no-session
 
 规则要求回答以固定一行结尾：断言的是"扩展改过的提示词真的进了这次请求并被遵守"。
@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pi_coding_agent.extensions import BeforeAgentStartPatch
+from braid_coding_agent.extensions import BeforeAgentStartPatch
 
 TEAM_RULES = "<team_rules>\n回答的最后一行必须是固定的四个字：回答完毕。\n</team_rules>"
 

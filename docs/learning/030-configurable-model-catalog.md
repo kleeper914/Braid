@@ -1,11 +1,11 @@
 # 030 — 可配置的模型目录：把"能用哪个模型"从代码搬到文件
 
 > 对应切片：S26（`plan/2026-10-30-existing-defects.md`）
-> 实现：`packages/pi-coding-agent/src/pi_coding_agent/config.py`（内置目录、TOML 读取、
+> 实现：`packages/braid-coding-agent/src/braid_coding_agent/config.py`（内置目录、TOML 读取、
 > 字段合并、校验、`create_models`）、
-> `packages/pi-coding-agent/src/pi_coding_agent/cli.py:90-107,240-245,457-575,828-870,986-994`
+> `packages/braid-coding-agent/src/braid_coding_agent/cli.py:90-107,240-245,457-575,828-870,986-994`
 > （目录装配、模型解析、恢复会话的模型优先级）、
-> `packages/pi-coding-agent/src/pi_coding_agent/modes/repl.py:476-490,653-672`
+> `packages/braid-coding-agent/src/braid_coding_agent/modes/repl.py:476-490,653-672`
 > （`/models` 的一行）
 > 上游：`pi/packages/coding-agent/src/core/model-config.ts:158-219`（读 `models.json` 并校验）、
 > `core/model-config.ts:48-115`（条目 schema 与默认值）、
@@ -85,10 +85,10 @@ provider 并把凭证解析好（见 [006](./006-models-auth-facade.md)）。
 
 | 文件 | 职责 |
 |---|---|
-| `pi_coding_agent/config.py` | 内置目录、读两份 `config.toml`、字段合并、校验、`ModelCatalog`、`create_models` |
-| `pi_coding_agent/cli.py` | 装配目录 → `Models` → 选模型；`_select_model` 的三种写法；恢复会话的模型优先级 |
-| `pi_coding_agent/modes/repl.py` | `/models` 每行带上下文、输出上限、输入能力与推理标记 |
-| `packages/pi-coding-agent/tests/test_model_config.py` | 25 条：合并、覆盖、必填项、类型、默认值、`faux` 保留名 |
+| `braid_coding_agent/config.py` | 内置目录、读两份 `config.toml`、字段合并、校验、`ModelCatalog`、`create_models` |
+| `braid_coding_agent/cli.py` | 装配目录 → `Models` → 选模型；`_select_model` 的三种写法；恢复会话的模型优先级 |
+| `braid_coding_agent/modes/repl.py` | `/models` 每行带上下文、输出上限、输入能力与推理标记 |
+| `packages/braid-coding-agent/tests/test_model_config.py` | 25 条：合并、覆盖、必填项、类型、默认值、`faux` 保留名 |
 | `tests/cli/test_model_catalog.py` | 11 条进程级：`/models` 呈现、三种写法、错误文案、恢复会话 |
 | `tests/cli/test_model_catalog_live.py` | 2 次真实请求：内置条目与"只存在于配置里的 provider" |
 
@@ -97,8 +97,8 @@ provider 并把凭证解析好（见 [006](./006-models-auth-facade.md)）。
 ```mermaid
 flowchart TD
   B[内置条目<br>deepseek / openai] --> D[drafts: dict provider → 草稿]
-  G["~/.pi/agent/config.toml"] -->|先读| M1[合并]
-  J["<cwd>/.pi/config.toml"] -->|后读，按字段覆盖| M1
+  G["~/.braid/agent/config.toml"] -->|先读| M1[合并]
+  J["<cwd>/.braid/config.toml"] -->|后读，按字段覆盖| M1
   D --> M1
   M1 --> V{校验}
   V -->|字段名 / 类型 / 必填| E[ConfigError<br>带文件路径与字段路径]
@@ -266,7 +266,7 @@ flowchart LR
 ### 4.1 离线：包级契约
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/test_model_config.py -q
+uv run pytest packages/braid-coding-agent/tests/test_model_config.py -q
 # 25 passed in 0.76s
 ```
 
@@ -283,7 +283,7 @@ uv run pytest tests/cli/test_model_catalog.py -q
 # 11 passed in 3.96s
 ```
 
-`/models` 列出配置声明的条目并带上下文与输出上限；项目文件覆盖全局；`PI_CODING_AGENT_DIR`
+`/models` 列出配置声明的条目并带上下文与输出上限；项目文件覆盖全局；`BRAID_AGENT_DIR`
 搬走全局目录；`[defaults]` 的模型与思考级别经 RPC `get_state` 落地；未知 provider /
 未知模型都列出可用项；裸 id 与 `--provider` 两种写法都能定位；写坏的配置在会话文件出现
 之前退出；显式 `--model` 在恢复时写进 `model_change`，之后的恢复沿用它；没有配置时默认
@@ -300,7 +300,7 @@ uv run --env-file .env pytest tests/cli/test_model_catalog_live.py -m network -q
 
 第一条走内置的 `deepseek/deepseek-chat`，回答的 `model` 字段与 `stopReason=stop` 说明请求
 真的发给了目录里那个 id、输出预算 8192 也没有被服务端拒绝。第二条走只存在于
-`<cwd>/.pi/config.toml` 的 `ds-alt`（同一个 DeepSeek 端点、不同 provider id）。修复前这里
+`<cwd>/.braid/config.toml` 的 `ds-alt`（同一个 DeepSeek 端点、不同 provider id）。修复前这里
 得到的是 `未知 provider: ds-alt（当前注册: faux, deepseek）`，现在它拿到了一条真实回答。
 再跑一次是 `1657/36` 与 `1653/31`，token 数每次略有出入，两条断言的结论不变。
 

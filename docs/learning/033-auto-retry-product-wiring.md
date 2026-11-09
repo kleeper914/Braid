@@ -14,7 +14,7 @@ README 却写着"可重试错误自动退避重试"。S28 把设置模型、命�
 
 ### 1.1 Pi：设置管理器把数值送进会话层
 
-Pi 的重试分成两层，住在不同包里。`pi-ai` 给的是原语，`coding-agent` 负责把
+Pi 的重试分成两层，住在不同包里。`braid-ai` 给的是原语，`coding-agent` 负责把
 "用户设置的次数和延迟"接到一次具体的会话上：
 
 | 上游文件 | 符号 | 职责 |
@@ -105,11 +105,11 @@ CLI 的 `build_session()` 构造会话时没有给这个参数，于是 README �
 
 | 文件 | 改动 |
 |---|---|
-| `packages/pi-coding-agent/src/pi_coding_agent/config.py` | 新增 `RetrySettings` 与四个默认值常量；`ModelCatalog.retry`；`[retry]` 节读取、逐字段合并与校验 |
-| `packages/pi-coding-agent/src/pi_coding_agent/cli.py` | `CliArgs` 增加 `no_retry` / `max_retries`；`--no-retry` 与 `--max-retries N` 解析；`_resolve_retry_policy()`；`build_session()` 传 `retry_policy` |
+| `packages/braid-coding-agent/src/braid_coding_agent/config.py` | 新增 `RetrySettings` 与四个默认值常量；`ModelCatalog.retry`；`[retry]` 节读取、逐字段合并与校验 |
+| `packages/braid-coding-agent/src/braid_coding_agent/cli.py` | `CliArgs` 增加 `no_retry` / `max_retries`；`--no-retry` 与 `--max-retries N` 解析；`_resolve_retry_policy()`；`build_session()` 传 `retry_policy` |
 | `fixtures/scripts/retry_then_success.json` | 两次 503/502 错误后成功，供进程级测试驱动 faux |
 | `fixtures/scripts/retry_twice.json` | 两轮各三次响应，供 RPC `new_session` 复用装配的验证 |
-| `packages/pi-coding-agent/tests/test_retry_settings.py` | 默认值、两份配置合并、非法值报错、端点刷新保留、`_resolve_retry_policy` 优先级 |
+| `packages/braid-coding-agent/tests/test_retry_settings.py` | 默认值、两份配置合并、非法值报错、端点刷新保留、`_resolve_retry_policy` 优先级 |
 | `tests/cli/test_auto_retry.py` | 14 条进程级用例：text / JSON / REPL / RPC 四种入口、开关、配置优先级 |
 | `tests/cli/test_auto_retry_live.py` | 真实端点实测，2 次真实请求，硬上限 5 次 |
 | `PARITY.md` | P-51 改写，新增 P-122 至 P-125 |
@@ -118,7 +118,7 @@ CLI 的 `build_session()` 构造会话时没有给这个参数，于是 README �
 
 ### 2.3 配置模型与优先级
 
-`[retry]` 与模型目录共用 `~/.pi/agent/config.toml` 与 `<cwd>/.pi/config.toml`。
+`[retry]` 与模型目录共用 `~/.braid/agent/config.toml` 与 `<cwd>/.braid/config.toml`。
 后者按字段覆盖前者，与 `[defaults]`、`[providers.*]` 的合并规则一致；字段写错在
 装配之前报错，消息带文件路径和 `retry.<字段>`。
 
@@ -219,7 +219,7 @@ sequenceDiagram
 
 ### 3.3 一层重试循环
 
-`pi_ai` 的 `OpenAICompatProvider` 对一次 HTTP 请求只发一次，`AgentSession` 的
+`braid_ai` 的 `OpenAICompatProvider` 对一次 HTTP 请求只发一次，`AgentSession` 的
 收尾循环是唯一会重新调用模型的地方。LiteLLM 把 SDK 的 `max_retries` 钉成 0，
 理由与本仓库一致，两层各按 3 次重试，最坏会把一次失败变成 16 次上游调用。
 S24 的 `max_requests_per_run`（默认 200）在 Agent 循环里计数，重试产生的
@@ -236,7 +236,7 @@ S24 的 `max_requests_per_run`（默认 200）在 Agent 循环里计数，重试
 ### 3.5 常见陷阱
 
 - **把配额错误当限流**：`insufficient_quota` 常伪装成 429，重试一次多扣一次调用。
-  `pi_ai/retry.py` 先跑不可重试模式表，再跑瞬时模式表。
+  `braid_ai/retry.py` 先跑不可重试模式表，再跑瞬时模式表。
 - **状态码撞上请求 id**：正则两侧要加字母数字断言，`...429...` 这种 id 不该触发
   重试（上游注释记为 #11057）。
 - **失败尝试进入下一次请求**：`_prepare_retry()` 用 `context_edit(null)` 把失败的
@@ -272,9 +272,9 @@ S24 的 `max_requests_per_run`（默认 200）在 Agent 循环里计数，重试
 
 ```bash
 TMPDIR="$(mktemp -d /Users/roy/Workspace/ppi-tmp/s28-XXXXXX)" uv run pytest \
-  packages/pi-coding-agent/tests/session/test_agent_session_retry.py \
+  packages/braid-coding-agent/tests/session/test_agent_session_retry.py \
   tests/cli/test_print_mode.py \
-  packages/pi-coding-agent/tests/test_retry_settings.py \
+  packages/braid-coding-agent/tests/test_retry_settings.py \
   tests/cli/test_auto_retry.py -q
 ```
 
@@ -286,7 +286,7 @@ TMPDIR="$(mktemp -d /Users/roy/Workspace/ppi-tmp/s28-XXXXXX)" uv run pytest \
 
 ```bash
 TMPDIR="$(mktemp -d /Users/roy/Workspace/ppi-tmp/s28-XXXXXX)" uv run pytest \
-  packages/pi-coding-agent/tests/test_retry_settings.py tests/cli/test_auto_retry.py -q
+  packages/braid-coding-agent/tests/test_retry_settings.py tests/cli/test_auto_retry.py -q
 ```
 
 ```text

@@ -2,7 +2,7 @@
 
 对应切片 **S20**（PLAN §5，P6 可选轨道，交付物**方案 A：最小差分渲染器**）。
 上游参考 `pi/packages/tui`（约 19.7k 行，Tier C，PLAN §2.4 明确"不要求一致，
-允许全部不同"）。本切片新增 `packages/pi-tui`，约 900 行生产代码 + 600 行测试。
+允许全部不同"）。本切片新增 `packages/braid-tui`，约 900 行生产代码 + 600 行测试。
 
 ## 1. 这个切片拥有什么不变量？
 
@@ -41,14 +41,14 @@
 
 ## 4. 如何无网络验证？
 
-62 项离线测试（`uv run pytest packages/pi-tui/tests -q`）：
+62 项离线测试（`uv run pytest packages/braid-tui/tests -q`）：
 
 | 文件 | 数量 | 覆盖 |
 |---|---|---|
 | `test_layout.py` | 18 | 宽字符/ZWJ emoji/ANSI 零宽、CSI/OSC/APC 识别、词法换行（CJK 逐字、拉丁整词、ANSI 跨行）、截断/补齐/列切片 |
 | `test_renderer.py` | 16 | 帧快照（80x24）、幂等、单行变化、追加、收缩、resize 40x10→100x30、宽字符对齐、滚出屏幕回退、光标标记、ScrollView 滚动不全量重绘 |
 | `test_components.py` | 18 | Text 缓存/padding 收缩、Loader 帧循环、Input 键位/滚动/占位符/marker、ScrollView 钳制/follow、Container |
-| `tests/test_import_boundary.py` | 1（新增） | pi_tui 零 pi_* 依赖（子进程探针） |
+| `tests/test_import_boundary.py` | 1（新增） | braid_tui 零 pi_* 依赖（子进程探针） |
 
 PLAN S20 的四条契约各有专门测试：帧输出幂等（`test_second_render_of_same_state_is_empty`）、
 resize 重排不丢内容（`test_resize_reflows_content`）、宽字符列对齐

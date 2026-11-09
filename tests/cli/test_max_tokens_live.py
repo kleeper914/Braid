@@ -1,4 +1,4 @@
-"""S23 真实端点实测：默认输出预算不再截断长回答，``--max-tokens`` 仍能压低它。
+"""真实端点实测：默认输出预算不再截断长回答，``--max-tokens`` 仍能压低它。
 
 ```bash
 uv run --env-file .env pytest tests/cli/test_max_tokens_live.py -m network -q -s
@@ -44,7 +44,7 @@ def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     runs["n"] += 1
     assert runs["n"] <= MAX_RUNS, f"实测请求数超过上限 {MAX_RUNS}，已中止"
     return subprocess.run(
-        [sys.executable, "-m", "pi_coding_agent.cli", *args],
+        [sys.executable, "-m", "braid_coding_agent.cli", *args],
         capture_output=True,
         text=True,
         cwd=ROOT,

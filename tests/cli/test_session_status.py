@@ -1,6 +1,6 @@
-"""S27 REPL：上下文占用与会话状态呈现的进程级端到端（faux 离线）。
+"""REPL：上下文占用与会话状态呈现的进程级端到端（faux 离线）。
 
-进程内测试（``packages/pi-coding-agent/tests/``）固定数据结构与渲染细节；这里验
+进程内测试（``packages/braid-coding-agent/tests/``）固定数据结构与渲染细节；这里验
 四件只有真进程能观察到的事：
 
 1. ``/status`` 与 ``/context`` 从"未知命令"变成可用命令；
@@ -18,9 +18,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-from pi_ai import FakeClock, Usage
-from pi_ai.types import AssistantMessage, TextContent, UserMessage
-from pi_coding_agent.session import SessionManager
+from braid_ai import FakeClock, Usage
+from braid_ai.types import AssistantMessage, TextContent, UserMessage
+from braid_coding_agent.session import SessionManager
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "fixtures" / "scripts" / "hello.json"
@@ -35,7 +35,7 @@ def run_repl(
         [
             sys.executable,
             "-m",
-            "pi_coding_agent.cli",
+            "braid_coding_agent.cli",
             "--repl",
             "--model",
             "faux/faux-1",
@@ -125,7 +125,7 @@ def test_status_matches_the_usage_written_into_the_session_file() -> None:
             [
                 sys.executable,
                 "-m",
-                "pi_coding_agent.cli",
+                "braid_coding_agent.cli",
                 "--repl",
                 "--model",
                 "faux/faux-1",

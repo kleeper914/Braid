@@ -1,4 +1,4 @@
-"""S26 真实端点实测：目录里声明的条目真的能发出请求。
+"""真实端点实测：目录里声明的条目真的能发出请求。
 
 ```bash
 uv run --env-file .env pytest tests/cli/test_model_catalog_live.py -m network -q -s
@@ -58,15 +58,15 @@ def run_cli(
     requests["n"] += 1
     assert requests["n"] <= MAX_REQUESTS, f"实测请求数超过上限 {MAX_REQUESTS}，已中止"
     return subprocess.run(
-        [sys.executable, "-m", "pi_coding_agent.cli", *args],
+        [sys.executable, "-m", "braid_coding_agent.cli", *args],
         capture_output=True,
         text=True,
         cwd=str(project),
         env={
             **os.environ,
             "HOME": str(home),
-            "PI_CODING_AGENT_DIR": str(
-                agent_dir if agent_dir is not None else home / ".pi" / "agent"
+            "BRAID_AGENT_DIR": str(
+                agent_dir if agent_dir is not None else home / ".braid" / "agent"
             ),
         },
         timeout=300.0,
@@ -124,7 +124,7 @@ def test_builtin_entry_serves_a_real_request(tmp_path: Path) -> None:
 @pytest.mark.skipif(not os.environ.get(API_KEY_ENV), reason=f"没有 {API_KEY_ENV}")
 def test_provider_from_config_file_serves_a_real_request(tmp_path: Path) -> None:
     project = tmp_path / "project"
-    config = project / ".pi" / "config.toml"
+    config = project / ".braid" / "config.toml"
     config.parent.mkdir(parents=True)
     config.write_text(textwrap.dedent(ALT_PROVIDER).lstrip(), encoding="utf-8")
 

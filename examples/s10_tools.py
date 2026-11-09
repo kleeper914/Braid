@@ -1,9 +1,9 @@
-"""S10 离线演示：七个编码工具各自"给模型看什么"。
+"""七个编码工具各自"给模型看什么"。
 
     uv run python examples/s10_tools.py
     uv run python examples/s10_tools.py --workspace /path/to/dir
 
-不联网、不需要 API Key。演示六件事：
+不联网、不需要 API Key。演示的内容：
 
 1. **write** 自动建父目录，返回给定的路径原文；
 2. **read** 在 2000 行 / 50KB 处截断，并给出 ``offset=<n>`` 的继续方式；
@@ -24,8 +24,8 @@ import os
 import shutil
 import tempfile
 
-from pi_agent.tools import AgentTool, AgentToolResult
-from pi_coding_agent.tools import (
+from braid_agent.tools import AgentTool, AgentToolResult
+from braid_coding_agent.tools import (
     ToolOutputStore,
     create_bash_tool,
     create_edit_tool,
@@ -91,7 +91,7 @@ async def demo(workspace: str) -> None:
     print(f"工作区：{root}")
 
     # ``bash`` 的完整输出要有归属目录；演示用系统临时目录，退出时删掉。
-    output_dir = tempfile.mkdtemp(prefix="pi-s10-outputs-")
+    output_dir = tempfile.mkdtemp(prefix="braid-s10-outputs-")
     store = ToolOutputStore(output_dir)
     print(f"完整输出目录：{output_dir}")
 
@@ -104,7 +104,7 @@ async def demo(workspace: str) -> None:
     ls = create_ls_tool(root)
 
     print("\n== 1. write：自动建父目录")
-    result = await run(write, path="notes/2026/plan.md", content="# 计划\n\n- 重构 S10\n")
+    result = await run(write, path="notes/2026/plan.md", content="# 计划\n\n- 重构工具层\n")
     print(f"    {text_of(result)}  details={result.details}")
 
     print("\n== 2. read：在 2000 行处截断，并给出继续方式")
@@ -164,7 +164,7 @@ async def demo(workspace: str) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="S10 编码工具集演示")
+    parser = argparse.ArgumentParser(description="编码工具集演示")
     parser.add_argument(
         "--workspace",
         help="演示用的父目录（默认 .scratch/s10-demo）；会在其中创建 s10-demo 子目录",

@@ -1,6 +1,6 @@
-"""S27 协议通道：RPC ``get_state`` 的新字段与 JSON ``agent_settled`` 的累计用量。
+"""协议通道：RPC ``get_state`` 的新字段与 JSON ``agent_settled`` 的累计用量。
 
-``get_state`` 的 golden 保证四组新字段的键与值类型不变，同时逐项检查上游
+``get_state`` 的 golden 保证四组新字段的键与值类型不变，同时逐项检查
 ``RpcSessionState`` 的既有字段一个不少。JSON 模式的两轮对话证明客户端不必自己
 累加 ``message_end``：收尾事件直接给出整段会话的账单。
 """
@@ -130,7 +130,7 @@ def test_json_agent_settled_carries_the_cumulative_usage() -> None:
         [
             sys.executable,
             "-m",
-            "pi_coding_agent.cli",
+            "braid_coding_agent.cli",
             "--mode",
             "json",
             "--model",

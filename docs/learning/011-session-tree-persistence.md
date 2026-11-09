@@ -2,8 +2,8 @@
 
 > 对应 PLAN.md：**S09 会话树与持久化**
 > 上游基线：Pi 1.4.0（见 [source-baseline.md](./source-baseline.md)）
-> 本次范围：`pi_coding_agent/session/entries.py`、`session/projection.py`、`session/manager.py`、
-> `pi_ai/wire.py`（4 个公共辅助）、`fixtures/sessions/basic.jsonl`、`examples/s09_session.py`、
+> 本次范围：`braid_coding_agent/session/entries.py`、`session/projection.py`、`session/manager.py`、
+> `braid_ai/wire.py`（4 个公共辅助）、`fixtures/sessions/basic.jsonl`、`examples/s09_session.py`、
 > 三份离线测试 + 一份实测测试、PARITY P-32 至 P-37
 
 ---
@@ -127,15 +127,15 @@ label 是真实树节点，后继条目可能以 label 为父，直接复制会�
 |---|---|---|
 | `session-manager.ts:43-197`（entry 类型） | `session/entries.py` | 11 种条目 + 头 + `UnknownEntry` 的 dataclass；编码层消息（`CustomMessage`/`BranchSummaryMessage`/`CompactionSummaryMessage`）也在这里 |
 | `core/messages.ts`（自定义角色） | `session/entries.py` | `StorableMessage` / `ProjectedMessage` 两个联合代替 TS 的声明合并 |
-| `entry` 的 JSON 读写（隐式） | `session/entries.py::entry_to_wire / entry_from_wire` | 上游直接 `JSON.stringify` 对象，Python 显式双向映射；嵌套的四种 LLM 角色复用 `pi_ai.wire` |
+| `entry` 的 JSON 读写（隐式） | `session/entries.py::entry_to_wire / entry_from_wire` | 上游直接 `JSON.stringify` 对象，Python 显式双向映射；嵌套的四种 LLM 角色复用 `braid_ai.wire` |
 | `buildContextEntries` / `buildSessionProjection` / `buildSessionContext` / `sessionEntryToContextMessages` | `session/projection.py` | 纯函数，逐行对齐语义 |
 | `SessionManager` 类 + 文件读写 + 迁移 | `session/manager.py` | `create` / `open` / `in_memory` 三个构造入口 |
 | `createBranchedSession` | `manager.py::fork / clone / _branched_session` | 返回新对象而非原地替换（PARITY P-32） |
 | `migrateV1ToV2` / `migrateV2ToV3` | `manager.py::migrate_session_entries` | 作用在 raw dict 上，与上游同序 |
 | `loadEntriesFromFile` | `manager.py::load_entries_from_file` | 坏行策略收紧（PARITY P-33） |
-| `getCurrentSystemMessage`（压缩检查点） | `pi_ai.transcript.get_current_system_message` | S01 已有，直接复用 |
+| `getCurrentSystemMessage`（压缩检查点） | `braid_ai.transcript.get_current_system_message` | S01 已有，直接复用 |
 
-给 `pi_ai/wire.py` 加了 4 个公共辅助：`content_to_wire`、`user_content_from_wire`、
+给 `braid_ai/wire.py` 加了 4 个公共辅助：`content_to_wire`、`user_content_from_wire`、
 `usage_to_wire`、`usage_from_wire`——会话条目（`custom_message`、`context_edit`、
 `usage`、`compaction`）携带的内容/用量形状本来就该由协议层拥有，复制一份块解析
 逻辑只会让两边漂移。
@@ -150,7 +150,7 @@ label 是真实树节点，后继条目可能以 label 为父，直接复制会�
 2. **`UnknownEntry` 显式建模**。上游的零校验在 Python 的类型系统里必须落成一个
    具体类型：保留 id/parentId/timestamp 和原始 wire dict，参与树与索引，不贡献
    上下文，写回时原样输出。这是"旧代码读新文件不炸"的等价物。
-3. **时钟与 id 全部注入**：条目时间戳来自 `pi_ai.Clock`（测试用 `FakeClock` 得到
+3. **时钟与 id 全部注入**：条目时间戳来自 `braid_ai.Clock`（测试用 `FakeClock` 得到
    确定的 ISO 串）；条目 id 与会话 id 各自一个工厂函数，碰撞检查循环与上游一致
    （8 位 hex 重试 100 次退回完整 uuid）。
 4. **fsync 默认开启**（可关）：上游 `appendFileSync` 只到 OS 缓冲；PLAN S09 契约
@@ -206,7 +206,7 @@ label 是真实树节点，后继条目可能以 label 为父，直接复制会�
 ### 4.1 离线测试（74 个用例）
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/session -q
+uv run pytest packages/braid-coding-agent/tests/session -q
 ```
 
 结果：`74 passed in 1.12s`。三份文件分工：
@@ -238,7 +238,7 @@ uv run python examples/s09_session.py --replay fixtures/sessions/basic.jsonl
 ### 4.3 真实端点实测（3 次请求，DeepSeek）
 
 ```bash
-uv run --env-file .env pytest packages/pi-coding-agent/tests/session/test_session_live.py -m network -q -s
+uv run --env-file .env pytest packages/braid-coding-agent/tests/session/test_session_live.py -m network -q -s
 ```
 
 结果：`1 passed in 4.02s`。三次请求的 `usage.input` 是**会话树语义的直接证据**：

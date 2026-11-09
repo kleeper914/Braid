@@ -1,4 +1,4 @@
-"""S06 离线演示：工具调用闭环（顺序执行）。
+"""工具调用闭环（顺序执行）。
 
     uv run python examples/s06_tool_loop.py
     uv run python examples/s06_tool_loop.py --script fixtures/traces/s06_tool_loop/input.json
@@ -6,7 +6,7 @@
 不联网、不需要 API Key：模型用 Faux Provider（脚本化响应），工具用脚本化假工具，
 时钟用 FakeClock，所以事件里的时间戳与耗时都是固定值。
 
-演示三件事：
+演示的内容：
 
 1. **闭环**：模型发出 ``toolCall`` → 循环校验参数、执行工具、把结果作为 ``toolResult``
    消息送回 → 模型基于结果再回答一句。打印完整事件序列，并与 ``events.jsonl`` 对拍。
@@ -24,7 +24,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from pi_agent import (
+from braid_agent import (
     AgentContext,
     AgentEndEvent,
     AgentEvent,
@@ -42,7 +42,7 @@ from pi_agent import (
     TurnStartEvent,
     agent_loop,
 )
-from pi_ai import (
+from braid_ai import (
     AssistantMessage,
     AssistantMessageEvent,
     EnvAuthResolver,
@@ -62,7 +62,7 @@ from pi_ai import (
     faux_message,
     faux_tool_call,
 )
-from pi_ai.types import StopReason
+from braid_ai.types import StopReason
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SCRIPT = ROOT / "fixtures" / "traces" / "s06_tool_loop" / "input.json"
@@ -428,7 +428,7 @@ async def demo_truncated() -> None:
 
 
 async def main() -> None:
-    parser = argparse.ArgumentParser(description="S06 工具调用闭环演示（离线）")
+    parser = argparse.ArgumentParser(description="工具调用闭环演示（离线）")
     parser.add_argument(
         "--script",
         type=Path,

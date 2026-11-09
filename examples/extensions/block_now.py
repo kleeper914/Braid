@@ -2,7 +2,7 @@
 
 用法（需要 .env 里的 DEEPSEEK_API_KEY，与 clock_tool.py 一起加载）：
 
-    uv run --env-file .env python -m pi_coding_agent.cli -p "现在几点？" \\
+    uv run --env-file .env python -m braid_coding_agent.cli -p "现在几点？" \\
         --model deepseek/deepseek-chat --extension examples/extensions/clock_tool.py \\
         --extension examples/extensions/block_now.py --no-session
 
@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pi_agent.types import BeforeToolCallResult
+from braid_agent.types import BeforeToolCallResult
 
 
 def activate(api: Any) -> None:

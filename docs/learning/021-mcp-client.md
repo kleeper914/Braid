@@ -1,7 +1,7 @@
 # 021 — MCP 客户端：把"外部工具服务器"接进 Harness 的最后一块生态拼图
 
 对应切片 **S19**（PLAN §5）。上游参考 `pi/packages/mcp`（约 3.3k 行，Tier B），
-本切片新增 `packages/pi-mcp`，约 1100 行生产代码 + 900 行测试。
+本切片新增 `packages/braid-mcp`，约 1100 行生产代码 + 900 行测试。
 
 ## 1. 原项目如何实现
 
@@ -88,15 +88,15 @@ LLM 接口只收文本和图片。`content.ts` 的 `toLlmContent` 把 MCP 的五
 | `transports/in-memory.ts` + `testing/index.ts` | `tests/memory_transport.py` | 测试传输对，不进包面 |
 | `client.ts` | `client.py` | 客户端全部逻辑 |
 
-包依赖只有 `pi-ai`（`TextContent`/`ImageContent`、`CancelToken`），按 PLAN
-要求不依赖 `pi-agent` 与 `pi-coding-agent`。"McpTool → AgentTool" 的适配层
+包依赖只有 `braid-ai`（`TextContent`/`ImageContent`、`CancelToken`），按 PLAN
+要求不依赖 `braid-agent` 与 `braid-coding-agent`。"McpTool → AgentTool" 的适配层
 属于使用方，`tests/test_mcp_agent.py` 与 `examples/s19_mcp.py` 各带一份
 二十行的实现，上游把等价逻辑放在 coding-agent 的扩展运行时里。
 
 ### 2.2 结构性差异：AbortSignal 换成 CancelToken 之后多了一个轮询任务
 
 TS 的 `AbortSignal` 支持被动监听 abort 事件；本仓库的 `CancelToken`
-（`pi_ai/cancel.py`）是一个只读标志位，没有回调。每个带取消令牌的请求因此
+（`braid_ai/cancel.py`）是一个只读标志位，没有回调。每个带取消令牌的请求因此
 挂一个 20ms 间隔的轮询观察任务，令牌置位后走与超时相同的 `cancelPending`
 路径。代价是取消延迟最高 20ms、每请求多一个任务；收益是与 Harness 其余
 部分的取消语义（"取消是数据"）完全一致，S06 的工具取消令牌可以原样传进来。
@@ -150,7 +150,7 @@ async）。
 ### 4.1 离线契约测试（56 项）
 
 ```bash
-uv run pytest packages/pi-mcp/tests tests/test_mcp_agent.py -q
+uv run pytest packages/braid-mcp/tests tests/test_mcp_agent.py -q
 ```
 
 结果：`56 passed`。分布：

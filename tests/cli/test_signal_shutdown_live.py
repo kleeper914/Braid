@@ -1,4 +1,4 @@
-"""S30 真实端点实测：``SIGTERM`` 打断一次真实回答，会话仍然可恢复。
+"""真实端点实测：``SIGTERM`` 打断一次真实回答，会话仍然可恢复。
 
 会花真钱，默认被 ``-m "not network"`` 排除。运行方式::
 
@@ -27,7 +27,7 @@ from pathlib import Path
 import pytest
 from _rpc_process import ROOT, RpcProcess
 
-from pi_coding_agent.session import SessionManager
+from braid_coding_agent.session import SessionManager
 
 pytestmark = pytest.mark.network
 
@@ -120,7 +120,7 @@ def test_sigterm_during_a_real_stream_leaves_a_resumable_session(tmp_path: Path)
         [
             sys.executable,
             "-m",
-            "pi_coding_agent.cli",
+            "braid_coding_agent.cli",
             "--session",
             str(first_path),
             "-p",

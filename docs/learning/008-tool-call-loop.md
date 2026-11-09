@@ -2,8 +2,8 @@
 
 > 对应 PLAN.md：**S06 工具调用闭环**
 > 上游基线：Pi 1.4.0（见 [source-baseline.md](./source-baseline.md)）
-> 本次范围：`pi_ai/validation.py`、`pi_agent/tools.py`、`pi_agent/types.py` 的工具事件、
-> `pi_agent/loop.py` 的工具批次、`fixtures/traces/s06_tool_loop/`、`examples/s06_tool_loop.py`、
+> 本次范围：`braid_ai/validation.py`、`braid_agent/tools.py`、`braid_agent/types.py` 的工具事件、
+> `braid_agent/loop.py` 的工具批次、`fixtures/traces/s06_tool_loop/`、`examples/s06_tool_loop.py`、
 > 三份测试文件、PARITY P-23 / P-24
 >
 > 后续：S07 在本切片批次结构上加入并发执行、`before`/`after` 钩子与 `terminate`
@@ -169,22 +169,22 @@ validator.Check(args) → 通过则返回 args
 
 | 上游 | Python | 说明 |
 |---|---|---|
-| `agent/src/types.ts` 的 `AgentTool` / `AgentToolResult` / `AgentToolCallOutcome` | `pi_agent/tools.py`（120 行） | 只有数据与回调类型，没有控制流 |
-| `agent/src/types.ts` 的 `tool_execution_*` 事件 | `pi_agent/types.py`（+70 行） | 三类事件进 `AgentEvent` 联合 |
+| `agent/src/types.ts` 的 `AgentTool` / `AgentToolResult` / `AgentToolCallOutcome` | `braid_agent/tools.py`（120 行） | 只有数据与回调类型，没有控制流 |
+| `agent/src/types.ts` 的 `tool_execution_*` 事件 | `braid_agent/types.py`（+70 行） | 三类事件进 `AgentEvent` 联合 |
 | `agent-loop.ts` 的 `executeToolCallsSequential` | `loop.py` 的 `_execute_tool_calls` | 顺序版本 |
 | `agent-loop.ts` 的 `prepareToolCall` + `executePreparedToolCall` + `finalizeExecutedToolCall` | `loop.py` 的 `run_tool_call` | 合成一个函数：S06 没有钩子，收尾无事可做 |
 | `agent-loop.ts` 的 `failToolCallsFromTruncatedMessage` | `loop.py` 的 `_fail_truncated_tool_calls` | 错误文本照抄 |
 | `agent-loop.ts` 的 `createToolResultMessage` / `emitToolResultMessage` | `loop.py` 的 `_tool_result_message` / `_finish_tool_call` | 消息字段一一对应 |
-| `ai/src/utils/validation.ts` 的 `validateToolArguments` | `pi_ai/validation.py`（140 行） | 用 `jsonschema`，去掉类型转换 |
+| `ai/src/utils/validation.ts` 的 `validateToolArguments` | `braid_ai/validation.py`（140 行） | 用 `jsonschema`，去掉类型转换 |
 | `agent-loop.ts` 的 `declareToolChanges` | 无 | S11 |
 
 ### 2.2 七个关键决策
 
-**① 参数校验放在 `pi-ai`，不放在 `pi-agent`。**
+**① 参数校验放在 `braid-ai`，不放在 `braid-agent`。**
 
 工具的 schema 是模型边界协议的一部分（它和工具声明一起发给 Provider），上游同样把它放在
-`@earendil-works/pi-ai`。放到 `pi-agent` 会让"工具声明"与"工具校验"分居两层，S19 接入 MCP
-工具时两边都要改。`pi-ai` 的 `pyproject.toml` 在 S03 就已经声明了 `jsonschema`，这次才用上。
+`@earendil-works/braid-ai`。放到 `braid-agent` 会让"工具声明"与"工具校验"分居两层，S19 接入 MCP
+工具时两边都要改。`braid-ai` 的 `pyproject.toml` 在 S03 就已经声明了 `jsonschema`，这次才用上。
 
 **② `run_tool_call` 是一个公开函数，尽管现在只有一个调用点。**
 
@@ -227,7 +227,7 @@ UI 不需要区分两种空值形态。
 | `AgentTool` 有 `output_schema` / `execution_mode` | 都没有 | `output_schema` 没有调用方（没有代码校验 `structured_content`）；`execution_mode` 属于 S07，S06 固定串行，字段存在但被忽略比不存在更误导 |
 | `AgentToolResult` 有 `terminate` | 没有 | 早停的语义是"整批所有结果都为 true 才生效"，属于 S07；S06 缺了这半条规则会让调用方以为设置它就有效 |
 | `run_tool_call(toolCall, options: RunToolCallOptions)` | `run_tool_call(tool_call, *, tools, clock, signal, on_update)` | `RunToolCallOptions` 里的 `assistantMessage` 与 `context` 只给钩子用，S06 没有钩子。多一个 dataclass 会把未使用的字段固化进公开 API |
-| `pi_agent/tools.py` 同时放类型与执行 | 只放类型，执行在 `loop.py` | 上游把 `runToolCall` 放在 `agent-loop.ts`；执行要读配置（时钟、signal、事件接收器），放进类型模块会形成反向依赖 |
+| `braid_agent/tools.py` 同时放类型与执行 | 只放类型，执行在 `loop.py` | 上游把 `runToolCall` 放在 `agent-loop.ts`；执行要读配置（时钟、signal、事件接收器），放进类型模块会形成反向依赖 |
 | 工具声明（`tools_added`）由循环维护 | 由调用方写进系统消息 | `declareToolChanges` 的差异计算属于 S11。S06 的 `AgentContext.tools` 只表示"能执行什么"，"声明了什么"由转录决定 |
 
 ### 2.4 与 Pi 的行为差异
@@ -242,10 +242,10 @@ S07 改为默认并发时删除）：
 
 | 文件 | 行数 | 构成 |
 |---|---:|---|
-| `pi_agent/tools.py` | 120 | 模块文档 40 + 三个类型 + 五个类型别名 |
-| `pi_agent/loop.py` | 685（+285 / -27） | 工具批次 210 + 回合循环改写 60 + 原有部分 |
-| `pi_agent/types.py` | 325（+70 / -2） | 三类工具事件 + `AgentContext.tools` |
-| `pi_ai/validation.py` | 140 | 模块文档 35 + 校验 40 + 错误格式化 40 |
+| `braid_agent/tools.py` | 120 | 模块文档 40 + 三个类型 + 五个类型别名 |
+| `braid_agent/loop.py` | 685（+285 / -27） | 工具批次 210 + 回合循环改写 60 + 原有部分 |
+| `braid_agent/types.py` | 325（+70 / -2） | 三类工具事件 + `AgentContext.tools` |
+| `braid_ai/validation.py` | 140 | 模块文档 35 + 校验 40 + 错误格式化 40 |
 | `test_agent_loop_tools.py` | 747 | 25 个用例 + 装配 |
 | `test_agent_loop_tools_live.py` | 265 | 1 个真实端点用例（2 次请求） |
 | `test_agent_loop_trace.py` | 360 | 两个场景的同一个回放器 |
@@ -339,15 +339,15 @@ S07 要在不改变事件契约的前提下引入并发。S06 的结构为它留
 ### 4.1 命令与真实输出
 
 ```bash
-$ uv run pytest packages/pi-ai/tests/test_validation.py -q
+$ uv run pytest packages/braid-ai/tests/test_validation.py -q
 ...........                                                              [100%]
 11 passed in 0.30s
 
-$ uv run pytest packages/pi-agent/tests/test_agent_loop_tools.py -q
+$ uv run pytest packages/braid-agent/tests/test_agent_loop_tools.py -q
 .........................                                                [100%]
 25 passed in 0.42s
 
-$ uv run pytest packages/pi-agent/tests/test_agent_loop_trace.py -q
+$ uv run pytest packages/braid-agent/tests/test_agent_loop_trace.py -q
 ..                                                                       [100%]
 2 passed in 0.40s
 ```
@@ -413,7 +413,7 @@ Received arguments:
 真实端点（DeepSeek `deepseek-chat`，`max_tokens=256`）。实测分两轮，每轮 2 次请求：
 
 ```bash
-$ uv run --env-file .env pytest packages/pi-agent/tests/test_agent_loop_tools_live.py -m network -q -s
+$ uv run --env-file .env pytest packages/braid-agent/tests/test_agent_loop_tools_live.py -m network -q -s
 
 [live] events=37 updates=21 tool_calls=1 city='北京' duration_ms=0 prompt_tokens=330+399 (cache_read 128+256) output=38+8 answer='北京现在晴，气温21℃。'
 .
@@ -457,7 +457,7 @@ uv run pytest -q               295 passed, 3 deselected in 3.10s
 | 批内执行（S06 固定串行；S07 起默认并发，该用例改为断言并发） | `test_multiple_tool_calls_run_concurrently` |
 | 事件与转录隔离 | `test_tool_events_are_snapshots`、`test_tool_result_is_copied_into_the_transcript`、`test_async_event_sink_cannot_corrupt_the_tool_result` |
 | 无论 `stop` 还是 `toolUse`，有工具调用就执行 | `test_tool_calls_are_honored_regardless_of_stop_reason` |
-| 参数校验的路径格式、`root` 标签、排序、类型严格 | `packages/pi-ai/tests/test_validation.py` 全部 11 个用例 |
+| 参数校验的路径格式、`root` 标签、排序、类型严格 | `packages/braid-ai/tests/test_validation.py` 全部 11 个用例 |
 | 两个场景的事件流逐字段一致 | `test_trace_matches_golden[s05_text]`、`[s06_tool_loop]` |
 | 真实端点上的工具声明、参数累积、结果回传 | `test_live_tool_round_trip` |
 

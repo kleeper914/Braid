@@ -2,7 +2,7 @@
 
 用法（需要 .env 里的 DEEPSEEK_API_KEY）：
 
-    uv run --env-file .env python -m pi_coding_agent.cli -p "现在几点？" \\
+    uv run --env-file .env python -m braid_coding_agent.cli -p "现在几点？" \\
         --model deepseek/deepseek-chat --extension examples/extensions/clock_tool.py --no-session
 
 时间固定：实测断言的是"模型调用了扩展注册的工具、拿到了结果"，与真实时钟无关。
@@ -13,8 +13,8 @@ from __future__ import annotations
 from collections.abc import Awaitable
 from typing import Any
 
-from pi_agent import AgentTool, AgentToolResult
-from pi_ai.types import JsonValue, TextContent
+from braid_agent import AgentTool, AgentToolResult
+from braid_ai.types import JsonValue, TextContent
 
 
 async def execute(

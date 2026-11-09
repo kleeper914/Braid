@@ -2,8 +2,8 @@
 
 > 对应 PLAN.md：**S08 有状态 Agent**
 > 上游基线：Pi 1.4.0（见 [source-baseline.md](./source-baseline.md)）
-> 本次范围：`pi_agent/queues.py`（队列原语）、`pi_agent/types.py`（状态、回合决策、
-> 队列轮询点）、`pi_agent/loop.py`（双层回合循环）、`pi_agent/agent.py`（`Agent`）、
+> 本次范围：`braid_agent/queues.py`（队列原语）、`braid_agent/types.py`（状态、回合决策、
+> 队列轮询点）、`braid_agent/loop.py`（双层回合循环）、`braid_agent/agent.py`（`Agent`）、
 > `examples/s08_steering.py`、四份测试、PARITY P-27 至 P-31
 
 ---
@@ -11,7 +11,7 @@
 ## 0. 这次改动换来了什么
 
 S05 到 S07 的循环是一次性的：给一组 prompt，跑到底，返回消息列表。调用方要想继续对话，
-只能自己把结果拼回上下文再调一次。S08 之后，`pi_agent.Agent` 是一个长期存在的对象：
+只能自己把结果拼回上下文再调一次。S08 之后，`braid_agent.Agent` 是一个长期存在的对象：
 它持有转录，可以被订阅，还能在模型干活时插入新指令、被打断，或者等到真正空闲。
 
 | 能力 | 之前 | 现在 |
@@ -168,13 +168,13 @@ flowchart TD
 
 | 上游 | Python | 说明 |
 |---|---|---|
-| `agent.ts` 的 `PendingMessageQueue` | `pi_agent/queues.py` | 独立成文件：它有 `Agent` 和单测两个消费点 |
-| `agent.ts` 的 `Agent` | `pi_agent/agent.py` | `Listener`、`default_convert_to_llm` 一并导出 |
-| `types.ts` 的 `AgentState` | `pi_agent/types.py` | getter/setter 属性换成 property |
-| `types.ts` 的 `AgentTurnContext` / `FinishTurn` | `pi_agent/types.py` | 决策用 `Literal["end", "continue"]` |
-| `types.ts` 的 `getSteeringMessages` / `getFollowUpMessages` | `pi_agent/types.py` 的 `MessagePoller` | 两个钩子共用一个类型 |
-| `agent-loop.ts` 的 `runLoop` | `pi_agent/loop.py` 的 `_run_loop` | 结构一一对应 |
-| `agent.ts` 的 `handleRunFailure` | `pi_agent/agent.py` 的 `_handle_run_failure` | 消息形状与流边界一致（P-19） |
+| `agent.ts` 的 `PendingMessageQueue` | `braid_agent/queues.py` | 独立成文件：它有 `Agent` 和单测两个消费点 |
+| `agent.ts` 的 `Agent` | `braid_agent/agent.py` | `Listener`、`default_convert_to_llm` 一并导出 |
+| `types.ts` 的 `AgentState` | `braid_agent/types.py` | getter/setter 属性换成 property |
+| `types.ts` 的 `AgentTurnContext` / `FinishTurn` | `braid_agent/types.py` | 决策用 `Literal["end", "continue"]` |
+| `types.ts` 的 `getSteeringMessages` / `getFollowUpMessages` | `braid_agent/types.py` 的 `MessagePoller` | 两个钩子共用一个类型 |
+| `agent-loop.ts` 的 `runLoop` | `braid_agent/loop.py` 的 `_run_loop` | 结构一一对应 |
+| `agent.ts` 的 `handleRunFailure` | `braid_agent/agent.py` 的 `_handle_run_failure` | 消息形状与流边界一致（P-19） |
 
 ### 2.2 关键实现选择
 
@@ -255,7 +255,7 @@ uv run ruff check . && uv run ruff format --check . && uv run pyright
 # → All checks passed! / 54 files already formatted / 0 errors
 
 # 真实端点（.env 提供密钥，3 次请求预算）
-uv run --env-file .env pytest packages/pi-agent/tests/test_agent_state_live.py -m network -q -s
+uv run --env-file .env pytest packages/braid-agent/tests/test_agent_state_live.py -m network -q -s
 # → 2 passed
 #   [live] 回合=2 首答='好' 追问后='42' usage=input:23->40
 #   [live] 增量数=2 stop_reason=aborted error='Request was aborted'

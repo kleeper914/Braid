@@ -55,7 +55,7 @@ Aider 的 `--encoding` 由 PR #58 引入，默认值 `utf-8`，读写共用同�
   <https://github.com/Aider-AI/aider/blob/61165164d8014c76eadefdab81aa281225564be4/aider/io.py>
 - Aider PR #58 <https://github.com/Aider-AI/aider/pull/58>
 - `isbinaryfile` README <https://github.com/gjtorikian/isBinaryFile>
-- 本仓库 `packages/pi-coding-agent/src/pi_coding_agent/tools/grep.py:49-50`
+- 本仓库 `packages/braid-coding-agent/src/braid_coding_agent/tools/grep.py:49-50`
 
 ### 1.3 三条共同点
 
@@ -92,10 +92,10 @@ S29 的形状由这三条决定：默认 `utf-8` 且严格解码、`encoding` �
 
 | 文件 | 改动 |
 |---|---|
-| `packages/pi-coding-agent/src/pi_coding_agent/tools/edit.py` | `DEFAULT_EDIT_ENCODING`；`encoding` 进 schema 与工具描述；`decode_edit_source()` / `encode_edit_content()`；`execute` 改用严格解码与 `write_bytes`；`details.encoding` |
-| `packages/pi-coding-agent/src/pi_coding_agent/tools/operations.py` | `FileOperations` 增加 `write_bytes`；`LocalFileOperations` 实现 `_write_bytes`（二进制覆盖写） |
-| `packages/pi-coding-agent/tests/tools/test_edit.py` | 新增 15 条：UTF-8 往返、BOM/CRLF、GBK、Shift-JIS、Latin-1、非法字节、NUL、未知编码、空编码、替换文本无法编码、schema、纯函数 |
-| `packages/pi-coding-agent/tests/tools/test_operations.py` | `MemoryFileOperations` 补 `write_bytes`；新增一条「GBK 字节穿过协议仍按 GBK 写回」 |
+| `packages/braid-coding-agent/src/braid_coding_agent/tools/edit.py` | `DEFAULT_EDIT_ENCODING`；`encoding` 进 schema 与工具描述；`decode_edit_source()` / `encode_edit_content()`；`execute` 改用严格解码与 `write_bytes`；`details.encoding` |
+| `packages/braid-coding-agent/src/braid_coding_agent/tools/operations.py` | `FileOperations` 增加 `write_bytes`；`LocalFileOperations` 实现 `_write_bytes`（二进制覆盖写） |
+| `packages/braid-coding-agent/tests/tools/test_edit.py` | 新增 15 条：UTF-8 往返、BOM/CRLF、GBK、Shift-JIS、Latin-1、非法字节、NUL、未知编码、空编码、替换文本无法编码、schema、纯函数 |
+| `packages/braid-coding-agent/tests/tools/test_operations.py` | `MemoryFileOperations` 补 `write_bytes`；新增一条「GBK 字节穿过协议仍按 GBK 写回」 |
 | `tests/cli/test_edit_utf8_live.py` | 真实端点实测，两条用例，整份 4 次请求，硬上限 5 次 |
 | `PARITY.md` | 新增 P-126 至 P-129 |
 | `plan/2026-10-30-existing-defects.md` | S29 修复记录与状态 |
@@ -124,7 +124,7 @@ flowchart TD
 ```
 
 所有失败分支都汇到同一个出口：`EditError` 由 Agent 循环转成 `is_error=True` 的工具结果
-（`packages/pi-agent/src/pi_agent/loop.py:836-844`），模型能读到原因，文件一次都没有被打开写。
+（`packages/braid-agent/src/braid_agent/loop.py:836-844`），模型能读到原因，文件一次都没有被打开写。
 
 ### 2.4 四类失败
 
@@ -193,8 +193,8 @@ Python 函数参数，模型看不见，等于没有。实测第二条用例里 
 ### 4.1 离线测试
 
 ```bash
-uv run pytest -q packages/pi-coding-agent/tests/tools/test_edit.py \
-  packages/pi-coding-agent/tests/tools/test_operations.py
+uv run pytest -q packages/braid-coding-agent/tests/tools/test_edit.py \
+  packages/braid-coding-agent/tests/tools/test_operations.py
 ```
 
 ```text

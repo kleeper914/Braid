@@ -1,5 +1,4 @@
 # 唯一入口：所有检查都通过 uv 运行，保证与本机全局环境无关。
-# 目标定义见 PLAN.md S00。
 
 .DEFAULT_GOAL := verify
 

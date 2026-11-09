@@ -1,4 +1,4 @@
-"""S32 完整输出的落盘位置、数量上限与保留期：进程边界上的可观察行为（faux，离线）。
+"""完整输出的落盘位置、数量上限与保留期：进程边界上的可观察行为（faux，离线）。
 
 五组断言：
 
@@ -12,7 +12,7 @@
 5. **内存会话**：``--no-session`` 的进程退出后，输出目录整个不存在——
    与"进程退出后目录为空"的验收条款对应。
 
-清扫与上限都在进程边界上验证：库层用例在 ``packages/pi-coding-agent/tests/tools/
+清扫与上限都在进程边界上验证：库层用例在 ``packages/braid-coding-agent/tests/tools/
 test_output_store.py``，这里只证明产品装配把它们接上了。
 """
 
@@ -48,7 +48,7 @@ def sessions(workdir: Path) -> Path:
 
 def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-m", "pi_coding_agent.cli", *args],
+        [sys.executable, "-m", "braid_coding_agent.cli", *args],
         capture_output=True,
         text=True,
         cwd=ROOT,
@@ -143,7 +143,7 @@ def test_resuming_a_session_prunes_the_output_directory(workdir: Path, sessions:
 
     dummies = []
     for index in range(KEPT_FILES + 3):
-        dummy = outputs / f"pi-bash-old-{index:02d}.log"
+        dummy = outputs / f"braid-bash-old-{index:02d}.log"
         dummy.write_text("x", encoding="utf-8")
         dummies.append(dummy)
 
@@ -176,7 +176,7 @@ def test_resuming_a_session_prunes_the_output_directory(workdir: Path, sessions:
 def test_expired_session_outputs_are_swept_on_startup(workdir: Path, sessions: Path) -> None:
     stale = sessions / "old-session" / "outputs"
     stale.mkdir(parents=True)
-    (stale / "pi-bash-1.log").write_text("old", encoding="utf-8")
+    (stale / "braid-bash-1.log").write_text("old", encoding="utf-8")
     old = time.time() - 30 * SECONDS_PER_DAY
     os.utime(stale, (old, old))
 
@@ -190,14 +190,14 @@ def test_expired_session_outputs_are_swept_on_startup(workdir: Path, sessions: P
 def test_keep_tool_output_preserves_expired_directories(workdir: Path, sessions: Path) -> None:
     stale = sessions / "old-session" / "outputs"
     stale.mkdir(parents=True)
-    (stale / "pi-bash-1.log").write_text("old", encoding="utf-8")
+    (stale / "braid-bash-1.log").write_text("old", encoding="utf-8")
     old = time.time() - 30 * SECONDS_PER_DAY
     os.utime(stale, (old, old))
 
     result = run_big_output(workdir, sessions, "--keep-tool-output")
     assert result.returncode == 0, result.stderr
 
-    assert (stale / "pi-bash-1.log").read_text(encoding="utf-8") == "old"
+    assert (stale / "braid-bash-1.log").read_text(encoding="utf-8") == "old"
 
 
 # ------------------------------------------------------------------ 内存会话

@@ -91,7 +91,7 @@ flowchart TD
 
 | 上游 | Python | 说明 |
 |---|---|---|
-| `extensions/types.ts`（公开面） | `pi_coding_agent/extensions/api.py` | 事件/结果类型、`ExtensionAPI`、`ExtensionRuntime` |
+| `extensions/types.ts`（公开面） | `braid_coding_agent/extensions/api.py` | 事件/结果类型、`ExtensionAPI`、`ExtensionRuntime` |
 | `extensions/loader.ts`（装载 + API 工厂） | `extensions/runner.py`（`load` / `load_module`） | 按文件路径导入，模块级 `activate(api)` |
 | `extensions/runner.ts`（分发） | `extensions/runner.py`（`emit*` 六个方法） | 快照分发、错误隔离 |
 | `agent-session.ts:652`（工具钩子接线） | `session/agent_session.py`（`_install_tool_hooks`） | 会话持有这两个钩子 |
@@ -164,7 +164,7 @@ flowchart LR
 ### 4.1 离线契约测试（26 项）
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/extensions -q
+uv run pytest packages/braid-coding-agent/tests/extensions -q
 ```
 
 ```text
@@ -216,7 +216,7 @@ uv run python examples/s18_extension.py
 **实测 1 —— 扩展注册的工具被真实模型调用：**
 
 ```bash
-uv run --env-file .env python -m pi_coding_agent.cli \
+uv run --env-file .env python -m braid_coding_agent.cli \
   -p "现在几点？请调用 now 工具查询后告诉我。" \
   --model deepseek/deepseek-chat \
   --extension examples/extensions/clock_tool.py --no-session
@@ -231,7 +231,7 @@ uv run --env-file .env python -m pi_coding_agent.cli \
 **实测 2 —— 扩展改的提示词被遵守：**
 
 ```bash
-uv run --env-file .env python -m pi_coding_agent.cli \
+uv run --env-file .env python -m braid_coding_agent.cli \
   -p "用一句话介绍什么是会话树。" \
   --model deepseek/deepseek-chat \
   --extension examples/extensions/style_rules.py --no-session
@@ -248,7 +248,7 @@ uv run --env-file .env python -m pi_coding_agent.cli \
 **实测 3 —— 扩展拦截真实工具调用：**
 
 ```bash
-uv run --env-file .env python -m pi_coding_agent.cli \
+uv run --env-file .env python -m braid_coding_agent.cli \
   -p "现在几点？请调用 now 工具查询。" \
   --model deepseek/deepseek-chat \
   --extension examples/extensions/clock_tool.py \
@@ -268,12 +268,12 @@ uv run --env-file .env python -m pi_coding_agent.cli \
 **附：装载失败快速退出**（无真实请求）：
 
 ```bash
-uv run python -m pi_coding_agent.cli -p "x" --model faux/faux-1 \
+uv run python -m braid_coding_agent.cli -p "x" --model faux/faux-1 \
   --script fixtures/scripts/hello.json --extension /nope/missing.py --no-session
 ```
 
 ```text
-pi-py: 扩展文件不存在: /nope/missing.py
+braid: 扩展文件不存在: /nope/missing.py
 exit=1
 ```
 
@@ -302,25 +302,25 @@ All checks passed!                     （ruff check / format --check）
 
 ```text
 新增
-  packages/pi-coding-agent/src/pi_coding_agent/extensions/__init__.py
-  packages/pi-coding-agent/src/pi_coding_agent/extensions/api.py
-  packages/pi-coding-agent/src/pi_coding_agent/extensions/runner.py
-  packages/pi-coding-agent/tests/extensions/{conftest.py, harness.py, test_api.py, test_hooks.py, test_session.py}
+  packages/braid-coding-agent/src/braid_coding_agent/extensions/__init__.py
+  packages/braid-coding-agent/src/braid_coding_agent/extensions/api.py
+  packages/braid-coding-agent/src/braid_coding_agent/extensions/runner.py
+  packages/braid-coding-agent/tests/extensions/{conftest.py, harness.py, test_api.py, test_hooks.py, test_session.py}
   examples/s18_extension.py
   examples/extensions/{clock_tool.py, style_rules.py, block_now.py}
   docs/learning/020-extensions.md
 
 修改
-  packages/pi-agent/src/pi_agent/agent.py                （before/after 工具钩子的读写属性）
-  packages/pi-coding-agent/src/pi_coding_agent/session/agent_session.py
+  packages/braid-agent/src/braid_agent/agent.py                （before/after 工具钩子的读写属性）
+  packages/braid-coding-agent/src/braid_coding_agent/session/agent_session.py
       （extensions 参数、工具刷新、钩子接线、before_agent_start、压缩闸门、错误事件、shutdown）
-  packages/pi-coding-agent/src/pi_coding_agent/session/manager.py
+  packages/braid-coding-agent/src/braid_coding_agent/session/manager.py
       （append_compaction 增加 from_hook：扩展提供的摘要在会话文件里留痕）
-  packages/pi-coding-agent/src/pi_coding_agent/session/__init__.py（惰性导出两个新事件）
-  packages/pi-coding-agent/src/pi_coding_agent/modes/json_mode.py（extension_error wire 事件）
-  packages/pi-coding-agent/src/pi_coding_agent/modes/repl.py（扩展命令分发与 /help）
-  packages/pi-coding-agent/src/pi_coding_agent/modes/repl_commands.py（解析表接受额外命令）
-  packages/pi-coding-agent/src/pi_coding_agent/render/stream.py（扩展失败提示行）
-  packages/pi-coding-agent/src/pi_coding_agent/cli.py（--extension 装载）
+  packages/braid-coding-agent/src/braid_coding_agent/session/__init__.py（惰性导出两个新事件）
+  packages/braid-coding-agent/src/braid_coding_agent/modes/json_mode.py（extension_error wire 事件）
+  packages/braid-coding-agent/src/braid_coding_agent/modes/repl.py（扩展命令分发与 /help）
+  packages/braid-coding-agent/src/braid_coding_agent/modes/repl_commands.py（解析表接受额外命令）
+  packages/braid-coding-agent/src/braid_coding_agent/render/stream.py（扩展失败提示行）
+  packages/braid-coding-agent/src/braid_coding_agent/cli.py（--extension 装载）
   docs/learning/README.md、PARITY.md
 ```

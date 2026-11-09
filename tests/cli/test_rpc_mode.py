@@ -1,6 +1,6 @@
-"""S17 RPC：进程级端到端（faux 离线，真管道）。
+"""RPC：进程级端到端（faux 离线，真管道）。
 
-进程内测试（``packages/pi-coding-agent/tests/modes/test_rpc.py``）覆盖命令分发与
+进程内测试（``packages/braid-coding-agent/tests/modes/test_rpc.py``）覆盖命令分发与
 记录形状；这里只验四件只有**真进程 + 真管道**才能观察到的事：
 
 1. **framing**：一行一条 JSON，stdout 上没有任何别的东西（没有 header、没有日志、
@@ -74,7 +74,7 @@ def test_prompt_response_arrives_before_the_events_it_started() -> None:
     # 没有会话头：那是单发进程的契约。
     assert "session" not in order
     assert settled["aborted"] is False
-    assert text_of(assistant_messages(rpc.records)[-1]) == "你好！我是 ppi 的 faux 模型。"
+    assert text_of(assistant_messages(rpc.records)[-1]) == "你好！我是 Braid 的 faux 模型。"
     assert rpc.records[0]["data"] == {"disposition": "started"}
 
 
@@ -166,7 +166,7 @@ def test_rejects_print_mode_and_positional_prompts() -> None:
     base = [
         sys.executable,
         "-m",
-        "pi_coding_agent.cli",
+        "braid_coding_agent.cli",
         "--mode",
         "rpc",
         "--model",

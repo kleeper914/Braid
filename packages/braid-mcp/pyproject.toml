@@ -1,0 +1,16 @@
+[project]
+name = "braid-mcp"
+version = "0.1.0"
+description = "MCP 客户端：JSON-RPC 2.0、initialize 握手、tools/list、tools/call"
+requires-python = ">=3.12"
+# 只依赖 braid-ai 的内容块类型与取消令牌，保持客户端与会话层解耦。
+# typing-extensions 提供 3.12 上的 TypeIs（3.13 才进标准库）。
+dependencies = ["braid-ai", "typing-extensions>=4.10"]
+
+[tool.uv.sources]
+# 显式声明依赖来自同一 workspace，避免去索引里找同名发行包。
+braid-ai = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"

@@ -2,8 +2,8 @@
 
 > 对应 PLAN.md：**S05 最小 Agent Loop（无工具）**
 > 上游基线：Pi 1.4.0（见 [source-baseline.md](./source-baseline.md)）
-> 本次范围：`pi_agent/types.py`、`pi_agent/loop.py`、`pi_agent/__init__.py`、
-> `packages/pi-agent/tests/test_agent_loop_text.py`、`test_agent_loop_trace.py`、
+> 本次范围：`braid_agent/types.py`、`braid_agent/loop.py`、`braid_agent/__init__.py`、
+> `packages/braid-agent/tests/test_agent_loop_text.py`、`test_agent_loop_trace.py`、
 > `test_agent_loop_live.py`、`fixtures/traces/s05_text/`、`examples/s05_text.py`、
 > PARITY P-19 ~ P-21
 
@@ -133,9 +133,9 @@ message_start(failure) → message_end(failure) → turn_end(failure) → agent_
 
 | 上游 | Python | 说明 |
 |---|---|---|
-| `agent/src/types.ts` 的 `AgentContext` / `AgentLoopConfig` / `AgentEvent` | `pi_agent/types.py`（257 行） | 只留 S05 需要的字段与七个事件类 |
-| `agent/src/types.ts` 的 `AgentMessage`（声明合并） | `pi_agent/types.py` 的 `AgentMessage` | 改用联合类型，见 §2.2-1 |
-| `agent-loop.ts` 的 `agentLoop` / `agentLoopContinue` | `pi_agent/loop.py` 的 `agent_loop` / `agent_loop_continue`（427 行） | 事件流包装 + 后台任务 |
+| `agent/src/types.ts` 的 `AgentContext` / `AgentLoopConfig` / `AgentEvent` | `braid_agent/types.py`（257 行） | 只留 S05 需要的字段与七个事件类 |
+| `agent/src/types.ts` 的 `AgentMessage`（声明合并） | `braid_agent/types.py` 的 `AgentMessage` | 改用联合类型，见 §2.2-1 |
+| `agent-loop.ts` 的 `agentLoop` / `agentLoopContinue` | `braid_agent/loop.py` 的 `agent_loop` / `agent_loop_continue`（427 行） | 事件流包装 + 后台任务 |
 | `agent-loop.ts` 的 `runAgentLoop` / `runLoop` / `streamAssistantResponse` | `run_agent_loop` / `_run_turn` / `_stream_assistant_response` | 无工具版本 |
 | `agent.ts` 的 `handleRunFailure` | `loop.py` 的 `_emit_run_failure` | 位置换了，规则不变，见 §2.2-2 |
 | `agent-loop.ts` 的 `declareToolChanges` / `executeToolCalls` | 无 | S06 与 S11 |
@@ -153,7 +153,7 @@ PLAN S05 写的是"`AgentMessage` 要允许应用自定义角色"，上游用 Ty
 | `@property def role(self) -> str` | 实现方把 `role` 声明成 `ClassVar`，与 `protocol` 里的实例属性不匹配 |
 | `role: ClassVar[str]` | `ClassVar` 同样按可变处理，`Literal["assistant"]` 仍然不是 `str` |
 
-根因是 `pi_ai.types` 的判别量是 `ClassVar[Literal["assistant"]]`（PARITY P-06），它比协议里声明的类型窄，可变属性不接受窄化。最终采用与上游同构的形状：
+根因是 `braid_ai.types` 的判别量是 `ClassVar[Literal["assistant"]]`（PARITY P-06），它比协议里声明的类型窄，可变属性不接受窄化。最终采用与上游同构的形状：
 
 ```python
 class CustomAgentMessage(Protocol):
@@ -214,8 +214,8 @@ S08 的 `Agent` 会直接调用 `run_agent_loop` 并保留自己的 `try/except`
 
 | 文件 | 行数 | 构成 |
 |---|---:|---|
-| `pi_agent/types.py` | 257 | 模块文档 40 + 类型与协议 60 + 七个事件 130 + 导出 |
-| `pi_agent/loop.py` | 427 | 模块文档 45 + 四个入口 110 + 回合与流 120 + 失败收尾 70 + 内部工具 80 |
+| `braid_agent/types.py` | 257 | 模块文档 40 + 类型与协议 60 + 七个事件 130 + 导出 |
+| `braid_agent/loop.py` | 427 | 模块文档 45 + 四个入口 110 + 回合与流 120 + 失败收尾 70 + 内部工具 80 |
 | `test_agent_loop_text.py` | 456 | 13 个用例 + 装配用的 Harness |
 | `test_agent_loop_trace.py` | 219 | fixture 装载、事件投影、golden 比对 |
 | `test_agent_loop_live.py` | 202 | 2 个真实端点用例（3 次请求） |
@@ -277,11 +277,11 @@ turn_end { message: stop_reason=stop | error | aborted, toolResults }
 ### 4.1 命令与真实输出
 
 ```bash
-$ uv run pytest packages/pi-agent/tests/test_agent_loop_text.py -q
+$ uv run pytest packages/braid-agent/tests/test_agent_loop_text.py -q
 .............                                                            [100%]
 13 passed in 0.09s
 
-$ uv run pytest packages/pi-agent/tests/test_agent_loop_trace.py -q
+$ uv run pytest packages/braid-agent/tests/test_agent_loop_trace.py -q
 .                                                                        [100%]
 1 passed in 0.12s
 
@@ -312,12 +312,12 @@ golden 对拍：12 个事件，类型序列一致
 真实端点（DeepSeek `deepseek-chat`，`max_tokens=64`）。实测分三轮，每轮不超过 3 次请求，合计 6 次：第一轮 3 次（单回合用例通过，两回合用例挂在一条写错的断言上），第二轮 2 次（改完断言后通过），第三轮 1 次（补打用量输出）。
 
 ```bash
-$ uv run --env-file .env pytest packages/pi-agent/tests/test_agent_loop_live.py -m network -q -k single_turn -s
+$ uv run --env-file .env pytest packages/braid-agent/tests/test_agent_loop_live.py -m network -q -k single_turn -s
 [live] events=24 updates=16 chars=26 usage=input:19 output:14 duration_ms=1072
 .
 1 passed, 1 deselected in 1.19s
 
-$ uv run --env-file .env pytest packages/pi-agent/tests/test_agent_loop_live.py -m network -q -k second_turn
+$ uv run --env-file .env pytest packages/braid-agent/tests/test_agent_loop_live.py -m network -q -k second_turn
 .                                                                        [100%]
 1 passed, 1 deselected in 1.29s
 ```

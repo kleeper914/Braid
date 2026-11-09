@@ -1,4 +1,4 @@
-"""S23 输出预算：``--max-tokens`` 真的走进了请求参数（进程级，faux）。
+"""输出预算：``--max-tokens`` 真的走进了请求参数（进程级，faux）。
 
 输出预算不出现在事件流里，所以断言必须绕一圈：faux 脚本的 ``echo_max_tokens`` 步骤
 把收到的 ``SimpleStreamOptions.max_tokens`` 写进回答文本。于是"CLI 参数 → 装配 →
@@ -7,7 +7,7 @@ Provider 选项"整条链路在进程边界上可见。
 四组断言：
 
 1. 不给参数 → Provider 收到 ``None``，请求体取模型目录值（目录优先级由
-   ``packages/pi-ai/tests/providers/test_openai_compat.py`` 的两条用例钉住）；
+   ``packages/braid-ai/tests/providers/test_openai_compat.py`` 的两条用例钉住）；
 2. ``--max-tokens 128`` → Provider 收到 ``128``，覆盖目录值；
 3. JSON 模式同样生效：参数属于会话装配，与输出模式无关；
 4. 取值不是正整数、或者干脆没给值 → 退出码 1、stdout 为空、诊断在 stderr。
@@ -27,7 +27,7 @@ BASE_ARGS = ["--model", "faux/faux-1", "--script", str(ECHO), "--no-session"]
 
 def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-m", "pi_coding_agent.cli", *args],
+        [sys.executable, "-m", "braid_coding_agent.cli", *args],
         capture_output=True,
         text=True,
         cwd=ROOT,

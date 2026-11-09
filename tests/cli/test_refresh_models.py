@@ -1,4 +1,4 @@
-"""S34 端点刷新：``--refresh-models`` 拉清单、写缓存、下次启动离线复用（进程级）。
+"""端点刷新：``--refresh-models`` 拉清单、写缓存、下次启动离线复用（进程级）。
 
 端点由测试自己在本地起一个 HTTP 服务（只实现 ``GET /v1/models``），所以整条链路——
 httpx 请求、JSON 解析、缓存落盘、``/models`` 的来源标记——都是真的，只有"供应商"是假的。
@@ -84,7 +84,7 @@ def run_cli(
         [
             sys.executable,
             "-m",
-            "pi_coding_agent.cli",
+            "braid_coding_agent.cli",
             "--repl",
             "--session-dir",
             str(home / "sessions"),
@@ -99,7 +99,7 @@ def run_cli(
         env={
             **os.environ,
             "HOME": str(home),
-            "PI_CODING_AGENT_DIR": str(home / ".pi" / "agent"),
+            "BRAID_AGENT_DIR": str(home / ".braid" / "agent"),
             # 内置 deepseek 开着 discover：把这个 Key 抹成空串，测试才不会去碰真端点
             # （空串在 discovery 里等价于"没有设置"）。
             "DEEPSEEK_API_KEY": "",
@@ -109,7 +109,7 @@ def run_cli(
 
 
 def write_project(project: Path, port: int) -> None:
-    config = project / ".pi" / "config.toml"
+    config = project / ".braid" / "config.toml"
     config.parent.mkdir(parents=True, exist_ok=True)
     config.write_text(CONFIG.format(port=port).lstrip(), encoding="utf-8")
 
@@ -131,7 +131,7 @@ def test_refresh_adds_endpoint_models_and_marks_their_origin(tmp_path: Path) -> 
     assert "local/discovered-one · Local Discovered · 上下文 65536 · 输出 8192" in result.stdout
     assert "端点刷新" in result.stdout
 
-    cache = home / ".pi" / "agent" / "models-cache.json"
+    cache = home / ".braid" / "agent" / "models-cache.json"
     assert cache.is_file()
     cached = json.loads(cache.read_text(encoding="utf-8"))
     assert cached["providers"]["local"]["models"][0]["id"] == "discovered-one"
@@ -191,7 +191,7 @@ def test_thinking_levels_reach_the_state_view(tmp_path: Path) -> None:
             [
                 sys.executable,
                 "-m",
-                "pi_coding_agent.cli",
+                "braid_coding_agent.cli",
                 "--mode",
                 "rpc",
                 "--no-context-files",
@@ -208,7 +208,7 @@ def test_thinking_levels_reach_the_state_view(tmp_path: Path) -> None:
             env={
                 **os.environ,
                 "HOME": str(home),
-                "PI_CODING_AGENT_DIR": str(home / ".pi" / "agent"),
+                "BRAID_AGENT_DIR": str(home / ".braid" / "agent"),
             },
             timeout=60.0,
         )
@@ -234,7 +234,7 @@ def test_config_without_discover_is_never_contacted(tmp_path: Path) -> None:
     project = tmp_path / "project"
     home = tmp_path / "home"
     with models_endpoint() as port:
-        config = project / ".pi" / "config.toml"
+        config = project / ".braid" / "config.toml"
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_text(
             textwrap.dedent(

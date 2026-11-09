@@ -1,0 +1,14 @@
+[project]
+name = "braid-agent"
+version = "0.1.0"
+description = "Agent 内核：回合状态机、工具执行、有状态 Agent"
+requires-python = ">=3.12"
+dependencies = ["braid-ai"]
+
+[tool.uv.sources]
+# 显式声明依赖来自同一 workspace，避免去索引里找同名发行包。
+braid-ai = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"

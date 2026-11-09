@@ -2,8 +2,8 @@
 
 > 对应 PLAN.md：**S10 编码工具集**
 > 上游基线：Pi 1.4.0（见 [source-baseline.md](./source-baseline.md)）
-> 本次范围：`pi_coding_agent/tools/` 全部 16 个模块、`examples/s10_tools.py`、
-> `packages/pi-coding-agent/tests/tools/` 12 份测试、PARITY P-38 至 P-42
+> 本次范围：`braid_coding_agent/tools/` 全部 16 个模块、`examples/s10_tools.py`、
+> `packages/braid-coding-agent/tests/tools/` 12 份测试、PARITY P-38 至 P-42
 
 ---
 
@@ -24,7 +24,7 @@ S09 之前，Agent 能"说话"，但改不动任何东西：工具是测试里�
 
 一条设计判断贯穿全部七个工具：**工具输出是"模型界面"**。模型看不见磁盘，只看见
 `read` 返回的那段文本。所以每一处截断都必须附带"怎么继续"（`offset=2001` / `Use limit=200` /
-`Full output: /tmp/pi-bash-xxx.log`），每一条错误都必须带路径与原因，每一个成功率都要
+`Full output: /tmp/braid-bash-xxx.log`），每一条错误都必须带路径与原因，每一个成功率都要
 说清"改了几段"。
 
 ## 1. 上游（Pi 1.4.0）怎么实现
@@ -164,7 +164,7 @@ flowchart LR
 `tools/ignore.py`（遍历 + 忽略规则，上游在 `rg`/`fd` 进程里）与 `tools/args.py`
 （schema 校验后的类型收窄）。
 
-新增依赖只有一个：`pathspec>=0.12`（写进 `packages/pi-coding-agent/pyproject.toml`）。
+新增依赖只有一个：`pathspec>=0.12`（写进 `packages/braid-coding-agent/pyproject.toml`）。
 必要性：`.gitignore` 的匹配语义包含 `**`、否定模式、目录尾斜杠三种规则，手写翻译
 迟早出错；`pathspec` 是它的成熟实现，纯 Python、无传递依赖，只被 `tools/ignore.py` 使用。
 其余全部来自标准库（`difflib` 做 diff、`re` 做匹配、`asyncio` 做子进程与并发）。
@@ -229,7 +229,7 @@ flowchart LR
 ### 4.1 离线测试（102 个用例）
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/tools -q
+uv run pytest packages/braid-coding-agent/tests/tools -q
 ```
 
 结果：`102 passed, 1 deselected in 6.57s`（deselect 的是 network 标记的实测）。
@@ -267,14 +267,14 @@ uv run python examples/s10_tools.py
 六段输出对应六个行为：write 建 `notes/2026/plan.md`（`details.bytes=23`）、
 read 在 2000 行处给出 `[Showing lines 1-2000 of 2601. Use offset=2001 to continue.]`、
 edit 两段替换打出行号 diff、bash `exit 4` 得到 `is_error=True` 且输出完整、
-`seq 1 100` 截断到 20 行并把 100 行完整输出写进 `/var/folders/…/pi-bash-*.log`、
+`seq 1 100` 截断到 20 行并把 100 行完整输出写进 `/var/folders/…/braid-bash-*.log`、
 `grep` 对 gitignore 掉的内容返回 `No matches found`。
 
 ### 4.3 真实端点实测（4 次请求，DeepSeek）
 
 ```bash
 uv run --env-file .env pytest \
-    packages/pi-coding-agent/tests/tools/test_tools_live.py -m network -q -s
+    packages/braid-coding-agent/tests/tools/test_tools_live.py -m network -q -s
 ```
 
 结果：`1 passed in 3.41s`。**请求预算 5 次，实际用掉 4 次**（第 6 次会被

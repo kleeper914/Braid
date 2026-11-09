@@ -1,4 +1,4 @@
-"""S25 CLI 端到端：MCP 服务器真的接进了产品（faux 离线 + 真实子进程）。
+"""CLI 端到端：MCP 服务器真的接进了产品（faux 离线 + 真实子进程）。
 
 缺陷的形状是"MCP 客户端写得完整，但没有一个用户入口"，所以断言必须落在进程之外：
 
@@ -9,7 +9,7 @@
 5. **收尾**：进程退出后 fake server 子进程不在了（pid 文件 + ``os.kill(pid, 0)``）；
 6. **状态**：REPL 的 ``/mcp`` 与 RPC 的 ``mcp_status`` 报出服务器、状态与工具数。
 
-所有用例把 ``HOME`` 指到临时目录：``~/.pi/agent/mcp.json`` 属于用户个人配置，
+所有用例把 ``HOME`` 指到临时目录：``~/.braid/agent/mcp.json`` 属于用户个人配置，
 让它参与断言会让测试依赖跑测试那个人的机器。
 """
 
@@ -49,7 +49,7 @@ class Workspace:
         self.sessions = root / "sessions"
 
     def config(self, servers: dict[str, object]) -> Path:
-        path = self.project / ".pi" / "mcp.json"
+        path = self.project / ".braid" / "mcp.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
             json.dumps({"mcpServers": servers}, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -86,7 +86,7 @@ def run_cli(
     *args: str, home: Path, cwd: Path | None = None, stdin: str | None = None
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-m", "pi_coding_agent.cli", *args],
+        [sys.executable, "-m", "braid_coding_agent.cli", *args],
         input=stdin,
         capture_output=True,
         text=True,
@@ -360,7 +360,7 @@ def test_unknown_mcp_name_is_a_cli_error(workspace: Workspace) -> None:
 
 
 def test_broken_config_is_reported_and_the_run_continues(workspace: Workspace) -> None:
-    path = workspace.project / ".pi" / "mcp.json"
+    path = workspace.project / ".braid" / "mcp.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("{not json", encoding="utf-8")
 
@@ -414,7 +414,7 @@ def test_sigint_aborts_the_pending_mcp_call(workspace: Workspace) -> None:
         [
             sys.executable,
             "-m",
-            "pi_coding_agent.cli",
+            "braid_coding_agent.cli",
             "--mode",
             "json",
             *workspace.args(MCP_HANG),

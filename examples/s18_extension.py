@@ -1,9 +1,9 @@
-"""S18 离线演示：扩展能加什么、拦什么、坏掉时会怎样。
+"""扩展能加什么、拦什么、坏掉时会怎样。
 
     uv run python examples/s18_extension.py
 
 不联网、不需要 API Key：模型用 Faux Provider（脚本化响应），工具是本地假工具。
-四个扩展，对应四件值得看的事：
+四个扩展分别演示：
 
 1. **注册**（``tools`` / ``rules``）：加一个模型可调用的 ``shell`` 工具，加一节
    ``<team_rules>`` 提示词。第 1 次请求里就能看到工具声明与那一节。
@@ -23,8 +23,8 @@ import asyncio
 import json
 from dataclasses import dataclass, field
 
-from pi_agent import Agent, AgentTool, AgentToolResult
-from pi_ai import (
+from braid_agent import Agent, AgentTool, AgentToolResult
+from braid_ai import (
     EnvAuthResolver,
     FakeClock,
     FauxProvider,
@@ -36,9 +36,9 @@ from pi_ai import (
     faux_message,
     faux_tool_call,
 )
-from pi_ai.transcript import get_current_system_text, get_current_tools
-from pi_ai.types import StreamOptions, TranscriptContext
-from pi_coding_agent.extensions import (
+from braid_ai.transcript import get_current_system_text, get_current_tools
+from braid_ai.types import StreamOptions, TranscriptContext
+from braid_coding_agent.extensions import (
     BeforeAgentStartPatch,
     BeforeToolCallResult,
     ContextResult,
@@ -47,8 +47,8 @@ from pi_coding_agent.extensions import (
     ExtensionRunner,
     InlineExtension,
 )
-from pi_coding_agent.messages import convert_to_llm
-from pi_coding_agent.session import AgentSession, PromptBuilder, SessionManager
+from braid_coding_agent.messages import convert_to_llm
+from braid_coding_agent.session import AgentSession, PromptBuilder, SessionManager
 
 T0 = 1_760_000_000_000
 

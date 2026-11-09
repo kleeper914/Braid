@@ -1,10 +1,10 @@
-"""S28 产品装配自动重试：CLI 进程级端到端（faux 离线）。
+"""产品装配自动重试：CLI 进程级端到端（faux 离线）。
 
 计划里的验收是"两次可重试错误 + 一次成功，事件序列含 ``auto_retry_start`` /
 ``auto_retry_end``，第三次成功时用户收到完整回答、退出码 0"。这里把整条链路
 拆开验：默认装配、命令行开关、配置优先级、text/JSON/REPL/RPC 四种入口共用策略。
 
-所有进程都把 ``PI_CODING_AGENT_DIR`` 指到临时目录，``--cwd`` 指到项目外的临时工作区，
+所有进程都把 ``BRAID_AGENT_DIR`` 指到临时目录，``--cwd`` 指到项目外的临时工作区，
 避免真实用户配置与工作区里的 ``AGENTS.md`` 混进断言。重试等待靠项目配置的
 ``base_delay_ms = 1`` 压到毫秒；只有"证明默认 2 秒"那条用例真的等一次 2 秒。
 """
@@ -33,7 +33,7 @@ def project(tmp_path: Path, config: str | None = FAST_CONFIG) -> Path:
     target = tmp_path / "project"
     target.mkdir(parents=True, exist_ok=True)
     if config is not None:
-        path = target / ".pi" / "config.toml"
+        path = target / ".braid" / "config.toml"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(config, encoding="utf-8")
     return target
@@ -53,14 +53,14 @@ def run_cli(
     script: Path = RETRY,
     stdin: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, "PI_CODING_AGENT_DIR": str(agent_dir or tmp_path / "isolated-agent")}
+    env = {**os.environ, "BRAID_AGENT_DIR": str(agent_dir or tmp_path / "isolated-agent")}
     workspace = tmp_path / "project"
     workspace.mkdir(parents=True, exist_ok=True)
     return subprocess.run(
         [
             sys.executable,
             "-m",
-            "pi_coding_agent.cli",
+            "braid_coding_agent.cli",
             "--model",
             "faux/faux-1",
             "--script",
@@ -266,7 +266,7 @@ def test_rpc_prompt_and_new_session_share_the_policy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project(tmp_path)
-    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "isolated-agent"))
+    monkeypatch.setenv("BRAID_AGENT_DIR", str(tmp_path / "isolated-agent"))
     rpc = RpcProcess(
         "--model",
         "faux/faux-1",

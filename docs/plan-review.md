@@ -14,7 +14,7 @@
 |---|---|---|
 | P0-1 测试目录不一致 | ✅ 已修 | §3.1 新增"测试放哪里"表；所有验证命令改为 `packages/*/tests/...` 或根 `tests/cli/...` |
 | P0-2 `--script` 不在 CLI 契约 | ✅ 已修 | S13 选项块 + 契约新增一条（标注 testing-only） |
-| P1-3 `pi_ai.cli` 不存在 | ✅ 已修 | S04 验证命令改为 `examples/s04_models.py` |
+| P1-3 `braid_ai.cli` 不存在 | ✅ 已修 | S04 验证命令改为 `examples/s04_models.py` |
 | P1-4 trace fixture 两种形态 | ✅ 已修 | §6.3 声明"一个场景一个目录"，`--script` 指向 `<trace>/input.json` |
 | P1-5 `ModelRegistry` 多余 | ✅ 已修 | S04 改为单一 `Models`（注册 + 分发），并写明不要拆 |
 | P2-6 停止原因漏值 | ✅ 已修 | §2.4 补 7 个值；§2.6 补 `deferred`/`replay`/`thoughtSignature`/`namespace` |
@@ -51,7 +51,7 @@ S16 补上 `--repl` flag 的来源（S13 非目标 → S16 交付）。
 |---|---|---|
 | 各包 LOC 表（§1.2） | `find <pkg>/src -name '*.ts' \| wc -l` | **11 个包逐项一致**（agent 2,541 / ai 28,511 / coding-agent 76,403 …） |
 | "TS 侧约 18 万行"（§0） | 同上求和 | **181,704 行**，误差 <1% |
-| `pi-ai` / `pi-agent-core` 1.4.x | 各包 `package.json` | 均 `1.4.0` ✓ |
+| `braid-ai` / `braid-agent-core` 1.4.x | 各包 `package.json` | 均 `1.4.0` ✓ |
 | `agent-session.ts` 有 4458 行（§2.1） | `wc -l` | 4458 ✓（连行数都精确，说明真读过） |
 | 30+ 处上游源码/文档路径 | 逐个 `test -f` | **全部存在**（含 `auth/resolve.ts`、`tools/truncate.ts`、`rpc-types` 之外的 `rpc-commands.md`） |
 | `EventStream(isComplete, extractResult)` + `push/end/result`（S02） | `utils/event-stream.ts` 全文 | 一致；`end()` 确实唤醒**所有** waiter，`result()` 是单次 resolve 的 Promise |
@@ -88,11 +88,11 @@ PR 模板（L2703）全都靠 `--script fixtures/scripts/hello.json` 注入 faux
 这是整个测试体系的入口：没有它，`-p "hello" --model faux/faux-1` 无从知道回什么。
 **修法**：把 `--script PATH` 写进 CLI 契约，标注"仅 faux/测试用，不属于与上游对齐的稳定面"。
 
-### P1-3　`pi_ai.cli` 不存在
+### P1-3　`braid_ai.cli` 不存在
 
-S04 验证命令 `uv run python -m pi_ai.cli list-models`（L1051），但 §3.1 的 `pi_ai/` 下没有 `cli.py`，
-CLI 只在 `pi_coding_agent/cli.py`。而且"列出模型"属于产品面，不属于模型边界层。
-**修法**：改成 `python -m pi_coding_agent.cli list-models`，或在 S04 交付物里显式新增 `pi_ai/cli.py` 并说明理由。
+S04 验证命令 `uv run python -m braid_ai.cli list-models`（L1051），但 §3.1 的 `braid_ai/` 下没有 `cli.py`，
+CLI 只在 `braid_coding_agent/cli.py`。而且"列出模型"属于产品面，不属于模型边界层。
+**修法**：改成 `python -m braid_coding_agent.cli list-models`，或在 S04 交付物里显式新增 `braid_ai/cli.py` 并说明理由。
 
 ### P1-4　trace fixture 两种形态混用
 
@@ -185,7 +185,7 @@ S01 契约（L746）说"`content` 为字符串的 user/system 消息，读入后
 1. 全文把 `python/` 前缀去掉（本仓库根即 workspace），`docs/notes/` 改为 `docs/learning/`。
 2. §3.1 的目录树加入根 `tests/` 的定位说明，并把各切片的验证命令改成真实路径。
 3. S13 的 CLI 契约补 `--script PATH`（标注 testing-only）。
-4. S04 验证命令改为 `python -m pi_coding_agent.cli list-models`。
+4. S04 验证命令改为 `python -m braid_coding_agent.cli list-models`。
 5. §6.3 统一 trace fixture 为目录形态，同步修改 S05/S06/S12/S15 的命令。
 6. §2.4 停止原因补齐 7 个值；§2.6 补 `deferred`、`replay`、`thoughtSignature`/`namespace`。
 7. §3.6-8 改为"范围 + 锁文件"；S01 的 content 归一化契约按 §4.4 澄清。

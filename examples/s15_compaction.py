@@ -1,11 +1,11 @@
-"""S15 离线演示：上下文压缩。
+"""上下文压缩。
 
     uv run python examples/s15_compaction.py --script fixtures/traces/s15_compaction/input.json
 
 不联网、不需要 API Key：Faux Provider（脚本化响应）+ FakeClock，摘要请求与
 主对话共用同一个 Provider。
 
-演示三个场景，对应压缩的三种触发方式：
+三个场景，对应压缩的三种触发方式：
 
 1. **阈值自动压缩（threshold）**：``tokens > window - reserve`` 越线后，
    请求前的检查自动把旧历史换成摘要——第二轮长输入发出之前上下文已经变小。
@@ -26,8 +26,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-from pi_agent import Agent
-from pi_ai import (
+from braid_agent import Agent
+from braid_ai import (
     EnvAuthResolver,
     FakeClock,
     FauxProvider,
@@ -36,10 +36,10 @@ from pi_ai import (
     Models,
     faux_message,
 )
-from pi_coding_agent.compaction import CompactionSettings
-from pi_coding_agent.messages import convert_to_llm
-from pi_coding_agent.modes.json_mode import session_event_to_wire
-from pi_coding_agent.session import (
+from braid_coding_agent.compaction import CompactionSettings
+from braid_coding_agent.messages import convert_to_llm
+from braid_coding_agent.modes.json_mode import session_event_to_wire
+from braid_coding_agent.session import (
     AgentSession,
     CompactionEndEvent,
     CompactionStartEvent,
@@ -242,7 +242,7 @@ async def demo_overflow(spec: Spec) -> None:
 
 
 async def main() -> None:
-    parser = argparse.ArgumentParser(description="S15 压缩演示（离线）")
+    parser = argparse.ArgumentParser(description="压缩演示（离线）")
     parser.add_argument(
         "--script",
         type=Path,

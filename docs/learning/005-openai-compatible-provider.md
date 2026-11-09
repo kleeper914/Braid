@@ -2,8 +2,8 @@
 
 > 对应 PLAN.md：**S03 OpenAI-compatible Provider**
 > 上游基线：Pi 1.4.0（见 [source-baseline.md](./source-baseline.md)）
-> 本次提交范围：`pi_ai/sse.py`、`pi_ai/streaming_json.py`、`pi_ai/utils/json.py`、
-> `pi_ai/transcript.py`、`pi_ai/providers/openai_compat.py`、`pi_ai/types.py`（`StreamOptions`
+> 本次提交范围：`braid_ai/sse.py`、`braid_ai/streaming_json.py`、`braid_ai/utils/json.py`、
+> `braid_ai/transcript.py`、`braid_ai/providers/openai_compat.py`、`braid_ai/types.py`（`StreamOptions`
 > 扩展 + `SimpleStreamOptions`）、三份测试、`fixtures/sse/*.sse`、
 > `fixtures/events/s03_tool_single.json`、`examples/s03_stream.py`、PARITY P-12…P-16
 
@@ -163,12 +163,12 @@ S03 照这个语义实现（PLAN 原文写"没有 `[DONE]` 按不完整流处理
 
 | 上游 | ppi | 说明 |
 |---|---|---|
-| `ai/src/api/openai-completions.ts`（1728 行） | `pi_ai/providers/openai_compat.py` | 去掉 40+ provider 的 compat 矩阵、缓存控制、grammar tools、OpenRouter/Vertex 路由 |
-| `ai/src/utils/streaming-json.ts`（559 行） | `pi_ai/streaming_json.py` | 换成"每次快照重扫"的单遍扫描器（P-16） |
-| `ai/src/utils/json-parse.ts` | `pi_ai/utils/json.py` | `repair_json` + `parse_tool_call_arguments` + `json_text` |
-| `ai/src/utils/transcript.ts` | `pi_ai/transcript.py` | 只保留 `getCurrentTools` / `getCurrentSystemMessage` / `collapseSystemMessages` |
-| —（SDK 内部） | `pi_ai/sse.py` | SSE 分帧：字节 → 行 → 帧 → `data` 载荷 |
-| `ai/src/types.ts` 的 `StreamOptions`/`SimpleStreamOptions` | `pi_ai/types.py` | 补齐请求参数与 `reasoning` |
+| `ai/src/api/openai-completions.ts`（1728 行） | `braid_ai/providers/openai_compat.py` | 去掉 40+ provider 的 compat 矩阵、缓存控制、grammar tools、OpenRouter/Vertex 路由 |
+| `ai/src/utils/streaming-json.ts`（559 行） | `braid_ai/streaming_json.py` | 换成"每次快照重扫"的单遍扫描器（P-16） |
+| `ai/src/utils/json-parse.ts` | `braid_ai/utils/json.py` | `repair_json` + `parse_tool_call_arguments` + `json_text` |
+| `ai/src/utils/transcript.ts` | `braid_ai/transcript.py` | 只保留 `getCurrentTools` / `getCurrentSystemMessage` / `collapseSystemMessages` |
+| —（SDK 内部） | `braid_ai/sse.py` | SSE 分帧：字节 → 行 → 帧 → `data` 载荷 |
+| `ai/src/types.ts` 的 `StreamOptions`/`SimpleStreamOptions` | `braid_ai/types.py` | 补齐请求参数与 `reasoning` |
 | `ai/src/utils/error-body.ts` | `openai_compat._format_http_error` | 只保留 `"<status>: <body>"` 的形状 |
 | — | `fixtures/sse/*.sse`（8 份） | 录制的响应流 |
 | — | `fixtures/events/s03_tool_single.json` | 工具参数事件 golden |
@@ -267,12 +267,12 @@ token 的回答约 500 个 delta、几 MB 拷贝量，可以接受。**这是已
 
 | 文件 | 总行 | 代码行（去 docstring/注释/空行） |
 |---|---:|---:|
-| `pi_ai/sse.py` | 131 | 38 |
-| `pi_ai/streaming_json.py` | 387 | 148 |
-| `pi_ai/transcript.py` | 109 | 28 |
-| `pi_ai/utils/json.py` | 149 | 49 |
-| `pi_ai/providers/openai_compat.py` | 933 | 522 |
-| `pi_ai/types.py`（S03 增量，diff 计） | +38 | +35 |
+| `braid_ai/sse.py` | 131 | 38 |
+| `braid_ai/streaming_json.py` | 387 | 148 |
+| `braid_ai/transcript.py` | 109 | 28 |
+| `braid_ai/utils/json.py` | 149 | 49 |
+| `braid_ai/providers/openai_compat.py` | 933 | 522 |
+| `braid_ai/types.py`（S03 增量，diff 计） | +38 | +35 |
 | 测试 `test_sse.py`(102) + `test_streaming_json.py`(213) + `providers/test_openai_compat.py`(945) | 1260 | 约 800 |
 
 生产代码约 820 代码行，超过 PLAN §2.2 的"约 600 行"护栏。两点说明：
@@ -378,7 +378,7 @@ Python 侧 S03 的选择是：实现共同子集，把方言留给配置项（`m
 ### 4.1 命令与真实输出
 
 ```bash
-$ uv run pytest packages/pi-ai/tests/test_streaming_json.py packages/pi-ai/tests/test_sse.py packages/pi-ai/tests/providers -q
+$ uv run pytest packages/braid-ai/tests/test_streaming_json.py packages/braid-ai/tests/test_sse.py packages/braid-ai/tests/providers -q
 92 passed in 0.50s
 ```
 

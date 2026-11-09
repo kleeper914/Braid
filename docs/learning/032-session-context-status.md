@@ -1,7 +1,7 @@
 # 032 — 上下文占用与会话状态：把"模型为什么变慢"变成可读的数字
 
 > 对应切片：S27（`plan/2026-10-30-existing-defects.md`）
-> 实现：`packages/pi-coding-agent/src/pi_coding_agent/session/status.py`（数据结构与 wire）、
+> 实现：`packages/braid-coding-agent/src/braid_coding_agent/session/status.py`（数据结构与 wire）、
 > `session/agent_session.py`（`context_status()`、`ContextWarningEvent`、`AgentSettledEvent.usage`）、
 > `modes/repl_commands.py` 与 `modes/repl.py`（`/status`、`/context`、TTY 状态行）、
 > `render/stream.py`（状态行与提示渲染）、`modes/rpc.py`（`get_state` 四组新字段）、
@@ -282,9 +282,9 @@ sequenceDiagram
 
 ```bash
 TMPDIR=/Users/roy/Workspace/ppi-tmp/sandbox uv run pytest -q \
-  packages/pi-coding-agent/tests/session/test_context_status.py \
-  packages/pi-coding-agent/tests/repl/test_commands.py \
-  packages/pi-coding-agent/tests/repl/test_render.py \
+  packages/braid-coding-agent/tests/session/test_context_status.py \
+  packages/braid-coding-agent/tests/repl/test_commands.py \
+  packages/braid-coding-agent/tests/repl/test_render.py \
   tests/cli/test_session_status.py \
   tests/cli/test_session_status_protocol.py
 ```

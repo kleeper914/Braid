@@ -20,10 +20,10 @@
 包名与版本（来自各包 `package.json`）：
 
 ```text
-@earendil-works/pi-ai            1.4.0
-@earendil-works/pi-agent-core    1.4.0
-@earendil-works/pi-coding-agent  1.4.0
-@earendil-works/pi-mcp           1.4.0
+@earendil-works/braid-ai            1.4.0
+@earendil-works/braid-agent-core    1.4.0
+@earendil-works/braid-coding-agent  1.4.0
+@earendil-works/braid-mcp           1.4.0
 ```
 
 版本字段停在 1.4.0，内容已经越过 `v1.4.0` 标签：上游在一个发布周期里连续提交，直到 `v1.5.0`

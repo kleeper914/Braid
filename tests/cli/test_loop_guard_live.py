@@ -1,4 +1,4 @@
-"""S24 真实端点实测：护栏真的会叫停，完成证据真的会追问。
+"""真实端点实测：护栏真的会叫停，完成证据真的会追问。
 
 ```bash
 uv run --env-file .env pytest tests/cli/test_loop_guard_live.py -m network -q -s
@@ -53,7 +53,7 @@ def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     runs["n"] += 1
     assert runs["n"] <= MAX_PROCS, f"实测进程数超过上限 {MAX_PROCS}，已中止"
     return subprocess.run(
-        [sys.executable, "-m", "pi_coding_agent.cli", *args],
+        [sys.executable, "-m", "braid_coding_agent.cli", *args],
         capture_output=True,
         text=True,
         cwd=ROOT,
@@ -76,7 +76,7 @@ def test_turn_limit_stops_a_real_tool_round_trip(workdir: Path) -> None:
 
     result = run_cli(
         "-p",
-        "用 bash 运行 `echo ppi-guard`，然后只回答它的输出内容。",
+        "用 bash 运行 `echo braid-guard`，然后只回答它的输出内容。",
         "--model",
         MODEL,
         "--cwd",

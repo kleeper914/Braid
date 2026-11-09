@@ -54,7 +54,7 @@
 | 1 | 全文去掉 `python/` 前缀（仓库根即工作区）；`docs/notes/` → `docs/learning/` | `pi/` 已是只读兄弟目录，且仓库 `AGENTS.md` 规定学习文档路径 |
 | 2 | §3.1 增补根 `tests/` 与 `packages/*/tests/` 的分工；各切片验证命令改为真实路径 | 原文只有包内 `tests/`，命令却引用根 `tests/` |
 | 3 | S13 的 CLI 契约补 `--script PATH`（testing-only） | 所有 faux 演示都依赖它，契约里却没有 |
-| 4 | S04 验证命令改为 `examples/s04_models.py`（原文用的 `pi_ai.cli` 不存在） | 目录树里没有该模块，且“列模型”属产品面 |
+| 4 | S04 验证命令改为 `examples/s04_models.py`（原文用的 `braid_ai.cli` 不存在） | 目录树里没有该模块，且“列模型”属产品面 |
 | 5 | §6.3 统一 trace fixture 为目录形态，`--script` 指向 `<trace>/input.json` | 原文单文件与目录两种形态混用 |
 | 6 | §2.4 停止原因补齐 7 个值；§2.6 补 `deferred` / `replay` / `thoughtSignature` / `namespace` | 与 1.4.0 源码不一致，`match` 无法穷举 |
 | 7 | §3.6-8 改为“下界范围 + 锁文件”；S01 澄清 `content` 归一化契约 | `==` 在 uv workspace 内会制造无解约束；归一化与往返相等互相矛盾 |
@@ -90,7 +90,7 @@
 | M0 | S00–S05 | 库形态下完成一次流式文本对话 |
 | M1 | S06–S08 | Agent 能调用工具、被 steer、可中断 |
 | M2 | S09–S12 | 会话可持久化/恢复，具备编码工具和 AgentSession |
-| M3 | S13 | `pi-py -p` 与 `--mode json` 可用 |
+| M3 | S13 | `braid -p` 与 `--mode json` 可用 |
 | M4 | S14–S15 | 长会话可重试、可压缩、可恢复 |
 | M5 | S16–S19 | 交互式 REPL、RPC、扩展、MCP |
 
@@ -125,12 +125,12 @@
 关键依赖方向（必须保持）：
 
 ```text
-pi_ai  ←  pi_agent  ←  pi_coding_agent  ←  CLI / RPC / REPL
+braid_ai  ←  braid_agent  ←  braid_coding_agent  ←  CLI / RPC / REPL
 ```
 
-- `pi_ai` 不知道 Agent 的存在。
-- `pi_agent` 不知道会话文件、编码工具、系统提示词的存在。
-- `pi_coding_agent` 负责把两者组装成产品。
+- `braid_ai` 不知道 Agent 的存在。
+- `braid_agent` 不知道会话文件、编码工具、系统提示词的存在。
+- `braid_coding_agent` 负责把两者组装成产品。
 - 工具依赖 `Operations` 协议，而不是直接依赖本机文件系统，这样测试、SSH、容器可以替换实现。
 
 ### 1.2 各包职责与移植分级
@@ -354,9 +354,9 @@ ppi/                               # ← 仓库根即工作区（不是 python/ 
 │   ├── plan-review.md             # 对本文档的对账与修订依据
 │   └── adr/                       # 架构决策记录（按需，不占位）
 ├── packages/
-│   ├── pi-ai/
+│   ├── braid-ai/
 │   │   ├── pyproject.toml
-│   │   ├── src/pi_ai/
+│   │   ├── src/braid_ai/
 │   │   │   ├── __init__.py
 │   │   │   ├── types.py
 │   │   │   ├── wire.py
@@ -376,9 +376,9 @@ ppi/                               # ← 仓库根即工作区（不是 python/ 
 │   │   │       ├── text.py
 │   │   │       └── json.py
 │   │   └── tests/
-│   ├── pi-agent/
+│   ├── braid-agent/
 │   │   ├── pyproject.toml
-│   │   ├── src/pi_agent/
+│   │   ├── src/braid_agent/
 │   │   │   ├── __init__.py
 │   │   │   ├── types.py
 │   │   │   ├── loop.py
@@ -386,9 +386,9 @@ ppi/                               # ← 仓库根即工作区（不是 python/ 
 │   │   │   ├── queues.py
 │   │   │   └── tools.py
 │   │   └── tests/
-│   ├── pi-coding-agent/
+│   ├── braid-coding-agent/
 │   │   ├── pyproject.toml
-│   │   ├── src/pi_coding_agent/
+│   │   ├── src/braid_coding_agent/
 │   │   │   ├── __init__.py
 │   │   │   ├── messages.py
 │   │   │   ├── cli.py
@@ -423,17 +423,17 @@ ppi/                               # ← 仓库根即工作区（不是 python/ 
 │   │   │       ├── api.py
 │   │   │       └── runner.py
 │   │   └── tests/
-│   ├── pi-tui/                    # S20 加入（可选轨道）
+│   ├── braid-tui/                    # S20 加入（可选轨道）
 │   │   ├── pyproject.toml
-│   │   ├── src/pi_tui/
+│   │   ├── src/braid_tui/
 │   │   │   ├── __init__.py
 │   │   │   ├── renderer.py
 │   │   │   ├── layout.py
 │   │   │   └── components/
 │   │   └── tests/
-│   └── pi-mcp/                    # S19 加入
+│   └── braid-mcp/                    # S19 加入
 │       ├── pyproject.toml
-│       ├── src/pi_mcp/
+│       ├── src/braid_mcp/
 │       │   ├── __init__.py
 │       │   ├── client.py
 │       │   ├── protocol.py
@@ -476,11 +476,11 @@ ppi/                               # ← 仓库根即工作区（不是 python/ 
 
 | 测试类型 | 位置 | 例子 |
 |---|---|---|
-| 单包内的单元/契约测试 | `packages/<pkg>/tests/` | `packages/pi-ai/tests/test_wire.py` |
+| 单包内的单元/契约测试 | `packages/<pkg>/tests/` | `packages/braid-ai/tests/test_wire.py` |
 | 跨包契约（导入边界、冒烟） | 根 `tests/` | `tests/test_import_boundary.py` |
 | 真实进程端到端（CLI/RPC） | 根 `tests/cli/` | `tests/cli/test_print_mode.py` |
 
-三条规则的理由：包内测试可以单独跑 `uv run pytest packages/pi-ai` 而不拖上别的包；
+三条规则的理由：包内测试可以单独跑 `uv run pytest packages/braid-ai` 而不拖上别的包；
 跨包与进程级测试天然要装齐所有成员，放根目录才不会形成反向依赖。
 **本文档所有“验证命令”都按这张表写死路径，不再出现 `tests/test_xxx.py` 这种省略包名的写法。**
 
@@ -489,10 +489,10 @@ ppi/                               # ← 仓库根即工作区（不是 python/ 
 用 `tests/test_import_boundary.py` 强制执行（子进程里 `import` 后断言 `sys.modules`，不引入 `import-linter`，少一个依赖）：
 
 ```text
-pi_ai         不得导入 pi_agent / pi_coding_agent
-pi_agent      不得导入 pi_coding_agent
-pi_coding_agent 可以导入前两者
-tools/*       只能依赖 pi_ai/pi_agent 的类型、Operations 协议和标准库，不得依赖 CLI/会话
+braid_ai         不得导入 braid_agent / braid_coding_agent
+braid_agent      不得导入 braid_coding_agent
+braid_coding_agent 可以导入前两者
+tools/*       只能依赖 braid_ai/braid_agent 的类型、Operations 协议和标准库，不得依赖 CLI/会话
 ```
 
 这条规则不是洁癖。它保证：
@@ -575,7 +575,7 @@ tools/*       只能依赖 pi_ai/pi_agent 的类型、Operations 协议和标准
 | 阶段 | 切片 | 名称 | 主要产出 | 依赖 |
 |---|---|---|---|---|
 | P0 基础 | S00 | 工程骨架与验证基线 | workspace、Makefile、冒烟测试、学习文档 | 无 |
-| P0 | S01 | 协议类型与 JSON 往返 | `pi_ai.types`、wire 映射 | S00 |
+| P0 | S01 | 协议类型与 JSON 往返 | `braid_ai.types`、wire 映射 | S00 |
 | P0 | S02 | 事件流与 Faux Provider | `event_stream`、`faux` | S01 |
 | P1 模型边界 | S03 | OpenAI-compatible Provider | SSE 解析、流归一化 | S02 |
 | P1 | S04 | 模型注册、凭证与 facade | `Models`、auth、`stream_simple` | S03 |
@@ -675,12 +675,12 @@ pyproject.toml                     # workspace 根（package = false）+ 工具�
 uv.lock
 .python-version
 Makefile
-packages/pi-ai/pyproject.toml
-packages/pi-ai/src/pi_ai/__init__.py
-packages/pi-agent/pyproject.toml
-packages/pi-agent/src/pi_agent/__init__.py
-packages/pi-coding-agent/pyproject.toml
-packages/pi-coding-agent/src/pi_coding_agent/__init__.py
+packages/braid-ai/pyproject.toml
+packages/braid-ai/src/braid_ai/__init__.py
+packages/braid-agent/pyproject.toml
+packages/braid-agent/src/braid_agent/__init__.py
+packages/braid-coding-agent/pyproject.toml
+packages/braid-coding-agent/src/braid_coding_agent/__init__.py
 tests/test_smoke.py
 docs/learning/001-workspace-skeleton.md   # 学习文档（template 见 7.2）
 ```
@@ -710,7 +710,7 @@ fmt:
 
 **契约**
 
-- `pi_ai.__version__` 可读。
+- `braid_ai.__version__` 可读。
 - 三个包都能被导入；依赖方向先靠 `pyproject.toml` 声明，S01 加自动边界测试。
 - 裸 `uv sync` 就能装好三个成员包（不要求用户记住 `--all-packages`）。
 - `pytest` 默认不访问网络。
@@ -734,7 +734,7 @@ make verify
 **坑**
 
 - 不要在 workspace 根放 `src/`；每个包独立 `src/`，否则导入边界会糊掉。
-- 成员包互相引用**必须**写 `[tool.uv.sources] pi-ai = { workspace = true }`；否则 uv 会去索引里找同名发行包，
+- 成员包互相引用**必须**写 `[tool.uv.sources] braid-ai = { workspace = true }`；否则 uv 会去索引里找同名发行包，
   报 “is included as a workspace member, but is missing an entry in `tool.uv.sources`”。
 - 裸 `uv sync` 只装**根本身**的依赖。根是虚拟项目（`package = false`）时，若不把成员写进根的 `dependencies`，
   成员不会被安装（实测只装工具链）；要么根聚合成员，要么统一用 `uv sync --all-packages`。
@@ -767,7 +767,7 @@ make verify
 
 **交付物**
 
-`pi_ai/types.py`：
+`braid_ai/types.py`：
 
 ```python
 @dataclass(slots=True)
@@ -820,7 +820,7 @@ class AssistantMessage:
     extra: dict[str, JsonValue] = field(default_factory=dict)
 ```
 
-`pi_ai/wire.py`：
+`braid_ai/wire.py`：
 
 - `message_to_wire(message) -> dict`
 - `message_from_wire(data) -> Message`
@@ -845,12 +845,12 @@ class AssistantMessage:
 - 未知字段保留测试：加 `"futureField": 1`，往返后仍在。
 - 时间戳类型测试：读入后是 `int`，不是 `float`。
 - 系统消息重放测试：`content + sections` 的顺序和 TS 一致。
-- 导入边界测试（`tests/test_import_boundary.py`，放在根目录）：子进程里 `import pi_ai` 后，断言 `pi_agent`/`pi_coding_agent` 不在 `sys.modules`。
+- 导入边界测试（`tests/test_import_boundary.py`，放在根目录）：子进程里 `import braid_ai` 后，断言 `braid_agent`/`braid_coding_agent` 不在 `sys.modules`。
 
 **验证命令**
 
 ```bash
-uv run pytest packages/pi-ai/tests/test_wire.py -q
+uv run pytest packages/braid-ai/tests/test_wire.py -q
 uv run python examples/s01_wire.py
 ```
 
@@ -887,7 +887,7 @@ uv run python examples/s01_wire.py
 
 **交付物**
 
-`pi_ai/event_stream.py`：
+`braid_ai/event_stream.py`：
 
 ```python
 class EventStream(Generic[T, R]):
@@ -898,7 +898,7 @@ class EventStream(Generic[T, R]):
     async def result(self) -> R: ...
 ```
 
-`pi_ai/providers/faux.py`：
+`braid_ai/providers/faux.py`：
 
 ```python
 class FauxProvider:
@@ -935,7 +935,7 @@ class FauxProvider:
 **验证命令**
 
 ```bash
-uv run pytest packages/pi-ai/tests/test_event_stream.py packages/pi-ai/tests/test_faux.py -q
+uv run pytest packages/braid-ai/tests/test_event_stream.py packages/braid-ai/tests/test_faux.py -q
 ```
 
 **非目标**
@@ -972,7 +972,7 @@ uv run pytest packages/pi-ai/tests/test_event_stream.py packages/pi-ai/tests/tes
 
 **交付物**
 
-`pi_ai/providers/openai_compat.py`：
+`braid_ai/providers/openai_compat.py`：
 
 ```python
 @dataclass(slots=True)
@@ -988,7 +988,7 @@ class OpenAICompatProvider:
     def stream_simple(self, model, context, options: SimpleStreamOptions) -> AssistantMessageEventStream: ...
 ```
 
-`pi_ai/streaming_json.py`：
+`braid_ai/streaming_json.py`：
 
 ```python
 class StreamingJsonParser:
@@ -1053,7 +1053,7 @@ class ToolCallArgumentsStream:
 **验证命令**
 
 ```bash
-uv run pytest packages/pi-ai/tests/providers/test_openai_compat.py -q
+uv run pytest packages/braid-ai/tests/providers/test_openai_compat.py -q
 uv run python examples/s03_stream.py --fixture fixtures/sse/tool_single.sse
 ```
 
@@ -1092,7 +1092,7 @@ uv run python examples/s03_stream.py --fixture fixtures/sse/tool_single.sse
 
 **交付物**
 
-`pi_ai/models.py` —— 一个对象同时负责“注册 + 分发”，与上游 `Models` 接口一致：
+`braid_ai/models.py` —— 一个对象同时负责“注册 + 分发”，与上游 `Models` 接口一致：
 
 ```python
 class Models:
@@ -1137,7 +1137,7 @@ class AuthResolver:
 **验证命令**
 
 ```bash
-uv run pytest packages/pi-ai/tests/test_models.py -q
+uv run pytest packages/braid-ai/tests/test_models.py -q
 uv run python examples/s04_models.py
 ```
 
@@ -1174,7 +1174,7 @@ uv run python examples/s04_models.py
 
 **交付物**
 
-`pi_agent/types.py`：
+`braid_agent/types.py`：
 
 ```python
 @dataclass(slots=True)
@@ -1191,7 +1191,7 @@ class AgentLoopConfig:
     # ... 其余钩子留到后续切片
 ```
 
-`pi_agent/loop.py`：
+`braid_agent/loop.py`：
 
 ```python
 def agent_loop(
@@ -1229,7 +1229,7 @@ def agent_loop_continue(...) -> EventStream[AgentEvent, list[AgentMessage]]: ...
 **验证命令**
 
 ```bash
-uv run pytest packages/pi-agent/tests/test_agent_loop_text.py -q
+uv run pytest packages/braid-agent/tests/test_agent_loop_text.py -q
 uv run python examples/s05_text.py --script fixtures/traces/s05_text/input.json
 ```
 
@@ -1266,7 +1266,7 @@ uv run python examples/s05_text.py --script fixtures/traces/s05_text/input.json
 
 **交付物**
 
-`pi_agent/tools.py`：
+`braid_agent/tools.py`：
 
 ```python
 @dataclass(slots=True)
@@ -1290,7 +1290,7 @@ class AgentToolResult:
     usage: Usage | None = None
 ```
 
-`pi_agent/loop.py` 增加：
+`braid_agent/loop.py` 增加：
 
 ```python
 async def run_tool_call(tool_call: ToolCall, options: RunToolCallOptions) -> AgentToolCallOutcome: ...
@@ -1323,7 +1323,7 @@ async def run_tool_call(tool_call: ToolCall, options: RunToolCallOptions) -> Age
 **验证命令**
 
 ```bash
-uv run pytest packages/pi-agent/tests/test_agent_loop_tools.py -q
+uv run pytest packages/braid-agent/tests/test_agent_loop_tools.py -q
 uv run python examples/s06_tool_loop.py --script fixtures/traces/s06_tool_loop/input.json
 ```
 
@@ -1393,7 +1393,7 @@ uv run python examples/s06_tool_loop.py --script fixtures/traces/s06_tool_loop/i
 **验证命令**
 
 ```bash
-uv run pytest packages/pi-agent/tests/test_agent_loop_parallel.py -q
+uv run pytest packages/braid-agent/tests/test_agent_loop_parallel.py -q
 ```
 
 **非目标**
@@ -1429,7 +1429,7 @@ uv run pytest packages/pi-agent/tests/test_agent_loop_parallel.py -q
 
 **交付物**
 
-`pi_agent/agent.py`：
+`braid_agent/agent.py`：
 
 ```python
 class Agent:
@@ -1446,7 +1446,7 @@ class Agent:
     def reset(self) -> None: ...
 ```
 
-`pi_agent/queues.py`：`PendingMessageQueue`。
+`braid_agent/queues.py`：`PendingMessageQueue`。
 
 **契约**
 
@@ -1475,7 +1475,7 @@ class Agent:
 **验证命令**
 
 ```bash
-uv run pytest packages/pi-agent/tests/test_agent_state.py -q
+uv run pytest packages/braid-agent/tests/test_agent_state.py -q
 uv run python examples/s08_steering.py
 ```
 
@@ -1512,9 +1512,9 @@ uv run python examples/s08_steering.py
 
 **交付物**
 
-`pi_coding_agent/session/entries.py`：所有 entry dataclass + wire 映射。
+`braid_coding_agent/session/entries.py`：所有 entry dataclass + wire 映射。
 
-`pi_coding_agent/session/manager.py`：
+`braid_coding_agent/session/manager.py`：
 
 ```python
 class SessionManager:
@@ -1573,7 +1573,7 @@ class SessionManager:
 **验证命令**
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/session/test_manager.py -q
+uv run pytest packages/braid-coding-agent/tests/session/test_manager.py -q
 uv run python examples/s09_session.py --replay fixtures/sessions/basic.jsonl
 ```
 
@@ -1643,8 +1643,8 @@ uv run python examples/s09_session.py --replay fixtures/sessions/basic.jsonl
 **验证命令**
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/tools -q
-uv run python examples/s10_tools.py --workspace /tmp/pi-py-demo
+uv run pytest packages/braid-coding-agent/tests/tools -q
+uv run python examples/s10_tools.py --workspace /tmp/braid-demo
 ```
 
 **非目标**
@@ -1684,7 +1684,7 @@ uv run python examples/s10_tools.py --workspace /tmp/pi-py-demo
 
 **交付物**
 
-`pi_coding_agent/prompt/system_prompt.py`：
+`braid_coding_agent/prompt/system_prompt.py`：
 
 ```python
 def build_system_prompt_sections(
@@ -1726,8 +1726,8 @@ def diff_system_prompt_sections(previous: dict[str, str | None], current: dict[s
 **验证命令**
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/prompt -q
-uv run python examples/s11_prompt.py --cwd /tmp/pi-py-demo
+uv run pytest packages/braid-coding-agent/tests/prompt -q
+uv run python examples/s11_prompt.py --cwd /tmp/braid-demo
 ```
 
 **非目标**
@@ -1764,7 +1764,7 @@ uv run python examples/s11_prompt.py --cwd /tmp/pi-py-demo
 
 **交付物**
 
-`pi_coding_agent/session/agent_session.py`：
+`braid_coding_agent/session/agent_session.py`：
 
 ```python
 class AgentSession:
@@ -1810,7 +1810,7 @@ class AgentSession:
 **验证命令**
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/session/test_agent_session.py -q
+uv run pytest packages/braid-coding-agent/tests/session/test_agent_session.py -q
 uv run python examples/s12_session.py --script fixtures/traces/s12_session/input.json
 ```
 
@@ -1830,7 +1830,7 @@ uv run python examples/s12_session.py --script fixtures/traces/s12_session/input
 
 ### S13 — CLI：print 与 JSON 模式
 
-**目标**：提供 `pi-py -p "..."` 和 `pi-py --mode json "..."`，行为与 Pi 的核心进程契约一致。
+**目标**：提供 `braid -p "..."` 和 `braid --mode json "..."`，行为与 Pi 的核心进程契约一致。
 
 **学到什么**
 
@@ -1848,10 +1848,10 @@ uv run python examples/s12_session.py --script fixtures/traces/s12_session/input
 
 **交付物**
 
-`pi_coding_agent/cli.py`：
+`braid_coding_agent/cli.py`：
 
 ```text
-pi-py [options] [--] [@files...] [message...]
+braid [options] [--] [@files...] [message...]
   -p, --print
   --mode text|json
   --model provider/model
@@ -1890,8 +1890,8 @@ pi-py [options] [--] [@files...] [message...]
 
 ```bash
 uv run pytest tests/cli -q
-uv run python -m pi_coding_agent.cli -p "hello" --model faux/faux-1 --script fixtures/scripts/hello.json
-uv run python -m pi_coding_agent.cli --mode json "hello" --model faux/faux-1 --script fixtures/scripts/hello.json | head
+uv run python -m braid_coding_agent.cli -p "hello" --model faux/faux-1 --script fixtures/scripts/hello.json
+uv run python -m braid_coding_agent.cli --mode json "hello" --model faux/faux-1 --script fixtures/scripts/hello.json | head
 ```
 
 **非目标**
@@ -1929,8 +1929,8 @@ uv run python -m pi_coding_agent.cli --mode json "hello" --model faux/faux-1 --s
 
 **交付物**
 
-- `pi_ai/retry.py`：`RetryPolicy`、`retry_assistant_call`、`is_retryable_assistant_error`。
-- `pi_ai/overflow.py`：`is_context_overflow`、`is_recoverable_length`。
+- `braid_ai/retry.py`：`RetryPolicy`、`retry_assistant_call`、`is_retryable_assistant_error`。
+- `braid_ai/overflow.py`：`is_context_overflow`、`is_recoverable_length`。
 - `AgentSession` 接入：retry 事件、`_failed_response`、恢复钩子。
 
 **契约**
@@ -1957,7 +1957,7 @@ uv run python -m pi_coding_agent.cli --mode json "hello" --model faux/faux-1 --s
 **验证命令**
 
 ```bash
-uv run pytest packages/pi-ai/tests/test_retry.py packages/pi-ai/tests/test_overflow.py -q
+uv run pytest packages/braid-ai/tests/test_retry.py packages/braid-ai/tests/test_overflow.py -q
 uv run python examples/s14_retry.py
 ```
 
@@ -2025,7 +2025,7 @@ uv run python examples/s14_retry.py
 **验证命令**
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/compaction -q
+uv run pytest packages/braid-coding-agent/tests/compaction -q
 uv run python examples/s15_compaction.py --script fixtures/traces/s15_compaction/input.json
 ```
 
@@ -2086,8 +2086,8 @@ uv run python examples/s15_compaction.py --script fixtures/traces/s15_compaction
 **验证命令**
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/repl -q
-uv run python -m pi_coding_agent.cli --repl --model faux/faux-1 --script fixtures/scripts/repl.json
+uv run pytest packages/braid-coding-agent/tests/repl -q
+uv run python -m braid_coding_agent.cli --repl --model faux/faux-1 --script fixtures/scripts/repl.json
 ```
 
 **非目标**
@@ -2160,9 +2160,9 @@ class RpcServer:
 
 ```bash
 uv run pytest tests/cli/test_rpc_mode.py -q
-uv run pytest packages/pi-coding-agent/tests/modes/test_rpc.py -q
+uv run pytest packages/braid-coding-agent/tests/modes/test_rpc.py -q
 printf '%s\n' '{"id":"1","type":"get_state"}' \
-  | uv run python -m pi_coding_agent.cli --mode rpc --model faux/faux-1 \
+  | uv run python -m braid_coding_agent.cli --mode rpc --model faux/faux-1 \
       --script fixtures/scripts/hello.json --no-session
 ```
 
@@ -2243,7 +2243,7 @@ Hook 子集：
 **验证命令**
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/extensions -q
+uv run pytest packages/braid-coding-agent/tests/extensions -q
 uv run python examples/s18_extension.py
 ```
 
@@ -2283,7 +2283,7 @@ uv run python examples/s18_extension.py
 
 **交付物**
 
-新建 `packages/pi-mcp`（独立包，不依赖 coding-agent，也不依赖 pi-agent）：
+新建 `packages/braid-mcp`（独立包，不依赖 coding-agent，也不依赖 braid-agent）：
 
 ```python
 class McpClient:
@@ -2319,7 +2319,7 @@ class StdioTransport(Transport):
 **验证命令**
 
 ```bash
-uv run pytest packages/pi-mcp/tests -q
+uv run pytest packages/braid-mcp/tests -q
 uv run python examples/s19_mcp.py --server "python fixtures/mcp/fake_server.py"
 ```
 
@@ -2385,7 +2385,7 @@ B. Textual 适配：
 **验证命令**
 
 ```bash
-uv run pytest packages/pi-tui/tests -q
+uv run pytest packages/braid-tui/tests -q
 uv run python examples/s20_tui.py
 ```
 
@@ -2725,7 +2725,7 @@ uv run python examples/s12_session.py --script fixtures/traces/s12_session/input
 演示：
 
 ```bash
-uv run python -m pi_coding_agent.cli -p " summarize this repo" --model faux/faux-1 --script fixtures/scripts/summarize.json
+uv run python -m braid_coding_agent.cli -p " summarize this repo" --model faux/faux-1 --script fixtures/scripts/summarize.json
 ```
 
 验收：
@@ -2754,8 +2754,8 @@ uv run python examples/s15_compaction.py --script fixtures/traces/s15_compaction
 演示：
 
 ```bash
-uv run python -m pi_coding_agent.cli --repl --model faux/faux-1
-printf '%s\n' '{"id":"1","type":"get_state"}' | uv run python -m pi_coding_agent.cli --mode rpc --model faux/faux-1
+uv run python -m braid_coding_agent.cli --repl --model faux/faux-1
+printf '%s\n' '{"id":"1","type":"get_state"}' | uv run python -m braid_coding_agent.cli --mode rpc --model faux/faux-1
 uv run python examples/s19_mcp.py --server "python fixtures/mcp/fake_server.py"
 ```
 
@@ -2791,7 +2791,7 @@ S06 — 工具调用闭环（顺序执行）
 - stop_reason=length 时整批不执行
 
 ## Tests
-- packages/pi-agent/tests/test_agent_loop_tools.py（8 个）
+- packages/braid-agent/tests/test_agent_loop_tools.py（8 个）
 - fixtures/traces/s06_tool_loop/（input.json + events.jsonl + final.json + meta.json）
 
 ## Demo
@@ -2851,34 +2851,34 @@ docs/learning/NNN-tool-call-loop.md
 
 | TS | Python | 切片 |
 |---|---|---|
-| `ai/src/types.ts` | `pi_ai/types.py` | S01 |
-| `ai/src/utils/event-stream.ts` | `pi_ai/event_stream.py` | S02 |
-| `ai/src/utils/streaming-json.ts` | `pi_ai/streaming_json.py` | S03 |
-| `ai/src/providers/faux.ts` | `pi_ai/providers/faux.py` | S02 |
-| `ai/src/api/openai-completions.ts` | `pi_ai/providers/openai_compat.py` | S03 |
-| `ai/src/models.ts` | `pi_ai/models.py` | S04 |
-| `ai/src/auth/resolve.ts` | `pi_ai/auth.py` | S04 |
-| `ai/src/utils/retry.ts` | `pi_ai/retry.py` | S14 |
-| `ai/src/utils/overflow.ts` | `pi_ai/overflow.py` | S14 |
-| `agent/src/types.ts` | `pi_agent/types.py` | S05 |
-| `agent/src/agent-loop.ts` | `pi_agent/loop.py` | S05–S07 |
-| `agent/src/agent.ts` | `pi_agent/agent.py` | S08 |
-| `coding-agent/src/core/messages.ts` | `pi_coding_agent/messages.py` | S01/S12 |
-| `coding-agent/src/core/session-manager.ts` | `pi_coding_agent/session/manager.py` | S09 |
-| `coding-agent/src/core/system-prompt.ts` | `pi_coding_agent/prompt/system_prompt.py` | S11 |
-| `coding-agent/src/core/tools/*.ts` | `pi_coding_agent/tools/*.py` | S10 |
-| `coding-agent/src/core/compaction/*.ts` | `pi_coding_agent/compaction/*.py` | S15 |
-| `coding-agent/src/core/agent-session.ts` | `pi_coding_agent/session/agent_session.py` | S12 |
-| `coding-agent/src/modes/print-mode.ts` | `pi_coding_agent/modes/print_mode.py` | S13 |
-| `coding-agent/src/modes/interactive/interactive-mode.ts`（输入循环 + 命令分发） | `pi_coding_agent/modes/repl.py` + `modes/repl_commands.py` | S16 |
-| `coding-agent/src/modes/interactive/interactive-mode.ts`（消息/工具组件） | `pi_coding_agent/render/stream.py` | S16 |
+| `ai/src/types.ts` | `braid_ai/types.py` | S01 |
+| `ai/src/utils/event-stream.ts` | `braid_ai/event_stream.py` | S02 |
+| `ai/src/utils/streaming-json.ts` | `braid_ai/streaming_json.py` | S03 |
+| `ai/src/providers/faux.ts` | `braid_ai/providers/faux.py` | S02 |
+| `ai/src/api/openai-completions.ts` | `braid_ai/providers/openai_compat.py` | S03 |
+| `ai/src/models.ts` | `braid_ai/models.py` | S04 |
+| `ai/src/auth/resolve.ts` | `braid_ai/auth.py` | S04 |
+| `ai/src/utils/retry.ts` | `braid_ai/retry.py` | S14 |
+| `ai/src/utils/overflow.ts` | `braid_ai/overflow.py` | S14 |
+| `agent/src/types.ts` | `braid_agent/types.py` | S05 |
+| `agent/src/agent-loop.ts` | `braid_agent/loop.py` | S05–S07 |
+| `agent/src/agent.ts` | `braid_agent/agent.py` | S08 |
+| `coding-agent/src/core/messages.ts` | `braid_coding_agent/messages.py` | S01/S12 |
+| `coding-agent/src/core/session-manager.ts` | `braid_coding_agent/session/manager.py` | S09 |
+| `coding-agent/src/core/system-prompt.ts` | `braid_coding_agent/prompt/system_prompt.py` | S11 |
+| `coding-agent/src/core/tools/*.ts` | `braid_coding_agent/tools/*.py` | S10 |
+| `coding-agent/src/core/compaction/*.ts` | `braid_coding_agent/compaction/*.py` | S15 |
+| `coding-agent/src/core/agent-session.ts` | `braid_coding_agent/session/agent_session.py` | S12 |
+| `coding-agent/src/modes/print-mode.ts` | `braid_coding_agent/modes/print_mode.py` | S13 |
+| `coding-agent/src/modes/interactive/interactive-mode.ts`（输入循环 + 命令分发） | `braid_coding_agent/modes/repl.py` + `modes/repl_commands.py` | S16 |
+| `coding-agent/src/modes/interactive/interactive-mode.ts`（消息/工具组件） | `braid_coding_agent/render/stream.py` | S16 |
 | `tui/src/components/{editor,markdown,loader}.ts` | 行式渲染（不做组件树） | S16 / S20 |
-| `coding-agent/src/modes/rpc/rpc-mode.ts` | `pi_coding_agent/modes/rpc.py` | S17 |
-| `coding-agent/src/core/extensions/*` | `pi_coding_agent/extensions/*` | S18 |
-| `mcp/src/client.ts` | `pi_mcp/client.py` | S19 |
-| `tui/src/utils.ts`（宽度/换行/截断） | `pi_tui/layout.py` | S20 |
-| `tui/src/tui.ts` + `tui-main-screen.ts`（渲染循环、diff） | `pi_tui/renderer.py` | S20 |
-| `tui/src/components/{text,input,loader,scroll-view}.ts`、`tui.ts` 的 `Container` | `pi_tui/components/*.py` | S20 |
+| `coding-agent/src/modes/rpc/rpc-mode.ts` | `braid_coding_agent/modes/rpc.py` | S17 |
+| `coding-agent/src/core/extensions/*` | `braid_coding_agent/extensions/*` | S18 |
+| `mcp/src/client.ts` | `braid_mcp/client.py` | S19 |
+| `tui/src/utils.ts`（宽度/换行/截断） | `braid_tui/layout.py` | S20 |
+| `tui/src/tui.ts` + `tui-main-screen.ts`（渲染循环、diff） | `braid_tui/renderer.py` | S20 |
+| `tui/src/components/{text,input,loader,scroll-view}.ts`、`tui.ts` 的 `Container` | `braid_tui/components/*.py` | S20 |
 
 ## 附录 B：事件协议速查
 

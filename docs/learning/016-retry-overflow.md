@@ -16,10 +16,10 @@ Python 侧交付：
 
 | 上游 | Python | 职责 |
 |---|---|---|
-| `ai/src/utils/retry.ts` | `pi_ai/retry.py` | `RetryPolicy`、`retry_delay_ms`、`retry_assistant_call`、`is_retryable_assistant_error`、可取消退避 |
-| `ai/src/utils/overflow.ts` | `pi_ai/overflow.py` | `is_context_overflow`、`is_recoverable_length`、模式表与排除表 |
-| `agent-session.ts` retry/overflow 段落 | `pi_coding_agent/session/agent_session.py` | 会话级收尾循环、`auto_retry_*` 事件、`_failed_response`、溢出恢复钩子 |
-| `modes/json-event.ts`（retry 事件） | `pi_coding_agent/modes/json_mode.py` | `auto_retry_*` 与 `agent_end.willRetry` 的 wire 形状 |
+| `ai/src/utils/retry.ts` | `braid_ai/retry.py` | `RetryPolicy`、`retry_delay_ms`、`retry_assistant_call`、`is_retryable_assistant_error`、可取消退避 |
+| `ai/src/utils/overflow.ts` | `braid_ai/overflow.py` | `is_context_overflow`、`is_recoverable_length`、模式表与排除表 |
+| `agent-session.ts` retry/overflow 段落 | `braid_coding_agent/session/agent_session.py` | 会话级收尾循环、`auto_retry_*` 事件、`_failed_response`、溢出恢复钩子 |
+| `modes/json-event.ts`（retry 事件） | `braid_coding_agent/modes/json_mode.py` | `auto_retry_*` 与 `agent_end.willRetry` 的 wire 形状 |
 
 ---
 
@@ -42,7 +42,7 @@ flowchart TD
     A --> T
 ```
 
-- **`pi_ai` 的 `retryAssistantCall`** 是一个**通用原语**：接一个"产出助手消息"的
+- **`braid_ai` 的 `retryAssistantCall`** 是一个**通用原语**：接一个"产出助手消息"的
   异步函数，按策略包上退避与回调。会话层的 agent-turn 重试**不经过它**——
   agent 级重试需要发事件、可取消、与压缩协同，这些是会话的职责；这个原语的
   真实调用点是**压缩摘要调用**（S15 的 `compact()`，配 `_summarizationRetryCallbacks`），
@@ -159,12 +159,12 @@ compact-and-retry。
 
 ### 2.1 文件映射与实现选择
 
-- **`pi_ai/retry.py` 与上游逐函数对应**：`RetryPolicy`（dataclass 对应 interface）、
+- **`braid_ai/retry.py` 与上游逐函数对应**：`RetryPolicy`（dataclass 对应 interface）、
   `retry_delay_ms`（指数先钳制到 62 再求幂——Python int 不溢出，但 `2**10000`
   会卡死，PLAN 坑位提示）。`retry_assistant_call` 的循环结构、回调时机、
   取消归一化（`replace(response, stop_reason="aborted", error_message=None)`）
   与上游一致。**差异**：`backoff_sleep` 按 50ms 间隔轮询 `CancelToken`（见 2.2）。
-- **`pi_ai/overflow.py`**：模式表逐条搬运（含每条的厂商注释），行为函数三个
+- **`braid_ai/overflow.py`**：模式表逐条搬运（含每条的厂商注释），行为函数三个
   分支的顺序与判定阈值（99%）一致。模式用 `re.IGNORECASE` 对齐 TS 的 `i` flag。
 - **AgentSession 接入**（对齐 `_handlePostAgentRun` 全流程）：
   - 收尾循环进 `_run` 的 `try` 块：`while not aborted: _handle_post_agent_run() → continue_()`；
@@ -233,8 +233,8 @@ TS 侧用 `WeakMap` 实现同样的事。`id()` 方案的成立条件是"查表�
 ### 4.1 离线测试（新增 68 个，全过）
 
 ```bash
-uv run pytest packages/pi-ai/tests/test_retry.py packages/pi-ai/tests/test_overflow.py \
-    packages/pi-coding-agent/tests/session/test_agent_session_retry.py -q
+uv run pytest packages/braid-ai/tests/test_retry.py packages/braid-ai/tests/test_overflow.py \
+    packages/braid-coding-agent/tests/session/test_agent_session_retry.py -q
 # 68 passed in 1.07s
 ```
 
@@ -255,14 +255,14 @@ uv run python examples/s14_retry.py   # 四段离线演示，全过
 
 ### 4.3 真实端点实测（DeepSeek，`.env` 凭证，共 10 次请求）
 
-实测文件：`packages/pi-coding-agent/tests/session/test_retry_live.py`
+实测文件：`packages/braid-coding-agent/tests/session/test_retry_live.py`
 （`RequestBudget(3)` 硬约束 + 调试探针，累计 10 次，达到预算上限即停）。
 
 **实测 1-3 —— 首轮三连跑**（`test_retry_live.py -m network`，3 次请求）：
 
 ```bash
 uv run --no-sync --env-file .env pytest \
-    packages/pi-coding-agent/tests/session/test_retry_live.py -m network -q -s
+    packages/braid-coding-agent/tests/session/test_retry_live.py -m network -q -s
 ```
 
 - **成功请求零误重试**（1 次请求）：重试策略开启，正常回答，
@@ -294,7 +294,7 @@ Ollama 的静默截断同类，**不返回可匹配的溢出错误**。
 压到 1（服务端必然以 `length` 截停）；第二次通过：
 
 ```bash
-uv run --no-sync --env-file .env pytest packages/pi-coding-agent/tests/session/\
+uv run --no-sync --env-file .env pytest packages/braid-coding-agent/tests/session/\
 test_retry_live.py::test_live_truncating_endpoint_triggers_length_recovery -m network -q -s
 # [live] usage: input=150022 output=1 total=150151
 # [live] 截断后的输出头部：'收到'

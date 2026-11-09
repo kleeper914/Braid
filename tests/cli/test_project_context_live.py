@@ -1,7 +1,7 @@
 """真实端点实测：CLI 加载的 ``AGENTS.md`` 真的改变了模型的行为（DeepSeek）。
 
 离线用例证明"项目规则进入了落盘的系统消息"，证明不了"模型据此改变回答"。两者的
-差距正是 S22 的影响面：规则进了提示词但排在没人读到的地方、被截断、或者被后面的
+差距在于：规则进了提示词但排在没人读到的地方、被截断、或者被后面的
 分节盖掉，离线断言全都看不出来。
 
 ```bash
@@ -37,8 +37,8 @@ MODEL = "deepseek/deepseek-chat"
 #: 硬性进程上限。超过它直接断言失败，宁可测试红也不要继续花钱。
 MAX_RUNS = 5
 
-PROJECT_MARKER = "S22-PROJECT-RULES-OK"
-APPEND_MARKER = "S22-APPEND-RULES-OK"
+PROJECT_MARKER = "CONTEXT-PROJECT-RULES-OK"
+APPEND_MARKER = "CONTEXT-APPEND-RULES-OK"
 
 AGENTS_MD = f"""# 本项目的规定
 
@@ -58,7 +58,7 @@ def run_cli(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
     runs["n"] += 1
     assert runs["n"] <= MAX_RUNS, f"实测请求数超过上限 {MAX_RUNS}，已中止"
     return subprocess.run(
-        [sys.executable, "-m", "pi_coding_agent.cli", "-p", QUESTION, *args],
+        [sys.executable, "-m", "braid_coding_agent.cli", "-p", QUESTION, *args],
         capture_output=True,
         text=True,
         cwd=str(cwd),

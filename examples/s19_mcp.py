@@ -1,11 +1,11 @@
-"""S19 离线演示：MCP 客户端的完整生命周期与内容映射。
+"""MCP 客户端的完整生命周期与内容映射。
 
     uv run python examples/s19_mcp.py
 
 不联网、不需要 API Key。模型用 Faux Provider（脚本化响应），MCP 服务端是
 ``fixtures/mcp/fake_server.py``（真实子进程，走 stdio）。
 
-六幕，对应 MCP 客户端要掌握的全部机制：
+六幕，覆盖 MCP 客户端的主要机制：
 
 1. **握手**：connect 完成 initialize → initialized 的完整顺序，打印协商出的
    协议版本、服务端能力与说明。
@@ -26,8 +26,8 @@ import asyncio
 import sys
 from pathlib import Path
 
-from pi_agent import Agent, AgentTool, AgentToolResult
-from pi_ai import (
+from braid_agent import Agent, AgentTool, AgentToolResult
+from braid_ai import (
     FakeClock,
     FauxProvider,
     JsonValue,
@@ -38,9 +38,9 @@ from pi_ai import (
     faux_message,
     faux_tool_call,
 )
-from pi_ai.cancel import CancelToken
-from pi_ai.types import ImageContent
-from pi_mcp import (
+from braid_ai.cancel import CancelToken
+from braid_ai.types import ImageContent
+from braid_mcp import (
     McpClient,
     McpClientOptions,
     McpError,
@@ -80,7 +80,7 @@ def section(title: str) -> None:
 
 
 def mcp_tool_to_agent_tool(tool: McpTool, client: McpClient) -> AgentTool:
-    """适配层：MCP 工具 → Agent 工具（生产版本见 pi_coding_agent.mcp.runtime）。"""
+    """适配层：MCP 工具 → Agent 工具（生产版本见 braid_coding_agent.mcp.runtime）。"""
 
     async def execute(
         tool_call_id: str,

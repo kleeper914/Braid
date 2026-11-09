@@ -1,9 +1,9 @@
 # 031 — 端点模型清单：让目录跟着供应商走，而不是跟着上一次手抄
 
 > 对应切片：S34（`plan/2026-10-30-existing-defects.md`）
-> 实现：`packages/pi-coding-agent/src/pi_coding_agent/discovery.py`（拉清单、解析、缓存、合并）、
-> `packages/pi-coding-agent/src/pi_coding_agent/config.py`（`discover` 开关、`thinking_levels`、
-> 内置目录刷新）、`packages/pi-coding-agent/src/pi_coding_agent/cli.py:828-870,1019-1030`
+> 实现：`packages/braid-coding-agent/src/braid_coding_agent/discovery.py`（拉清单、解析、缓存、合并）、
+> `packages/braid-coding-agent/src/braid_coding_agent/config.py`（`discover` 开关、`thinking_levels`、
+> 内置目录刷新）、`packages/braid-coding-agent/src/braid_coding_agent/cli.py:828-870,1019-1030`
 > （`--refresh-models`、启动时合并缓存）、`modes/repl.py:480-500,663-682`（`/models` 的来源标记）
 > 上游：`pi/packages/ai/src/models-store.ts:3-46`（目录持久化的形状）、
 > `packages/ai/src/models.ts:283-288,516-560`（`refresh()` 与 `publishProviderModels` 的写穿）、
@@ -75,12 +75,12 @@ Anthropic 的 `GET /v1/models` 提供同样的能力（id、显示名、上下�
 
 | 文件 | 职责 |
 |---|---|
-| `pi_coding_agent/discovery.py` | `GET /models`、解析元数据、缓存读写、与手写目录合并 |
-| `pi_coding_agent/config.py` | `discover` / `discover_context_window` / `discover_max_tokens`、`thinking_levels`、内置目录 |
-| `pi_coding_agent/cli.py` | `--refresh-models`、启动时合并缓存、刷新摘要写 stderr |
-| `pi_coding_agent/modes/repl.py` | `/models` 给刷出来的条目加 `· 端点刷新` |
-| `pi_coding_agent/modes/rpc.py` | `get_state` 的模型多一个 `thinkingLevels` |
-| `packages/pi-ai/src/pi_ai/types.py`、`models.py` | `Model.thinking_levels` 与钳制规则 |
+| `braid_coding_agent/discovery.py` | `GET /models`、解析元数据、缓存读写、与手写目录合并 |
+| `braid_coding_agent/config.py` | `discover` / `discover_context_window` / `discover_max_tokens`、`thinking_levels`、内置目录 |
+| `braid_coding_agent/cli.py` | `--refresh-models`、启动时合并缓存、刷新摘要写 stderr |
+| `braid_coding_agent/modes/repl.py` | `/models` 给刷出来的条目加 `· 端点刷新` |
+| `braid_coding_agent/modes/rpc.py` | `get_state` 的模型多一个 `thinkingLevels` |
+| `packages/braid-ai/src/braid_ai/types.py`、`models.py` | `Model.thinking_levels` 与钳制规则 |
 
 ### 2.2 一次刷新的完整路径
 
@@ -203,8 +203,8 @@ OpenAI 这一代只认 `max_completion_tokens`，所以内置 provider 的 `max_
 ### 4.1 离线：包级契约
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/test_model_config.py -q
-uv run pytest packages/pi-coding-agent/tests/test_model_discovery.py -q
+uv run pytest packages/braid-coding-agent/tests/test_model_config.py -q
+uv run pytest packages/braid-coding-agent/tests/test_model_discovery.py -q
 ```
 
 `test_model_config.py`（31 条）覆盖：内置目录的 7 条模型与它们的档位、`thinking_levels` 的
@@ -215,7 +215,7 @@ provider 兜底、两者都没有时跳过、目录条目优先、缓存往返�
 坏缓存被忽略、响应缺 `data` 时抛错。
 
 本次会话的 pytest 起不来（见 §4.5），同一批**测试函数**被逐个直接调用，结果 31 + 10 条全通过；
-`packages/pi-ai/tests/test_models.py` 里的思考档位三组用例（含新加的那条）同样直接调用通过。
+`packages/braid-ai/tests/test_models.py` 里的思考档位三组用例（含新加的那条）同样直接调用通过。
 
 ### 4.2 进程级：本地端点
 
@@ -235,7 +235,7 @@ uv run pytest tests/cli/test_refresh_models.py -q
 然后刷新：
 
 ```bash
-PI_CODING_AGENT_DIR=.scratch/s34/agent uv run --env-file .env python -m pi_coding_agent.cli \
+BRAID_AGENT_DIR=.scratch/s34/agent uv run --env-file .env python -m braid_coding_agent.cli \
   --repl --no-context-files --session-dir .scratch/s34/sessions \
   --model ds-alt/placeholder --refresh-models --cwd .scratch/s34/project
 ```

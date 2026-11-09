@@ -5,7 +5,7 @@
 
 缺陷写在 `plan/2026-10-30-existing-defects.md` 的 S30 节，两件事：
 
-- **会话文件没有跨进程锁**：两个 `pi-py --session <同一个文件>` 各自把文件读进内存、
+- **会话文件没有跨进程锁**：两个 `braid --session <同一个文件>` 各自把文件读进内存、
   各自维护当前叶子、各自追加，父链交错成两棵树，恢复出来的上下文顺序不可预测；
 - **RPC 只在 stdin EOF 时收尾**：`SIGTERM` / `SIGHUP` 走默认处置，进程立刻消失，
   在跑的 run 没有收尾，客户端收不到 `agent_settled`，会话文件可能停在半条记录上。
@@ -93,7 +93,7 @@ flowchart TD
 
 | 文件 | 改动 |
 |---|---|
-| `packages/pi-coding-agent/src/pi_coding_agent/session/lock.py` | 新增。`SessionFileLock`（`flock` / `msvcrt.locking` 非阻塞独占）、`SessionLockedError`、锁文件里的 pid 记录 |
+| `packages/braid-coding-agent/src/braid_coding_agent/session/lock.py` | 新增。`SessionFileLock`（`flock` / `msvcrt.locking` 非阻塞独占）、`SessionLockedError`、锁文件里的 pid 记录 |
 | `session/manager.py` | `open()` 取锁（在读文件之前，锁对象传进构造器）；`_ensure_lock()` / `release_lock()` / `is_locked`；另两个取锁点是 `_persist_entry`（首次落盘之前）与 `_rewrite_file`（整份重写之前） |
 | `session/agent_session.py` | `dispose()` 末尾 `self._session.release_lock()`：会话文件的交接点是 `dispose` |
 | `modes/lifecycle.py` | 新增。`TerminationHandler`（SIGTERM/SIGHUP → 一次可等待的退出请求）、`shutdown_session()`（三种模式共用的收尾序列）、`exit_process()`、`exit_code_for()` |
@@ -287,12 +287,12 @@ print 模式没有这个线程，所以它按正常路径返回退出码。
 ### 4.1 本阶段测试
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/session/test_lock.py -q        # 9 passed
-uv run pytest packages/pi-coding-agent/tests/modes/test_lifecycle.py -q     # 5 passed
+uv run pytest packages/braid-coding-agent/tests/session/test_lock.py -q        # 9 passed
+uv run pytest packages/braid-coding-agent/tests/modes/test_lifecycle.py -q     # 5 passed
 uv run pytest tests/cli/test_session_lock.py -q                             # 4 passed
 uv run pytest tests/cli/test_signal_shutdown.py -q                          # 6 passed
-uv run pytest packages/pi-coding-agent/tests/repl/test_repl_loop.py -q      # 16 passed
-uv run pytest packages/pi-coding-agent/tests/session/test_agent_session.py -q  # 21 passed
+uv run pytest packages/braid-coding-agent/tests/repl/test_repl_loop.py -q      # 16 passed
+uv run pytest packages/braid-coding-agent/tests/session/test_agent_session.py -q  # 21 passed
 ```
 
 新增用例 26 条：

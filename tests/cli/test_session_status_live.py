@@ -1,4 +1,4 @@
-"""S27 真实端点实测：累计用量与上下文状态在真实账单上是否成立。
+"""真实端点实测：累计用量与上下文状态在真实账单上是否成立。
 
 ```bash
 uv run --env-file .env pytest tests/cli/test_session_status_live.py -m network -q -s
@@ -71,7 +71,7 @@ def test_json_settled_usage_matches_the_real_message_end_totals() -> None:
         [
             sys.executable,
             "-m",
-            "pi_coding_agent.cli",
+            "braid_coding_agent.cli",
             "--mode",
             "json",
             *common_args(),

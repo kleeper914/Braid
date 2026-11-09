@@ -1,4 +1,4 @@
-"""S30 信号收尾：``SIGTERM`` / ``SIGHUP`` 到达时会话必须收尾，而不是被直接打死。
+"""信号收尾：``SIGTERM`` / ``SIGHUP`` 到达时会话必须收尾，而不是被直接打死。
 
 三个模式各验一遍，全部用**真子进程 + 真信号**：进程内递送信号与内核投递是两件
 不同的事，``os.kill`` 才是服务化部署里进程管理器做的事。
@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 from _rpc_process import HELLO, ROOT, SLOW, RpcProcess
 
-from pi_coding_agent.session import SessionManager
+from braid_coding_agent.session import SessionManager
 
 REPL_SCRIPT = ROOT / "fixtures" / "scripts" / "repl.json"
 
@@ -193,7 +193,7 @@ def test_repl_exits_on_sigterm_instead_of_hanging(tmp_path: Path) -> None:
         [
             sys.executable,
             "-m",
-            "pi_coding_agent.cli",
+            "braid_coding_agent.cli",
             "--repl",
             "--model",
             "faux/faux-1",
@@ -213,7 +213,7 @@ def test_repl_exits_on_sigterm_instead_of_hanging(tmp_path: Path) -> None:
     try:
         assert process.stdout is not None
         banner = process.stdout.readline()
-        assert "pi-py" in banner, banner
+        assert "braid" in banner, banner
         process.send_signal(signal.SIGTERM)
         code = process.wait(timeout=60)
     finally:

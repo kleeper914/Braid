@@ -14,20 +14,20 @@ Pi 是一个 TypeScript/npm 多包仓库，`packages/` 下 11 个包，**依赖�
 
 ```text
 packages/agent/package.json
-  dependencies: { "@earendil-works/pi-ai": "1.4.0", "typebox": "1.3.27" }
+  dependencies: { "@earendil-works/braid-ai": "1.4.0", "typebox": "1.3.27" }
 
 packages/coding-agent/package.json
-  dependencies: { ".../pi-ai": "1.4.0", ".../pi-agent-core": "1.4.0",
-                  ".../pi-mcp": "1.4.0", ".../pi-tui": "1.4.0",
+  dependencies: { ".../braid-ai": "1.4.0", ".../braid-agent-core": "1.4.0",
+                  ".../braid-mcp": "1.4.0", ".../braid-tui": "1.4.0",
                   ".../pi-codemode": "1.4.0", diff, ignore, minimatch, yaml, ... }
 ```
 
 由此可以读出三件事，它们直接决定了 Python 侧怎么建 workspace：
 
-1. **依赖方向是硬编码在清单里的**，不靠目录约定。`ai` 的 `package.json` 里没有 `pi-agent-core`，
-   所以 `pi-ai` 在结构上不可能反向依赖 Agent。
+1. **依赖方向是硬编码在清单里的**，不靠目录约定。`ai` 的 `package.json` 里没有 `braid-agent-core`，
+   所以 `braid-ai` 在结构上不可能反向依赖 Agent。
 2. **内部包用精确版本互相引用**（全部 `1.4.0`），即"同版本发布、一起升级"。
-3. **`coding-agent` 的依赖面远大于前两个包**（还拉进 `pi-mcp` / `pi-tui` / `pi-codemode`），
+3. **`coding-agent` 的依赖面远大于前两个包**（还拉进 `braid-mcp` / `braid-tui` / `pi-codemode`），
    这正是 PLAN.md 把 `coding-agent` 定为"Tier A 核心 + Tier C 产品化"、而不是整体移植的原因。
 
 对 Python 侧的映射：
@@ -81,15 +81,15 @@ ppi/                                  ← uv workspace 根（本次新建/改写
 ├── uv.lock                           ★ 生成并提交
 ├── Makefile                          ★ 新建：sync / verify / test / lint / fmt
 ├── packages/
-│   ├── pi-ai/
+│   ├── braid-ai/
 │   │   ├── pyproject.toml            ★ httpx + jsonschema
-│   │   └── src/pi_ai/__init__.py     ★ __version__
-│   ├── pi-agent/
-│   │   ├── pyproject.toml            ★ 依赖 pi-ai（workspace）
-│   │   └── src/pi_agent/__init__.py  ★
-│   └── pi-coding-agent/
-│       ├── pyproject.toml            ★ 依赖 pi-ai + pi-agent（workspace）
-│       └── src/pi_coding_agent/__init__.py  ★
+│   │   └── src/braid_ai/__init__.py     ★ __version__
+│   ├── braid-agent/
+│   │   ├── pyproject.toml            ★ 依赖 braid-ai（workspace）
+│   │   └── src/braid_agent/__init__.py  ★
+│   └── braid-coding-agent/
+│       ├── pyproject.toml            ★ 依赖 braid-ai + braid-agent（workspace）
+│       └── src/braid_coding_agent/__init__.py  ★
 ├── tests/test_smoke.py               ★ 跨包冒烟：三包可导入且版本非空
 └── docs/learning/                    ★ 本目录（文档纪律见 AGENTS.md）
 ```
@@ -98,7 +98,7 @@ ppi/                                  ← uv workspace 根（本次新建/改写
 将来的 `tests/test_import_boundary.py`（S01）决定**实际导入了什么**。
 
 ```text
-pi_ai  ←  pi_agent  ←  pi_coding_agent
+braid_ai  ←  braid_agent  ←  braid_coding_agent
   │           │              │
 httpx        (无第三方)      (暂无)
 jsonschema
@@ -117,7 +117,7 @@ TS 参考实现已经在 `pi/` 这个只读兄弟目录里，根目录也已有 
 **② 根项目 `package = false`，但把三个成员写成依赖**
 
 uv 的默认行为是"只同步根项目及其依赖"，虚拟根不依赖成员时，`uv sync` 只会装工具链、
-**不会装成员包**（实测：首轮只装了 10 个包，`pi-ai` 不在其中）。两种修法：
+**不会装成员包**（实测：首轮只装了 10 个包，`braid-ai` 不在其中）。两种修法：
 `uv sync --all-packages`（要用户记住额外参数），或让根依赖成员（裸 `uv sync` 即可）。
 选后者。
 **取舍**：根 `[project].dependencies` 变成一份"聚合清单"，不是真实运行时依赖——
@@ -164,14 +164,14 @@ PLAN §3.6-8 写"依赖用 `==` 精确版本"。这一条在 npm 语境下成立
 ## 3. 提炼出的 Agent 知识
 
 **① 包边界不是洁癖，是测试策略的前提。**
-PLAN §3.2 把边界写成三条禁令，但真正的收益在测试侧：`pi_ai` 不认识 Agent，所以 Provider
-可以用 `MockTransport` 单独测；`pi_agent` 不认识文件系统，所以 Agent Loop 可以在纯内存里测；
+PLAN §3.2 把边界写成三条禁令，但真正的收益在测试侧：`braid_ai` 不认识 Agent，所以 Provider
+可以用 `MockTransport` 单独测；`braid_agent` 不认识文件系统，所以 Agent Loop 可以在纯内存里测；
 编码工具只依赖 `Operations` 协议，所以同一套工具能在本地目录、内存 FS、SSH 环境之间替换。
 **没有边界，这三类测试都得靠 mock 大对象，最终没人写。**
 
 **② "能导入到不该导入的东西"是最廉价的边界腐化路径。**
-Python 不像 npm 有严格的包解析清单：单一 `.venv` 里所有成员互相可达，`import pi_agent`
-在 `pi_ai` 里**运行时不会报错**。所以 npm 的 `package.json` 天然提供的隔离，Python 需要额外机制补：
+Python 不像 npm 有严格的包解析清单：单一 `.venv` 里所有成员互相可达，`import braid_agent`
+在 `braid_ai` 里**运行时不会报错**。所以 npm 的 `package.json` 天然提供的隔离，Python 需要额外机制补：
 `pyproject.toml` 的依赖声明（安装期）+ 子进程 `sys.modules` 断言（运行期）。
 后者放在 S01，理由是"先有包，才谈得上边界"。
 
@@ -199,10 +199,10 @@ Python 不像 npm 有严格的包解析清单：单一 `.venv` 里所有成员�
 $ uv sync
 Resolved 26 packages
 Prepared 5 packages
-Installed 14 packages      # 含 pi-ai / pi-agent / pi-coding-agent 三个可编辑安装
+Installed 14 packages      # 含 braid-ai / braid-agent / braid-coding-agent 三个可编辑安装
 ```
 
-（耗时行随机器变化，故略去；关键是最后三行出现 `pi-ai` / `pi-agent` / `pi-coding-agent`
+（耗时行随机器变化，故略去；关键是最后三行出现 `braid-ai` / `braid-agent` / `braid-coding-agent`
 且标注为本地路径，见下。）
 
 ```bash
@@ -244,7 +244,7 @@ $ uv run pytest -q   # 3 passed
 
 ## 5. 下一步
 
-1. **S01 协议类型与 JSON 往返**：`pi_ai/types.py` + `wire.py` + 8 份 fixture，
+1. **S01 协议类型与 JSON 往返**：`braid_ai/types.py` + `wire.py` + 8 份 fixture，
    同时补上 `tests/test_import_boundary.py`（子进程 `sys.modules` 断言）。
 2. ~~开工前先修 PLAN.md 的命令/路径不一致~~ —— **已完成**：PLAN.md 已升到 v1.1，
    路径、测试目录、`--script`、trace 形态、停止原因表、`Models` 设计均已按

@@ -1,22 +1,20 @@
-"""S20 离线演示：最小差分渲染器的六幕闭环。
+"""最小差分渲染器的六幕闭环。
 
     uv run python examples/s20_tui.py
 
-不联网、不需要 API Key：所有"屏幕"写在 :class:`~pi_tui.FakeTerminal`
+不联网、不需要 API Key：所有"屏幕"写在 :class:`~braid_tui.FakeTerminal`
 （内存终端，默认 80x24），每幕末尾用断言检查渲染器契约。
 
-演示六件事：
+演示的内容：
 
 1. **流式差分**：Loader spinner + 文本逐段追加，打印每帧字节数——增量帧
    远小于全帧，这是差分渲染存在的理由；
-2. **帧幂等**：同样状态渲染两次，第二次 0 字节（PLAN S20 契约 1）；
-3. **resize**：40x10 → 100x30 触发全量重绘，内容按新宽度重排且不丢
-   （契约 2）；
-4. **宽字符**：中文/emoji 行宽 ≤ 终端宽度，列对齐不破（契约 3）；
+2. **帧幂等**：同样状态渲染两次，第二次 0 字节；
+3. **resize**：40x10 → 100x30 触发全量重绘，内容按新宽度重排且不丢；
+4. **宽字符**：中文/emoji 行宽 ≤ 终端宽度，列对齐不破；
 5. **光标定位**：Input 键入，CURSOR_MARKER 被渲染器剥离并把硬件光标
    定位过去；
-6. **滚动**：ScrollView 改 scrollTop 只重画视口内的行，不触发全量重绘
-   （契约 4）。
+6. **滚动**：ScrollView 改 scrollTop 只重画视口内的行，不触发全量重绘。
 
 传 ``--model provider/model`` 时接真实流式端点（需要 API Key，见 .env）::
 
@@ -35,7 +33,7 @@ import sys
 import time
 from pathlib import Path
 
-from pi_tui import (
+from braid_tui import (
     Container,
     FakeTerminal,
     Input,
@@ -50,7 +48,7 @@ from pi_tui import (
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# 真实流式演示的可选依赖（pi-ai 在 workspace 里，导入放函数内以便离线零依赖）。
+# 真实流式演示的可选依赖（braid-ai 在 workspace 里，导入放函数内以便离线零依赖）。
 STREAM_WIDTH = 40
 STREAM_HEIGHT = 14
 
@@ -61,7 +59,7 @@ def act1_streaming_diff() -> list[bool]:
     renderer = Renderer(terminal)
     loader = Loader("thinking…", padding_x=1, padding_y=0)
     body = Text("", padding_x=1, padding_y=0)
-    root = Container([Text("== S20 diff demo ==", padding_y=0), loader, body])
+    root = Container([Text("== TUI diff demo ==", padding_y=0), loader, body])
     renderer.render(root)
     first_frame = len(terminal.output)
 
@@ -230,7 +228,7 @@ def run_offline() -> int:
 
 
 async def run_stream(model_spec: str, prompt: str, width: int, height: int) -> int:
-    from pi_ai import (
+    from braid_ai import (
         Model,
         ModelCost,
         OpenAICompatConfig,
@@ -239,7 +237,7 @@ async def run_stream(model_spec: str, prompt: str, width: int, height: int) -> i
         TranscriptContext,
         UserMessage,
     )
-    from pi_ai.types import DoneEvent, ErrorEvent, TextDeltaEvent
+    from braid_ai.types import DoneEvent, ErrorEvent, TextDeltaEvent
 
     presets = {
         "deepseek/deepseek-chat": Model(
@@ -332,7 +330,7 @@ async def run_stream(model_spec: str, prompt: str, width: int, height: int) -> i
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="S20：最小差分渲染器演示（离线六幕 / --model 真实流式）"
+        description="最小差分渲染器演示（离线六幕 / --model 真实流式）"
     )
     parser.add_argument(
         "--model",

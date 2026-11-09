@@ -1,8 +1,8 @@
-"""S02 离线演示：用脚本化 Provider 驱动一次完整的流式助手消息。
+"""用脚本化 Provider 驱动一次完整的流式助手消息。
 
     uv run python examples/s02_stream.py
 
-不联网、不调用模型。三件事一次看清：
+不联网、不调用模型。重点看这几件事：
 
 1. 一次响应的**事件序列**：``start`` → 每个内容块的 ``*_start/*_delta/*_end`` → ``done``；
 2. **失败也是事件**：取消得到 ``error(aborted)``，脚本耗尽得到 ``error``，都不抛异常；
@@ -19,7 +19,7 @@ import json
 import sys
 from pathlib import Path
 
-from pi_ai import (
+from braid_ai import (
     AssistantMessage,
     AssistantMessageEvent,
     CancelToken,

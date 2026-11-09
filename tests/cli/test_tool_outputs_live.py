@@ -1,4 +1,4 @@
-"""S32 真实端点实测：真实模型跑一条大输出命令，完整输出落到会话目录。
+"""真实端点实测：真实模型跑一条大输出命令，完整输出落到会话目录。
 
 ```bash
 uv run --env-file .env pytest tests/cli/test_tool_outputs_live.py -m network -q -s
@@ -51,7 +51,7 @@ def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     runs["n"] += 1
     assert runs["n"] <= MAX_PROCS, f"实测进程数超过上限 {MAX_PROCS}，已中止"
     return subprocess.run(
-        [sys.executable, "-m", "pi_coding_agent.cli", *args],
+        [sys.executable, "-m", "braid_coding_agent.cli", *args],
         capture_output=True,
         text=True,
         cwd=ROOT,

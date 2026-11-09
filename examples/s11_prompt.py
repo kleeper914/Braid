@@ -1,9 +1,9 @@
-"""S11 离线演示：把系统提示词拆成分节，再演示工具装载的变化怎么"告知"模型。
+"""把系统提示词拆成分节，再演示工具装载的变化怎么"告知"模型。
 
     uv run python examples/s11_prompt.py
     uv run python examples/s11_prompt.py --cwd /path/to/project --tools read,bash
 
-不联网、不需要 API Key。演示四件事：
+不联网、不需要 API Key。演示的内容：
 
 1. **分节**：``preamble`` / ``tools`` / ``rules`` / ``project_context`` / ``cwd``
    各自长什么样，标签加在哪里；
@@ -13,7 +13,7 @@
    差异变成一条带 ``toolsAdded``/``toolsRemoved`` 的系统消息；重放转录后得到的
    工具集恰好等于新的可执行集合。
 
-第 4 步是这一片的关键：模型能调用什么由**转录里的系统消息**声明，所以"换工具"必须
+第 4 步是要点：模型能调用什么由**转录里的系统消息**声明，所以"换工具"必须
 写成消息，而不是改一下请求参数。
 """
 
@@ -24,17 +24,17 @@ import json
 import os
 import tempfile
 
-from pi_agent.tools import tool_declaration
-from pi_ai import SystemMessage, get_current_tools, get_tool_state_changes, message_to_wire
-from pi_ai.transcript import get_current_system_text
-from pi_ai.types import Tool
-from pi_coding_agent.prompt import (
+from braid_agent.tools import tool_declaration
+from braid_ai import SystemMessage, get_current_tools, get_tool_state_changes, message_to_wire
+from braid_ai.transcript import get_current_system_text
+from braid_ai.types import Tool
+from braid_coding_agent.prompt import (
     ContextFile,
     build_system_prompt_sections,
     diff_system_prompt_sections,
     load_project_context_files,
 )
-from pi_coding_agent.tools import (
+from braid_coding_agent.tools import (
     ENCODING_TOOL_NAMES,
     PROMPT_GUIDELINES,
     PROMPT_SNIPPETS,
@@ -43,13 +43,13 @@ from pi_coding_agent.tools import (
 )
 
 #: 本演示只用工具声明，不执行 ``bash``；输出目录取一个固定路径，一个文件都不会产生。
-OUTPUT_STORE = ToolOutputStore(os.path.join(tempfile.gettempdir(), "pi-s11-declarations"))
+OUTPUT_STORE = ToolOutputStore(os.path.join(tempfile.gettempdir(), "braid-s11-declarations"))
 
 SECTION_ORDER_NOTE = {
     "preamble": "开场白：唯一不带标签的节",
     "tools": "工具清单：只列有一行介绍的工具",
     "rules": "规则：工具贡献的条目 + 两条固定条目，去重保序",
-    "docs": "pi 自身文档的位置（本演示不传路径，因此不出现）",
+    "docs": "自身文档的位置（本演示不传路径，因此不出现）",
     "addendum": "用户追加的文本",
     "project_context": "项目说明文件，按 全局 → 外层 → cwd 排列",
     "skills": "技能清单（本演示没有技能，因此不出现）",
@@ -147,7 +147,7 @@ def show_loadout(tools_before: list[str], tools_after: list[str]) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="S11 系统提示词与工具装载演示")
+    parser = argparse.ArgumentParser(description="系统提示词与工具装载演示")
     parser.add_argument("--cwd", default=".", help="工作目录（默认当前目录）")
     parser.add_argument(
         "--tools",

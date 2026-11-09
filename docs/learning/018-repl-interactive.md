@@ -218,7 +218,7 @@ TypeError: Object of type Tool is not JSON serializable
   compaction/tokens.py:122  chars += len(json.dumps(message.tools_added, ensure_ascii=False))
 ```
 
-`SystemMessage.tools_added` 存的是 `pi_ai.types.Tool` **数据类**，不是 JSON。这个缺陷在 S15 没暴露，因为估算路径只在两种情况下才走到：
+`SystemMessage.tools_added` 存的是 `braid_ai.types.Tool` **数据类**，不是 JSON。这个缺陷在 S15 没暴露，因为估算路径只在两种情况下才走到：
 
 - 最后一条助手消息 `stop_reason == "error"`，或
 - 它的 `usage` 全零（faux 的部分脚本响应就是零用量）。
@@ -230,7 +230,7 @@ def _tools_added_wire(message: SystemMessage) -> object:
     return message_to_wire(message).get("toolsAdded", [])
 ```
 
-回归测试：`packages/pi-coding-agent/tests/compaction/test_tokens.py::test_tool_declarations_are_measured_through_the_wire_shape`。
+回归测试：`packages/braid-coding-agent/tests/compaction/test_tokens.py::test_tool_declarations_are_measured_through_the_wire_shape`。
 
 ---
 
@@ -260,7 +260,7 @@ delta 是给人看的中间态，`message_end` 才是事实。两者的关系在
 ### 4.1 本阶段测试
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/repl -q
+uv run pytest packages/braid-coding-agent/tests/repl -q
 # 62 passed in 0.66s
 
 uv run pytest tests/cli/test_repl.py -q
@@ -308,13 +308,13 @@ EOF
 
 ```bash
 printf '/help\n/model\n读一下 notes.txt，用一句话概括它讲了什么。\n/resume\n第二问：把刚才那句话压成三个关键词。\n/quit\n' \
-  | uv run --env-file .env python -m pi_coding_agent.cli --repl \
+  | uv run --env-file .env python -m braid_coding_agent.cli --repl \
       --model deepseek/deepseek-chat \
       --cwd /tmp/pi-live-repl --session-dir /tmp/pi-live-repl/sessions
 ```
 
 ```text
-pi-py 0.1.0 · deepseek/deepseek-chat
+braid 0.1.0 · deepseek/deepseek-chat
 会话：/tmp/pi-live-repl/sessions/2026-10-29T02-57-11-823Z_0da1fb4e-9151-42e3-b0f
 1-41f30551b961.jsonl · cwd /tmp/pi-live-repl
 · 输入 /help 查看命令；Ctrl+C 取消当前回答，空闲时 Ctrl+C 或 Ctrl+D 退出
@@ -356,7 +356,7 @@ EXIT=0
 ```bash
 SESSION=$(ls /tmp/pi-live-repl/sessions/*.jsonl | head -1)
 printf '第三问：到目前为止我们一共聊了几个问题？一句话回答。\n/quit\n' \
-  | uv run --env-file .env python -m pi_coding_agent.cli --repl \
+  | uv run --env-file .env python -m braid_coding_agent.cli --repl \
       --model deepseek/deepseek-chat --cwd /tmp/pi-live-repl --session "$SESSION"
 ```
 
@@ -375,7 +375,7 @@ pi> /quit
 
 ```bash
 printf '用两句话说明 REPL 的输入层、渲染层和命令层各自负责什么，提到 Ctrl+C 与 slash 命令。\n/quit\n' \
-  | uv run --env-file .env python -m pi_coding_agent.cli --repl \
+  | uv run --env-file .env python -m braid_coding_agent.cli --repl \
       --model deepseek/deepseek-chat --cwd /tmp/pi-live-repl --session "$SESSION"
 ```
 
@@ -418,16 +418,16 @@ REPL
 ## 5. 改动文件清单
 
 ```text
-packages/pi-coding-agent/src/pi_coding_agent/render/__init__.py      新增
-packages/pi-coding-agent/src/pi_coding_agent/render/stream.py        新增（StreamRenderer）
-packages/pi-coding-agent/src/pi_coding_agent/modes/repl_commands.py  新增（命令表 + 解析）
-packages/pi-coding-agent/src/pi_coding_agent/modes/repl.py           新增（Repl/InterruptRouter/输入适配器）
-packages/pi-coding-agent/src/pi_coding_agent/modes/__init__.py       改（说明为何不在这里导出 repl）
-packages/pi-coding-agent/src/pi_coding_agent/cli.py                  改（--repl、build_session、互斥校验、终端宽度/历史路径）
-packages/pi-coding-agent/src/pi_coding_agent/compaction/tokens.py    改（tools_added 走 wire 形状，§2.7）
-packages/pi-coding-agent/pyproject.toml                              改（prompt-toolkit、wcwidth）
-packages/pi-coding-agent/tests/repl/{test_commands,test_render,test_interrupt,test_repl_loop}.py  新增
-packages/pi-coding-agent/tests/compaction/test_tokens.py             增（缺陷回归）
+packages/braid-coding-agent/src/braid_coding_agent/render/__init__.py      新增
+packages/braid-coding-agent/src/braid_coding_agent/render/stream.py        新增（StreamRenderer）
+packages/braid-coding-agent/src/braid_coding_agent/modes/repl_commands.py  新增（命令表 + 解析）
+packages/braid-coding-agent/src/braid_coding_agent/modes/repl.py           新增（Repl/InterruptRouter/输入适配器）
+packages/braid-coding-agent/src/braid_coding_agent/modes/__init__.py       改（说明为何不在这里导出 repl）
+packages/braid-coding-agent/src/braid_coding_agent/cli.py                  改（--repl、build_session、互斥校验、终端宽度/历史路径）
+packages/braid-coding-agent/src/braid_coding_agent/compaction/tokens.py    改（tools_added 走 wire 形状，§2.7）
+packages/braid-coding-agent/pyproject.toml                              改（prompt-toolkit、wcwidth）
+packages/braid-coding-agent/tests/repl/{test_commands,test_render,test_interrupt,test_repl_loop}.py  新增
+packages/braid-coding-agent/tests/compaction/test_tokens.py             增（缺陷回归）
 tests/cli/test_repl.py                                               新增（进程级端到端）
 fixtures/scripts/repl.json                                           新增（工具往返 + 三条文本）
 PARITY.md / README.md / docs/learning/README.md                      更新

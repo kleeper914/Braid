@@ -1,9 +1,9 @@
-"""S13 CLI：print 与 JSON 模式的进程级端到端测试（faux 离线）。
+"""CLI：print 与 JSON 模式的进程级端到端测试（faux 离线）。
 
 全部用 subprocess 跑真实进程：CLI 的契约（stdout 纯净性、退出码、信号）只有
 进程边界上才可观察，进程内调用测不到 "print 的缓冲" "SIGINT 的 130"。
 
-覆盖 PLAN S13 契约的每一条：
+覆盖以下契约：
 
 1. ``-p`` 输出等于最终文本；退出码 0；
 2. ``--mode json`` 第一行是 session header；事件类型序列与期望一致；无 ``partial``；
@@ -40,7 +40,7 @@ def run_cli(
 ) -> subprocess.CompletedProcess[str]:
     """跑一次 CLI 进程。cwd 固定在仓库根，避免相对路径漂移。"""
     return subprocess.run(
-        [sys.executable, "-m", "pi_coding_agent.cli", *args],
+        [sys.executable, "-m", "braid_coding_agent.cli", *args],
         input=stdin,
         capture_output=True,
         text=True,
@@ -76,7 +76,7 @@ def event_types(records: list[dict[str, object]]) -> list[str]:
 def test_print_outputs_final_text_and_exit_zero() -> None:
     result = run_cli("-p", "hello", "--script", str(HELLO), *BASE_ARGS)
     assert result.returncode == 0, result.stderr
-    assert result.stdout == "你好！我是 ppi 的 faux 模型。\n"
+    assert result.stdout == "你好！我是 Braid 的 faux 模型。\n"
     assert result.stderr == ""
 
 
@@ -129,7 +129,7 @@ def test_json_stream_has_no_partial_and_reconstructs_by_deltas() -> None:
         str(update["assistantMessageEvent"]["delta"])
         for update in updates  # type: ignore[index]
     )
-    assert joined == "你好！我是 ppi 的 faux 模型。"
+    assert joined == "你好！我是 Braid 的 faux 模型。"
 
     assistant_end = next(
         record
@@ -249,7 +249,7 @@ def test_sigint_cancels_run_and_exits_130() -> None:
         [
             sys.executable,
             "-m",
-            "pi_coding_agent.cli",
+            "braid_coding_agent.cli",
             "--mode",
             "json",
             "hello",
@@ -338,7 +338,7 @@ def test_help_and_version() -> None:
     assert "--mode" in helped.stdout
     version = run_cli("--version")
     assert version.returncode == 0
-    assert version.stdout.startswith("pi-py ")
+    assert version.stdout.startswith("braid ")
 
 
 # -------------------------------------------------------------------- 会话
@@ -385,14 +385,14 @@ def test_session_dir_persist_then_resume() -> None:
             str(files[0]),
         )
         assert resumed.returncode == 0, resumed.stderr
-        assert resumed.stdout == "你好！我是 ppi 的 faux 模型。\n"
+        assert resumed.stdout == "你好！我是 Braid 的 faux 模型。\n"
 
         # 恢复后的文件追加在同一棵树上（头只出现一次），两问两答都在
         lines_after = files[0].read_text(encoding="utf-8").splitlines()
         headers = [line for line in lines_after if json.loads(line)["type"] == "session"]
         assert len(headers) == 1
         assert any("第二问" in line for line in lines_after)
-        assert any("你好！我是 ppi 的 faux 模型。" in line for line in lines_after)
+        assert any("你好！我是 Braid 的 faux 模型。" in line for line in lines_after)
         assert any("第一问" in line for line in lines_after)
 
 
@@ -403,7 +403,7 @@ def test_no_prompt_reports_usage_error() -> None:
     assert "没有提供提示" in result.stderr
 
 
-# --------------------------------------------------- S31 text 模式的多条提示
+# ------------------------------------------------------- text 模式的多条提示
 
 
 def test_text_mode_prints_every_prompt_answer() -> None:
@@ -429,7 +429,7 @@ def test_text_mode_prints_each_text_block_on_its_own_line() -> None:
     assert result.stdout == "第一段：我先看目录结构。\n第二段：再看测试怎么跑。\n"
 
 
-# ------------------------------------------------------------ S31 管道断开
+# ---------------------------------------------------------------- 管道断开
 
 
 def _written_into_a_closed_pipe(*args: str) -> subprocess.CompletedProcess[bytes]:
@@ -440,7 +440,7 @@ def _written_into_a_closed_pipe(*args: str) -> subprocess.CompletedProcess[bytes
     try:
         assert head.wait(timeout=30) == 0
         return subprocess.run(
-            [sys.executable, "-m", "pi_coding_agent.cli", *args],
+            [sys.executable, "-m", "braid_coding_agent.cli", *args],
             stdout=write_fd,
             stderr=subprocess.PIPE,
             cwd=ROOT,

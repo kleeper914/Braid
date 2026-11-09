@@ -2,8 +2,8 @@
 
 > 切片：S11（PLAN §5「S11 — 系统提示词与工具装载」）
 > 上游基线：Pi 1.4.0，`packages/coding-agent/src/core/system-prompt.ts` 等（见 `source-baseline.md`）
-> 代码：`packages/pi-ai/src/pi_ai/transcript.py`、`packages/pi-agent/src/pi_agent/loop.py`、
-> `packages/pi-coding-agent/src/pi_coding_agent/prompt/`
+> 代码：`packages/braid-ai/src/braid_ai/transcript.py`、`packages/braid-agent/src/braid_agent/loop.py`、
+> `packages/braid-coding-agent/src/braid_coding_agent/prompt/`
 
 ## 0. 这一片要回答的问题
 
@@ -127,7 +127,7 @@ flowchart TD
 文件被 `unshift` 到前面，于是最终顺序是"最外层在前、`cwd` 自己最后"。
 
 ```text
-~/.pi/agent/AGENTS.md        最先渲染（用户级偏好）
+~/.braid/agent/AGENTS.md        最先渲染（用户级偏好）
 /repo/AGENTS.md              仓库级
 /repo/packages/app/AGENTS.md 最后渲染（最具体）
 ```
@@ -148,14 +148,14 @@ flowchart TD
 
 | 上游 | ppi | 内容 |
 |---|---|---|
-| `ai/src/utils/transcript.ts` 的 `toToolDeclaration` / `declarationsEqual` / `getToolStateChanges` / `getDeclaredTools` | `pi_ai/transcript.py` | 声明归一化、比较、差异计算、历史声明 |
-| `agent/src/types.ts` 的 `AgentTool extends Tool` | `pi_agent/tools.py` 的 `tool_declaration` / `tool_declarations` | Python 侧两者是不同类型，需要一个折叠函数 |
-| `agent/src/agent-loop.ts` 的 `declareToolChanges` / `withToolChanges` | `pi_agent/loop.py` 的 `declare_tool_changes` / `_with_tool_changes` | 三档行为 + 插入位置 |
-| `core/system-prompt.ts` | `pi_coding_agent/prompt/system_prompt.py` | 分节构建、差分、技能渲染、名字校验 |
-| `core/resource-loader.ts` 的上下文文件部分 | `pi_coding_agent/prompt/context_files.py` | 候选名、向上查找、预算裁剪 |
+| `ai/src/utils/transcript.ts` 的 `toToolDeclaration` / `declarationsEqual` / `getToolStateChanges` / `getDeclaredTools` | `braid_ai/transcript.py` | 声明归一化、比较、差异计算、历史声明 |
+| `agent/src/types.ts` 的 `AgentTool extends Tool` | `braid_agent/tools.py` 的 `tool_declaration` / `tool_declarations` | Python 侧两者是不同类型，需要一个折叠函数 |
+| `agent/src/agent-loop.ts` 的 `declareToolChanges` / `withToolChanges` | `braid_agent/loop.py` 的 `declare_tool_changes` / `_with_tool_changes` | 三档行为 + 插入位置 |
+| `core/system-prompt.ts` | `braid_coding_agent/prompt/system_prompt.py` | 分节构建、差分、技能渲染、名字校验 |
+| `core/resource-loader.ts` 的上下文文件部分 | `braid_coding_agent/prompt/context_files.py` | 候选名、向上查找、预算裁剪 |
 | `core/tools/*.ts` 的 `promptSnippet` / `promptGuidelines` | 七个工具模块的 `PROMPT_SNIPPET` / `PROMPT_GUIDELINES` + `tools/__init__.py` 的汇总表 | 素材来源 |
 
-`tool_declaration` 从 `pi_coding_agent.tools` 移到了 `pi_agent.tools`。循环自己要用它把
+`tool_declaration` 从 `braid_coding_agent.tools` 移到了 `braid_agent.tools`。循环自己要用它把
 可执行集合折成声明做差异计算，留在产品层会让循环反向依赖。原路径保留导入，示例与测试
 不受影响。
 
@@ -257,10 +257,10 @@ uv run pytest -q             → 591 passed, 10 deselected in 15.45s
 
 ```bash
 uv run pytest \
-  packages/pi-ai/tests/test_transcript_tools.py \
-  packages/pi-agent/tests/test_tool_loadout.py \
-  packages/pi-coding-agent/tests/prompt/test_system_prompt.py \
-  packages/pi-coding-agent/tests/prompt/test_context_files.py -q
+  packages/braid-ai/tests/test_transcript_tools.py \
+  packages/braid-agent/tests/test_tool_loadout.py \
+  packages/braid-coding-agent/tests/prompt/test_system_prompt.py \
+  packages/braid-coding-agent/tests/prompt/test_context_files.py -q
 ```
 
 ```text
@@ -283,7 +283,7 @@ golden 在 `fixtures/prompts/default_prompt.txt`：固定 `cwd` 与七个工具�
 63、从 39 涨到 86（工具声明本身占 token）。重录用 `PPI_UPDATE_TRACE=1`，逐行看过 diff。
 
 ```bash
-PPI_UPDATE_TRACE=1 uv run pytest packages/pi-agent/tests/test_agent_loop_trace.py -q
+PPI_UPDATE_TRACE=1 uv run pytest packages/braid-agent/tests/test_agent_loop_trace.py -q
 ```
 
 `s05_text` 的 `final.json` 被重录器重排了缩进，内容没有变化，已手工还原，避免无意义的
@@ -305,7 +305,7 @@ FAILED test_loop_declares_tools_once_and_reuses_the_transcript_afterwards
 
 ```bash
 uv run --env-file .env pytest \
-    packages/pi-coding-agent/tests/prompt/test_prompt_live.py -m network -q -s
+    packages/braid-coding-agent/tests/prompt/test_prompt_live.py -m network -q -s
 ```
 
 ```text

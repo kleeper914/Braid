@@ -1,7 +1,7 @@
-# 028 — 完整输出的归属：让 `pi-bash-*.log` 有目录、有上限、有寿命
+# 028 — 完整输出的归属：让 `braid-bash-*.log` 有目录、有上限、有寿命
 
 > 对应切片：S32（`plan/2026-10-30-existing-defects.md`）
-> 实现：`packages/pi-coding-agent/src/pi_coding_agent/tools/output_store.py`（新增）、
+> 实现：`packages/braid-coding-agent/src/braid_coding_agent/tools/output_store.py`（新增）、
 > `tools/output_accumulator.py`（改为向仓库要路径）、`tools/bash.py`（构造参数）、
 > `tools/__init__.py`（`create_encoding_tools`）、
 > `session/agent_session.py:643-665,1018-1040`（`tool_outputs` 与 `dispose` 释放）、
@@ -41,7 +41,7 @@ S32 要做的正是改这个"一处"。
 上游的立场是"临时目录由操作系统收拾"。这个假设在 macOS 上大体成立（`/var/folders` 会在
 重启或磁盘压力下被清），在 Linux 上不成立：`/tmp` 通常挂到重启，几十 GB 的机器跑一周长任务
 就能攒出可观的一堆文件。更麻烦的是 `read_full_output` 的路径已经进了工具结果，也就进了
-转录：一把 `pi-bash-a1b2c3d4.log` 的名字会跟着会话文件活很久，文件却没有人管。
+转录：一把 `braid-bash-a1b2c3d4.log` 的名字会跟着会话文件活很久，文件却没有人管。
 
 ### 1.3 两处成熟实现怎么处理同一件事
 
@@ -101,7 +101,7 @@ flowchart TD
 
 **目录归属**。落盘会话用 `<会话目录>/<会话 id>/outputs/`，与 `.jsonl` 文件同级不同名，
 这正是 Claude Code 的形状。内存会话（`--no-session`）用
-`<系统临时目录>/pi-session-outputs/<会话 id>/outputs/`：它没有转录可恢复，退出即失去引用，
+`<系统临时目录>/braid-session-outputs/<会话 id>/outputs/`：它没有转录可恢复，退出即失去引用，
 所以 `dispose` 直接删掉。
 
 **数量收敛**。每个会话最多 20 个文件，新建时删最旧的。上限保护的是单次长会话，一个跑两小时
@@ -154,7 +154,7 @@ builder = PromptBuilder(cwd=cwd, tools=tools, ...)
 它们的做法处理，差异记在 PARITY P-102。
 
 **计划说"内存会话使用可配置临时目录"。** 做了，`for_session(..., memory_root=...)`。
-默认值是系统临时目录下的 `pi-session-outputs`；参数存在的原因是测试要把产物圈在自己的
+默认值是系统临时目录下的 `braid-session-outputs`；参数存在的原因是测试要把产物圈在自己的
 目录里，不去污染真实的临时根。
 
 ### 2.5 已知限制
@@ -242,10 +242,10 @@ flowchart LR
 ### 4.1 离线
 
 ```text
-uv run pytest packages/pi-coding-agent/tests/tools/test_output_store.py -q
+uv run pytest packages/braid-coding-agent/tests/tools/test_output_store.py -q
 13 passed
 
-uv run pytest packages/pi-coding-agent/tests/tools/test_bash.py -q
+uv run pytest packages/braid-coding-agent/tests/tools/test_bash.py -q
 15 passed
 
 uv run pytest tests/cli/test_tool_outputs.py -q
@@ -263,7 +263,7 @@ ruff / format / pyright 全通过
 | 用例 | 固定了什么 |
 |---|---|
 | `test_persisted_session_writes_beside_its_session_file` | 目录等于 `<会话目录>/<id>/outputs`，路径是绝对路径 |
-| `test_memory_session_writes_under_the_temp_root` | 内存会话落在 `pi-session-outputs/<id>/outputs` |
+| `test_memory_session_writes_under_the_temp_root` | 内存会话落在 `braid-session-outputs/<id>/outputs` |
 | `test_nothing_is_created_before_the_first_oversized_command` | 小命令不建目录 |
 | `test_oldest_files_are_dropped_beyond_the_limit` | 上限 3、写 5 个，只剩后 3 个 |
 | `test_a_file_still_being_written_survives_pruning` | 正在写的文件不被删 |
@@ -290,7 +290,7 @@ FAILED test_tool_outputs.py::test_resuming_a_session_prunes_the_output_directory
 4 failed, 16 passed
 ```
 
-进程级那条直接打出 `上限是 20，实际 25`，目录里连最早的 `pi-bash-old-00.log` 都还在。
+进程级那条直接打出 `上限是 20，实际 25`，目录里连最早的 `braid-bash-old-00.log` 都还在。
 
 **撤掉启动清扫**（把 `sweep_expired_outputs` 那行换成 `if keep: pass`）：
 
@@ -311,14 +311,14 @@ FAILED test_tool_outputs.py::test_memory_session_removes_its_outputs_when_the_pr
 2 failed, 18 passed
 ```
 
-第二条打出的残留路径正是 `.../T/pi-session-outputs/<uuid>/outputs/pi-bash-xq_ugqvr.log`。
+第二条打出的残留路径正是 `.../T/braid-session-outputs/<uuid>/outputs/braid-bash-xq_ugqvr.log`。
 
 ### 4.3 真实端点
 
 **一次真实命令行实测**（DeepSeek，2 次请求）：
 
 ```bash
-uv run --env-file .env python -m pi_coding_agent.cli --mode json \
+uv run --env-file .env python -m braid_coding_agent.cli --mode json \
   "用 bash 工具原样运行这条命令：seq 1 20000。不要加管道、不要重定向，运行完只回答最后一行。" \
   --model deepseek/deepseek-chat --cwd .scratch/s32-live/cwd \
   --session-dir .scratch/s32-live/sessions --no-context-files
@@ -329,7 +329,7 @@ uv run --env-file .env python -m pi_coding_agent.cli --mode json \
 ```text
 session 6dfd27fd-8469-4de8-8133-0c677b262ccf
 tool bash isError False
-full_output_path .scratch/s32-live/sessions/6dfd27fd-.../outputs/pi-bash-d5nc3gqj.log
+full_output_path .scratch/s32-live/sessions/6dfd27fd-.../outputs/braid-bash-d5nc3gqj.log
 assistant [{'type': 'text', 'text': '20000'}]  stop stop
 ```
 
@@ -340,12 +340,12 @@ assistant [{'type': 'text', 'text': '20000'}]  stop stop
 
 ```text
 $ ls -lR .scratch/s32-live/sessions/*/outputs
--rw-------  1 roy  staff  108894  pi-bash-d5nc3gqj.log
+-rw-------  1 roy  staff  108894  braid-bash-d5nc3gqj.log
 
-$ wc -l .../pi-bash-d5nc3gqj.log
-20000 .../pi-bash-d5nc3gqj.log
+$ wc -l .../braid-bash-d5nc3gqj.log
+20000 .../braid-bash-d5nc3gqj.log
 
-$ head -1 .../pi-bash-d5nc3gqj.log ; tail -1 .../pi-bash-d5nc3gqj.log
+$ head -1 .../braid-bash-d5nc3gqj.log ; tail -1 .../braid-bash-d5nc3gqj.log
 1
 20000
 ```
@@ -358,7 +358,7 @@ $ head -1 .../pi-bash-d5nc3gqj.log ; tail -1 .../pi-bash-d5nc3gqj.log
 
 ```text
 $ touch -t 202610010900 .scratch/s32-live/sessions/6dfd27fd-.../outputs
-$ uv run python -m pi_coding_agent.cli --mode json "hi" --model faux/faux-1 \
+$ uv run python -m braid_coding_agent.cli --mode json "hi" --model faux/faux-1 \
     --script fixtures/scripts/hello.json --cwd .scratch/s32-live/cwd \
     --session-dir .scratch/s32-live/sessions --no-context-files
 exit=0
@@ -375,7 +375,7 @@ $ ls -la .scratch/s32-live/sessions
 
 ```text
 uv run --env-file .env pytest tests/cli/test_tool_outputs_live.py -m network -q -s
-[live] 落盘 pi-bash-bb6msde_.log · 会话 db5cca83-6681-42c1-aacd-a6b1d2a24dd0 · message_end=4
+[live] 落盘 braid-bash-bb6msde_.log · 会话 db5cca83-6681-42c1-aacd-a6b1d2a24dd0 · message_end=4
 [live] 模型回答：["[{'type': 'text', 'text': '20000'}]"]
 [live] 复用目录 .../sessions/a34ea21e-.../outputs
 2 passed in 6.22s

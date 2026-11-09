@@ -1,9 +1,9 @@
-"""S08 离线演示：有状态 Agent 的订阅、steering、follow-up 与取消。
+"""有状态 Agent 的订阅、steering、follow-up 与取消。
 
     uv run python examples/s08_steering.py
 
 不联网、不需要 API Key：模型用 Faux Provider（脚本化响应），工具是本地假工具。
-演示四件事：
+演示的内容：
 
 1. **steering 在回合边界注入**：工具执行期间插话，这条消息排在工具结果之后、下一次请求
    之前。打印每次请求的上下文，能直接看到模型第几回合读到了哪句话。
@@ -22,7 +22,7 @@ import copy
 import json
 import time
 
-from pi_agent import (
+from braid_agent import (
     Agent,
     AgentEndEvent,
     AgentEvent,
@@ -37,7 +37,7 @@ from pi_agent import (
     TurnEndEvent,
     TurnStartEvent,
 )
-from pi_ai import (
+from braid_ai import (
     AssistantMessage,
     AssistantMessageEvent,
     AssistantMessageEventStream,
@@ -75,7 +75,7 @@ _background: set[asyncio.Task[None]] = set()
 
 
 class DemoClock:
-    """墙上时间固定、单调时间真实。理由与 S07 示例相同。"""
+    """墙上时间固定、单调时间真实。"""
 
     __slots__ = ("_now", "_origin")
 

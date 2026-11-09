@@ -9,7 +9,7 @@ S31 收的是四件事，全部发生在"事件流到人眼之间"那一层：
 |---|---|
 | 并发工具共用一行状态 | 第二个工具开始时两个状态片段挤在同一行，第一个结束时一个 `\r\x1b[K` 把两个都擦掉 |
 | 多个文本块共用一个行缓冲 | 协议允许一条消息有多个 `text` 块，REPL 里它们拼成一句 |
-| text 模式只输出最后一条助手消息 | `pi-py -p "A" "B"` 的第一条回答付过钱却不出现在 stdout |
+| text 模式只输出最后一条助手消息 | `braid -p "A" "B"` 的第一条回答付过钱却不出现在 stdout |
 | 管道读端关闭时没有处理 | `BrokenPipeError` 冒到进程边界，stderr 里出现追踪，退出码变成 120 |
 
 ---
@@ -197,11 +197,11 @@ flowchart LR
 ### 4.1 定向测试
 
 ```bash
-uv run pytest packages/pi-coding-agent/tests/repl/test_render.py \
+uv run pytest packages/braid-coding-agent/tests/repl/test_render.py \
   tests/cli/test_print_mode.py -q
 # 53 passed
 
-uv run pytest packages/pi-coding-agent/tests/repl/ tests/cli/test_repl.py -q
+uv run pytest packages/braid-coding-agent/tests/repl/ tests/cli/test_repl.py -q
 # 96 passed
 ```
 

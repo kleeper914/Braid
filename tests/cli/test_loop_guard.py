@@ -1,4 +1,4 @@
-"""S24 护栏与完成证据：进程边界上的可观察行为（faux，离线）。
+"""护栏与完成证据：进程边界上的可观察行为（faux，离线）。
 
 三组断言：
 
@@ -39,7 +39,7 @@ def workdir() -> Iterator[Path]:
 
 def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-m", "pi_coding_agent.cli", *args],
+        [sys.executable, "-m", "braid_coding_agent.cli", *args],
         capture_output=True,
         text=True,
         cwd=ROOT,

@@ -1,10 +1,10 @@
-"""S01 离线演示：把 Pi 的消息 JSON 读进 Python 对象，再原样写回。
+"""把消息 JSON 读进 Python 对象，再原样写回。
 
     uv run python examples/s01_wire.py                    # 跑全部 fixture
     uv run python examples/s01_wire.py --fixture assistant_tool_call.json
     uv run python examples/s01_wire.py --show system_prompt_sections.json
 
-不联网、不调用模型：这一片只验证"协议形状能不能无损穿过 Python"。
+不联网、不调用模型：只验证"协议形状能不能无损穿过 Python"。
 最后一段演示系统消息重放——把 ``content`` 和 ``sections`` 渲染成模型看到的提示词。
 """
 
@@ -15,7 +15,7 @@ import json
 import sys
 from pathlib import Path
 
-from pi_ai import (
+from braid_ai import (
     AssistantMessage,
     Message,
     SystemMessage,

@@ -2,8 +2,8 @@
 
 > 对应 PLAN.md：**S02 事件流与 Faux Provider**
 > 上游基线：Pi 1.4.0（见 [source-baseline.md](./source-baseline.md)）
-> 本次提交范围：`pi_ai/event_stream.py`、`pi_ai/providers/faux.py`、`pi_ai/cancel.py`、
-> `pi_ai/utils/clock.py`、`pi_ai/types.py`（增补）、`test_event_stream.py`、`test_faux.py`、
+> 本次提交范围：`braid_ai/event_stream.py`、`braid_ai/providers/faux.py`、`braid_ai/cancel.py`、
+> `braid_ai/utils/clock.py`、`braid_ai/types.py`（增补）、`test_event_stream.py`、`test_faux.py`、
 > `fixtures/events/text_basic.json`、`examples/s02_stream.py`、PARITY P-07…P-11
 
 ---
@@ -179,14 +179,14 @@ tokenizer 也是这个量级），faux 用它同时决定了分块和用量估�
 
 | 上游 | ppi | 说明 |
 |---|---|---|
-| `ai/src/utils/event-stream.ts` | `pi_ai/event_stream.py` | `EventStream[T, R]` + `AssistantMessageEventStream` |
-| `ai/src/types.ts:821`（事件联合） | `pi_ai/types.py` 末尾 12 个事件类 | 判别量用 `ClassVar`，与 S01 一致 |
-| `ai/src/types.ts`（`TranscriptContext`/`StreamOptions`/`Model`） | `pi_ai/types.py` | 只取 Provider 签名真正用到的字段 |
-| `ai/src/providers/faux.ts` | `pi_ai/providers/faux.py` | 去掉 deferred 与多模型目录，保留脚本队列与播放器 |
-| `AbortSignal` | `pi_ai/cancel.py` | `CancelToken`：一次性、幂等、带 reason |
-| `Date.now()` / `performance.now()` | `pi_ai/utils/clock.py` | `Clock` 协议 + `SystemClock` + `FakeClock` |
+| `ai/src/utils/event-stream.ts` | `braid_ai/event_stream.py` | `EventStream[T, R]` + `AssistantMessageEventStream` |
+| `ai/src/types.ts:821`（事件联合） | `braid_ai/types.py` 末尾 12 个事件类 | 判别量用 `ClassVar`，与 S01 一致 |
+| `ai/src/types.ts`（`TranscriptContext`/`StreamOptions`/`Model`） | `braid_ai/types.py` | 只取 Provider 签名真正用到的字段 |
+| `ai/src/providers/faux.ts` | `braid_ai/providers/faux.py` | 去掉 deferred 与多模型目录，保留脚本队列与播放器 |
+| `AbortSignal` | `braid_ai/cancel.py` | `CancelToken`：一次性、幂等、带 reason |
+| `Date.now()` / `performance.now()` | `braid_ai/utils/clock.py` | `Clock` 协议 + `SystemClock` + `FakeClock` |
 | — | `fixtures/events/text_basic.json` | 纯文本流的 event golden |
-| — | `packages/pi-ai/tests/test_event_stream.py`（17 例）/ `test_faux.py`（23 例） | 契约 + 失败路径 |
+| — | `packages/braid-ai/tests/test_event_stream.py`（17 例）/ `test_faux.py`（23 例） | 契约 + 失败路径 |
 | — | `examples/s02_stream.py` | 离线演示 + golden 对拍 |
 
 ### 2.2 六个关键决策
@@ -271,7 +271,7 @@ finally:
 | `FauxProvider(*, seed=0, chunk_size=(3,5))` | 额外 `models` / `clock` / `api` / `provider` 关键字 | 时钟必须可注入（PLAN §2.3-4）；多模型与 api 改写是 S04 `Models` 注册的前置（上游 `registerFauxProvider({models})` 已有） |
 | `FauxResponse` 是带 `text=`/`thinking=`/`tool_call=` 字段的类型 | `faux_message(content, ...)` + `faux_text`/`faux_thinking`/`faux_tool_call`，`FauxResponse` 是 `AssistantMessage \| 工厂` 的别名 | 块**顺序**是协议的一部分（`content_index` 由顺序决定），字段式 API 表达不了 `[thinking, text, toolCall]` 这种交错；这与上游 `fauxAssistantMessage(content, options)` 一致 |
 | `EventStream.push` 返回 `None`（未明说） | 显式写明并测：非 `async`、返回 `None` | "生产者不能 await 消费者"是契约，值得一条测试固定它 |
-| 事件类型未指定归属 | 放 `pi_ai/types.py` | 上游 `types.ts` 就是事件协议的家；`event_stream.py` 只依赖 types，不产生循环导入 |
+| 事件类型未指定归属 | 放 `braid_ai/types.py` | 上游 `types.ts` 就是事件协议的家；`event_stream.py` 只依赖 types，不产生循环导入 |
 | `AssistantMessageEventStream` 无时钟参数 | `clock: Clock \| None = None` | 同 ①：可复现性优先 |
 
 ### 2.4 与 Pi 的行为差异
@@ -287,11 +287,11 @@ finally:
 
 | 文件 | 总行 | 代码行（去 docstring/注释/空行） |
 |---|---:|---:|
-| `pi_ai/cancel.py` | 59 | 20 |
-| `pi_ai/utils/clock.py` | 77 | 30 |
-| `pi_ai/event_stream.py` | 239 | 129 |
-| `pi_ai/providers/faux.py` | 621 | 436 |
-| `pi_ai/types.py`（S02 增量约 180 行，全文件） | 567 | 252 |
+| `braid_ai/cancel.py` | 59 | 20 |
+| `braid_ai/utils/clock.py` | 77 | 30 |
+| `braid_ai/event_stream.py` | 239 | 129 |
+| `braid_ai/providers/faux.py` | 621 | 436 |
+| `braid_ai/types.py`（S02 增量约 180 行，全文件） | 567 | 252 |
 | 测试 `test_event_stream.py`（250）+ `test_faux.py`（528） | 778 | 506 |
 
 生产代码约 745 行（含 `types.py` 的 12 个事件类），超过 PLAN §2.2 的"约 600 行"护栏。
@@ -368,7 +368,7 @@ S02 之后，至少有四个消费者依赖同一套顺序：TUI（S16）、JSON
 ### 4.1 命令与真实输出
 
 ```bash
-$ uv run pytest packages/pi-ai/tests/test_event_stream.py packages/pi-ai/tests/test_faux.py -q
+$ uv run pytest packages/braid-ai/tests/test_event_stream.py packages/braid-ai/tests/test_faux.py -q
 ........................................                                 [100%]
 40 passed in 0.12s
 ```
@@ -657,7 +657,7 @@ Promise/Event（`finalResultPromise` / `_settled` + `_has_result`）。这正是
 | 取消中的消费者不破坏流 | 无（上游会吞一条事件） | `:168` |
 
 ```bash
-$ uv run pytest packages/pi-ai/tests/test_event_stream.py -q
+$ uv run pytest packages/braid-ai/tests/test_event_stream.py -q
 .................                                                        [100%]
 17 passed in 0.04s
 ```
