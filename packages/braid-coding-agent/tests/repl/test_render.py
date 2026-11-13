@@ -613,17 +613,20 @@ def test_status_line_is_silent_outside_a_tty() -> None:
     assert out.getvalue() == ""
 
 
-def test_status_line_writes_one_line_on_a_tty() -> None:
-    """TTY 下写一条已经收尾的状态行，带暗色但不带光标控制字符。"""
+def test_status_line_refreshes_the_footer_in_place_on_a_tty() -> None:
+    """TTY 下状态行原地覆盖，后续输出先擦掉它。"""
     out = io.StringIO()
     renderer = StreamRenderer(out, style=RenderStyle(width=80, color=True), live=True)
     renderer.status_line("faux/faux-1 · 1234/128000 · $0.0000")
     value = out.getvalue()
-    assert value.startswith("\x1b[2m· faux/faux-1")
-    assert value.endswith("\x1b[0m\n")
-    assert "\r" not in value
+    assert value.startswith("\r\x1b[K\x1b[38;2;")
+    assert not value.endswith("\n")
     assert "1234/128000" in value
     assert "$0.0000" in value
+
+    renderer.write_line("下一行")
+    assert out.getvalue().count("\r\x1b[K") == 2
+    assert out.getvalue().endswith("下一行\n")
 
 
 def test_status_line_closes_an_open_tool_status() -> None:

@@ -42,6 +42,10 @@
 | 034 | [edit 不再破坏非 UTF-8 文件：读写共用同一份编码](./034-edit-non-utf8-safety.md) | S29 | 完成 |
 | 035 | [会话文件的跨进程独占与终止信号收尾：把"两个进程写同一个会话"和"SIGTERM 直接打死"都变成可诊断的状态](./035-session-lock-and-signal-shutdown.md) | S30 | 完成 |
 | 036 | [终端输出的四个边界：并发状态行、文本块、多条提示与管道断开](./036-terminal-output-boundaries.md) | S31 | 完成 |
+| 037 | [CLI 指令扩展与默认交互入口（任务执行记录）](../refactor/2026-11-12-cli-commands-and-entry.md) | 指令扩展 | 完成 |
+| 038 | [Tab 确认补全：把指令候选写进输入行](../refactor/2026-11-13-tab-completion.md) | 指令扩展 | 完成 |
+| 039 | [TUI 界面美化设计（第二阶段）](../refactor/2026-11-13-tui-visual-design.md) | 界面设计 | 完成 |
+| 040 | [TUI 界面美化集成（第三阶段 · 任务执行记录）](../refactor/2026-11-13-tui-integration.md) | 界面集成 | 完成 |
 
 相关文档：
 

@@ -1,0 +1,234 @@
+"""新增 slash 命令：TUI 层行为与预留接口。
+
+这一层只用 REPL 的两个契约（``ReplInput`` 与 ``SessionFactory``）搭 faux 会话，
+命令的真实动作（导出文件、只读 git、会话树 fork）都在临时目录里跑，不碰网络。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import subprocess
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from braid_agent import Agent
+from braid_ai import (
+    EnvAuthResolver,
+    FakeClock,
+    FauxProvider,
+    Model,
+    ModelCost,
+    Models,
+    faux_message,
+)
+from braid_ai.types import TextContent
+from braid_coding_agent.messages import convert_to_llm
+from braid_coding_agent.modes.repl import Repl, ReplOptions
+from braid_coding_agent.modes.repl_commands import SPECS
+from braid_coding_agent.render import RenderStyle, StreamRenderer
+from braid_coding_agent.session import AgentSession, PromptBuilder, SessionManager
+
+T0 = 1_760_000_000_000
+
+RESERVED_NAMES = (
+    "rewind",
+    "init",
+    "memory",
+    "btw",
+    "plan",
+    "review",
+    "agents",
+    "tasks",
+    "skills",
+    "plugin",
+    "permissions",
+)
+
+
+@dataclass(slots=True)
+class ScriptedInput:
+    lines: list[str]
+
+    async def read_line(self, prompt: str) -> str | None:
+        del prompt
+        await asyncio.sleep(0)
+        return self.lines.pop(0) if self.lines else None
+
+    def close(self) -> None:
+        pass
+
+
+def model(model_id: str) -> Model:
+    return Model(
+        id=model_id,
+        name=model_id,
+        api="faux",
+        provider="faux",
+        base_url="http://localhost:0",
+        reasoning=True,
+        thinking_levels=("off", "low", "medium", "high"),
+        input=["text"],
+        cost=ModelCost(),
+        context_window=128_000,
+        max_tokens=4096,
+    )
+
+
+def session_for(
+    target: SessionManager, models: Models, builder: PromptBuilder, clock: FakeClock
+) -> AgentSession:
+    selected = models.get_model("faux", "faux-1")
+    assert selected is not None
+    agent = Agent(
+        stream_fn=models.stream,
+        model=selected,
+        clock=clock,
+        convert_to_llm=convert_to_llm,
+    )
+    return AgentSession(
+        agent=agent, session=target, models=models, prompt_builder=builder, clock=clock
+    )
+
+
+def build_repl(
+    workdir: Path, lines: Sequence[str], responses: Sequence[str] = ()
+) -> tuple[Repl, io.StringIO]:
+    clock = FakeClock(now=T0, monotonic=0)
+    faux = FauxProvider(chunk_size=(4, 4), clock=clock, models=(model("faux-1"), model("faux-2")))
+    faux.set_responses([faux_message([TextContent(text=text)]) for text in responses])
+    models = Models(auth=EnvAuthResolver({}))
+    models.set_provider(faux)
+    manager = SessionManager.create(str(workdir), str(workdir / "sessions"), clock=clock)
+    builder = PromptBuilder(
+        cwd=str(workdir), tools=[], tool_snippets={}, tool_guidelines={}, clock=clock
+    )
+    session = session_for(manager, models, builder, clock)
+    out = io.StringIO()
+    renderer = StreamRenderer(out, style=RenderStyle(width=100, color=False), live=False)
+    repl = Repl(
+        session=session,
+        build_session=lambda target: session_for(target, models, builder, clock),
+        models=models,
+        input=ScriptedInput(list(lines)),
+        output=out,
+        renderer=renderer,
+        options=ReplOptions(width=100, color=False, banner=False),
+        clock=clock,
+    )
+    return repl, out
+
+
+@pytest.fixture()
+def workdir(tmp_path: Path) -> Path:
+    path = tmp_path / "project"
+    path.mkdir()
+    return path
+
+
+def init_git_repo(workdir: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(workdir)], check=True)
+    tracked = workdir / "a.txt"
+    tracked.write_text("原内容\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(workdir), "add", "a.txt"], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(workdir),
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+        check=True,
+    )
+    tracked.write_text("改过的内容\n", encoding="utf-8")
+
+
+async def test_help_groups_ready_and_reserved_commands(workdir: Path) -> None:
+    repl, out = build_repl(workdir, ["/help", "/quit"])
+    assert await repl.run() == 0
+    output = out.getvalue()
+    assert "可用命令：" in output
+    assert "预留接口" in output
+    for spec in SPECS:
+        assert spec.usage in output
+
+
+@pytest.mark.parametrize("name", RESERVED_NAMES)
+async def test_reserved_commands_explain_the_missing_capability(workdir: Path, name: str) -> None:
+    repl, out = build_repl(workdir, [f"/{name}", "/quit"])
+    assert await repl.run() == 0
+    output = out.getvalue()
+    assert f"/{name}" in output
+    assert "只保留指令接口" in output
+
+
+async def test_effort_shows_and_sets_thinking_level(workdir: Path) -> None:
+    repl, out = build_repl(workdir, ["/effort", "/effort high", "/quit"])
+    assert await repl.run() == 0
+    output = out.getvalue()
+    assert "推理强度：off" in output
+    assert "推理强度：high" in output
+    assert repl.session.thinking_level == "high"
+
+
+async def test_effort_rejects_unknown_level(workdir: Path) -> None:
+    repl, out = build_repl(workdir, ["/effort extreme", "/quit"])
+    assert await repl.run() == 0
+    assert "不支持的推理强度" in out.getvalue()
+    assert repl.session.thinking_level == "off"
+
+
+async def test_export_writes_transcript_to_markdown(workdir: Path) -> None:
+    target = workdir / "对话.md"
+    repl, out = build_repl(workdir, ["你好", f"/export {target}", "/quit"], ["你好，我在。"])
+    assert await repl.run() == 0
+    text = target.read_text(encoding="utf-8")
+    assert "## 用户" in text
+    assert "你好" in text
+    assert "## 助手" in text
+    assert "你好，我在。" in text
+    assert "已导出" in out.getvalue()
+
+
+async def test_diff_shows_working_tree_changes(workdir: Path) -> None:
+    init_git_repo(workdir)
+    repl, out = build_repl(workdir, ["/diff", "/quit"])
+    assert await repl.run() == 0
+    output = out.getvalue()
+    assert "a.txt" in output
+    assert "改过的内容" in output
+
+
+async def test_diff_reports_a_non_git_directory(workdir: Path) -> None:
+    repl, out = build_repl(workdir, ["/diff", "/quit"])
+    assert await repl.run() == 0
+    assert "无法查看代码更改" in out.getvalue()
+
+
+async def test_branch_lists_and_forks_a_session(workdir: Path) -> None:
+    repl, out = build_repl(workdir, ["第一问", "/branch", "/branch 1", "/quit"], ["回答一"])
+    original = repl.session.session.get_session_file()
+    assert await repl.run() == 0
+    output = out.getvalue()
+    assert "分支点" in output
+    assert "第一问" in output
+    assert repl.session.session.get_session_file() != original
+
+
+async def test_hooks_lists_extensions_and_event_names(workdir: Path) -> None:
+    repl, out = build_repl(workdir, ["/hooks", "/quit"])
+    assert await repl.run() == 0
+    output = out.getvalue()
+    assert "Hook 配置" in output
+    assert "没有独立的 hook 配置文件" in output
+    assert "before_tool_call" in output

@@ -105,8 +105,80 @@ def test_specs_cover_every_command_the_repl_dispatches() -> None:
         "resume",
         "clear",
         "quit",
+        "rewind",
+        "branch",
+        "init",
+        "memory",
+        "btw",
+        "export",
+        "plan",
+        "effort",
+        "diff",
+        "review",
+        "agents",
+        "tasks",
+        "skills",
+        "plugin",
+        "hooks",
+        "permissions",
     }
     assert len(SPECS) == len({spec.name for spec in SPECS})
     for spec in SPECS:
         assert spec.usage.startswith(f"/{spec.name}")
         assert spec.summary
+
+
+@pytest.mark.parametrize(
+    ("text", "name", "args"),
+    [
+        ("/rewind", "rewind", ""),
+        ("/rewind 回到上一问", "rewind", "回到上一问"),
+        ("/branch", "branch", ""),
+        ("/branch 3", "branch", "3"),
+        ("/init", "init", ""),
+        ("/memory list", "memory", "list"),
+        ("/btw 这个配置叫什么", "btw", "这个配置叫什么"),
+        ("/export", "export", ""),
+        ("/export 会话.md", "export", "会话.md"),
+        ("/plan", "plan", ""),
+        ("/effort", "effort", ""),
+        ("/effort high", "effort", "high"),
+        ("/diff", "diff", ""),
+        ("/review 只看改动", "review", "只看改动"),
+        ("/agents list", "agents", "list"),
+        ("/tasks", "tasks", ""),
+        ("/skills list", "skills", "list"),
+        ("/plugin enable demo", "plugin", "enable demo"),
+        ("/hooks", "hooks", ""),
+        ("/permissions allow bash", "permissions", "allow bash"),
+    ],
+)
+def test_new_commands_parse(text: str, name: str, args: str) -> None:
+    command = parse_slash_command(text)
+    assert command is not None
+    assert command.name == name
+    assert command.args == args
+    assert command.spec.name == name
+
+
+def test_reserved_commands_declare_their_dependency() -> None:
+    """只保留接口的命令必须写明依赖，执行时才能给出可追问的说明。"""
+    reserved = {spec.name for spec in SPECS if spec.status == "reserved"}
+    assert reserved == {
+        "rewind",
+        "init",
+        "memory",
+        "btw",
+        "plan",
+        "review",
+        "agents",
+        "tasks",
+        "skills",
+        "plugin",
+        "permissions",
+    }
+    for spec in SPECS:
+        if spec.status == "reserved":
+            assert spec.note
+        else:
+            assert spec.note == ""

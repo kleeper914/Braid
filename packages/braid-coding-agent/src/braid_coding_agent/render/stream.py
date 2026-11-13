@@ -36,16 +36,23 @@ CJK 段落本来就没有空格可用。
 不发请求、不读时钟。这一层可以被单元测试直接喂事件序列（见
 ``packages/braid-coding-agent/tests/repl/test_render.py``），也可以在
 ``braid_coding_agent.modes.repl`` 里作为唯一的输出出口。
+
+## 主题与面板
+
+``RenderStyle.theme`` 提供浅色与深色两套 truecolor 配色，``color`` 为假时所有面板
+方法退化成纯文本行。命令面板的左列按 ``display_width`` 补齐，含中文的 usage 也落在
+同一列。底部状态行原地覆盖：写任何内容之前先擦掉它，内容输出完成后再重画；工具
+状态行在跑时占用同一行。输入前由 ``end_footer()`` 收尾，提示符从下一行开始。
 """
 
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TextIO
 
-from wcwidth import wcswidth, wcwidth
+from wcwidth import wcwidth
 
 from braid_agent.tools import AgentToolResult
 from braid_agent.types import (
@@ -87,6 +94,15 @@ from braid_coding_agent.session.agent_session import (
 )
 from braid_coding_agent.tools.truncate import format_size
 
+from .theme import (
+    LIGHT_THEME,
+    Theme,
+    display_width,
+    pad_to_width,
+    paint,
+    progress_bar,
+)
+
 __all__ = [
     "RenderStyle",
     "StreamRenderer",
@@ -95,16 +111,19 @@ __all__ = [
     "wrap_text",
 ]
 
-#: ANSI 转义。颜色只由 :class:`RenderStyle` 决定，测试里关掉以便逐字比对。
-_RESET = "\x1b[0m"
-_COLORS: dict[str, str] = {
-    "dim": "\x1b[2m",
-    "bold": "\x1b[1m",
-    "red": "\x1b[31m",
-    "green": "\x1b[32m",
-    "yellow": "\x1b[33m",
-    "cyan": "\x1b[36m",
+#: 旧的角色名映射到主题角色。调用点沿用 ``dim`` / ``red`` 这类名字，
+#: 颜色值统一从 :class:`~braid_coding_agent.render.theme.Theme` 读取。
+_ROLE_ALIASES: dict[str, str] = {
+    "dim": "muted",
+    "bold": "accent",
+    "red": "err",
+    "green": "ok",
+    "yellow": "warn",
+    "cyan": "user",
 }
+
+#: 面板左列的显示宽度；中文 usage 按 ``display_width`` 补齐后两列才对齐。
+_PANEL_LEFT_WIDTH = 26
 
 #: 工具参数里最值得显示给用户的键，按优先级排列。
 _ARG_KEYS: tuple[str, ...] = ("path", "command", "pattern", "file_path", "query", "url")
@@ -142,19 +161,14 @@ def _guard_text(event: LoopGuardTriggeredEvent) -> str:
 
 @dataclass(slots=True)
 class RenderStyle:
-    """渲染参数。``width`` 是折行列数，``color`` 为假时输出纯文本。"""
+    """渲染参数。``color`` 为假时输出纯文本，``theme`` 提供交互终端的配色。"""
 
     width: int = 80
     color: bool = True
+    theme: Theme = LIGHT_THEME
 
 
 # ------------------------------------------------------------------ 宽度与折行
-
-
-def display_width(text: str) -> int:
-    """字符串在等宽终端里占的列数。控制字符按 1 列算（正常文本里不会出现）。"""
-    width = wcswidth(text)
-    return width if width >= 0 else sum(max(wcwidth(char), 1) for char in text)
 
 
 def wrap_text(text: str, width: int) -> list[str]:
@@ -336,6 +350,9 @@ class StreamRenderer:
         self._running_tools: dict[str, str] = {}
         #: spinner 当前帧。只有 :meth:`tick` 推进它，事件渲染永远落在同一帧上。
         self._spinner = 0
+        #: 底部状态行的文本，以及它是否停在屏幕最后一行。
+        self._footer_text: str | None = None
+        self._footer_open = False
 
     # ------------------------------------------------------------ 外部入口
 
@@ -343,6 +360,11 @@ class StreamRenderer:
     def live(self) -> bool:
         """是否在交互终端里原地改写状态行。交互模式据此决定要不要起 spinner 任务。"""
         return self._live
+
+    @property
+    def visual(self) -> bool:
+        """是否启用主题色与面板装饰。管道输出保持纯文本。"""
+        return self._style.color
 
     def tick(self) -> None:
         """让聚合状态行的 spinner 走一格。没有工具在跑时什么都不做。
@@ -431,10 +453,11 @@ class StreamRenderer:
 
     # ------------------------------------------------------------ 普通输出
 
-    def write_line(self, text: str = "") -> None:
-        """写一行（自动折行），不附加任何颜色。"""
+    def write_line(self, text: str = "", role: str | None = None) -> None:
+        """写一行（自动折行），``role`` 在交互终端里决定颜色。"""
         for line in wrap_text(text, self._style.width):
-            self._write(line + "\n")
+            painted = self._paint(line, role) if role is not None and self.visual else line
+            self._write(painted + "\n")
 
     def notice(self, text: str) -> None:
         """提示信息：暗色、单行、可以随时忽略。"""
@@ -459,22 +482,92 @@ class StreamRenderer:
         """
         self._close_status()
         first, *rest = wrap_text(text, max(self._style.width - 4, 8))
-        self._write(self._paint(f"braid> {first}", "cyan") + "\n")
+        if self.visual:
+            self._write(self._paint("▌ 用户", "user") + " " + first + "\n")
+        else:
+            self._write(self._paint(f"braid> {first}", "cyan") + "\n")
         for line in rest:
             self._write("    " + line + "\n")
 
     def status_line(self, text: str) -> None:
-        """TTY 下输出一行状态；非 TTY 完全不写。
+        """TTY 下原地刷新底部状态行；非 TTY 完全不写。
 
-        行式 REPL 没有固定区域：状态行与工具状态行共用屏幕最后
-        一行。这里写成一条已经收尾的普通行，由 ``message_end`` 触发，因此不会与流式
-        文本、工具状态或命令输出争同一行。非 TTY 时整行省略，管道消费者拿到的是
-        回答本身，而不是每轮重复的进度信息。
+        输出任何内容之前先擦掉状态行，内容输出完成后再重画。工具状态行在跑时占用
+        同一行，此时状态行让位。纯文本输出整行省略，管道消费方只看到回答与命令输出。
         """
         self._close_status()
-        if not self._live:
+        if not self._live or not self.visual:
             return
-        self._write(self._paint(f"· {text}", "dim") + "\n")
+        if self._footer_open and text == self._footer_text:
+            return
+        self._clear_footer()
+        if self._running_tools:
+            return
+        self._write_raw("\r\x1b[K" + self._paint(f"· {text}", "accent"))
+        self._footer_open = True
+        self._footer_text = text
+
+    def end_footer(self) -> None:
+        """输入前把状态行收尾，提示符从下一行开始。"""
+        if self._footer_open:
+            self._write_raw("\n")
+            self._footer_open = False
+
+    # -------------------------------------------------------------- 面板
+
+    def section(self, title: str, subtitle: str | None = None) -> None:
+        """命令面板标题。纯文本输出保持原来的标题行。"""
+        self._close_status()
+        if not self.visual:
+            self.write_line(title)
+            if subtitle:
+                self.notice(subtitle)
+            return
+        self._write(self._paint(title, "accent", bold=True) + "\n")
+        if subtitle:
+            self._write(self._paint(subtitle, "muted") + "\n")
+        self.rule()
+
+    def rule(self) -> None:
+        """交互终端里画一条分隔线；纯文本输出不增加行。"""
+        if not self.visual:
+            return
+        self._write(self._paint("─" * self._style.width, "border") + "\n")
+
+    def key_value(self, pairs: Sequence[tuple[str, str]]) -> None:
+        """两列键值。键按显示宽度补齐，中文标签也在同一列起始。"""
+        for key, value in pairs:
+            if self.visual:
+                self._write(self._paint(pad_to_width(key, 12), "muted") + " " + value + "\n")
+            else:
+                self._write(f"· {key} {value}\n")
+
+    def progress(self, label: str, percent: float, detail: str) -> None:
+        """上下文占用。纯文本输出保留百分比与明细。"""
+        self._close_status()
+        if not self.visual:
+            self.notice(f"{label}：{detail} · {percent:.1f}%")
+            return
+        bar = self._paint(progress_bar(percent), "warn" if percent >= 80 else "accent")
+        self._write(
+            self._paint(label, "muted") + "  " + bar + f"  {percent:.1f}%  " + detail + "\n"
+        )
+
+    def panel_row(self, left: str, right: str, *, tag: str | None = None) -> None:
+        """两列面板行；左列按显示宽度补齐，状态标记放在右列。"""
+        self._close_status()
+        padded = pad_to_width(left, _PANEL_LEFT_WIDTH)
+        marked = f"[{tag}] {right}" if tag else right
+        if self.visual:
+            self._write(
+                self._paint("· ", "muted")
+                + self._paint(padded, "fg")
+                + " "
+                + self._paint(marked, "muted")
+                + "\n"
+            )
+        else:
+            self._write(f"· {padded} {marked}\n")
 
     # --------------------------------------------------------- 消息内部状态
 
@@ -511,7 +604,8 @@ class StreamRenderer:
             self._thinking_chars += len(inner.delta)
             return
         if isinstance(inner, ThinkingEndEvent):
-            self.notice(f"思考 {self._thinking_chars} 字（已折叠）")
+            prefix = "◌ " if self.visual else ""
+            self.notice(f"{prefix}思考 {self._thinking_chars} 字（已折叠）")
             return
         if isinstance(inner, (ToolCallStartEvent, ToolCallEndEvent, ToolCallDeltaEvent)):
             # 工具调用的生命周期由 tool_execution_* 事件播报：那里有执行状态与耗时，
@@ -648,11 +742,21 @@ class StreamRenderer:
     def _write_stream_line(self, line: str) -> None:
         self._write(line + "\n")
 
+    def _clear_footer(self) -> None:
+        if self._footer_open:
+            self._write_raw("\r\x1b[K")
+            self._footer_open = False
+
     def _write(self, text: str) -> None:
+        self._clear_footer()
+        self._write_raw(text)
+
+    def _write_raw(self, text: str) -> None:
         self._out.write(text)
         self._out.flush()
 
-    def _paint(self, text: str, color: str) -> str:
+    def _paint(self, text: str, color: str, *, bold: bool = False) -> str:
         if not self._style.color:
             return text
-        return f"{_COLORS[color]}{text}{_RESET}"
+        role = _ROLE_ALIASES.get(color, color)
+        return paint(text, role, self._style.theme, bold=bold or color == "bold")

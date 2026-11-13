@@ -14,7 +14,14 @@
 
 命令不进入模型上下文：解析发生在 :meth:`Repl._handle_command`，
 它不发 ``session.prompt``。唯一可能产生消息的是命令自己明确调用的动作
-（``/compact`` 会写一条压缩条目），那是会话操作的结果，不是"用户发了一句话"。
+（``/compact`` 会写一条压缩条目），那条消息属于会话操作的结果。
+
+## 可用命令与预留接口
+
+命令表里每条命令带一个 ``status``：``ready`` 表示 REPL 已经实现它的动作，
+``reserved`` 表示只保留指令入口。预留接口照样可以解析、补全、带参数，执行时
+统一输出 ``note`` 里的依赖说明；它们对应的能力需要改 agent 执行层，或者落在
+尚未实现的切片里，本次改动不进入那一层。``/help`` 按这两组分别列出。
 
 ## 扩展命令
 
@@ -28,6 +35,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Literal
 
 __all__ = [
     "ALIASES",
@@ -36,6 +44,7 @@ __all__ = [
     "CommandSpec",
     "SlashCommand",
     "parse_slash_command",
+    "reserved_spec",
 ]
 
 
@@ -45,28 +54,130 @@ class CommandError(Exception):
 
 @dataclass(slots=True, frozen=True)
 class CommandSpec:
-    """一条命令的元信息：规范名、用法、一句话说明、是否接受参数。"""
+    """一条命令的元信息：规范名、用法、说明、参数、实现状态与依赖说明。"""
 
     name: str
     usage: str
     summary: str
     takes_args: bool = False
+    status: Literal["ready", "reserved"] = "ready"
+    note: str = ""
 
 
-#: 命令表。顺序即 ``/help`` 的输出顺序。
+#: 命令表。``/help`` 按 ready / reserved 分组，组内顺序即这里的顺序。
 SPECS: tuple[CommandSpec, ...] = (
-    CommandSpec("help", "/help", "列出可用命令"),
+    CommandSpec("help", "/help", "列出可用命令与预留接口"),
     CommandSpec("model", "/model [provider/id]", "查看模型目录或切换模型", True),
-    CommandSpec("mcp", "/mcp", "查看 MCP 服务器的连接状态与工具数量"),
+    CommandSpec("mcp", "/mcp", "查看 MCP 服务器状态与工具数量"),
     CommandSpec("status", "/status", "查看会话状态、上下文占用、用量与费用"),
     CommandSpec("context", "/context", "只查看上下文占用与自动压缩阈值"),
     CommandSpec("compact", "/compact [要求]", "压缩当前上下文，可给摘要侧重点", True),
     CommandSpec("resume", "/resume [会话文件]", "查看当前会话文件，或切换到另一个会话", True),
     CommandSpec("clear", "/clear", "开始一个新会话（旧会话已落盘）"),
     CommandSpec("quit", "/quit", "退出 REPL"),
+    CommandSpec("branch", "/branch [序号]", "从当前会话的某条消息开新会话", True),
+    CommandSpec("export", "/export [路径]", "导出当前对话为 Markdown", True),
+    CommandSpec("effort", "/effort [级别]", "查看或设置推理强度", True),
+    CommandSpec("diff", "/diff", "查看工作树代码更改"),
+    CommandSpec("hooks", "/hooks", "查看 hook 配置与已装载扩展"),
+    CommandSpec(
+        "rewind",
+        "/rewind [检查点]",
+        "回滚到之前的检查点",
+        True,
+        "reserved",
+        "检查点与撤销尚未实现（S38）；回滚需要文件快照与会话树回退",
+    ),
+    CommandSpec(
+        "init",
+        "/init",
+        "初始化项目规则与记忆",
+        False,
+        "reserved",
+        "项目规则初始化尚未实现（S35）；生成规则文件需要一次独立模型请求",
+    ),
+    CommandSpec(
+        "memory",
+        "/memory [子命令]",
+        "管理项目记忆",
+        True,
+        "reserved",
+        "项目记忆功能尚未实现，当前只保留管理入口",
+    ),
+    CommandSpec(
+        "btw",
+        "/btw <问题>",
+        "临时询问，不写入会话历史",
+        True,
+        "reserved",
+        "side question 需要一次不进入主会话转录的独立模型请求，涉及 agent 执行层",
+    ),
+    CommandSpec(
+        "plan",
+        "/plan",
+        "进入计划模式",
+        False,
+        "reserved",
+        "计划模式尚未实现（S39）；进入计划需要改变 run 的执行策略",
+    ),
+    CommandSpec(
+        "review",
+        "/review [范围]",
+        "发起代码审查",
+        True,
+        "reserved",
+        "代码审查需要独立请求或子代理（S40），涉及 agent 执行层",
+    ),
+    CommandSpec(
+        "agents",
+        "/agents [子命令]",
+        "管理子代理",
+        True,
+        "reserved",
+        "子代理管理尚未实现（S40）",
+    ),
+    CommandSpec(
+        "tasks",
+        "/tasks",
+        "查看后台任务",
+        False,
+        "reserved",
+        "后台任务注册与查看尚未实现（S40）",
+    ),
+    CommandSpec(
+        "skills",
+        "/skills [子命令]",
+        "管理 Skills",
+        True,
+        "reserved",
+        "Skills 发现与加载尚未实现（S42）",
+    ),
+    CommandSpec(
+        "plugin",
+        "/plugin [子命令]",
+        "管理插件",
+        True,
+        "reserved",
+        "插件安装与启停尚未实现；当前版本通过 --extension 装载 Python 扩展",
+    ),
+    CommandSpec(
+        "permissions",
+        "/permissions [子命令]",
+        "权限管理",
+        True,
+        "reserved",
+        "权限引擎尚未实现（S36）",
+    ),
 )
 
 _SPEC_BY_NAME: dict[str, CommandSpec] = {spec.name: spec for spec in SPECS}
+
+
+def reserved_spec(name: str) -> CommandSpec | None:
+    """预留接口的元信息；可用命令与扩展命令返回 ``None``。"""
+    spec = _SPEC_BY_NAME.get(name)
+    return spec if spec is not None and spec.status == "reserved" else None
+
 
 #: 别名 → 规范名。只保留敲一两次键就能打到的那几个。
 ALIASES: dict[str, str] = {

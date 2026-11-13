@@ -18,7 +18,7 @@
 | 失败恢复 | CLI 默认对瞬时错误自动退避重试（3 次、2 秒起、60 秒封顶），`--no-retry` / `--max-retries N` 与 `[retry]` 配置可调整；配额、账单与认证错误快速失败，上下文溢出自动触发压缩 |
 | 长任务护栏 | 回合上限（默认 200）、请求预算、连续相同工具调用拦截；三者都发 `loop_guard_triggered` 说明卡在哪一步 |
 | 完成证据 | 改了文件却没跑验证命令时追问模型一次；最终回答随 `completion_evidence` 事件标记「未验证」 |
-| 命令行四模式 | `--print` 单发 / `--repl` 交互（slash 命令）/ `--mode json` 事件流 / `--mode rpc` 长驻协议；`SIGTERM` / `SIGHUP` 会取消在跑的 run、写完会话再退出（143 / 129）；管道读端关闭时安静退出（141） |
+| 命令行四通道 | 无参数默认交互（slash 命令）/ `-p` 非交互单发 / `--mode json` 事件流 / `--mode rpc` 长驻协议；`SIGTERM` / `SIGHUP` 会取消在跑的 run、写完会话再退出（143 / 129）；管道读端关闭时安静退出（141） |
 | 扩展机制 | 7 类钩子（提示词补丁、工具拦截、上下文注入等）与 Python 扩展文件装载 |
 | MCP 客户端 | JSON-RPC 2.0、initialize 握手、tools/list 与 tools/call、超时 / 取消 / 进程组清理；配置驱动的命令行接入（`mcp__<服务器>__<工具>`、`/mcp`、`mcp_status`） |
 | 终端差分渲染 | 最小 TUI 库：行 diff、宽字符测量、光标定位、CSI 2026 同步输出、resize 重排 |
@@ -114,10 +114,15 @@ max_agent_delay_ms = 60000
 ## 命令行
 
 ```text
+braid                    开启交互会话
+braid "任务"             开启交互会话，启动时先执行任务
+braid -p                 非交互式启动，任务从 stdin 读取
+braid -p "任务"          非交互式执行任务，输出后退出
 braid [options] [--] [@files...] [message...]
-  -p, --print            单发模式：处理完提示就退出
-  --repl                 交互模式（与 -p / --mode 互斥）
-  --mode text|json|rpc   输出模式（text 默认；json=事件 JSONL；rpc=长驻协议）
+
+  -p, --print            非交互式单发：处理完提示就退出；不给提示时读 stdin
+  --repl                 交互模式（显式指定；与 -p / --mode 互斥）
+  --mode text|json|rpc   显式输出模式（text=单发最终回答；json=事件 JSONL；rpc=长驻协议）
   --model provider/id    模型（provider/id 或裸 id；目录见 ~/.braid/agent/config.toml）
   --provider NAME        提供商名（配合裸模型 id）
   --thinking LEVEL       off/minimal/low/medium/high/xhigh/max
@@ -132,10 +137,17 @@ braid [options] [--] [@files...] [message...]
   --mcp NAME             只启用指定的 MCP 服务器（配置文件里定义，可重复）
   --no-mcp               不连接任何 MCP 服务器
   --refresh-models       拉取 discover 端点的模型清单并写入缓存
+  --theme light|dark     界面主题（默认 light；NO_COLOR 或非 TTY 输出纯文本）
   --script PATH          faux 响应脚本（testing-only）
 ```
 
-REPL 内 slash 命令：`/help` `/model` `/mcp` `/status` `/context` `/compact` `/resume` `/clear` `/quit`（别名 `?` `h` `q` `exit` `new` `models` `ctx`）。`/status` 显示全部状态，`/context` 只显示上下文占用与压缩阈值。进程契约：stdout 永远是协议通道，诊断走 stderr；`SIGINT` 取消当前 run（退出码 130）。
+不给 `-p`、`--repl`、`--mode` 时默认进入交互会话；显式给出 `--mode text` 仍保持单发语义。
+
+REPL 内命令分两组。可用命令：`/help` `/model` `/mcp` `/status` `/context` `/compact` `/resume` `/clear` `/quit` `/branch` `/export` `/effort` `/diff` `/hooks`（别名 `?` `h` `q` `exit` `new` `models` `ctx`）。`/branch` 从当前会话的某条消息开新会话，`/export [路径]` 把对话导出为 Markdown，`/effort [级别]` 设置推理强度，`/diff` 只读地查看 `git diff`，`/hooks` 列出已装载扩展钩子与支持的事件。在行首输入 `/` 会显示命令候选，按 Tab 把候选写入输入行；方向键与 Shift+Tab 在候选之间移动。
+
+预留接口（只保留指令入口，未实现执行能力）：`/rewind` `/init` `/memory` `/btw` `/plan` `/review` `/agents` `/tasks` `/skills` `/plugin` `/permissions`。执行时给出对应依赖说明，逐条记录见 `docs/refactor/`。`/status` 显示全部状态，`/context` 只显示上下文占用与压缩阈值。进程契约：stdout 永远是协议通道，诊断走 stderr；`SIGINT` 取消当前 run（退出码 130）。
+
+交互终端用 `--theme light|dark` 切换主题，默认 `light`。TTY 下启动时显示会话卡，`/help` 等命令输出按显示宽度排成两列，底部状态行原地刷新，上下文占用画成进度条；`NO_COLOR` 或非 TTY 时全部退化为纯文本行，事件顺序与管道输出保持不变。实现见 `docs/refactor/2026-11-13-tui-integration.md`。
 
 RPC `get_state` 在原有字段之外返回 `usage`、`context`、`cost`、`tools` 四组；`--mode json` 的 `agent_settled` 带整段会话的累计 `usage`，客户端不必自己累加 `message_end`。
 

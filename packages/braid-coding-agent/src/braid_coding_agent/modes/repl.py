@@ -47,6 +47,13 @@ REPL 不负责装配 ``AgentSession``（那是组合根的职责，见 ``cli.py`
 ``build_session(manager) -> AgentSession`` 的回调，需要换会话时就用新的
 ``SessionManager`` 造一个新的。这样 "REPL 怎么用会话" 与 "会话怎么被装出来"
 互不知道对方，测试也能塞一个只用 faux 的表单。
+
+## Tab 补全
+
+``prompt_toolkit`` 把 ``c-i`` 默认绑到 ``menu-complete``：补全菜单展开时按 Tab
+会调用 ``complete_next()``，在候选之间逐个切换。命令输入需要的是把候选写进输入行，
+所以 :func:`_command_completion_bindings` 覆盖 ``c-i``，写入当前高亮候选（菜单里
+没有高亮项时写第一项）并收起菜单。方向键与 Shift+Tab 继续承担候选间的移动。
 """
 
 from __future__ import annotations
@@ -58,22 +65,29 @@ import signal
 import sys
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol, TextIO
 
 from prompt_toolkit import PromptSession
-from prompt_toolkit.completion import Completer, Completion
+from prompt_toolkit.completion import CompleteEvent, Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.history import FileHistory, InMemoryHistory
+from prompt_toolkit.input import Input
+from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.key_binding.key_processor import KeyPressEvent
+from prompt_toolkit.output import Output
 
-from braid_agent.types import MessageEndEvent
-from braid_ai.models import Models
-from braid_ai.types import AssistantMessage, Model
+from braid_ai.models import EXTENDED_THINKING_LEVELS, Models, get_supported_thinking_levels
+from braid_ai.types import AssistantMessage, Model, ToolResultMessage, UserMessage
 from braid_ai.utils.clock import Clock, SystemClock
+from braid_ai.wire import content_text
 from braid_coding_agent import __version__
 from braid_coding_agent.mcp import McpRuntime
 from braid_coding_agent.render.stream import RenderStyle, StreamRenderer
+from braid_coding_agent.render.theme import LIGHT_THEME, Theme
 from braid_coding_agent.session.agent_session import AgentSession, SessionEvent
+from braid_coding_agent.session.entries import SessionMessageEntry
 from braid_coding_agent.session.lock import SessionLockedError
 from braid_coding_agent.session.manager import SessionManager
 from braid_coding_agent.session.status import ContextStatus
@@ -86,6 +100,7 @@ from .repl_commands import (
     CommandSpec,
     SlashCommand,
     parse_slash_command,
+    reserved_spec,
 )
 
 __all__ = [
@@ -110,6 +125,28 @@ type SessionFactory = Callable[[SessionManager], AgentSession]
 
 #: 聚合状态行里 spinner 的推进间隔（秒）：再快只是白刷屏，再慢像卡住。
 STATUS_TICK_SECONDS = 0.08
+
+#: ``/diff`` 的只读 git 命令超时与最多显示行数；超时后收掉子进程。
+_DIFF_TIMEOUT_SECONDS = 10.0
+_DIFF_MAX_LINES = 200
+
+#: 与 extensions/api.py 的 ExtensionEventName 一致，只用于 ``/hooks`` 的只读展示。
+_HOOK_EVENTS: tuple[str, ...] = (
+    "before_agent_start",
+    "context",
+    "before_tool_call",
+    "after_tool_call",
+    "session_before_compact",
+    "agent_end",
+    "session_shutdown",
+)
+
+#: ``/export`` 里消息角色的中文标题。
+_ROLE_LABELS: dict[str, str] = {
+    "user": "用户",
+    "assistant": "助手",
+    "toolResult": "工具结果",
+}
 
 
 # ------------------------------------------------------------------ 中断状态机
@@ -221,12 +258,44 @@ class _CommandCompleter(Completer):
                 yield Completion(name, start_position=-len(text))
 
 
+def _command_completion_bindings() -> KeyBindings:
+    """Tab 把补全候选写进输入行，并收起补全菜单。
+
+    ``prompt_toolkit`` 的 ``c-i`` 默认绑到 ``menu-complete``，菜单展开时按 Tab
+    会切到下一个候选，连按几次就在命令之间循环。这里改成写入当前高亮候选，未高亮时
+    写第一项。菜单还没生成时同步取一次候选，Tab 的效果不依赖后台补全任务是否已经跑完。
+    方向键与 Shift+Tab 仍用于移动候选。
+    """
+    bindings = KeyBindings()
+
+    @bindings.add("c-i")
+    def _accept(event: KeyPressEvent) -> None:
+        buffer = event.current_buffer
+        state = buffer.complete_state
+        if state is not None and state.completions:
+            index = state.complete_index
+            completion = state.completions[index if index is not None else 0]
+        else:
+            complete_event = CompleteEvent(completion_requested=True)
+            matches = list(buffer.completer.get_completions(buffer.document, complete_event))
+            if not matches:
+                return
+            completion = matches[0]
+        buffer.apply_completion(completion)
+
+    return bindings
+
+
 class PromptToolkitInput:
     """交互终端输入：行编辑、历史、命令补全。
 
-    :param history_path: 历史文件路径。``None`` 表示只在内存里记（测试用）。
+    在行首输入 ``/`` 会列出命令候选，按 Tab 把候选写进输入行。
+    ``input`` 与 ``output`` 允许传入 ``prompt_toolkit`` 的无头输入输出实现，
+    组合根不传时使用真实终端。
+
     :param commands: 补全候选（slash 命令）。只在**行首**补全，提示词里的 ``/``
         不该被当成命令。
+    :param history_path: 历史文件路径。``None`` 表示只在内存里记（测试用）。
     """
 
     def __init__(
@@ -234,10 +303,16 @@ class PromptToolkitInput:
         *,
         commands: Sequence[str],
         history_path: Path | None = None,
+        input: Input | None = None,
+        output: Output | None = None,
     ) -> None:
         history = FileHistory(str(history_path)) if history_path is not None else InMemoryHistory()
         self._session: PromptSession[str] = PromptSession(
-            history=history, completer=_CommandCompleter(commands)
+            history=history,
+            completer=_CommandCompleter(commands),
+            key_bindings=_command_completion_bindings(),
+            input=input,
+            output=output,
         )
 
     async def read_line(self, prompt: str) -> str | None:
@@ -265,6 +340,7 @@ class ReplOptions:
     width: int = 80
     color: bool = True
     banner: bool = True
+    theme: Theme = LIGHT_THEME
 
 
 # ----------------------------------------------------------------------- REPL
@@ -317,7 +393,11 @@ class Repl:
             if renderer is not None
             else StreamRenderer(
                 self._out,
-                style=RenderStyle(width=self._options.width, color=self._options.color),
+                style=RenderStyle(
+                    width=self._options.width,
+                    color=self._options.color,
+                    theme=self._options.theme,
+                ),
                 live=self._options.color,
             )
         )
@@ -371,6 +451,7 @@ class Repl:
             if initial:
                 await self._turn(initial)
             while not self._exit_requested:
+                self._renderer.end_footer()
                 try:
                     line = await self._input.read_line(self._options.prompt)
                 except KeyboardInterrupt:
@@ -463,19 +544,23 @@ class Repl:
     # ------------------------------------------------------------ 事件转发
 
     def _on_event(self, event: SessionEvent) -> None:
-        """会话事件 → 渲染器；助手消息落盘后补一行状态。
+        """会话事件 → 渲染器；事件输出后重画底部状态行。
 
         状态行放在 ``handle`` 之后：``message_end`` 的渲染会先收尾流式文本，
-        顺序反了会把状态行插进半句回答里。
+        顺序反了会把状态行插进半句回答里。状态行文本未变且仍停在最后一行时，
+        渲染器直接复用，不为每个 delta 重复写控制序列。
         """
         self._renderer.handle(event)
-        if isinstance(event, MessageEndEvent) and isinstance(event.message, AssistantMessage):
-            self._renderer.status_line(self._status_line_text())
+        self._renderer.status_line(self._status_line_text())
 
     # -------------------------------------------------------------- 命令
 
     async def _handle_command(self, command: SlashCommand) -> bool:
         """执行一条命令。返回是否继续循环（``/quit`` 返回 ``False``）。"""
+        reserved = reserved_spec(command.name)
+        if reserved is not None:
+            self._cmd_reserved(reserved)
+            return True
         match command.name:
             case "help":
                 self._cmd_help()
@@ -493,6 +578,16 @@ class Repl:
                 await self._cmd_resume(command.args)
             case "clear":
                 await self._cmd_clear()
+            case "branch":
+                await self._cmd_branch(command.args)
+            case "export":
+                self._cmd_export(command.args)
+            case "effort":
+                await self._cmd_effort(command.args)
+            case "diff":
+                await self._cmd_diff()
+            case "hooks":
+                self._cmd_hooks()
             case "quit":
                 self._renderer.notice("再见")
                 return False
@@ -501,6 +596,10 @@ class Repl:
                 # 已经确认过存在，这里查不到说明扩展在解析与分发之间被卸载了。
                 await self._run_extension_command(command)
         return True
+
+    def _cmd_reserved(self, spec: CommandSpec) -> None:
+        """预留接口统一说明依赖，用户能直接看出这条命令还缺哪一层能力。"""
+        self._renderer.notice(f"/{spec.name} 只保留指令接口：{spec.note}")
 
     async def _run_extension_command(self, command: SlashCommand) -> None:
         """跑一条扩展命令。异常收成一行提示：命令失败不该中断 REPL。"""
@@ -542,21 +641,53 @@ class Repl:
         return specs
 
     def _cmd_help(self) -> None:
-        self._renderer.write_line("可用命令：")
-        for spec in SPECS:
-            self._renderer.notice(f"{spec.usage:<26} {spec.summary}")
-        extension_specs = self._extension_specs()
-        for spec in extension_specs.values():
-            self._renderer.notice(f"{spec.usage:<26} {spec.summary}")
+        ready = [spec for spec in SPECS if spec.status == "ready"]
+        reserved = [spec for spec in SPECS if spec.status == "reserved"]
+        self._renderer.section("可用命令：")
+        self._show_specs(ready)
+        self._renderer.section("预留接口（只保留指令入口，未实现执行能力）：")
+        self._show_specs(reserved)
+        extras = list(self._extension_specs().values())
+        if extras:
+            self._renderer.section("扩展命令：")
+            self._show_specs(extras)
+
+    def _show_specs(self, specs: Sequence[CommandSpec]) -> None:
+        for spec in specs:
+            self._renderer.panel_row(
+                spec.usage,
+                spec.summary,
+                tag="接口" if spec.status == "reserved" else None,
+            )
 
     async def _cmd_model(self, args: str) -> None:
         if not args:
             catalog = self._models.list_models()
             providers = list(dict.fromkeys(model.provider for model in catalog))
-            self._renderer.write_line(
-                f"模型目录（{len(providers)} 个 provider，{len(catalog)} 个模型）："
+            self._renderer.section(
+                f"模型目录（{len(providers)} 个 provider，{len(catalog)} 个模型）：",
+                subtitle=(
+                    "● 当前模型 · 用 /model <provider/id> 切换" if self._renderer.visual else None
+                ),
             )
             current = self._session.model
+            if self._renderer.visual:
+                for provider in providers:
+                    self._renderer.notice(provider)
+                    for model in catalog:
+                        if model.provider != provider:
+                            continue
+                        mark = "●" if _same_model(model, current) else " "
+                        origin = (
+                            " · 端点刷新"
+                            if model.provider + "/" + model.id in self._discovered
+                            else ""
+                        )
+                        self._renderer.panel_row(
+                            f"{mark} {model.provider}/{model.id}",
+                            f"{_model_line(model)}{origin}",
+                        )
+                return
             for model in catalog:
                 mark = "*" if _same_model(model, current) else " "
                 origin = (
@@ -587,14 +718,18 @@ class Repl:
         """列出 MCP 服务器状态。
 
         只读：连接与重连由运行时自己管（连不上时下一次工具调用会重试），
-        这里显示"现在是断开还是失败、为什么、有几个工具"。
+        这里显示"现在是断开还是失败、为什么、有几个工具"。连接、断开与重连
+        属于管理操作，本次改动只保留状态视图。
         """
+        self._renderer.notice(
+            "管理操作（连接、断开、重连）尚未接线；服务器由启动参数与 mcp.json 决定"
+        )
         if self._mcp is None:
             self._renderer.notice(
                 "没有配置 MCP 服务器（~/.braid/agent/mcp.json 或 <工作目录>/.braid/mcp.json）"
             )
             return
-        self._renderer.write_line("MCP 服务器：")
+        self._renderer.section("MCP 服务器：")
         for status in self._mcp.statuses():
             line = f"  {status.name:<16} {status.state:<10} {status.tool_count} 个工具"
             if status.error:
@@ -602,11 +737,189 @@ class Repl:
             self._renderer.notice(line)
         self._renderer.notice("工具名形如 mcp__<服务器>__<工具>；断开的服务器会在下次调用时重连")
 
+    async def _cmd_effort(self, args: str) -> None:
+        """查看或设置思考级别；钳制由 AgentSession 按模型声明的档位完成。"""
+        model = self._session.model
+        supported = get_supported_thinking_levels(model)
+        if not args:
+            self._renderer.section(
+                f"推理强度：{self._session.thinking_level} · "
+                f"模型 {_model_label(model)} 支持：{' / '.join(supported)}"
+            )
+            self._renderer.notice(
+                f"用 /effort <级别> 切换（可选：{' / '.join(EXTENDED_THINKING_LEVELS)}）"
+            )
+            return
+        if args not in EXTENDED_THINKING_LEVELS:
+            self._renderer.error(
+                f"不支持的推理强度：{args}（可用：{' / '.join(EXTENDED_THINKING_LEVELS)}）"
+            )
+            return
+        await self._session.set_thinking_level(args)
+        effective = self._session.thinking_level
+        if effective == args:
+            self._renderer.notice(f"推理强度：{effective}")
+        else:
+            self._renderer.notice(f"模型 {_model_label(model)} 不支持 {args}，已钳制为 {effective}")
+
+    def _cmd_export(self, args: str) -> None:
+        """把当前转录导出成 Markdown；系统提示词不进文件，避免把规则当成对话。"""
+        messages = [
+            message
+            for message in self._session.agent.state.messages
+            if isinstance(message, (UserMessage, AssistantMessage, ToolResultMessage))
+        ]
+        manager = self._session.session
+        header = [
+            "# Braid 会话导出",
+            "",
+            f"- 会话文件：{manager.get_session_file() or '内存（不落盘）'}",
+            f"- 工作目录：{manager.get_cwd()}",
+            f"- 模型：{_model_label(self._session.model)}",
+            f"- 消息数：{len(messages)}",
+            "",
+        ]
+        body: list[str] = []
+        for message in messages:
+            title = _ROLE_LABELS.get(message.role, message.role)
+            body.extend([f"## {title}", "", content_text(message.content).strip(), ""])
+        if args:
+            raw = Path(args).expanduser()
+            target = raw if raw.is_absolute() else Path(manager.get_cwd()) / raw
+        else:
+            target = self._default_export_path()
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("\n".join([*header, *body]), encoding="utf-8")
+        except OSError as exc:
+            self._renderer.error(f"无法导出对话到 {target}：{exc}")
+            return
+        self._renderer.notice(f"已导出 {len(messages)} 条消息到 {target}")
+
+    def _default_export_path(self) -> Path:
+        """默认导出文件名带微秒，避免同一秒里两次导出互相覆盖。"""
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        return Path(self._session.session.get_cwd()) / f"braid-export-{stamp}.md"
+
+    async def _cmd_diff(self) -> None:
+        """只读查看工作树改动；命令回显、超时与终止子进程让外部调用可审计、可取消。"""
+        cwd = self._session.session.get_cwd()
+        command = ("git", "-C", cwd, "diff", "--no-color")
+        self._renderer.notice(f"执行只读命令：{' '.join(command)}")
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except OSError as exc:
+            self._renderer.error(f"无法查看代码更改：{exc}")
+            return
+        try:
+            async with asyncio.timeout(_DIFF_TIMEOUT_SECONDS):
+                stdout, stderr = await process.communicate()
+        except TimeoutError:
+            await self._kill_diff_process(process)
+            self._renderer.error(
+                f"无法查看代码更改：git diff 超过 {_DIFF_TIMEOUT_SECONDS:.0f} 秒，已终止"
+            )
+            return
+        except KeyboardInterrupt:
+            await self._kill_diff_process(process)
+            self._renderer.notice("已取消代码差异查看")
+            return
+        if process.returncode != 0:
+            reason = stderr.decode("utf-8", errors="replace").strip().splitlines()
+            self._renderer.error(
+                f"无法查看代码更改：{reason[0] if reason else 'git diff 执行失败'}"
+            )
+            return
+        lines = stdout.decode("utf-8", errors="replace").splitlines()
+        if not lines:
+            self._renderer.notice("工作树没有已跟踪文件的改动")
+            return
+        for line in lines[:_DIFF_MAX_LINES]:
+            role: str | None = None
+            if line.startswith("+") and not line.startswith("+++"):
+                role = "ok"
+            elif line.startswith("-") and not line.startswith("---"):
+                role = "err"
+            self._renderer.write_line(line, role)
+        if len(lines) > _DIFF_MAX_LINES:
+            self._renderer.notice(f"差异共 {len(lines)} 行，只显示前 {_DIFF_MAX_LINES} 行")
+
+    async def _kill_diff_process(self, process: asyncio.subprocess.Process) -> None:
+        """超时或取消后收掉 git 子进程，等它退出再回到输入循环。"""
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+    async def _cmd_branch(self, args: str) -> None:
+        """列出当前分支的消息条目，或从指定序号分叉出一条新会话。"""
+        entries = [
+            entry
+            for entry in self._session.session.get_branch()
+            if isinstance(entry, SessionMessageEntry)
+        ]
+        if not args:
+            self._renderer.section("分支点（当前会话，按时间顺序）：")
+            for index, entry in enumerate(entries, start=1):
+                preview = content_text(entry.message.content).strip().replace("\n", " ")[:60]
+                self._renderer.notice(f"{index}. [{entry.message.role}] {preview}")
+            self._renderer.notice("用 /branch <序号> 从该条消息开新会话；原会话文件保留")
+            return
+        if not args.isdigit() or not 1 <= int(args) <= len(entries):
+            self._renderer.error(f"分支序号要在 1 到 {len(entries)} 之间，收到：{args}")
+            return
+        chosen = entries[int(args) - 1]
+        try:
+            forked = self._session.session.fork(chosen.id)
+        except (ValueError, OSError) as exc:
+            self._renderer.error(f"无法开新会话分支：{exc}")
+            return
+        await self._switch_session(forked)
+        self._renderer.notice(f"已从 {chosen.message.role} 消息开新会话分支")
+
+    def _cmd_hooks(self) -> None:
+        """只读展示：当前版本没有独立配置文件，钩子由扩展与 MCP 运行时注册。"""
+        extensions = self._session.extensions
+        names = [] if extensions is None else extensions.names
+        self._renderer.section("Hook 配置：")
+        self._renderer.notice(
+            "当前版本没有独立的 hook 配置文件；钩子由 --extension 装载的扩展与 MCP 运行时注册"
+        )
+        self._renderer.notice(f"已装载扩展：{'、'.join(names) if names else '无'}")
+        self._renderer.notice(f"支持的事件：{' / '.join(_HOOK_EVENTS)}")
+
     def _cmd_status(self) -> None:
         """全量状态：模型、运行、转录、上下文、累计用量与费用、工具。"""
         session = self._session
         status = session.context_status()
-        self._renderer.write_line("会话状态：")
+        self._renderer.section("会话状态：")
+        totals = status.totals
+        if self._renderer.visual:
+            names = "、".join(status.tool_names) or "无"
+            self._renderer.key_value(
+                [
+                    ("模型", status.model),
+                    ("思考", session.thinking_level),
+                    ("运行中", "是" if session.is_streaming else "否"),
+                    ("压缩中", "是" if session.is_compacting else "否"),
+                    ("转录", f"{len(session.agent.state.messages)} 条"),
+                    ("队列", f"{status.queue_length} 条"),
+                    ("会话", self._session_line()),
+                    ("上下文", f"{status.tokens}/{status.context_window} · {status.percent:.1f}%"),
+                    (
+                        "累计用量",
+                        f"输入 {totals.input} · 输出 {totals.output} · "
+                        f"缓存读 {totals.cache_read} · 缓存写 {totals.cache_write} · "
+                        f"合计 {totals.total_tokens} tokens",
+                    ),
+                    ("累计费用", f"${totals.cost_total:.4f}"),
+                    ("工具", f"{status.tool_count} 个（{names}）"),
+                ]
+            )
+            return
         self._renderer.notice(
             f"模型 {status.model} · 思考 {session.thinking_level} · "
             f"运行中 {'是' if session.is_streaming else '否'} · "
@@ -616,7 +929,6 @@ class Repl:
         self._renderer.notice(self._session_line())
         for line in _context_lines(status):
             self._renderer.notice(line)
-        totals = status.totals
         self._renderer.notice(
             f"累计用量：输入 {totals.input} · 输出 {totals.output} · "
             f"缓存读 {totals.cache_read} · 缓存写 {totals.cache_write} · "
@@ -628,16 +940,41 @@ class Repl:
 
     def _cmd_context(self) -> None:
         """只显示上下文占用与自动压缩状态，不含账单与装配信息。"""
-        self._renderer.write_line("上下文状态：")
-        for line in _context_lines(self._session.context_status()):
+        status = self._session.context_status()
+        self._renderer.section("上下文状态：")
+        if self._renderer.visual:
+            self._renderer.key_value(
+                [
+                    ("模型", status.model),
+                    ("窗口", f"{status.context_window} tokens"),
+                    (
+                        "占用",
+                        f"{status.tokens} tokens（usage {status.usage_tokens} + 估算 "
+                        f"{status.trailing_tokens}）",
+                    ),
+                    (
+                        "自动压缩",
+                        f"开 · 预留 {status.reserve_tokens} · 触发线 {status.threshold} tokens"
+                        f" · 剩余 {status.remaining_tokens} tokens"
+                        if status.threshold is not None
+                        else "关（本次进程不设触发线）",
+                    ),
+                ]
+            )
+            self._renderer.progress(
+                "占用", status.percent, f"{status.tokens} / {status.context_window} tokens"
+            )
+            return
+        for line in _context_lines(status):
             self._renderer.notice(line)
 
     def _status_line_text(self) -> str:
-        """TTY 状态行：``model · context/window · cost``。"""
+        """底部状态行：模型、上下文百分比、费用、工具数与快捷键。"""
         status = self._session.context_status()
         return (
-            f"{status.model} · {status.tokens}/{status.context_window} · "
-            f"${status.totals.cost_total:.4f}"
+            f"{status.model} · 上下文 {status.percent:.1f}% · "
+            f"${status.totals.cost_total:.4f} · 工具 {status.tool_count} 个 · "
+            "/help 帮助 · Ctrl+C 取消"
         )
 
     async def _cmd_compact(self, args: str) -> None:
@@ -762,11 +1099,36 @@ class Repl:
     def _show_banner(self) -> None:
         if not self._options.banner:
             return
-        self._renderer.write_line(f"{APP_NAME} {__version__} · {_model_label(self._session.model)}")
-        self._renderer.write_line(self._session_line())
-        self._renderer.notice(
-            "输入 /help 查看命令；Ctrl+C 取消当前回答，空闲时 Ctrl+C 或 Ctrl+D 退出"
+        renderer = self._renderer
+        if not renderer.visual:
+            renderer.write_line(f"{APP_NAME} {__version__} · {_model_label(self._session.model)}")
+            renderer.write_line(self._session_line())
+            renderer.notice(
+                "输入 /help 查看命令；Ctrl+C 取消当前回答，空闲时 Ctrl+C 或 Ctrl+D 退出"
+            )
+            return
+        status = self._session.context_status()
+        manager = self._session.session
+        path = manager.get_session_file()
+        threshold = f"{status.threshold} tokens" if status.threshold is not None else "关"
+        renderer.rule()
+        renderer.section(f"{APP_NAME} {__version__}  ·  交互会话")
+        renderer.key_value(
+            [
+                ("模型", _model_label(self._session.model)),
+                ("工作目录", manager.get_cwd()),
+                ("会话文件", path if path is not None else "内存（不落盘）"),
+            ]
         )
+        renderer.progress(
+            "上下文", status.percent, f"{status.tokens} / {status.context_window} tokens"
+        )
+        renderer.notice(
+            f"累计费用 ${status.totals.cost_total:.4f} · 工具 {status.tool_count} 个 · "
+            f"自动压缩触发线 {threshold}"
+        )
+        renderer.rule()
+        renderer.notice("输入 /help 查看命令；Ctrl+C 取消当前回答，空闲时 Ctrl+C 或 Ctrl+D 退出")
 
     def _session_line(self) -> str:
         manager = self._session.session

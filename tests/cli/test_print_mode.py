@@ -397,7 +397,10 @@ def test_session_dir_persist_then_resume() -> None:
 
 
 def test_no_prompt_reports_usage_error() -> None:
-    result = run_cli("--model", "faux/faux-1", "--script", str(HELLO), "--no-session")
+    # 默认启动已经改成交互 REPL，只有显式指定单发模式才走"没有提示"这条路径。
+    result = run_cli(
+        "--mode", "text", "--model", "faux/faux-1", "--script", str(HELLO), "--no-session"
+    )
     # 无提示且 stdin 为空（pytest 的子进程 stdin 未给内容时读到 EOF）
     assert result.returncode == 1
     assert "没有提供提示" in result.stderr

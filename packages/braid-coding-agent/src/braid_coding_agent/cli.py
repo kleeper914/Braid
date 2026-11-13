@@ -1,9 +1,12 @@
-"""braid 命令行入口：print、JSON 与 RPC 三种模式。
+"""braid 命令行入口：交互会话、print、JSON 与 RPC 四种通道。
 
 ```text
+braid                            开启交互会话
+braid "任务"                     开启交互会话，启动时先执行任务
+braid -p ["任务"]                非交互式单发（不给任务时从 stdin 读取）
 braid [options] [--] [@files...] [message...]
-  -p, --print                  单发模式：处理完提示就退出
-  --repl                       交互模式：读一行问一句，slash 命令，Ctrl+C 取消
+  -p, --print                  非交互式单发：处理完提示就退出
+  --repl                       交互模式（显式指定；不给模式时默认就是交互）
   --mode text|json|rpc         输出模式（text 默认；json 输出事件流；rpc 长驻协议）
   --model provider/model       模型（"provider/id" 或裸 id）
   --provider NAME              提供商（与 --model 裸 id 搭配）
@@ -19,6 +22,7 @@ braid [options] [--] [@files...] [message...]
   --mcp NAME                   只启用指定的 MCP 服务器（配置文件里定义），可重复
   --no-mcp                     不连接任何 MCP 服务器
   --refresh-models             拉取 discover 端点的最新模型清单并写入缓存
+  --theme light|dark           界面主题（默认 light；NO_COLOR 或非 TTY 输出纯文本）
   --cwd PATH                   工作目录（工具与 @file 的基准）
   --no-context-files           不加载 AGENTS.md / CLAUDE.md
   --append-system-prompt TEXT  追加系统提示词（存在的文件读正文），可重复
@@ -33,13 +37,18 @@ braid [options] [--] [@files...] [message...]
 - ``--`` 之后全部按位置参数处理，支持以 ``-`` 开头的提示文本；
 - ``@`` 前缀收集文件参数，其余按提示。
 
-## 三种模式的关系
+## 四种通道的关系
+
+没有给出 ``-p``、``--repl``、``--mode`` 时默认进入交互 REPL：``braid`` 打开会话界面，
+``braid "任务"`` 打开会话界面并先把任务作为第一轮提示发出去，之后继续接受输入。
+默认交互由 ``CliArgs.mode_explicit`` 判定，用户显式给出的通道一律保持原语义。
 
 ``-p`` 与 ``--mode json`` 走 :mod:`braid_coding_agent.modes.print_mode`：一次进程一条
 （或几条）提示，stdout 是协议通道。``--repl`` 走 :mod:`braid_coding_agent.modes.repl`：
-进程常驻，stdout 是给人看的画面，因此两者互斥（同时给会直接报错，而不是猜用户想要哪个）。
+进程常驻，stdout 是给人看的画面，因此两者互斥（同时给会直接报错）。
 ``--mode rpc`` 走 :mod:`braid_coding_agent.modes.rpc`：同样常驻，但 stdout 换回协议通道，
-由 stdin 上的 JSON 命令驱动。三种模式两两互斥。
+由 stdin 上的 JSON 命令驱动。四种通道两两互斥。显式 ``--mode text`` 仍是单发通道，
+"没有提供提示"的用法错误只发生在显式单发通道上。
 
 ## 进程契约
 
@@ -194,6 +203,7 @@ from braid_coding_agent.modes.repl import (
 from braid_coding_agent.modes.repl_commands import SPECS
 from braid_coding_agent.prompt import load_project_context_files, strip_bom
 from braid_coding_agent.render.stream import RenderStyle, StreamRenderer
+from braid_coding_agent.render.theme import resolve_theme
 from braid_coding_agent.session import (
     AgentSession,
     PromptBuilder,
@@ -210,15 +220,21 @@ from braid_coding_agent.tools import (
 
 APP_NAME = "braid"
 USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
-  支持单发提问、JSON 事件流、交互式 REPL 与 RPC
+  支持交互会话、非交互式单发、JSON 事件流与 RPC
+
+启动:
+  braid                    开启交互会话
+  braid "任务"             开启交互会话，启动时先执行任务
+  braid -p                 非交互式启动，任务从 stdin 读取
+  braid -p "任务"          非交互式执行任务，输出后退出
 
 用法:
   braid [options] [--] [@files...] [message...]
 
 选项:
-  -p, --print              单发模式：处理完提示后退出
+  -p, --print              非交互式单发：处理完提示后退出；不给提示时读 stdin
   --repl                   交互模式：连续对话 + slash 命令（/help 查看）
-  --mode text|json|rpc     输出模式：text 只输出最终回答（默认）；json 输出事件流；
+  --mode text|json|rpc     显式输出模式：text 单发最终回答；json 输出事件流；
                            rpc 长驻，用 stdin/stdout 的 JSONL 协议驱动
   --model provider/model   模型；裸 id 在整份目录里查找，也可搭配 --provider
   --provider NAME          提供商名（配合裸模型 id）
@@ -240,10 +256,19 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
   --no-context-files       不加载 AGENTS.md / CLAUDE.md（别名 -nc、--no-project-context）
   --append-system-prompt T 追加一段系统提示词；T 是已存在的文件时读它的正文，可重复
   --script PATH            testing-only: faux 响应脚本，只对 faux/* 模型有效
+  --theme light|dark       界面主题（默认 light；NO_COLOR 或非 TTY 输出纯文本）
   --help, -h               显示本帮助
   --version, -v            显示版本
 
 示例:
+  # 默认交互会话（管道 stdin 时逐行驱动）
+  python -m braid_coding_agent.cli --model faux/faux-1 \\
+      --script fixtures/scripts/hello.json --no-session
+
+  # 开启会话时先执行一个任务，之后继续交互
+  python -m braid_coding_agent.cli "你好" --model faux/faux-1 \\
+      --script fixtures/scripts/hello.json --no-session
+
   # 离线（faux）单发
   python -m braid_coding_agent.cli -p "hello" --model faux/faux-1 \\
       --script fixtures/scripts/hello.json --no-session
@@ -278,6 +303,7 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
 """
 
 THINKING_LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+THEME_NAMES: tuple[str, ...] = ("light", "dark")
 
 #: 全局配置目录的环境变量名。
 AGENT_DIR_ENV = "BRAID_AGENT_DIR"
@@ -297,6 +323,7 @@ class CliArgs:
     print_mode: bool = False
     repl: bool = False
     mode: str = "text"
+    mode_explicit: bool = False
     model: str | None = None
     provider: str | None = None
     thinking: ModelThinkingLevel | None = None
@@ -317,6 +344,7 @@ class CliArgs:
     no_context_files: bool = False
     append_system_prompt: list[str] = field(default_factory=list[str])
     script: str | None = None
+    theme: str = "light"
     help: bool = False
     version: bool = False
     messages: list[str] = field(default_factory=list[str])
@@ -347,6 +375,7 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
             args.version = True
         elif arg in ("-p", "--print"):
             args.print_mode = True
+            args.mode_explicit = True
             nxt = values[i + 1] if i + 1 < len(values) else None
             if (
                 nxt is not None
@@ -357,7 +386,9 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
                 i += 1
         elif arg == "--repl":
             args.repl = True
+            args.mode_explicit = True
         elif arg == "--mode":
+            args.mode_explicit = True
             mode = values[i + 1] if i + 1 < len(values) else None
             if mode is None or mode.startswith("-"):
                 args.error("--mode requires text, json or rpc")
@@ -474,6 +505,13 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
             else:
                 args.script = values[i + 1]
                 i += 1
+        elif arg == "--theme":
+            name = values[i + 1] if i + 1 < len(values) else ""
+            if name in THEME_NAMES:
+                args.theme = name
+                i += 1
+            else:
+                args.error(f'Invalid theme "{name}". Valid values: {", ".join(THEME_NAMES)}')
         elif arg.startswith("@"):
             args.file_args.append(arg[1:])
         elif arg.startswith("-"):
@@ -893,6 +931,10 @@ async def run_cli(argv: Sequence[str]) -> int:
     for _, message in args.diagnostics:
         print(message, file=sys.stderr)
         return 1
+    # 没有显式给出 -p / --repl / --mode 时默认开启交互会话。带位置参数就是"启动时
+    # 先执行一个任务"：Repl.run(initial) 在 banner 之后把它作为第一轮提示发出去。
+    if not args.mode_explicit:
+        args.repl = True
     # 模式互斥在装配之前判定：这几种组合都不该先建出一个会话文件再报错。
     if args.repl and args.print_mode:
         raise CliError("--repl 与 -p/--print 互斥：交互模式不做「发完即退」")
@@ -1099,7 +1141,9 @@ async def run_cli(argv: Sequence[str]) -> int:
         # ---- 交互式 REPL：与 -p / --repl 之外的模式互斥，且这里不能碰 stdin 的
         # "管道内容前置"逻辑——stdin 是 REPL 的输入源，读走一行就少一行。
         if args.repl:
-            style = RenderStyle(width=_terminal_width(), color=sys.stdout.isatty())
+            color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+            theme = resolve_theme(args.theme)
+            style = RenderStyle(width=_terminal_width(), color=color, theme=theme)
             renderer = StreamRenderer(style=style, live=style.color)
             repl_input: ReplInput
             if sys.stdin.isatty():
@@ -1118,7 +1162,7 @@ async def run_cli(argv: Sequence[str]) -> int:
                 models=models,
                 input=repl_input,
                 renderer=renderer,
-                options=ReplOptions(width=style.width, color=style.color),
+                options=ReplOptions(width=style.width, color=style.color, theme=theme),
                 clock=clock,
                 mcp=mcp_runtime,
                 discovered=catalog.discovered,
