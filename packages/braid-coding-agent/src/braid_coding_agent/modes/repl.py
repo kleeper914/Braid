@@ -92,6 +92,7 @@ from braid_ai.wire import content_text
 from braid_coding_agent import __version__
 from braid_coding_agent.mcp import McpRuntime
 from braid_coding_agent.models_view import catalog_lines
+from braid_coding_agent.permissions.engine import ApprovalAnswer, PermissionPrompt
 from braid_coding_agent.project_init import (
     INIT_TIMEOUT_SECONDS,
     InitError,
@@ -566,6 +567,33 @@ class Repl:
         self._renderer.handle(event)
         self._renderer.status_line(self._status_line_text())
 
+    # ------------------------------------------------------------ 权限批准
+
+    async def request_approval(
+        self, prompt: PermissionPrompt, signal: CancelToken | None
+    ) -> ApprovalAnswer:
+        """权限引擎的交互通道：读一行输入，把三个选项折成批准范围。
+
+        工具执行期间主循环没有在读 stdin，所以这里可以用同一个 ``ReplInput``。
+        Agent 循环的并行预检是串行的，不会出现两次询问抢同一行输入。
+        提示文本由渲染器写出，``read_line`` 的 prompt 留空：两种输入实现因此
+        都只显示一次问题。
+        """
+        del signal
+        request = prompt.request
+        target = ", ".join(request.paths) or request.command or "（无路径）"
+        self._renderer.section("权限请求")
+        self._renderer.notice(f"工具 {request.tool_name}：{prompt.reason}")
+        self._renderer.notice(f"命中规则 {prompt.rule}；目标 {target}")
+        self._renderer.notice("允许？[y=一次 / s=本会话 / n=拒绝]")
+        answer = await self._input.read_line("")
+        text = (answer or "").strip().lower()
+        if text in ("y", "yes"):
+            return ApprovalAnswer(scope="once")
+        if text in ("s", "session"):
+            return ApprovalAnswer(scope="session")
+        return ApprovalAnswer(scope="deny", note="用户在终端拒绝")
+
     # -------------------------------------------------------------- 命令
 
     async def _handle_command(self, command: SlashCommand) -> bool:
@@ -605,6 +633,8 @@ class Repl:
                 await self._cmd_diff()
             case "hooks":
                 self._cmd_hooks()
+            case "permissions":
+                self._cmd_permissions(command.args)
             case "quit":
                 self._renderer.notice("再见")
                 return False
@@ -617,6 +647,39 @@ class Repl:
     def _cmd_reserved(self, spec: CommandSpec) -> None:
         """预留接口统一说明依赖，用户能直接看出这条命令还缺哪一层能力。"""
         self._renderer.notice(f"/{spec.name} 只保留指令接口：{spec.note}")
+
+    def _cmd_permissions(self, args: str) -> None:
+        """展示当前权限模式与最近判定；``reset`` 清空本会话批准记忆。"""
+        engine = self._session.permission_engine
+        if engine is None:
+            self._renderer.notice("本次运行没有装配权限引擎")
+            return
+        subcommand = args.strip()
+        if subcommand == "reset":
+            engine.clear_approvals()
+            self._renderer.notice("已清空本会话批准记录")
+            return
+        if subcommand:
+            self._renderer.error(f"/permissions 只接受 reset，收到：{subcommand}")
+            return
+        settings = engine.settings
+        self._renderer.section("权限")
+        self._renderer.notice(
+            f"运行模式 {settings.mode} · 默认动作 {settings.default} · 规则 {engine.rule_count} 条"
+        )
+        self._renderer.notice(
+            f"批准等待上限 {settings.approval_timeout_seconds:g} 秒 · "
+            f"本会话已批准 {len(engine.approved_fingerprints)} 类操作"
+        )
+        recent = engine.recent[-8:]
+        if not recent:
+            self._renderer.notice("最近没有权限判定")
+            return
+        for decision in recent:
+            role = "err" if decision.action == "deny" else "ok"
+            self._renderer.write_line(
+                f"{decision.tool_name} {decision.action} · {decision.rule}", role
+            )
 
     async def _run_extension_command(self, command: SlashCommand) -> None:
         """跑一条扩展命令。异常收成一行提示：命令失败不该中断 REPL。"""

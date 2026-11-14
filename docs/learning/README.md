@@ -48,6 +48,7 @@
 | 040 | [TUI 界面美化集成（第三阶段 · 任务执行记录）](../refactor/2026-11-13-tui-integration.md) | 界面集成 | 完成 |
 | 041 | [配置层级与模型目录：一份配置对象，五层来源加命令行](./041-config-hierarchy-and-model-catalog.md) | S34 | 完成 |
 | 042 | [项目规则、额外指令与 /init：一份可刷新的上下文快照](./042-project-rules-instructions-and-init.md) | S35 | 完成 |
+| 043 | [权限引擎与运行模式：一次工具调用之前的 allow / ask / deny](./043-permission-engine-and-run-modes.md) | S36 | 完成 |
 
 相关文档：
 
@@ -228,8 +229,14 @@
   流程图（装配期快照 → 每次 `prompt` 之前比较原文哈希 → 分节补丁），§2.4 解释哈希
   为什么必须按截断前的原文计算。§3.2 讲验证命令章节为什么由代码生成，§3.4 讲增量
   写入为什么由实现层保证。§4.3 记了 DeepSeek 真实端点的 4 次请求与三条结论，§4.4
-  的两条反向实验分别撤掉刷新接线与原文保留。改 `ProjectContext`、`compose_draft`
+  的两条反向实验分别撤掉刷新接线与原文保留。  改 `ProjectContext`、`compose_draft`
   或 `/init` 的写入流程之前先读 §2 与 §3。
+- `043` 的 §2.2 是**判定链路**的完整流程图（模式级拒绝 → 规则收集 → 批准通道 →
+  扩展钩子 → `tool.execute`），§2.3 解释「具体度优先、组内最严」为什么既能让
+  `rm -rf *` 压住通配 allow、又能让用户写更具体的规则覆盖内置拒绝。§2.5 是三种
+  模式共用一个批准分派闭包的装配顺序，§3.3 给出会话批准指纹的粒度依据。
+  改 `_install_tool_hooks` 的顺序、`evaluate_rules` 的胜负规则、RPC 的
+  `permission_request` 字段或 `/permissions` 之前先读 §2 与 §3。
 
 ## 阅读顺序
 

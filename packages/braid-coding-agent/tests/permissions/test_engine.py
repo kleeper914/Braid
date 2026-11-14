@@ -1,0 +1,320 @@
+"""S36 权限引擎的判定契约：规则优先级、四种运行模式与会话批准。
+
+``evaluate_rules`` 是纯函数，只回答"规则怎么说"；``PermissionEngine.authorize``
+才负责交互批准与会话记忆。两层分开测，规则错了不会被批准逻辑掩盖。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from typing import Any
+
+from braid_ai.cancel import CancelToken
+from braid_ai.types import JsonValue
+from braid_coding_agent.permissions.engine import (
+    BUILTIN_BASH_RULES,
+    BUILTIN_PATH_RULES,
+    ApprovalAnswer,
+    PermissionDecision,
+    PermissionEngine,
+    PermissionPrompt,
+    PermissionSettings,
+    build_request,
+    evaluate_rules,
+)
+
+CWD = "/workspace/project"
+
+
+def rules(**kwargs: Any) -> PermissionSettings:
+    return PermissionSettings(**kwargs)
+
+
+def decide(tool: str, args: dict[str, JsonValue], cfg: PermissionSettings) -> PermissionDecision:
+    return evaluate_rules(cfg, build_request(tool, "call_1", args, CWD))
+
+
+def test_default_action_applies_when_no_rule_matches() -> None:
+    decision = decide("grep", {"pattern": "x"}, rules(default="ask", mode="accept-edits"))
+
+    assert decision.action == "ask"
+    assert decision.rule == "default:*"
+
+
+def test_deny_wins_over_allow_at_the_same_specificity() -> None:
+    cfg = rules(default="ask", mode="accept-edits", bash={"echo *": "allow", "echo ?": "deny"})
+
+    assert decide("bash", {"command": "echo x"}, cfg).action == "deny"
+
+
+def test_specific_rule_overrides_wildcard() -> None:
+    cfg = rules(default="deny", mode="accept-edits", bash={"*": "deny", "git status*": "allow"})
+
+    decision = decide("bash", {"command": "git status --short"}, cfg)
+
+    assert decision.action == "allow"
+    assert "git status*" in decision.rule
+
+
+def test_wildcard_allow_does_not_override_builtin_rm_deny() -> None:
+    assert "rm -rf *" in BUILTIN_BASH_RULES
+    cfg = rules(default="allow", mode="full", bash={"*": "allow"})
+
+    decision = decide("bash", {"command": "rm -rf build"}, cfg)
+
+    assert decision.action == "deny"
+    assert "rm -rf" in decision.rule
+
+
+def test_a_more_specific_user_rule_can_override_a_builtin_deny() -> None:
+    cfg = rules(default="allow", mode="full", bash={"rm -rf build": "allow"})
+
+    assert decide("bash", {"command": "rm -rf build"}, cfg).action == "allow"
+
+
+def test_dotenv_is_denied_by_default() -> None:
+    assert "**/.env" in BUILTIN_PATH_RULES
+
+    decision = decide("read", {"path": ".env"}, rules(default="allow", mode="full"))
+
+    assert decision.action == "deny"
+    assert "**/.env" in decision.rule
+
+
+def test_dotenv_example_is_allowed() -> None:
+    decision = decide("read", {"path": ".env.example"}, rules(default="allow", mode="full"))
+
+    assert decision.action == "allow"
+
+
+def test_external_directory_asks() -> None:
+    decision = decide("read", {"path": "/etc/hosts"}, rules(default="allow", mode="accept-edits"))
+
+    assert decision.action == "ask"
+    assert "external_directory" in decision.rule
+
+
+def test_read_only_denies_all_writes_and_commands() -> None:
+    cfg = rules(mode="read-only", default="allow")
+    cases: tuple[tuple[str, dict[str, JsonValue]], ...] = (
+        ("write", {"path": "a.txt", "content": "x"}),
+        ("edit", {"path": "a.txt", "edits": []}),
+        ("bash", {"command": "echo hi"}),
+    )
+
+    for tool, args in cases:
+        decision = decide(tool, args, cfg)
+        assert decision.action == "deny", tool
+        assert decision.rule == "mode:read-only", tool
+
+    assert decide("read", {"path": "a.txt"}, cfg).action == "allow"
+
+
+def test_read_only_falls_back_to_allow_even_when_default_is_ask() -> None:
+    cfg = rules(mode="read-only", default="ask")
+
+    assert decide("read", {"path": "a.txt"}, cfg).action == "allow"
+    assert decide("read", {"path": ".env"}, cfg).action == "deny"
+
+
+def test_accept_edits_allows_edit_and_asks_for_bash() -> None:
+    cfg = rules(mode="accept-edits", default="ask")
+
+    assert decide("edit", {"path": "a.txt", "edits": []}, cfg).action == "allow"
+    assert decide("bash", {"command": "echo hi"}, cfg).action == "ask"
+
+
+def test_accept_edits_still_honours_a_deny_rule() -> None:
+    cfg = rules(mode="accept-edits", default="allow")
+
+    assert decide("write", {"path": ".env", "content": "x"}, cfg).action == "deny"
+
+
+def test_plan_allows_only_plan_file_writes() -> None:
+    cfg = rules(mode="plan", default="allow")
+
+    assert decide("write", {"path": "plan.md", "content": "x"}, cfg).action == "allow"
+    assert decide("write", {"path": "src/a.py", "content": "x"}, cfg).action == "deny"
+    assert decide("update_plan", {"steps": []}, cfg).action == "allow"
+    assert decide("read", {"path": "a.py"}, cfg).action == "allow"
+
+
+def test_path_resolution_marks_external_and_keeps_posix() -> None:
+    request = build_request("read", "call_1", {"path": "../outside.txt"}, CWD)
+
+    assert request.paths == ("/workspace/outside.txt",)
+    assert request.external is True
+
+
+def test_fingerprint_groups_the_same_command_family() -> None:
+    first = build_request("bash", "a", {"command": "echo one two"}, CWD)
+    second = build_request("bash", "b", {"command": "echo one three"}, CWD)
+    other = build_request("bash", "c", {"command": "git status"}, CWD)
+
+    assert first.fingerprint == second.fingerprint == "bash:echo one"
+    assert other.fingerprint != first.fingerprint
+
+
+async def test_full_mode_never_starts_an_approval() -> None:
+    asked: list[PermissionPrompt] = []
+
+    async def approval(prompt: PermissionPrompt, signal: CancelToken | None) -> ApprovalAnswer:
+        del signal
+        asked.append(prompt)
+        return ApprovalAnswer(scope="deny")
+
+    engine = PermissionEngine(
+        settings=rules(mode="full", default="ask"), cwd=CWD, approval=approval
+    )
+
+    decision = await engine.authorize("bash", "call_1", {"command": "echo hi"})
+
+    assert decision.action == "allow"
+    assert asked == []
+
+
+async def test_missing_approval_channel_denies() -> None:
+    engine = PermissionEngine(settings=rules(mode="accept-edits", default="ask"), cwd=CWD)
+
+    decision = await engine.authorize("bash", "call_1", {"command": "echo hi"})
+
+    assert decision.action == "deny"
+    assert "批准通道" in decision.reason
+
+
+async def test_denied_rule_never_reaches_the_approval_channel() -> None:
+    async def approval(prompt: PermissionPrompt, signal: CancelToken | None) -> ApprovalAnswer:
+        del prompt, signal
+        raise AssertionError("deny 规则不该请求批准")
+
+    engine = PermissionEngine(
+        settings=rules(mode="full", default="allow"), cwd=CWD, approval=approval
+    )
+
+    decision = await engine.authorize("bash", "call_1", {"command": "rm -rf build"})
+
+    assert decision.action == "deny"
+
+
+async def test_session_approval_reuses_the_fingerprint() -> None:
+    asked: list[PermissionPrompt] = []
+
+    async def approval(prompt: PermissionPrompt, signal: CancelToken | None) -> ApprovalAnswer:
+        del signal
+        asked.append(prompt)
+        return ApprovalAnswer(scope="session")
+
+    engine = PermissionEngine(
+        settings=rules(mode="accept-edits", default="ask"), cwd=CWD, approval=approval
+    )
+
+    first = await engine.authorize("bash", "call_1", {"command": "echo same"})
+    second = await engine.authorize("bash", "call_2", {"command": "echo same"})
+
+    assert first.action == second.action == "allow"
+    assert len(asked) == 1
+    assert second.scope == "session"
+    assert "bash:echo same" in engine.approved_fingerprints
+
+
+async def test_once_approval_asks_again() -> None:
+    asked: list[PermissionPrompt] = []
+
+    async def approval(prompt: PermissionPrompt, signal: CancelToken | None) -> ApprovalAnswer:
+        del signal
+        asked.append(prompt)
+        return ApprovalAnswer(scope="once")
+
+    engine = PermissionEngine(
+        settings=rules(mode="accept-edits", default="ask"), cwd=CWD, approval=approval
+    )
+
+    await engine.authorize("bash", "call_1", {"command": "echo same"})
+    await engine.authorize("bash", "call_2", {"command": "echo same"})
+
+    assert len(asked) == 2
+    assert engine.approved_fingerprints == frozenset()
+
+
+async def test_denied_approval_blocks_and_is_not_remembered() -> None:
+    asked: list[PermissionPrompt] = []
+
+    async def approval(prompt: PermissionPrompt, signal: CancelToken | None) -> ApprovalAnswer:
+        del signal
+        asked.append(prompt)
+        return ApprovalAnswer(scope="deny", note="用户拒绝")
+
+    engine = PermissionEngine(
+        settings=rules(mode="accept-edits", default="ask"), cwd=CWD, approval=approval
+    )
+
+    first = await engine.authorize("bash", "call_1", {"command": "echo same"})
+    await engine.authorize("bash", "call_2", {"command": "echo same"})
+
+    assert first.action == "deny"
+    assert "用户拒绝" in first.reason
+    assert len(asked) == 2
+
+
+async def test_clear_approvals_forces_a_new_question() -> None:
+    asked: list[PermissionPrompt] = []
+
+    async def approval(prompt: PermissionPrompt, signal: CancelToken | None) -> ApprovalAnswer:
+        del signal
+        asked.append(prompt)
+        return ApprovalAnswer(scope="session")
+
+    engine = PermissionEngine(
+        settings=rules(mode="accept-edits", default="ask"), cwd=CWD, approval=approval
+    )
+
+    await engine.authorize("bash", "call_1", {"command": "echo same"})
+    engine.clear_approvals()
+    await engine.authorize("bash", "call_2", {"command": "echo same"})
+
+    assert len(asked) == 2
+
+
+async def test_approval_timeout_denies() -> None:
+    async def slow(prompt: PermissionPrompt, signal: CancelToken | None) -> ApprovalAnswer:
+        del prompt, signal
+        await asyncio.sleep(10.0)
+        return ApprovalAnswer(scope="once")
+
+    settings = replace(rules(mode="accept-edits", default="ask"), approval_timeout_seconds=0.01)
+    engine = PermissionEngine(settings=settings, cwd=CWD, approval=slow)
+
+    decision = await engine.authorize("bash", "call_1", {"command": "echo hi"})
+
+    assert decision.action == "deny"
+    assert "超时" in decision.reason
+
+
+async def test_cancelled_signal_denies_before_asking() -> None:
+    asked: list[PermissionPrompt] = []
+
+    async def approval(prompt: PermissionPrompt, signal: CancelToken | None) -> ApprovalAnswer:
+        del signal
+        asked.append(prompt)
+        return ApprovalAnswer(scope="once")
+
+    engine = PermissionEngine(
+        settings=rules(mode="accept-edits", default="ask"), cwd=CWD, approval=approval
+    )
+    signal = CancelToken(cancelled=True, reason="abort")
+
+    decision = await engine.authorize("bash", "call_1", {"command": "echo hi"}, signal=signal)
+
+    assert decision.action == "deny"
+    assert asked == []
+
+
+async def test_recent_decisions_keep_the_call_order() -> None:
+    engine = PermissionEngine(settings=rules(mode="full", default="allow"), cwd=CWD)
+
+    await engine.authorize("read", "call_1", {"path": "a.txt"})
+    await engine.authorize("bash", "call_2", {"command": "rm -rf build"})
+
+    assert [item.tool_call_id for item in engine.recent] == ["call_1", "call_2"]
+    assert [item.action for item in engine.recent] == ["allow", "deny"]

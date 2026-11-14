@@ -95,6 +95,7 @@ from braid_coding_agent.extensions import (
     SessionShutdownEvent,
     render_prompt_sections,
 )
+from braid_coding_agent.permissions.engine import PermissionEngine
 from braid_coding_agent.prompt.context_files import ContextFile
 from braid_coding_agent.prompt.project_context import ProjectContext
 from braid_coding_agent.prompt.system_prompt import (
@@ -622,6 +623,9 @@ class AgentSession:
         整体删除，落盘会话把文件留给保留期（见 :mod:`braid_coding_agent.tools.output_store`）。
     :param config: 启动时构造一次的配置对象。界面按它列出模型目录、默认模型与来源。
     :param credentials: 凭证状况。界面按它标出"这个模型现在不可用，原因是什么"。
+    :param project_context: 可刷新的规则文件快照。
+    :param permission_engine: 工具执行前的权限判定。``None`` 表示不启用权限引擎。
+        它与扩展钩子装在同一个 ``before_tool_call`` 上，权限先判、扩展后判。
     """
 
     def __init__(
@@ -641,6 +645,7 @@ class AgentSession:
         config: AgentConfig | None = None,
         credentials: Credentials | None = None,
         project_context: ProjectContext | None = None,
+        permission_engine: PermissionEngine | None = None,
     ) -> None:
         self._agent = agent
         self._session = session
@@ -656,6 +661,8 @@ class AgentSession:
         self._base_prompt = prompt_builder
         self._prompt = prompt_builder
         self._extensions = extensions
+        #: 权限判定属于会话状态：换会话要连"本会话已批准"一起换掉。
+        self._permission_engine = permission_engine
         self._tool_outputs = tool_outputs
         self._clock: Clock = clock if clock is not None else SystemClock()
         self._recorder = SessionRecorder(session)
@@ -699,9 +706,10 @@ class AgentSession:
         if compaction_settings is not None:
             self._install_request_projection()
         self._unsubscribe_extension_errors: Callable[[], None] = lambda: None
+        if extensions is not None or permission_engine is not None:
+            self._install_tool_hooks()
         if extensions is not None:
             extensions.bind_append_entry(self._session.append_custom)
-            self._install_tool_hooks()
             self._install_extension_context()
             self._unsubscribe_extension_errors = extensions.on_error(self._on_extension_error)
         self._unsubscribe = agent.subscribe(self._on_agent_event)
@@ -725,6 +733,11 @@ class AgentSession:
         REPL 用它列出扩展注册的命令；测试用它断言加载/卸载的结果。
         """
         return self._extensions
+
+    @property
+    def permission_engine(self) -> PermissionEngine | None:
+        """当前会话的权限引擎。``None`` 表示这次运行没有装配权限判定。"""
+        return self._permission_engine
 
     @property
     def model(self) -> Model:
@@ -1828,28 +1841,44 @@ class AgentSession:
         return tools
 
     def _install_tool_hooks(self) -> None:
-        """把两个工具钩子接到扩展运行时上。
+        """把工具钩子接到权限引擎与扩展运行时上。
 
-        直接**替换** ``Agent`` 上的钩子：会话
-        是这两个钩子的所有者。构造 ``Agent`` 时传进来的钩子会被覆盖——想让两段逻辑
-        共存，把它写成扩展。
+        直接**替换** ``Agent`` 上的钩子：会话是这两个钩子的所有者。构造 ``Agent``
+        时传进来的钩子会被覆盖——想让两段逻辑共存，把它写成扩展。
+
+        顺序是权限先判、``before_tool_call`` 扩展后判：被拒绝的调用不该触发任何
+        扩展处理器，否则一个"记录每次工具调用"的扩展会把被拦下的调用也记成成功。
         """
         extensions = self._extensions
-        assert extensions is not None
+        engine = self._permission_engine
 
         async def before(
             context: BeforeToolCallContext, signal: CancelToken | None
         ) -> BeforeToolCallResult | None:
-            del signal  # 取消由循环在钩子前后各查一次，钩子自己不必再判。
-            return await extensions.emit_before_tool_call(context)
+            if engine is not None:
+                decision = await engine.authorize(
+                    context.tool_call.name,
+                    context.tool_call.id,
+                    context.args,
+                    signal,
+                )
+                if decision.action == "deny":
+                    return BeforeToolCallResult(block=True, reason=decision.reason)
+            if extensions is not None:
+                return await extensions.emit_before_tool_call(context)
+            return None
+
+        self._agent.before_tool_call = before
+        if extensions is None:
+            return
+        runner = extensions
 
         async def after(
             context: AfterToolCallContext, signal: CancelToken | None
         ) -> AfterToolCallResult | None:
-            del signal
-            return await extensions.emit_after_tool_call(context)
+            del signal  # 取消由循环在钩子前后各查一次，钩子自己不必再判。
+            return await runner.emit_after_tool_call(context)
 
-        self._agent.before_tool_call = before
         self._agent.after_tool_call = after
 
     def _install_extension_context(self) -> None:

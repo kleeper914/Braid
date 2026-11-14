@@ -341,7 +341,7 @@
 | PowerShell 工具 | 不移植（PLAN S10 非目标）；`ShellOperations` 换 shell 路径即可承载 |
 | 远端 `Operations`（SSH / 容器） | 协议已留好，实现等 T2 轨道；当前遍历依赖本地目录 |
 | `bash` 注入的 `PI_*` 环境变量 | 未做：S16 没有 bash 模式，`bash` 工具仍以继承环境执行（S10 的行为） |
-| 工具分组（`createCodingTools` / `createReadOnlyTools`，对应权限模式） | S18（扩展与信任）；S10 只有一个 `create_encoding_tools` |
+| 工具分组（`createCodingTools` / `createReadOnlyTools`，对应权限模式） | **已完成（S36）**：`braid_coding_agent.permissions.engine` 用只读工具白名单实现 read-only / plan 模式，accept-edits / full 按规则判定；没有按分组重建工具对象 |
 | git worktree 的上下文文件遮蔽（`findShadowedContextFile`） | 不做：它处理"`git worktree add` 出来的目录重复套用主仓库规则"，需要在提示词组装前解析 `.git` 文件并比对 realpath。当前每个目录只取一份文件、按路径去重，重复的只影响预算不影响正确性 |
 | RPC 的树导航、`switch_session`、`bash`、`export_html`、`get_commands`、扩展 UI | RPC 只做了 10 条命令（P-64 / P-65）；树导航要 runtime host 的多会话管理，`bash`/`get_commands` 分别等 P-61 与 S18 |
 | TUI 的 alt-screen / 鼠标 / 图片协议 / 主题 / overlay / 完整布局引擎 / 3D 彩蛋 | **S20 有意不做**（PLAN 非目标）；最小差分渲染器（方案 A）见 P-78 至 P-82，REPL（S16）仍用行式渲染，接入 braid-tui 属后续工作 |

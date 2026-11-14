@@ -21,6 +21,7 @@ braid [options] [--] [@files...] [message...]
   --no-session                 不落盘（内存会话）
   --session-dir DIR            会话目录（默认 ~/.braid/agent/sessions/--cwd编码--）
   --tools LIST                 逗号分隔的工具白名单（默认全部七个）
+  --permission-mode MODE       运行模式：read-only/plan/accept-edits/full（默认取配置）
   --extension PATH             加载一个扩展文件（Python，模块级 activate(api)），可重复
   --mcp NAME                   只启用指定的 MCP 服务器（配置文件里定义），可重复
   --no-mcp                     不连接任何 MCP 服务器
@@ -172,7 +173,7 @@ import shutil
 import signal
 import sys
 import threading
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, TextIO, cast
@@ -192,6 +193,7 @@ from braid_ai import (
     faux_message,
     faux_tool_call,
 )
+from braid_ai.cancel import CancelToken
 from braid_ai.types import (
     AssistantMessage,
     ImageContent,
@@ -211,6 +213,7 @@ from braid_coding_agent.config import (
     RetrySettings,
     create_models,
     load_config,
+    replace_permission,
 )
 from braid_coding_agent.credentials import Credentials
 from braid_coding_agent.discovery import merge_cached, refresh_catalog
@@ -237,6 +240,14 @@ from braid_coding_agent.modes.repl import (
     StdinInput,
 )
 from braid_coding_agent.modes.repl_commands import SPECS
+from braid_coding_agent.permissions.engine import (
+    PERMISSION_MODES,
+    ApprovalAnswer,
+    ApprovalHandler,
+    PermissionEngine,
+    PermissionMode,
+    PermissionPrompt,
+)
 from braid_coding_agent.prompt import InstructionFileError, ProjectContext, strip_bom
 from braid_coding_agent.render.stream import RenderStyle, StreamRenderer
 from braid_coding_agent.render.theme import resolve_theme
@@ -286,6 +297,7 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
   --no-session             不写会话文件
   --session-dir DIR        会话存储目录
   --tools LIST             逗号分隔的工具白名单（默认 read,write,edit,bash,grep,find,ls）
+  --permission-mode MODE   运行模式: read-only, plan, accept-edits, full（默认取配置）
   --keep-tool-output       保留全部完整命令输出（默认每会话留最近 20 个、7 天后清扫）
   --extension PATH         加载一个扩展文件（Python 模块，需定义 activate(api)），可重复
   --mcp NAME               只启用指定的 MCP 服务器（配置文件里定义），可重复
@@ -376,6 +388,7 @@ class CliArgs:
     no_session: bool = False
     session_dir: str | None = None
     tools: str | None = None
+    permission_mode: PermissionMode | None = None
     keep_tool_output: bool = False
     extensions: list[str] = field(default_factory=list[str])
     mcp: list[str] = field(default_factory=list[str])
@@ -515,6 +528,15 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
             else:
                 args.tools = values[i + 1]
                 i += 1
+        elif arg == "--permission-mode":
+            name = values[i + 1] if i + 1 < len(values) else ""
+            if name in PERMISSION_MODES:
+                args.permission_mode = name  # type: ignore[assignment]
+                i += 1
+            else:
+                args.error(
+                    f'Invalid permission mode "{name}". Valid values: {", ".join(PERMISSION_MODES)}'
+                )
         elif arg == "--keep-tool-output":
             args.keep_tool_output = True
         elif arg == "--extension":
@@ -926,7 +948,11 @@ def _write_line(stream: TextIO, line: str) -> None:
 
 
 async def _run_rpc(
-    *, session: AgentSession, new_session: NewSessionFn, mcp: McpRuntime | None = None
+    *,
+    session: AgentSession,
+    new_session: NewSessionFn,
+    bind_approval: Callable[[ApprovalHandler], None],
+    mcp: McpRuntime | None = None,
 ) -> int:
     """跑到 stdin 关闭或收到终止信号。协议内的失败都是响应，不是进程失败。
 
@@ -944,6 +970,7 @@ async def _run_rpc(
     stdout = sys.stdout
     with contextlib.redirect_stdout(sys.stderr):
         server = RpcServer(session=session, new_session=new_session, mcp=mcp)
+        bind_approval(server.request_approval)
         code = await server.run(
             _stdin_chunks(), _record_writer(stdout), flush=lambda: stdout.flush()
         )
@@ -1044,6 +1071,21 @@ async def run_cli(argv: Sequence[str]) -> int:
     # ---- 自动重试：默认开启，配置与命令行参数在这里一次定稿。
     # build_session 是四种模式共用的闭包，/clear 与 new_session 也会复用这个策略。
     retry_policy = _resolve_retry_policy(args, config.retry)
+
+    # ---- 权限：规则来自配置，运行模式可由命令行覆盖。批准通道在模式对象构造
+    # 之后绑定，所以这里留一个分派闭包：build_session 每次造的引擎都读它，
+    # /clear 与 new_session 换会话时不会把通道一起换掉。print / json 没有交互
+    # 通道，ask 在这两种模式下按拒绝处理。
+    permission_settings = replace_permission(config.permission, mode=args.permission_mode)
+    approval_handler: ApprovalHandler | None = None
+
+    async def dispatch_approval(
+        prompt: PermissionPrompt, signal: CancelToken | None
+    ) -> ApprovalAnswer:
+        handler = approval_handler
+        if handler is None:
+            return ApprovalAnswer(scope="deny", note="当前运行模式没有批准通道")
+        return await handler(prompt, signal)
 
     # ---- 恢复的会话要先打开：它记录的模型是"这次该用哪个"的最后一条依据。
     # 顺序是 --model → 会话记录 → 配置默认 → faux：命令行最优先，会话记录压过配置默认，
@@ -1201,6 +1243,10 @@ async def run_cli(argv: Sequence[str]) -> int:
                 credentials=credentials,
                 # 规则文件是例外：它要在两次提问之间刷新，见 ProjectContext。
                 project_context=project_context,
+                # 每个会话一份引擎：/clear 与 new_session 换掉会话批准记忆。
+                permission_engine=PermissionEngine(
+                    settings=permission_settings, cwd=cwd, approval=dispatch_approval
+                ),
             )
 
         # ---- 会话：--session 恢复（上面已经打开）；--no-session 内存；默认按 cwd
@@ -1228,7 +1274,16 @@ async def run_cli(argv: Sequence[str]) -> int:
             async def new_session(current: AgentSession, parent: str | None) -> AgentSession:
                 return _rpc_new_session(build_session, current, parent, clock)
 
-            return await _run_rpc(session=session, new_session=new_session, mcp=mcp_runtime)
+            def bind_approval(handler: ApprovalHandler) -> None:
+                nonlocal approval_handler
+                approval_handler = handler
+
+            return await _run_rpc(
+                session=session,
+                new_session=new_session,
+                bind_approval=bind_approval,
+                mcp=mcp_runtime,
+            )
 
         # ---- 交互式 REPL：与 -p / --repl 之外的模式互斥，且这里不能碰 stdin 的
         # "管道内容前置"逻辑——stdin 是 REPL 的输入源，读走一行就少一行。
@@ -1258,6 +1313,7 @@ async def run_cli(argv: Sequence[str]) -> int:
                 clock=clock,
                 mcp=mcp_runtime,
             )
+            approval_handler = repl.request_approval
             file_text, _ = _load_file_args(args.file_args, cwd)
             parts = [part for part in (file_text, *args.messages) if part]
             return await repl.run("\n\n".join(parts) if parts else None)

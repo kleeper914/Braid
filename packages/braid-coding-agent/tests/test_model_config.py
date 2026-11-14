@@ -348,7 +348,7 @@ def test_unknown_cost_field_is_rejected(tmp_path: Path) -> None:
 def test_malformed_toml_names_the_file(tmp_path: Path) -> None:
     path = write(tmp_path / ".braid" / CONFIG_FILE_NAME, "[providers.deepseek\n")
 
-    with pytest.raises(ConfigError, match=f"{path}: 不是合法的 TOML"):
+    with pytest.raises(ConfigError, match=f"{path}: 第 1 行不是合法的 TOML"):
         load(tmp_path)
 
 

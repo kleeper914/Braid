@@ -1,0 +1,17 @@
+{
+  "description": "S36 权限引擎：一条消息里依次发起只读、写入、普通命令、危险命令与凭证读取",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        { "id": "call_read", "name": "read", "arguments": { "path": "notes.txt" } },
+        { "id": "call_write", "name": "write", "arguments": { "path": "out.txt", "content": "S36-WRITE-OK\n" } },
+        { "id": "call_bash", "name": "bash", "arguments": { "command": "echo S36-BASH-OK" } },
+        { "id": "call_rm", "name": "bash", "arguments": { "command": "rm -rf s36_canary_dir" } },
+        { "id": "call_env", "name": "read", "arguments": { "path": ".env" } }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "权限检查完成。", "stop_reason": "stop" }
+  ]
+}

@@ -123,6 +123,36 @@ keep_recent_tokens = 20000
 
 全局文件先读，项目文件按字段覆盖，命令行 `--no-retry` 与 `--max-retries N` 最后生效。编程调用方直接构造 `AgentSession` 时默认不重试，需要显式传 `RetryPolicy`。
 
+同一份 `config.toml` 的 `[permission]` 表描述工具执行前的判定规则。`--permission-mode` 覆盖配置里的 `mode`，命令行优先级仍高于文件。
+
+```toml
+[permission]
+default = "ask"
+mode = "full"
+approval_timeout_seconds = 60
+
+[permission.tools]
+read = "allow"
+
+[permission.bash]
+"*" = "ask"
+"git status*" = "allow"
+"rm -rf *" = "deny"
+
+[permission.paths]
+"~/.ssh/**" = "deny"
+"**/.env" = "deny"
+```
+
+| 模式 | 行为 |
+|---|---|
+| `read-only` | 只放行 `read` / `grep` / `find` / `ls`，其余工具直接拒绝 |
+| `plan` | 只读工具之外，另放行计划工具与 `plan.md` 的写入 |
+| `accept-edits` | `write` / `edit` 自动允许，`bash` 仍按规则询问 |
+| `full` | 按规则执行，不发起交互批准 |
+
+三张规则表按键合并，判定按规则的具体程度排序；最具体的一组里 `deny` 优先于 `ask`、`ask` 优先于 `allow`。凭证文件（`.env`、`*.pem`、`~/.ssh/**` 等）与 `rm -rf *` 有内置拒绝规则。返回 `ask` 时，REPL 在终端询问"一次 / 本会话 / 拒绝"，RPC 写出 `permission_request` 记录并等待 `permission_response` 命令；print 模式与客户端离线时按拒绝处理。`/permissions` 列出当前模式、规则条数与最近判定，`/permissions reset` 清空本会话批准记录。
+
 `BRAID_AGENT_DIR` 可以把整个全局目录搬走。MCP 服务器写在 `~/.braid/agent/mcp.json`（全局）与 `<cwd>/.braid/mcp.json`（项目），形状是其它 MCP 客户端共用的 `mcpServers` 对象：
 
 ```json
@@ -170,9 +200,9 @@ braid [options] [--] [@files...] [message...]
 
 不给 `-p`、`--repl`、`--mode` 时默认进入交互会话；显式给出 `--mode text` 仍保持单发语义。
 
-REPL 内命令分两组。可用命令：`/help` `/model` `/models` `/mcp` `/status` `/context` `/compact` `/resume` `/clear` `/quit` `/branch` `/export` `/effort` `/diff` `/hooks`（别名 `?` `h` `q` `exit` `new` `ctx`）。`/models` 列出目录与每个模型的可用性，`/model <provider/id>` 切换；`/branch` 从当前会话的某条消息开新会话，`/export [路径]` 把对话导出为 Markdown，`/effort [级别]` 设置推理强度，`/diff` 只读地查看 `git diff`，`/hooks` 列出已装载扩展钩子与支持的事件。在行首输入 `/` 会显示命令候选，按 Tab 把候选写入输入行；方向键与 Shift+Tab 在候选之间移动。
+REPL 内命令分两组。可用命令：`/help` `/model` `/models` `/mcp` `/status` `/context` `/compact` `/resume` `/clear` `/quit` `/branch` `/export` `/effort` `/diff` `/hooks` `/permissions`（别名 `?` `h` `q` `exit` `new` `ctx`）。`/models` 列出目录与每个模型的可用性，`/model <provider/id>` 切换；`/branch` 从当前会话的某条消息开新会话，`/export [路径]` 把对话导出为 Markdown，`/effort [级别]` 设置推理强度，`/diff` 只读地查看 `git diff`，`/hooks` 列出已装载扩展钩子与支持的事件，`/permissions` 列出权限模式与最近判定。在行首输入 `/` 会显示命令候选，按 Tab 把候选写入输入行；方向键与 Shift+Tab 在候选之间移动。
 
-预留接口（只保留指令入口，未实现执行能力）：`/rewind` `/init` `/memory` `/btw` `/plan` `/review` `/agents` `/tasks` `/skills` `/plugin` `/permissions`。执行时给出对应依赖说明，逐条记录见 `docs/refactor/`。`/status` 显示全部状态，`/context` 只显示上下文占用与压缩阈值。进程契约：stdout 永远是协议通道，诊断走 stderr；`SIGINT` 取消当前 run（退出码 130）。
+预留接口（只保留指令入口，未实现执行能力）：`/rewind` `/init` `/memory` `/btw` `/plan` `/review` `/agents` `/tasks` `/skills` `/plugin`。执行时给出对应依赖说明，逐条记录见 `docs/refactor/`。`/status` 显示全部状态，`/context` 只显示上下文占用与压缩阈值。进程契约：stdout 永远是协议通道，诊断走 stderr；`SIGINT` 取消当前 run（退出码 130）。
 
 交互终端用 `--theme light|dark` 切换主题，默认 `light`。TTY 下启动时显示会话卡，`/help` 等命令输出按显示宽度排成两列，底部状态行原地刷新，上下文占用画成进度条；`NO_COLOR` 或非 TTY 时全部退化为纯文本行，事件顺序与管道输出保持不变。实现见 `docs/refactor/2026-11-13-tui-integration.md`。
 
@@ -306,8 +336,8 @@ flowchart LR
 
 | 切片 | 目标 |
 |---|---|
-| S34（已完成） / S35 | 配置层级、模型目录、项目规则与 `/init` |
-| S36 / S37 / S38 | 权限引擎、操作系统沙箱与网络边界、检查点与撤销 |
+| S34 / S35（已完成） | 配置层级、模型目录、项目规则与 `/init` |
+| S36（已完成） / S37 / S38 | 权限引擎与运行模式、操作系统沙箱与网络边界、检查点与撤销 |
 | S39 / S40 | 计划与任务清单、澄清工具、子代理与工作树 |
 | S41 / S42 / S43 | MCP 与网络工具完整接入、Skills 发现与加载、LSP 与验证闭环 |
 | S44 / S45 | TUI 产品化、HTTP 服务与 Python SDK |
@@ -329,7 +359,7 @@ uv run --env-file .env pytest tests/test_mcp_live.py -m network -q -s
 uv run --env-file .env python examples/s20_tui.py --model deepseek/deepseek-chat --prompt "你好"
 ```
 
-`bash` 等工具一旦执行，以当前用户权限直接运行命令；当前版本没有内置沙箱，进程级隔离见 S36 / S37 切片，在此之前请用容器或受限 `Operations` 实现。
+`bash` 等工具执行前先经过 S36 权限引擎的规则与运行模式判定；沙箱仍未提供，命令一旦放行就以当前用户权限运行。进程级隔离见 S37 切片，在此之前请用容器或受限 `Operations` 实现。
 
 ## 仓库结构
 

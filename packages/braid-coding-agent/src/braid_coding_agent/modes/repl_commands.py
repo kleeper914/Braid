@@ -156,11 +156,9 @@ SPECS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec(
         "permissions",
-        "/permissions [子命令]",
-        "权限管理",
+        "/permissions [reset]",
+        "查看权限模式、最近判定与批准记录；reset 清空本会话批准",
         True,
-        "reserved",
-        "权限引擎尚未实现（S36）",
     ),
 )
 

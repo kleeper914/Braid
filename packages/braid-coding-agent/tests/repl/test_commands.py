@@ -175,7 +175,6 @@ def test_reserved_commands_declare_their_dependency() -> None:
         "tasks",
         "skills",
         "plugin",
-        "permissions",
     }
     for spec in SPECS:
         if spec.status == "reserved":

@@ -2,16 +2,20 @@
 
 实现分成"运行循环 + 命令分发 + 行读取器"三段，命令分发用一次 ``match``。
 
-## 三类记录
+## 四类记录
 
-- **命令**（stdin）：``{"id"?: str, "type": str, ...}``，支持 11 个类型；
+- **命令**（stdin）：``{"id"?: str, "type": str, ...}``，支持 12 个类型；
 - **响应**（stdout）：``{"id"?: str, "type": "response", "command": str, "success": bool}``，
   成功时带 ``data``，失败时带 ``error``；
 - **事件**（stdout）：与 ``--mode json`` 完全同形（:func:`session_event_to_wire`），
   不带命令 ``id``。
+- **权限**（stdout）：``permission_request`` 与 ``permission_response``。权限引擎
+  判定为 ``ask`` 时写出前一条并挂起这次工具调用，客户端用同名命令把批准范围送回来；
+  服务端收到后写出后一条作为审计确认。
 
 ``id`` 是客户端自选的关联键，响应原样带回。事件与响应都是"会话活动"或"命令结果"，
 两者会交错，所以写入必须串行（见 :attr:`RpcServer._write_lock`）。
+权限请求自带 ``requestId``：它关联的是一次工具调用，不是一条客户端命令。
 
 ## 为什么 RPC 不发会话头
 
@@ -42,8 +46,10 @@ import codecs
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, Final, cast
 
+from braid_ai.cancel import CancelToken
 from braid_ai.types import ImageContent, JsonValue, Model, ModelThinkingLevel
 from braid_coding_agent.compaction.summarize import SummarizationError
 from braid_coding_agent.mcp import McpRuntime, McpServerStatus
@@ -51,6 +57,11 @@ from braid_coding_agent.modes.json_mode import (
     compaction_result_to_wire,
     session_event_to_wire,
     transcript_message_to_wire,
+)
+from braid_coding_agent.permissions.engine import (
+    APPROVAL_SCOPES,
+    ApprovalAnswer,
+    PermissionPrompt,
 )
 from braid_coding_agent.session.agent_session import AgentSession, SessionEvent
 from braid_coding_agent.session.status import status_wire_parts
@@ -91,6 +102,14 @@ _BUSY = (
 
 class _InvalidCommand(ValueError):
     """命令字段不合法。转成 ``success: false`` 的响应，不打断读循环。"""
+
+
+@dataclass(slots=True)
+class _PendingPermission:
+    """一条等待客户端回答的权限请求。``tool`` 只用于响应的审计记录。"""
+
+    future: asyncio.Future[ApprovalAnswer]
+    tool: str
 
 
 # ------------------------------------------------------------------ 行切分
@@ -258,6 +277,10 @@ class RpcServer:
         self._run_tasks: set[asyncio.Task[None]] = set()
         #: 有一条 prompt 已被接受、但 run 还没真正开始（见 :meth:`_is_busy`）。
         self._run_pending = False
+        #: 权限请求按 requestId 配对；客户端离线时全部按拒绝收尾。
+        self._pending_permissions: dict[str, _PendingPermission] = {}
+        self._permission_counter = 0
+        self._client_online = False
 
     # ------------------------------------------------------------ 只读状态
 
@@ -290,6 +313,7 @@ class RpcServer:
             raise RuntimeError("RpcServer.run() 只能调用一次")
         self._stdout = stdout
         self._write_lock = asyncio.Lock()
+        self._client_online = True
         self._unsubscribe = self._session.subscribe(self._on_event)
         handler = TerminationHandler()
         handler.install()
@@ -315,6 +339,10 @@ class RpcServer:
             # 先停读循环再释放会话：新的命令不该在收尾途中被接受。
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
+            # 客户端走了就没有批准来源：把挂起的调用按拒绝收尾，run 才能结束，
+            # shutdown_session 才不会一直等一个永远不醒的后台任务。
+            self._client_online = False
+            self._deny_pending_permissions("客户端已离线")
             await shutdown_session(
                 self._session,
                 unsubscribe=self._detach_events,
@@ -344,6 +372,10 @@ class RpcServer:
             logger.debug("RPC 客户端关闭了 stdout，停止读循环")
         except UnicodeDecodeError as exc:
             await self._emit(_error(None, "parse", f"Failed to parse command: {exc}"))
+        finally:
+            # stdin 关闭就等于批准通道消失，不必等权限引擎的超时上限。
+            self._client_online = False
+            self._deny_pending_permissions("客户端已离线")
 
     async def _handle_line(self, line: str) -> None:
         """一行 → 解析 → 处理 → 写响应。解析失败不打断循环。"""
@@ -393,8 +425,11 @@ class RpcServer:
             case "follow_up":
                 return await self._queue(request_id, command, kind)
             case "abort":
+                self._deny_pending_permissions("运行被取消")
                 await self._session.abort()
                 return _success(request_id, kind)
+            case "permission_response":
+                return await self._permission_response(request_id, command)
             case "get_state":
                 return _success(request_id, kind, self._state())
             case "get_messages":
@@ -530,6 +565,7 @@ class RpcServer:
         parent = _opt_str(command, "parentSession", kind)
         current = self._session
         replacement = await self._new_session_factory(current, parent)
+        self._deny_pending_permissions("会话已切换")
         self._detach_events()
         await current.dispose()
         self._session = replacement
@@ -601,6 +637,73 @@ class RpcServer:
         if not self._run_tasks:
             return
         await asyncio.gather(*list(self._run_tasks), return_exceptions=True)
+
+    # ---------------------------------------------------------- 权限批准
+
+    async def request_approval(
+        self, prompt: PermissionPrompt, signal: CancelToken | None
+    ) -> ApprovalAnswer:
+        """写一条 ``permission_request``，等配对的 ``permission_response`` 命令。
+
+        ``requestId`` 关联一次工具调用，命令的 ``id`` 关联一条客户端命令，
+        两者分开：服务端对命令仍按常规回 ``_success`` / ``_error``。
+        """
+        del signal
+        if self._stdout is None or not self._client_online:
+            return ApprovalAnswer(scope="deny", note="RPC 客户端不在线")
+        request = prompt.request
+        self._permission_counter += 1
+        request_id = f"permission-{self._permission_counter}"
+        future: asyncio.Future[ApprovalAnswer] = asyncio.get_running_loop().create_future()
+        self._pending_permissions[request_id] = _PendingPermission(
+            future=future, tool=request.tool_name
+        )
+        await self._emit(
+            {
+                "type": "permission_request",
+                "requestId": request_id,
+                "tool": request.tool_name,
+                "toolCallId": request.tool_call_id,
+                "args": dict(request.args),
+                "reason": prompt.reason,
+                "rule": prompt.rule,
+                "mode": prompt.mode,
+                "options": list(APPROVAL_SCOPES),
+            }
+        )
+        try:
+            return await future
+        finally:
+            self._pending_permissions.pop(request_id, None)
+
+    async def _permission_response(
+        self, request_id: str | None, command: Mapping[str, JsonValue]
+    ) -> JsonRecord:
+        kind = "permission_response"
+        target = _require_str(command, "requestId", kind)
+        scope = _require_str(command, "scope", kind)
+        if scope not in APPROVAL_SCOPES:
+            raise _InvalidCommand(f"Unknown permission scope: {scope}")
+        pending = self._pending_permissions.get(target)
+        if pending is None or pending.future.done():
+            return _error(request_id, kind, f"Unknown or settled permission request: {target}")
+        pending.future.set_result(ApprovalAnswer(scope=scope))
+        await self._emit(
+            {
+                "type": "permission_response",
+                "requestId": target,
+                "scope": scope,
+                "tool": pending.tool,
+                "accepted": True,
+            }
+        )
+        return _success(request_id, kind, {"requestId": target, "scope": scope})
+
+    def _deny_pending_permissions(self, note: str) -> None:
+        """客户端离线、运行被取消或会话切换时，把挂起请求全部收成拒绝。"""
+        for pending in self._pending_permissions.values():
+            if not pending.future.done():
+                pending.future.set_result(ApprovalAnswer(scope="deny", note=note))
 
     # ---------------------------------------------------------------- 输出
 

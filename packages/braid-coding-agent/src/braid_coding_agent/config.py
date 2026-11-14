@@ -11,6 +11,23 @@ default_model = "deepseek/deepseek-flash"
 default_thinking = "off"
 instructions = ["CONTRIBUTING.md", "docs/guidelines.md", "packages/*/AGENTS.md"]
 
+[permission]
+default = "ask"
+mode = "full"
+approval_timeout_seconds = 60
+
+[permission.tools]
+read = "allow"
+
+[permission.bash]
+"*" = "ask"
+"git status*" = "allow"
+"rm -rf *" = "deny"
+
+[permission.paths]
+"~/.ssh/**" = "deny"
+"**/.env" = "deny"
+
 [retry]
 enabled = true
 max_retries = 3
@@ -51,6 +68,11 @@ cost_cache_read = 0.003
 想把某个模型的 ``max_tokens`` 调小，不必再抄一遍 ``base_url``；两层文件里同一个
 模型只写各自关心的字段。
 
+``[permission]`` 的三张规则表按**键**合并：全局配置写一条 ``~/.ssh/** = deny``，
+项目配置再写一条 ``rm -rf * = deny``，两条都生效。判定时按规则的具体程度排序，
+最具体的那一组里 deny 优先于 ask、ask 优先于 allow，见
+:mod:`braid_coding_agent.permissions.engine`。
+
 ## 优先级
 
 从低到高：
@@ -89,10 +111,12 @@ cost_cache_read = 0.003
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -102,6 +126,13 @@ from braid_ai.models import EXTENDED_THINKING_LEVELS
 from braid_ai.types import JsonValue, ModelInput, ModelThinkingLevel
 from braid_ai.utils.clock import Clock
 from braid_coding_agent.compaction.prepare import CompactionSettings
+from braid_coding_agent.permissions.engine import (
+    PERMISSION_ACTIONS,
+    PERMISSION_MODES,
+    PermissionAction,
+    PermissionMode,
+    PermissionSettings,
+)
 
 #: 全局配置文件（相对 ``~/.braid/agent``）。
 CONFIG_FILE_NAME = "config.toml"
@@ -165,6 +196,11 @@ _MAX_TOKENS_FIELD_BY_NAME: Mapping[str, MaxTokensField] = {
 _THINKING_LEVEL_BY_NAME: Mapping[str, ModelThinkingLevel] = {
     level: level for level in EXTENDED_THINKING_LEVELS
 }
+#: 用查表拿回字面量类型，省掉一次 cast。
+_PERMISSION_ACTION_BY_NAME: Mapping[str, PermissionAction] = {
+    action: action for action in PERMISSION_ACTIONS
+}
+_PERMISSION_MODE_BY_NAME: Mapping[str, PermissionMode] = {mode: mode for mode in PERMISSION_MODES}
 
 _TOP_LEVEL_KEYS = frozenset(
     {
@@ -175,6 +211,7 @@ _TOP_LEVEL_KEYS = frozenset(
         "compaction",
         "providers",
         "models",
+        "permission",
     }
 )
 _PROVIDER_KEYS = frozenset(
@@ -201,6 +238,12 @@ _MODEL_KEYS = frozenset(
 )
 _RETRY_KEYS = frozenset({"enabled", "max_retries", "base_delay_ms", "max_agent_delay_ms"})
 _COMPACTION_KEYS = frozenset({"enabled", "reserve_tokens", "keep_recent_tokens"})
+_PERMISSION_KEYS = frozenset(
+    {"default", "mode", "approval_timeout_seconds", "tools", "bash", "paths"}
+)
+_PERMISSION_RULE_TABLES: tuple[str, ...] = ("tools", "bash", "paths")
+#: tomllib 在 Python 3.12 的错误消息里带 ``at line N, column M``，没有该属性可查。
+_TOML_LINE = re.compile(r"at line (\d+), column (\d+)")
 
 
 class ConfigError(Exception):
@@ -277,6 +320,8 @@ class AgentConfig:
     env_overrides: tuple[str, ...] = ()
     #: 额外指令文件：相对路径、绝对路径或 glob。排在自动发现的规则文件之后渲染。
     instructions: tuple[str, ...] = ()
+    #: 权限判定与运行模式。三张规则表在读取时冻结，运行中不重读文件。
+    permission: PermissionSettings = field(default_factory=PermissionSettings)
 
     def provider_ids(self) -> list[str]:
         return [entry.id for entry in self.providers]
@@ -372,6 +417,7 @@ def load_config(
     defaults = _Defaults()
     retry = RetrySettings()
     compaction = CompactionSettings()
+    permission = PermissionSettings()
     instructions: list[str] = []
     sources: list[str] = []
 
@@ -384,7 +430,7 @@ def load_config(
         document = _read_document(path, required=str(path) in explicit)
         if document is None:
             continue
-        retry, compaction = _merge_document(
+        retry, compaction, permission = _merge_document(
             document,
             where=str(path),
             providers=providers,
@@ -392,6 +438,7 @@ def load_config(
             defaults=defaults,
             retry=retry,
             compaction=compaction,
+            permission=permission,
             instructions=instructions,
         )
         sources.append(str(path))
@@ -411,6 +458,7 @@ def load_config(
         sources=tuple(sources),
         env_overrides=applied,
         instructions=tuple(instructions),
+        permission=permission,
     )
 
 
@@ -556,11 +604,14 @@ def _read_document(path: Path, *, required: bool) -> dict[str, JsonValue] | None
         raise ConfigError(f"{path}: 无法读取配置文件：{exc}") from exc
     try:
         # utf-8-sig：编辑器保存时可能带 BOM，tomllib 不认它。
-        parsed: JsonValue = tomllib.loads(raw.decode("utf-8-sig"))
+        text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise ConfigError(f"{path}: 配置文件不是 UTF-8：{exc}") from exc
+    try:
+        parsed: JsonValue = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"{path}: 不是合法的 TOML：{exc}") from exc
+        line = _toml_error_line(str(exc), text)
+        raise ConfigError(f"{path}: 第 {line} 行不是合法的 TOML：{exc}") from exc
     document = _normalize(parsed, where=str(path))
     if not isinstance(document, dict):
         raise ConfigError(f"{path}: 顶层必须是表")
@@ -591,9 +642,10 @@ def _merge_document(
     defaults: _Defaults,
     retry: RetrySettings,
     compaction: CompactionSettings,
+    permission: PermissionSettings,
     instructions: list[str],
-) -> tuple[RetrySettings, CompactionSettings]:
-    """把一份文件并进草稿，返回它带来的新重试与压缩设置。"""
+) -> tuple[RetrySettings, CompactionSettings, PermissionSettings]:
+    """把一份文件并进草稿，返回它带来的新重试、压缩与权限设置。"""
     unknown = sorted(set(document) - _TOP_LEVEL_KEYS)
     if unknown:
         raise ConfigError(
@@ -639,8 +691,61 @@ def _merge_document(
         instructions.clear()
         instructions.extend(parsed)
 
-    return _merge_retry(document, where=where, retry=retry), _merge_compaction(
-        document, where=where, compaction=compaction
+    return (
+        _merge_retry(document, where=where, retry=retry),
+        _merge_compaction(document, where=where, compaction=compaction),
+        _merge_permission(document, where=where, permission=permission),
+    )
+
+
+def _merge_permission(
+    document: Mapping[str, JsonValue], *, where: str, permission: PermissionSettings
+) -> PermissionSettings:
+    """``[permission]`` 的标量与三张规则表；规则表按键合并，不整体替换。"""
+    raw = document.get("permission", {})
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: permission 必须是一个表")
+    unknown = sorted(set(raw) - _PERMISSION_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"{where}: permission 里的未知字段 {', '.join(unknown)}"
+            f"（可用: {', '.join(sorted(_PERMISSION_KEYS))}）"
+        )
+    spot = f"{where}: permission"
+    default = permission.default
+    mode = permission.mode
+    timeout = permission.approval_timeout_seconds
+    if "default" in raw:
+        default = _as_permission_action(raw["default"], where=f"{spot}.default")
+    if "mode" in raw:
+        mode = _as_permission_mode(raw["mode"], where=f"{spot}.mode")
+    if "approval_timeout_seconds" in raw:
+        timeout = _as_positive_float(
+            raw["approval_timeout_seconds"], where=f"{spot}.approval_timeout_seconds"
+        )
+
+    tables: dict[str, dict[str, PermissionAction]] = {
+        "tools": dict(permission.tools),
+        "bash": dict(permission.bash),
+        "paths": dict(permission.paths),
+    }
+    for table in _PERMISSION_RULE_TABLES:
+        value = raw.get(table)
+        if value is None:
+            continue
+        if not isinstance(value, dict):
+            raise ConfigError(f"{spot}.{table} 必须是一个表")
+        for key, action in value.items():
+            if not key:
+                raise ConfigError(f"{spot}.{table}: 规则的模式不能为空")
+            tables[table][key] = _as_permission_action(action, where=f"{spot}.{table}.{key}")
+    return PermissionSettings(
+        default=default,
+        mode=mode,
+        approval_timeout_seconds=timeout,
+        tools=MappingProxyType(tables["tools"]),
+        bash=MappingProxyType(tables["bash"]),
+        paths=MappingProxyType(tables["paths"]),
     )
 
 
@@ -946,6 +1051,20 @@ def replace_compaction(
     )
 
 
+def replace_permission(
+    settings: PermissionSettings, *, mode: PermissionMode | None = None
+) -> PermissionSettings:
+    """按字段替换权限设置。``--permission-mode`` 只改模式，规则表保持不动。"""
+    return PermissionSettings(
+        default=settings.default,
+        mode=settings.mode if mode is None else mode,
+        approval_timeout_seconds=settings.approval_timeout_seconds,
+        tools=settings.tools,
+        bash=settings.bash,
+        paths=settings.paths,
+    )
+
+
 def _env_text(env: Mapping[str, str], name: str) -> str | None:
     value = env.get(name)
     if value is None or not value.strip():
@@ -1056,6 +1175,34 @@ def _as_cost(value: JsonValue, *, where: str) -> float:
     return float(value)
 
 
+def _as_permission_action(value: JsonValue, *, where: str) -> PermissionAction:
+    if isinstance(value, str):
+        action = _PERMISSION_ACTION_BY_NAME.get(value)
+        if action is not None:
+            return action
+    raise ConfigError(f"{where}: 必须是 {', '.join(PERMISSION_ACTIONS)} 之一，收到 {value!r}")
+
+
+def _as_permission_mode(value: JsonValue, *, where: str) -> PermissionMode:
+    if isinstance(value, str):
+        mode = _PERMISSION_MODE_BY_NAME.get(value)
+        if mode is not None:
+            return mode
+    raise ConfigError(f"{where}: 必须是 {', '.join(PERMISSION_MODES)} 之一，收到 {value!r}")
+
+
+def _as_positive_float(value: JsonValue, *, where: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+        raise ConfigError(f"{where}: 必须是正数（秒），收到 {value!r}")
+    return float(value)
+
+
+def _toml_error_line(message: str, text: str) -> int:
+    """从 tomllib 的错误消息里取行号；"at end of document" 时算到文件末行。"""
+    match = _TOML_LINE.search(message)
+    return int(match.group(1)) if match is not None else text.count("\n") + 1
+
+
 # ------------------------------------------------------------------- 构建
 
 
@@ -1069,6 +1216,7 @@ def _build_config(
     sources: tuple[str, ...],
     env_overrides: tuple[str, ...],
     instructions: tuple[str, ...],
+    permission: PermissionSettings,
 ) -> AgentConfig:
     for (provider_id, model_id), draft in models.items():
         if provider_id not in providers:
@@ -1122,6 +1270,7 @@ def _build_config(
         sources=sources,
         env_overrides=env_overrides,
         instructions=instructions,
+        permission=permission,
     )
     _check_default_model(config)
     return config

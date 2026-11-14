@@ -29,6 +29,7 @@ from braid_ai.types import TextContent
 from braid_coding_agent.messages import convert_to_llm
 from braid_coding_agent.modes.repl import Repl, ReplOptions
 from braid_coding_agent.modes.repl_commands import SPECS
+from braid_coding_agent.permissions.engine import PermissionEngine, PermissionSettings
 from braid_coding_agent.render import RenderStyle, StreamRenderer
 from braid_coding_agent.session import AgentSession, PromptBuilder, SessionManager
 
@@ -44,7 +45,6 @@ RESERVED_NAMES = (
     "tasks",
     "skills",
     "plugin",
-    "permissions",
 )
 
 
@@ -78,7 +78,11 @@ def model(model_id: str) -> Model:
 
 
 def session_for(
-    target: SessionManager, models: Models, builder: PromptBuilder, clock: FakeClock
+    target: SessionManager,
+    models: Models,
+    builder: PromptBuilder,
+    clock: FakeClock,
+    permission_engine: PermissionEngine | None = None,
 ) -> AgentSession:
     selected = models.get_model("faux", "faux-1")
     assert selected is not None
@@ -89,12 +93,20 @@ def session_for(
         convert_to_llm=convert_to_llm,
     )
     return AgentSession(
-        agent=agent, session=target, models=models, prompt_builder=builder, clock=clock
+        agent=agent,
+        session=target,
+        models=models,
+        prompt_builder=builder,
+        clock=clock,
+        permission_engine=permission_engine,
     )
 
 
 def build_repl(
-    workdir: Path, lines: Sequence[str], responses: Sequence[str] = ()
+    workdir: Path,
+    lines: Sequence[str],
+    responses: Sequence[str] = (),
+    permission_engine: PermissionEngine | None = None,
 ) -> tuple[Repl, io.StringIO]:
     clock = FakeClock(now=T0, monotonic=0)
     faux = FauxProvider(chunk_size=(4, 4), clock=clock, models=(model("faux-1"), model("faux-2")))
@@ -105,12 +117,12 @@ def build_repl(
     builder = PromptBuilder(
         cwd=str(workdir), tools=[], tool_snippets={}, tool_guidelines={}, clock=clock
     )
-    session = session_for(manager, models, builder, clock)
+    session = session_for(manager, models, builder, clock, permission_engine)
     out = io.StringIO()
     renderer = StreamRenderer(out, style=RenderStyle(width=100, color=False), live=False)
     repl = Repl(
         session=session,
-        build_session=lambda target: session_for(target, models, builder, clock),
+        build_session=lambda target: session_for(target, models, builder, clock, permission_engine),
         models=models,
         input=ScriptedInput(list(lines)),
         output=out,
@@ -169,6 +181,30 @@ async def test_reserved_commands_explain_the_missing_capability(workdir: Path, n
     output = out.getvalue()
     assert f"/{name}" in output
     assert "只保留指令接口" in output
+
+
+async def test_permissions_command_reports_the_mode(workdir: Path) -> None:
+    engine = PermissionEngine(settings=PermissionSettings(mode="read-only"), cwd=str(workdir))
+
+    repl, out = build_repl(
+        workdir,
+        ["/permissions", "/permissions reset", "/permissions nonsense", "/quit"],
+        permission_engine=engine,
+    )
+
+    assert await repl.run() == 0
+    output = out.getvalue()
+    assert "运行模式 read-only" in output
+    assert "规则" in output
+    assert "已清空本会话批准记录" in output
+    assert "只接受 reset" in output
+
+
+async def test_permissions_command_without_an_engine_says_so(workdir: Path) -> None:
+    repl, out = build_repl(workdir, ["/permissions", "/quit"])
+
+    assert await repl.run() == 0
+    assert "本次运行没有装配权限引擎" in out.getvalue()
 
 
 async def test_effort_shows_and_sets_thinking_level(workdir: Path) -> None:

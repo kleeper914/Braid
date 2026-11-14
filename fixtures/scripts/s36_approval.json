@@ -1,0 +1,14 @@
+{
+  "description": "S36 会话批准：两条同族命令，批准本会话后第二条不再询问",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        { "id": "call_a", "name": "bash", "arguments": { "command": "echo S36-APPROVED" } },
+        { "id": "call_b", "name": "bash", "arguments": { "command": "echo S36-APPROVED" } }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "批准检查完成。", "stop_reason": "stop" }
+  ]
+}
