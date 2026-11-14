@@ -69,25 +69,44 @@ uv run --env-file .env braid -p \
 uv run --env-file .env braid --repl --refresh-models
 ```
 
-内置目录只有 DeepSeek 与 OpenAI 两组核对过官方文档的条目。接别的端点（Qwen、Moonshot、本地 vLLM 等）在 `~/.braid/agent/config.toml` 或 `<仓库>/.braid/config.toml` 里声明，不用改代码：
+内置目录只有 DeepSeek 与 OpenAI 两组核对过官方文档的条目。接别的端点（Qwen、Moonshot、本地 vLLM 等）在 `~/.braid/agent/config.toml`、`<仓库>/.braid/config.toml` 或 `--config PATH` 指的文件里声明，不用改代码：
 
 ```toml
+default_model = "local/qwen2.5-coder-32b"   # 顶层；没写就按命令行与会话记录决定
+default_thinking = "off"
+
 [providers.local]
 base_url = "http://127.0.0.1:8000/v1"       # 免密端点省掉 env_key
-env_key = "LOCAL_API_KEY"
+env_key = "LOCAL_API_KEY"                   # 有环境变量就读它
 discover = true                             # 允许 --refresh-models 拉它的 /models
 
-[[providers.local.models]]
-id = "qwen2.5-coder-32b"
+[models."local/qwen2.5-coder-32b"]
+name = "Qwen2.5 Coder"
 context_window = 32768                       # 必填：压缩阈值按它算
 max_tokens = 4096                            # 必填：请求体的输出上限
 reasoning = true
 thinking_levels = ["off", "low", "high"]     # 端点真正接受的档位
+cost_input = 0.15                            # 美元 / 百万 token，只影响显示
+cost_output = 0.6
 ```
 
-`/models` 会按「上下文窗口 · 输出上限 · 输入能力 · 思考档位」列出全部条目；`--model` 可以写 `provider/id`，也可以只写裸 id（在整份目录里找，命中多家就报错）。`--refresh-models` 拉到的条目在 `/models` 里带「端点刷新」，缓存落在 `~/.braid/agent/models-cache.json`，下次启动离线复用。
+`[providers.X]` 只描述怎么连上端点，`[models."provider/id"]` 描述这个模型有多能打。模型独立成表是因为覆盖只发生在模型这一层：项目配置想把 `max_tokens` 调小，不必再抄一遍 `base_url` 与其余六个字段。
 
-同一份 `config.toml` 还管自动重试。CLI 默认对 503、429 这类瞬时错误以及断流故障退避重试 3 次（2 秒起，逐次翻倍，封顶 60 秒）；配额和账单这类账户级错误直接交给用户，认证错误与上下文溢出也一样。
+优先级从低到高：内置默认值 → 全局配置 → 项目配置 → `--config`（可重复）→ 环境变量（`BRAID_MODEL`、`BRAID_THINKING`、`BRAID_RETRY_*`、`BRAID_COMPACTION_*`）→ 命令行参数。未知键、非法数字与缺失的必填项都在启动时报错，消息带文件路径与键名。
+
+`braid models` 是目录的非交互入口，`braid models --refresh` 顺带刷端点清单；`/models` 在 REPL 里打同一份视图（上下文窗口、输出上限、输入能力、思考档位、价格、当前选中项与不可用原因）。`--model` 可以写 `provider/id`，也可以只写裸 id（在整份目录里找，命中多家就报错）。`--refresh-models` 拉到的条目在目录里带「端点刷新」，缓存落在 `~/.braid/agent/models-cache.json`，下次启动离线复用。
+
+密钥有三层来源：环境变量（`uv run --env-file .env`）、系统钥匙串、配置里的静态 `api_key`（只允许本机端点）。写钥匙串不用改配置文件：
+
+```bash
+braid auth login deepseek     # 从终端读一次 Key，写进 macOS Keychain / Windows 凭据管理器 / Linux Secret Service
+braid auth status             # 每个 provider 的凭证从哪来
+braid auth logout deepseek    # 删除
+```
+
+环境变量里没有同名值时，解析会落到钥匙串。产品层不提供 `--api-key`：它会出现在 `ps` 与 shell 历史里。
+
+同一份 `config.toml` 还管自动重试与压缩。CLI 默认对 503、429 这类瞬时错误以及断流故障退避重试 3 次（2 秒起，逐次翻倍，封顶 60 秒）；配额和账单这类账户级错误直接交给用户，认证错误与上下文溢出也一样。
 
 ```toml
 [retry]
@@ -95,6 +114,11 @@ enabled = true
 max_retries = 3
 base_delay_ms = 2000
 max_agent_delay_ms = 60000
+
+[compaction]
+enabled = true          # 关掉只影响自动压缩，手动 /compact 仍然可用
+reserve_tokens = 16384  # 触发线 = 上下文窗口 - 这个数
+keep_recent_tokens = 20000
 ```
 
 全局文件先读，项目文件按字段覆盖，命令行 `--no-retry` 与 `--max-retries N` 最后生效。编程调用方直接构造 `AgentSession` 时默认不重试，需要显式传 `RetryPolicy`。
@@ -118,6 +142,8 @@ braid                    开启交互会话
 braid "任务"             开启交互会话，启动时先执行任务
 braid -p                 非交互式启动，任务从 stdin 读取
 braid -p "任务"          非交互式执行任务，输出后退出
+braid models             列出模型目录、价格与凭证来源（--refresh 顺带刷端点清单）
+braid auth status        查看凭证来源（login / logout 见 braid auth --help）
 braid [options] [--] [@files...] [message...]
 
   -p, --print            非交互式单发：处理完提示就退出；不给提示时读 stdin
@@ -130,6 +156,7 @@ braid [options] [--] [@files...] [message...]
   --max-turns N          单次 run 的回合上限（默认 200；超限以错误结束，写明用了几回合）
   --no-retry             关闭自动重试（默认开启，最多 3 次）
   --max-retries N        自动重试次数上限（默认 3，0 等于关闭）
+  --config PATH          额外配置文件（可重复，按给出顺序后者覆盖前者）
   --session PATH         恢复指定会话文件（默认目录 ~/.braid/agent/sessions/）
   --no-session           不落盘
   --tools LIST           工具白名单（默认全部七个；可写 mcp__<服务器>__<工具>）
@@ -143,7 +170,7 @@ braid [options] [--] [@files...] [message...]
 
 不给 `-p`、`--repl`、`--mode` 时默认进入交互会话；显式给出 `--mode text` 仍保持单发语义。
 
-REPL 内命令分两组。可用命令：`/help` `/model` `/mcp` `/status` `/context` `/compact` `/resume` `/clear` `/quit` `/branch` `/export` `/effort` `/diff` `/hooks`（别名 `?` `h` `q` `exit` `new` `models` `ctx`）。`/branch` 从当前会话的某条消息开新会话，`/export [路径]` 把对话导出为 Markdown，`/effort [级别]` 设置推理强度，`/diff` 只读地查看 `git diff`，`/hooks` 列出已装载扩展钩子与支持的事件。在行首输入 `/` 会显示命令候选，按 Tab 把候选写入输入行；方向键与 Shift+Tab 在候选之间移动。
+REPL 内命令分两组。可用命令：`/help` `/model` `/models` `/mcp` `/status` `/context` `/compact` `/resume` `/clear` `/quit` `/branch` `/export` `/effort` `/diff` `/hooks`（别名 `?` `h` `q` `exit` `new` `ctx`）。`/models` 列出目录与每个模型的可用性，`/model <provider/id>` 切换；`/branch` 从当前会话的某条消息开新会话，`/export [路径]` 把对话导出为 Markdown，`/effort [级别]` 设置推理强度，`/diff` 只读地查看 `git diff`，`/hooks` 列出已装载扩展钩子与支持的事件。在行首输入 `/` 会显示命令候选，按 Tab 把候选写入输入行；方向键与 Shift+Tab 在候选之间移动。
 
 预留接口（只保留指令入口，未实现执行能力）：`/rewind` `/init` `/memory` `/btw` `/plan` `/review` `/agents` `/tasks` `/skills` `/plugin` `/permissions`。执行时给出对应依赖说明，逐条记录见 `docs/refactor/`。`/status` 显示全部状态，`/context` 只显示上下文占用与压缩阈值。进程契约：stdout 永远是协议通道，诊断走 stderr；`SIGINT` 取消当前 run（退出码 130）。
 
@@ -279,7 +306,7 @@ flowchart LR
 
 | 切片 | 目标 |
 |---|---|
-| S34 / S35 | 配置层级、模型目录、项目规则与 `/init` |
+| S34（已完成） / S35 | 配置层级、模型目录、项目规则与 `/init` |
 | S36 / S37 / S38 | 权限引擎、操作系统沙箱与网络边界、检查点与撤销 |
 | S39 / S40 | 计划与任务清单、澄清工具、子代理与工作树 |
 | S41 / S42 / S43 | MCP 与网络工具完整接入、Skills 发现与加载、LSP 与验证闭环 |

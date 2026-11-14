@@ -31,7 +31,7 @@ pytestmark = pytest.mark.network
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "fixtures" / "mcp" / "fake_server.py"
 API_KEY_ENV = "DEEPSEEK_API_KEY"
-MODEL = "deepseek/deepseek-chat"
+MODEL = "deepseek/deepseek-flash"
 
 #: 硬性进程上限。超过它直接断言失败，宁可测试红也不要继续花钱。
 MAX_RUNS = 3

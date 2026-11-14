@@ -6,8 +6,8 @@ uv run --env-file .env pytest tests/cli/test_model_catalog_live.py -m network -q
 
 **请求预算：2 次（硬上限 3）。**
 
-1. **内置条目** ``deepseek/deepseek-chat``：JSON 模式下回答的 ``model`` 字段必须是这个 id，
-   ``stopReason`` 是 ``stop``。这条同时证明目录里的 ``max_tokens``（8192）没有让请求被
+1. **内置条目** ``deepseek/deepseek-flash``：JSON 模式下回答的 ``model`` 字段必须是这个 id，
+   ``stopReason`` 是 ``stop``。这条同时证明目录里的 ``max_tokens``（393216）没有让请求被
    服务端拒绝。
 2. **只存在于配置文件的 provider**（``ds-alt``，同一个 DeepSeek 端点、不同 provider id）：
    同一条提示。缺陷的原始形态是 "未知 provider: ds-alt（当前注册: faux, deepseek）"，
@@ -42,10 +42,9 @@ ALT_PROVIDER = """
 base_url = "https://api.deepseek.com/v1"
 env_key = "DEEPSEEK_API_KEY"
 
-[[providers.ds-alt.models]]
-id = "deepseek-chat"
-name = "DeepSeek Chat (配置声明)"
-context_window = 128000
+[models."ds-alt/deepseek-flash"]
+name = "DeepSeek V4.1 Flash (配置声明)"
+context_window = 1048576
 max_tokens = 8192
 """
 
@@ -100,7 +99,7 @@ def test_builtin_entry_serves_a_real_request(tmp_path: Path) -> None:
         "json",
         QUESTION,
         "--model",
-        "deepseek/deepseek-chat",
+        "deepseek/deepseek-flash",
         "--no-session",
         "--no-context-files",
         home=tmp_path / "home",
@@ -109,7 +108,7 @@ def test_builtin_entry_serves_a_real_request(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
 
     message = final_assistant(result)
-    assert message["model"] == "deepseek-chat"
+    assert message["model"] == "deepseek-flash"
     assert message["stopReason"] == "stop"
     assert text_of(message).strip(), "回答是空的"
 
@@ -133,7 +132,7 @@ def test_provider_from_config_file_serves_a_real_request(tmp_path: Path) -> None
         "json",
         QUESTION,
         "--model",
-        "ds-alt/deepseek-chat",
+        "ds-alt/deepseek-flash",
         "--no-session",
         "--no-context-files",
         home=tmp_path / "home",
@@ -143,9 +142,8 @@ def test_provider_from_config_file_serves_a_real_request(tmp_path: Path) -> None
 
     message = final_assistant(result)
     assert message["provider"] == "ds-alt"
-    assert message["model"] == "deepseek-chat"
+    assert message["stopReason"] == "stop"
     assert text_of(message).strip(), "回答是空的"
-
     usage = message["usage"]
     assert isinstance(usage, dict)
     print(

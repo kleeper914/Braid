@@ -1,12 +1,15 @@
 # 030 — 可配置的模型目录：把"能用哪个模型"从代码搬到文件
 
 > 对应切片：S26（`plan/2026-10-30-existing-defects.md`）
+> **S34 之后**：两份文件、`[defaults]` 与嵌套的 `[[providers.X.models]]` 已被
+> `[models."provider/id"]` 与 `AgentConfig` 取代，`load_model_catalog` 更名为 `load_config`。
+> 本文描述的设计理由仍然成立，当前的形状、优先级与凭证链见
+> [041](./041-config-hierarchy-and-model-catalog.md)。
 > 实现：`packages/braid-coding-agent/src/braid_coding_agent/config.py`（内置目录、TOML 读取、
 > 字段合并、校验、`create_models`）、
-> `packages/braid-coding-agent/src/braid_coding_agent/cli.py:90-107,240-245,457-575,828-870,986-994`
-> （目录装配、模型解析、恢复会话的模型优先级）、
-> `packages/braid-coding-agent/src/braid_coding_agent/modes/repl.py:476-490,653-672`
-> （`/models` 的一行）
+> `packages/braid-coding-agent/src/braid_coding_agent/cli.py`（目录装配、模型解析、
+> 恢复会话的模型优先级）、
+> `packages/braid-coding-agent/src/braid_coding_agent/models_view.py`（`/models` 的一行）
 > 上游：`pi/packages/coding-agent/src/core/model-config.ts:158-219`（读 `models.json` 并校验）、
 > `core/model-config.ts:48-115`（条目 schema 与默认值）、
 > `core/provider-composer.ts`（配置条目 → Provider）、
@@ -85,7 +88,7 @@ provider 并把凭证解析好（见 [006](./006-models-auth-facade.md)）。
 
 | 文件 | 职责 |
 |---|---|
-| `braid_coding_agent/config.py` | 内置目录、读两份 `config.toml`、字段合并、校验、`ModelCatalog`、`create_models` |
+| `braid_coding_agent/config.py` | 内置目录、读两份 `config.toml`、字段合并、校验、`AgentConfig`、`create_models` |
 | `braid_coding_agent/cli.py` | 装配目录 → `Models` → 选模型；`_select_model` 的三种写法；恢复会话的模型优先级 |
 | `braid_coding_agent/modes/repl.py` | `/models` 每行带上下文、输出上限、输入能力与推理标记 |
 | `packages/braid-coding-agent/tests/test_model_config.py` | 25 条：合并、覆盖、必填项、类型、默认值、`faux` 保留名 |
@@ -102,12 +105,12 @@ flowchart TD
   D --> M1
   M1 --> V{校验}
   V -->|字段名 / 类型 / 必填| E[ConfigError<br>带文件路径与字段路径]
-  V -->|通过| C[ModelCatalog]
+  V -->|通过| C[AgentConfig]
   C --> R[create_models<br>一家端点一个 OpenAICompatProvider]
 ```
 
 合并的粒度是**字段**（PARITY P-106）：`[providers.deepseek]` 在项目文件里只写
-`env_key`，`base_url` 与 `max_tokens_field` 仍取全局那份；`[[providers.deepseek.models]]`
+`env_key`，`base_url` 与 `max_tokens_field` 仍取全局那份；`[models."deepseek/<模型 id>"]`
 只写 `context_window`，`max_tokens`、`name`、`cost` 仍取内置那份。实现上草稿对象的每个
 字段用 `None` 表示"这份文件没写"，所以"没写"与"写成 0"不会混淆。
 
@@ -120,13 +123,13 @@ flowchart TD
 ```mermaid
 sequenceDiagram
   participant CLI as run_cli
-  participant Cfg as load_model_catalog
+  participant Cfg as load_config
   participant M as Models
   participant S as AgentSession
-  CLI->>Cfg: agent_dir + cwd
-  Cfg-->>CLI: ModelCatalog（或 ConfigError → 退出码 1）
+  CLI->>Cfg: agent_dir + cwd + --config
+  Cfg-->>CLI: AgentConfig（或 ConfigError → 退出码 1）
   CLI->>S: SessionManager.open(--session) 并读记录的模型
-  CLI->>M: create_models(catalog) (+ faux 若给了 --script)
+  CLI->>M: create_models(config) (+ faux 若给了 --script)
   CLI->>M: _select_model(--model / 裸 id / --provider)
   CLI->>S: 构造会话（Agent 用这个模型）
   CLI->>S: set_model(...) 仅当显式给了 --model
@@ -143,7 +146,7 @@ sequenceDiagram
 3. **`set_model` 在构造之后**。显式 `--model` 与恢复出来的旧模型不同时，这一调用把选择写
    成 `model_change` 条目；相同时库层自己早退，不会写重复条目。
 
-优先级是 `--model` → 会话记录 → `[defaults] model` → `faux/faux-1`。会话记录压在配置
+优先级是 `--model` → 会话记录 → `default_model` → `faux/faux-1`。会话记录压在配置
 默认之前，否则"配了个默认模型"会把每个恢复的旧会话悄悄换掉（PARITY P-108）。
 
 ### 2.4 与上游的五处差异
@@ -162,23 +165,26 @@ sequenceDiagram
 六列表格；REPL 里没有表格排版空间，压成一行：
 
 ```text
-模型目录（3 个 provider，3 个模型）：
-·   deepseek/deepseek-chat · DeepSeek Chat · 上下文 128000 · 输出 8192 · 输入 text
-·   openai/gpt-4o · GPT-4o · 上下文 128000 · 输出 16384 · 输入 text+image
-· * faux/faux-1 · Faux Model · 上下文 128000 · 输出 16384 · 输入 text+image
-· 用 /model <provider/id> 切换
+模型目录（3 个 provider，8 个模型）：
+  deepseek/deepseek-flash · DeepSeek V4.1 Flash · 上下文 1048576 · 输出 393216 · 输入 text+image · 思考 off/low/high/max · 价格 0.15/0.6
+  openai/gpt-6.1-sol · GPT-6.1 Sol · 上下文 1050000 · 输出 128000 · 输入 text+image · 思考 off/low/medium/high/xhigh/max · 价格 2/10
+* faux/faux-1 · Faux Model · 上下文 128000 · 输出 16384 · 输入 text+image · 不可用
+默认模型：deepseek/deepseek-flash（来自 ~/.braid/agent/config.toml）
+配置文件：/Users/roy/.braid/agent/config.toml
+凭证：deepseek ← 环境变量 DEEPSEEK_API_KEY；openai ← 未配置：环境变量 OPENAI_API_KEY 为空…
 ```
 
 前三项决定"装不装得下我的仓库"，后两项决定"能不能看图、要不要思考"。`*` 是当前选中项，
-`/model <provider/id>` 切换。价格不在这里：那是 `/status` 的活（S27）。
+`/model <provider/id>` 切换。价格由 S34 加进来：切模型之前"这个模型贵不贵"和
+"上下文装不装得下"同样重要；S27 的 `/status` 打的是**这次会话花了多少**，两件事不重叠。
 
 ### 2.6 `--model` 的三种写法
 
 | 写法 | 解析 |
 |---|---|
-| `deepseek/deepseek-chat` | 直接定位；provider 不存在时报"未知 provider"并列出全部 provider |
-| `--provider openai --model gpt-4o` | 在指定 provider 下找 |
-| `gpt-4o` | 整份目录里找；命中多家报歧义，一个都没命中报"未知模型"并列出全部可选 |
+| `deepseek/deepseek-flash` | 直接定位；provider 不存在时报"未知 provider"并列出全部 provider |
+| `--provider openai --model gpt-6.1-sol` | 在指定 provider 下找 |
+| `gpt-6.1-sol` | 整份目录里找；命中多家报歧义，一个都没命中报"未知模型"并列出全部可选 |
 
 三种失败消息都带可用清单。目录变成可配置之后，"我到底能填什么"必须能从错误里读出来。
 
@@ -221,7 +227,7 @@ sequenceDiagram
 flowchart LR
   A[--model] -->|最强| U[本次使用]
   B[会话记录] --> U
-  C["[defaults] model"] --> U
+  C["default_model"] --> U
   D[faux] -->|最弱| U
 ```
 
@@ -267,24 +273,25 @@ flowchart LR
 
 ```bash
 uv run pytest packages/braid-coding-agent/tests/test_model_config.py -q
-# 25 passed in 0.76s
+# 36 passed in 0.28s
 ```
 
 覆盖：内置目录、项目文件追加 provider、同 id 模型只改写了字段、跨文件 provider 字段合并、
-`[defaults]` 两份来源、未知字段/未知节、`context_window` 与 `max_tokens` 必填、
-正整数校验（`0`、`-1`、`1.5`、`"128000"` 四个取值）、`max_tokens_field` 两个合法值、
-输入模态、负价格、坏 TOML 带路径、TOML 日期类型、`faux` 保留名、缺 `base_url`、
-缺模型、默认模型不存在 / 不带 `provider/`、`create_models` 的注册结果与 `max_tokens_field`。
+`default_model` / `default_thinking` 两份来源、未知字段/未知键、`context_window` 与
+`max_tokens` 必填、正整数校验（`0`、`-1`、`1.5`、`"128000"` 四个取值）、
+`max_tokens_field` 两个合法值、输入模态、负价格、坏 TOML 带路径、TOML 日期类型、
+`faux` 保留名、缺 `base_url`、缺模型、默认模型不存在 / 不带 `provider/`、
+旧写法 `[[providers.X.models]]` 的迁移提示、`create_models` 的注册结果与 `max_tokens_field`。
 
 ### 4.2 进程级：CLI 端到端
 
 ```bash
 uv run pytest tests/cli/test_model_catalog.py -q
-# 11 passed in 3.96s
+# 13 passed in 4.20s
 ```
 
 `/models` 列出配置声明的条目并带上下文与输出上限；项目文件覆盖全局；`BRAID_AGENT_DIR`
-搬走全局目录；`[defaults]` 的模型与思考级别经 RPC `get_state` 落地；未知 provider /
+搬走全局目录；`default_model` 与 `default_thinking` 在 RPC `get_state` 里可读；未知 provider /
 未知模型都列出可用项；裸 id 与 `--provider` 两种写法都能定位；写坏的配置在会话文件出现
 之前退出；显式 `--model` 在恢复时写进 `model_change`，之后的恢复沿用它；没有配置时默认
 模型仍是 faux 且缺 `--script` 会得到指引。
@@ -293,28 +300,28 @@ uv run pytest tests/cli/test_model_catalog.py -q
 
 ```bash
 uv run --env-file .env pytest tests/cli/test_model_catalog_live.py -m network -q -s
-# 2 passed in 3.23s
-# [live] 内置条目 requests=1 input=1656 output=37
-# [live] 配置声明的 provider requests=2 input=1652 output=29
+# 2 passed in 2.62s
+# [live] 内置条目 requests=1 input=1747 output=84
+# [live] 配置声明的 provider requests=2 input=1743 output=100
 ```
 
-第一条走内置的 `deepseek/deepseek-chat`，回答的 `model` 字段与 `stopReason=stop` 说明请求
-真的发给了目录里那个 id、输出预算 8192 也没有被服务端拒绝。第二条走只存在于
+第一条走内置的 `deepseek/deepseek-flash`，回答的 `model` 字段与 `stopReason=stop` 说明请求
+真的发给了目录里那个 id、输出预算 393216 也没有被服务端拒绝。第二条走只存在于
 `<cwd>/.braid/config.toml` 的 `ds-alt`（同一个 DeepSeek 端点、不同 provider id）。修复前这里
 得到的是 `未知 provider: ds-alt（当前注册: faux, deepseek）`，现在它拿到了一条真实回答。
-再跑一次是 `1657/36` 与 `1653/31`，token 数每次略有出入，两条断言的结论不变。
+token 数每次略有出入，两条断言的结论不变。
 
-预算之外还有一次零请求的实际观察：DeepSeek 的 `GET /models` 现在只列 `deepseek-flash`
-与 `deepseek-v4-pro`，而 `deepseek-chat` 仍被服务端当作别名受理（回答里的 `model` 字段
-回的是 `deepseek-flash`）。内置条目继续用 `deepseek-chat` 是因为它是本仓库全部实测脚本与
-文档里的名字；要换到新 id 只需在配置文件里加一条，不用改代码。
+预算之外还有一次零请求的实际观察：DeepSeek 的 `GET /models` 只列 `deepseek-flash` 与
+`deepseek-v4-pro`。这个端点把旧名字 `deepseek-chat` 当别名受理（回答里的 `model` 字段回的是
+`deepseek-flash`），但目录里没有它，`--model deepseek/deepseek-chat` 会直接报"未知模型"。
+S34 把全部实测文件统一到了目录里真实存在的 id。
 
 ### 4.4 反向实验
 
 | 改动 | 结果 |
 |---|---|
-| `_merge_model` 改成整条替换（丢掉字段继承） | 2 条红：`test_model_entry_overrides_only_the_fields_it_writes`、`test_project_config_overrides_a_global_entry`（后者打出 `providers.local.models.coder-32b.max_tokens: 必填`） |
-| `load_model_catalog` 只读全局文件 | 31 条红、5 条绿（包级 25 条 + 进程级 11 条里的绝大多数，因为用例把配置写在项目目录） |
+| `_merge_model` 改成整条替换（丢掉字段继承） | 2 条红：`test_model_entry_overrides_only_the_fields_it_writes`、`test_project_config_overrides_a_global_entry`（后者打出 `models."local/coder-32b".max_tokens: 必填`） |
+| `load_config` 只读全局文件 | 31 条红、5 条绿（包级 25 条 + 进程级 11 条里的绝大多数，因为用例把配置写在项目目录） |
 | 删掉 `await session.set_model(...)` | 1 条红：`test_explicit_model_on_resume_is_recorded_and_reused`（`'local' != 'openai'`） |
 
 第三个实验值得记下：`set_model` 的早退条件让"新会话 + `--model`"不会写条目，所以这条用例

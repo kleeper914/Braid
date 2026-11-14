@@ -84,6 +84,7 @@ from braid_ai.utils.clock import Clock, SystemClock
 from braid_ai.wire import content_text
 from braid_coding_agent import __version__
 from braid_coding_agent.mcp import McpRuntime
+from braid_coding_agent.models_view import catalog_lines
 from braid_coding_agent.render.stream import RenderStyle, StreamRenderer
 from braid_coding_agent.render.theme import LIGHT_THEME, Theme
 from braid_coding_agent.session.agent_session import AgentSession, SessionEvent
@@ -362,8 +363,6 @@ class Repl:
         新会话的 header 才能复现。
     :param mcp: MCP 运行时，``/mcp`` 从这里读服务器状态。``None`` 表示这次进程没有
         接任何 MCP 服务器。
-    :param discovered: 由 ``--refresh-models`` 从端点拉来的 ``provider/id``。``/models``
-        给这些条目加一个标记，用户才知道"这个模型我没写过，它从哪来的"。
     """
 
     def __init__(
@@ -378,14 +377,12 @@ class Repl:
         options: ReplOptions | None = None,
         clock: Clock | None = None,
         mcp: McpRuntime | None = None,
-        discovered: frozenset[str] = frozenset(),
     ) -> None:
         self._session = session
         self._build_session = build_session
         self._models = models
         self._input = input
         self._mcp = mcp
-        self._discovered = discovered
         self._out: TextIO = output if output is not None else sys.stdout
         self._options = options if options is not None else ReplOptions()
         self._renderer = (
@@ -566,6 +563,8 @@ class Repl:
                 self._cmd_help()
             case "model":
                 await self._cmd_model(command.args)
+            case "models":
+                self._show_catalog()
             case "mcp":
                 self._cmd_mcp()
             case "status":
@@ -662,39 +661,7 @@ class Repl:
 
     async def _cmd_model(self, args: str) -> None:
         if not args:
-            catalog = self._models.list_models()
-            providers = list(dict.fromkeys(model.provider for model in catalog))
-            self._renderer.section(
-                f"模型目录（{len(providers)} 个 provider，{len(catalog)} 个模型）：",
-                subtitle=(
-                    "● 当前模型 · 用 /model <provider/id> 切换" if self._renderer.visual else None
-                ),
-            )
-            current = self._session.model
-            if self._renderer.visual:
-                for provider in providers:
-                    self._renderer.notice(provider)
-                    for model in catalog:
-                        if model.provider != provider:
-                            continue
-                        mark = "●" if _same_model(model, current) else " "
-                        origin = (
-                            " · 端点刷新"
-                            if model.provider + "/" + model.id in self._discovered
-                            else ""
-                        )
-                        self._renderer.panel_row(
-                            f"{mark} {model.provider}/{model.id}",
-                            f"{_model_line(model)}{origin}",
-                        )
-                return
-            for model in catalog:
-                mark = "*" if _same_model(model, current) else " "
-                origin = (
-                    " · 端点刷新" if model.provider + "/" + model.id in self._discovered else ""
-                )
-                self._renderer.notice(f"{mark} {_model_line(model)}{origin}")
-            self._renderer.notice("用 /model <provider/id> 切换")
+            self._show_catalog()
             return
         model = self._resolve_model(args)
         if model is None:
@@ -705,6 +672,26 @@ class Repl:
             await self._session.set_model(model.provider, model.id)
         except ValueError as exc:
             self._renderer.error(str(exc))
+
+    def _show_catalog(self) -> None:
+        """``/model`` 与 ``/models`` 共用的一份目录视图。
+
+        模型列表来自运行时的注册表（含 ``--script`` 现场注册的 ``faux``），默认模型、
+        配置文件、环境变量与凭证来源来自启动时那份配置对象。会话没有配置层时只列
+        注册表里的条目——库调用方自己拼的会话确实没有这些东西可说。
+        """
+        lines = catalog_lines(
+            self._models.list_models(),
+            current=self._session.model,
+            config=self._session.config,
+            credentials=self._session.credentials,
+            mark="●" if self._renderer.visual else "*",
+        )
+        self._renderer.section(lines[0])
+        for line in lines[1:]:
+            self._renderer.notice(line)
+        if self._session.config is None:
+            self._renderer.notice("用 /model <provider/id> 切换")
 
     def _resolve_model(self, spec: str) -> Model | None:
         """``provider/id`` 或裸 id（在当前 provider 里找）。"""
@@ -1160,26 +1147,3 @@ def _context_lines(status: ContextStatus) -> list[str]:
 
 def _model_label(model: Model) -> str:
     return f"{model.provider}/{model.id}"
-
-
-def _model_line(model: Model) -> str:
-    """``/models`` 的一行：标识、显示名、上下文、输出上限、输入能力与思考档位。
-
-    这几个数决定"这个模型能不能装下我的仓库"与"一次回答能写多长"，是切换模型时
-    唯一需要的判据；价格与成本不在这一行——那属于 ``/status``。
-    """
-    parts = [_model_label(model)]
-    if model.name and model.name != model.id:
-        parts.append(model.name)
-    parts.append(f"上下文 {model.context_window}")
-    parts.append(f"输出 {model.max_tokens}")
-    parts.append(f"输入 {'+'.join(model.input)}")
-    if model.thinking_levels:
-        parts.append(f"思考 {'/'.join(model.thinking_levels)}")
-    elif model.reasoning:
-        parts.append("推理")
-    return " · ".join(parts)
-
-
-def _same_model(left: Model, right: Model) -> bool:
-    return left.provider == right.provider and left.id == right.id

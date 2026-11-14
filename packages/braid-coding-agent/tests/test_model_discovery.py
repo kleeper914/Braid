@@ -3,14 +3,16 @@
 全部离线：HTTP 层用 ``httpx.MockTransport`` 喂固定响应，真实端点在
 ``tests/cli/test_model_discovery_live.py``。
 
-内置的 ``deepseek`` 也开着 ``discover``，所以每条用例都要把 ``DEEPSEEK_API_KEY`` 清掉：
-测试进程若带着真实 Key 跑起来，刷新就会去访问真端点。
+内置的 ``deepseek`` 也开着 ``discover``，所以每条用例都用一份空环境加一个独占的钥匙串
+服务名：测试进程若带着真实 Key（环境变量或钥匙串）跑起来，刷新就会去访问真端点。
 """
 
 from __future__ import annotations
 
 import json
 import textwrap
+import uuid
+from collections.abc import Iterator
 from pathlib import Path
 
 import httpx
@@ -18,17 +20,22 @@ import pytest
 
 from braid_coding_agent.config import (
     CONFIG_FILE_NAME,
-    ModelCatalog,
+    AgentConfig,
     ProviderEntry,
-    load_model_catalog,
+    load_config,
 )
+from braid_coding_agent.credentials import Credentials, SystemKeychain
 from braid_coding_agent.discovery import (
     CACHE_FILE_NAME,
     ProviderRefresh,
+    RefreshReport,
     merge_cached,
     parse_models_payload,
     refresh_catalog,
 )
+
+#: 每次导入都换一个服务名：不会读到开发机上真实登录过的 Key。
+KEYCHAIN_SERVICE = f"braid-test-{uuid.uuid4().hex}"
 
 DEEPSEEK_SHAPED = {
     "object": "list",
@@ -53,25 +60,22 @@ DEEPSEEK_SHAPED = {
 }
 
 
-@pytest.fixture(autouse=True)
-def _no_real_keys(monkeypatch: pytest.MonkeyPatch) -> None:
-    """测试进程不能因为环境里躺着一个 Key 就去打真端点。"""
-    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-
-
 def write(path: Path, body: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(textwrap.dedent(body).lstrip(), encoding="utf-8")
     return path
 
 
-def catalog_with(tmp_path: Path, provider_block: str) -> ModelCatalog:
+def credentials_for(config: AgentConfig) -> Credentials:
+    return Credentials(config, env={}, keychain=SystemKeychain(service=KEYCHAIN_SERVICE))
+
+
+def catalog_with(tmp_path: Path, provider_block: str) -> AgentConfig:
     write(tmp_path / ".braid" / CONFIG_FILE_NAME, provider_block)
-    return load_model_catalog(agent_dir=tmp_path / "agent", cwd=str(tmp_path))
+    return load_config(agent_dir=tmp_path / "agent", cwd=str(tmp_path), env={})
 
 
-def local_catalog(tmp_path: Path, *, fallbacks: bool = False) -> ModelCatalog:
+def local_catalog(tmp_path: Path, *, fallbacks: bool = False) -> AgentConfig:
     extra = "discover_context_window = 32000\ndiscover_max_tokens = 4000\n" if fallbacks else ""
     return catalog_with(
         tmp_path,
@@ -80,8 +84,7 @@ def local_catalog(tmp_path: Path, *, fallbacks: bool = False) -> ModelCatalog:
         base_url = "http://127.0.0.1:9/v1"
         discover = true
         {extra}
-        [[providers.local.models]]
-        id = "hand-written"
+        [models."local/hand-written"]
         context_window = 8000
         max_tokens = 1000
         """,
@@ -95,16 +98,29 @@ def client_returning(payload: object, *, status: int = 200) -> httpx.AsyncClient
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
-def local_result(report: object) -> ProviderRefresh:
-    providers = report.providers
-    return next(item for item in providers if item.provider_id == "local")
+def local_result(report: RefreshReport) -> ProviderRefresh:
+    return next(item for item in report.providers if item.provider_id == "local")
+
+
+@pytest.fixture
+def isolated_keychain() -> Iterator[SystemKeychain]:
+    """一个独占服务名的真钥匙串，用完把写进去的条目删掉。"""
+    store = SystemKeychain(service=KEYCHAIN_SERVICE)
+    yield store
+    for account in ("local", "deepseek"):
+        store.delete(account)
 
 
 async def test_refresh_adopts_endpoint_metadata(tmp_path: Path) -> None:
-    catalog = local_catalog(tmp_path)
+    config = local_catalog(tmp_path)
 
     async with client_returning(DEEPSEEK_SHAPED) as client:
-        merged, report = await refresh_catalog(catalog, agent_dir=tmp_path / "agent", client=client)
+        merged, report = await refresh_catalog(
+            config,
+            agent_dir=tmp_path / "agent",
+            credentials=credentials_for(config),
+            client=client,
+        )
 
     flash = merged.find("local", "deepseek-flash")
     assert flash is not None
@@ -127,11 +143,16 @@ async def test_refresh_adopts_endpoint_metadata(tmp_path: Path) -> None:
 
 
 async def test_refresh_uses_provider_fallbacks_for_a_bare_list(tmp_path: Path) -> None:
-    catalog = local_catalog(tmp_path, fallbacks=True)
+    config = local_catalog(tmp_path, fallbacks=True)
     bare = {"data": [{"id": "some-model", "object": "model", "owned_by": "local"}]}
 
     async with client_returning(bare) as client:
-        merged, _ = await refresh_catalog(catalog, agent_dir=tmp_path / "agent", client=client)
+        merged, _ = await refresh_catalog(
+            config,
+            agent_dir=tmp_path / "agent",
+            credentials=credentials_for(config),
+            client=client,
+        )
 
     model = merged.find("local", "some-model")
     assert model is not None
@@ -144,11 +165,16 @@ async def test_refresh_uses_provider_fallbacks_for_a_bare_list(tmp_path: Path) -
 
 
 async def test_refresh_skips_models_without_metadata(tmp_path: Path) -> None:
-    catalog = local_catalog(tmp_path)
+    config = local_catalog(tmp_path)
     bare = {"data": [{"id": "embedding-3"}, {"id": "gpt-x", "context_window": 8000}]}
 
     async with client_returning(bare) as client:
-        merged, report = await refresh_catalog(catalog, agent_dir=tmp_path / "agent", client=client)
+        merged, report = await refresh_catalog(
+            config,
+            agent_dir=tmp_path / "agent",
+            credentials=credentials_for(config),
+            client=client,
+        )
 
     assert merged.find("local", "embedding-3") is None
     assert merged.find("local", "gpt-x") is None
@@ -158,13 +184,18 @@ async def test_refresh_skips_models_without_metadata(tmp_path: Path) -> None:
 
 
 async def test_configured_values_win_over_the_endpoint(tmp_path: Path) -> None:
-    catalog = local_catalog(tmp_path)
+    config = local_catalog(tmp_path)
     payload = {
         "data": [{"id": "hand-written", "context_window": 999_999, "max_output_tokens": 999_999}]
     }
 
     async with client_returning(payload) as client:
-        merged, report = await refresh_catalog(catalog, agent_dir=tmp_path / "agent", client=client)
+        merged, report = await refresh_catalog(
+            config,
+            agent_dir=tmp_path / "agent",
+            credentials=credentials_for(config),
+            client=client,
+        )
 
     model = merged.find("local", "hand-written")
     assert model is not None
@@ -173,10 +204,15 @@ async def test_configured_values_win_over_the_endpoint(tmp_path: Path) -> None:
 
 
 async def test_cache_round_trip_feeds_the_next_start(tmp_path: Path) -> None:
-    catalog = local_catalog(tmp_path)
+    config = local_catalog(tmp_path)
 
     async with client_returning(DEEPSEEK_SHAPED) as client:
-        await refresh_catalog(catalog, agent_dir=tmp_path / "agent", client=client)
+        await refresh_catalog(
+            config,
+            agent_dir=tmp_path / "agent",
+            credentials=credentials_for(config),
+            client=client,
+        )
 
     cache = json.loads((tmp_path / "agent" / CACHE_FILE_NAME).read_text(encoding="utf-8"))
     assert cache["version"] == 1
@@ -194,13 +230,21 @@ async def test_cache_round_trip_feeds_the_next_start(tmp_path: Path) -> None:
 
 
 async def test_http_error_is_reported_and_cache_survives(tmp_path: Path) -> None:
-    catalog = local_catalog(tmp_path)
+    config = local_catalog(tmp_path)
     async with client_returning(DEEPSEEK_SHAPED) as client:
-        await refresh_catalog(catalog, agent_dir=tmp_path / "agent", client=client)
+        await refresh_catalog(
+            config,
+            agent_dir=tmp_path / "agent",
+            credentials=credentials_for(config),
+            client=client,
+        )
 
     async with client_returning({"error": "bad key"}, status=401) as client:
         _merged, report = await refresh_catalog(
-            catalog, agent_dir=tmp_path / "agent", client=client
+            config,
+            agent_dir=tmp_path / "agent",
+            credentials=credentials_for(config),
+            client=client,
         )
 
     failed = local_result(report)
@@ -208,14 +252,11 @@ async def test_http_error_is_reported_and_cache_survives(tmp_path: Path) -> None
     assert "HTTP 401" in failed.error
     assert any("local：失败 HTTP 401" in line for line in report.lines())
     # 上一次成功的清单还在缓存里，不该因为这次 401 消失。
-    assert merge_cached(catalog, agent_dir=tmp_path / "agent").find("local", "deepseek-flash")
+    assert merge_cached(config, agent_dir=tmp_path / "agent").find("local", "deepseek-flash")
 
 
-async def test_missing_env_key_skips_without_a_request(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("LOCAL_API_KEY", raising=False)
-    catalog = catalog_with(
+async def test_missing_env_key_skips_without_a_request(tmp_path: Path) -> None:
+    config = catalog_with(
         tmp_path,
         """
         [providers.local]
@@ -223,8 +264,7 @@ async def test_missing_env_key_skips_without_a_request(
         env_key = "LOCAL_API_KEY"
         discover = true
 
-        [[providers.local.models]]
-        id = "hand-written"
+        [models."local/hand-written"]
         context_window = 8000
         max_tokens = 1000
         """,
@@ -236,15 +276,55 @@ async def test_missing_env_key_skips_without_a_request(
         return httpx.Response(200, json=DEEPSEEK_SHAPED)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        merged, report = await refresh_catalog(catalog, agent_dir=tmp_path / "agent", client=client)
+        merged, report = await refresh_catalog(
+            config,
+            agent_dir=tmp_path / "agent",
+            credentials=credentials_for(config),
+            client=client,
+        )
 
     assert called == []
     assert merged.find("local", "hand-written") is not None
     assert any("LOCAL_API_KEY" in note for note in local_result(report).notes)
 
 
+async def test_a_keychain_secret_is_enough_for_the_refresh(
+    tmp_path: Path, isolated_keychain: SystemKeychain
+) -> None:
+    """凭证链与请求路径共用同一份解析：钥匙串里有一条就够，不必设环境变量。"""
+    config = catalog_with(
+        tmp_path,
+        """
+        [providers.local]
+        base_url = "http://127.0.0.1:9/v1"
+        env_key = "LOCAL_API_KEY"
+        discover = true
+
+        [models."local/hand-written"]
+        context_window = 8000
+        max_tokens = 1000
+        """,
+    )
+    isolated_keychain.set("local", "keychain-secret")
+    headers: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        headers.append(request.headers.get("authorization", ""))
+        return httpx.Response(200, json=DEEPSEEK_SHAPED)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await refresh_catalog(
+            config,
+            agent_dir=tmp_path / "agent",
+            credentials=Credentials(config, env={}, keychain=isolated_keychain),
+            client=client,
+        )
+
+    assert headers == ["Bearer keychain-secret"]
+
+
 async def test_only_discover_providers_are_contacted(tmp_path: Path) -> None:
-    catalog = local_catalog(tmp_path)
+    config = local_catalog(tmp_path)
     called: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -252,22 +332,27 @@ async def test_only_discover_providers_are_contacted(tmp_path: Path) -> None:
         return httpx.Response(200, json=DEEPSEEK_SHAPED)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        _, report = await refresh_catalog(catalog, agent_dir=tmp_path / "agent", client=client)
+        _, report = await refresh_catalog(
+            config,
+            agent_dir=tmp_path / "agent",
+            credentials=credentials_for(config),
+            client=client,
+        )
 
-    # 内置 openai 没开 discover，不在请求之列；deepseek 开着但没有 Key，被跳过。
+    # 内置 openai 没开 discover，不在请求之列；deepseek 开着但没有凭证，被跳过。
     assert called == ["http://127.0.0.1:9/v1/models"]
     assert [item.provider_id for item in report.providers] == ["deepseek", "local"]
 
 
 def test_corrupt_cache_is_ignored(tmp_path: Path) -> None:
-    catalog = local_catalog(tmp_path)
+    config = local_catalog(tmp_path)
     cache = tmp_path / "agent" / CACHE_FILE_NAME
     cache.parent.mkdir(parents=True)
     cache.write_text("{ not json", encoding="utf-8")
 
-    merged = merge_cached(catalog, agent_dir=tmp_path / "agent")
+    merged = merge_cached(config, agent_dir=tmp_path / "agent")
 
-    assert merged.model_specs() == catalog.model_specs()
+    assert merged.model_specs() == config.model_specs()
 
 
 def test_parse_rejects_a_document_without_data() -> None:

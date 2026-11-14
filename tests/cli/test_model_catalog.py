@@ -2,7 +2,7 @@
 
 缺陷的形状是"真实端点只有一家、加一家就得改代码"，所以断言点在进程边界上：
 
-- ``/models`` 是否列出配置文件声明的条目，且带上下文窗口与输入能力；
+- ``/models`` 是否列出配置文件声明的条目，且带上下文窗口、输入能力与价格；
 - ``--model`` 的三种写法（``provider/id``、裸 id、裸 id + ``--provider``）是否都能定位；
 - 目录里没有的名字是否给出"可用清单"；
 - 项目配置是否按字段覆盖全局配置；
@@ -31,8 +31,7 @@ LOCAL_PROVIDER = """
 [providers.local]
 base_url = "http://127.0.0.1:8000/v1"
 
-[[providers.local.models]]
-id = "coder-32b"
+[models."local/coder-32b"]
 name = "Local Coder"
 context_window = 32768
 max_tokens = 4096
@@ -57,6 +56,9 @@ def run_cli(
         "HOME": str(home),
         # 全局配置目录显式指到临时位置：开发机上设过同名变量时测试也要自洽。
         "BRAID_AGENT_DIR": str(agent_dir if agent_dir is not None else home / ".braid" / "agent"),
+        # 环境变量那一层保持为空：用例靠配置文件声明 provider，不靠开发机上的导出。
+        "BRAID_MODEL": "",
+        "BRAID_THINKING": "",
     }
     return subprocess.run(
         [sys.executable, "-m", "braid_coding_agent.cli", *args],
@@ -143,6 +145,23 @@ def test_models_lists_the_config_declared_catalog(tmp_path: Path) -> None:
     assert "openai/gpt-6.1-sol" in result.stdout
 
 
+def test_models_command_lists_the_same_catalog(tmp_path: Path) -> None:
+    """``braid models`` 与 ``/models`` 读同一份目录：模型集合必须一致。"""
+    project = tmp_path / "project"
+    write_config(project / ".braid" / "config.toml", LOCAL_PROVIDER)
+
+    listed = run_cli("models", "--cwd", str(project), home=tmp_path / "home")
+    assert listed.returncode == 0, listed.stderr
+    repl_out = repl(project, tmp_path / "home", "--model", "local/coder-32b")
+
+    specs = ["local/coder-32b", "deepseek/deepseek-flash", "openai/gpt-6-sol"]
+    for spec in specs:
+        assert spec in listed.stdout
+        assert spec in repl_out.stdout
+    # 价格只出现在目录视图里：切模型时也要能看出"这个模型贵不贵"。
+    assert "价格 0.15/0.6" in listed.stdout
+
+
 def test_project_config_overrides_a_global_entry(tmp_path: Path) -> None:
     home = tmp_path / "home"
     agent_dir = home / ".braid" / "agent"
@@ -152,8 +171,7 @@ def test_project_config_overrides_a_global_entry(tmp_path: Path) -> None:
         [providers.local]
         base_url = "http://127.0.0.1:8000/v1"
 
-        [[providers.local.models]]
-        id = "coder-32b"
+        [models."local/coder-32b"]
         context_window = 32768
         max_tokens = 4096
         """,
@@ -162,8 +180,7 @@ def test_project_config_overrides_a_global_entry(tmp_path: Path) -> None:
     write_config(
         project / ".braid" / "config.toml",
         """
-        [[providers.local.models]]
-        id = "coder-32b"
+        [models."local/coder-32b"]
         context_window = 4096
         """,
     )
@@ -198,20 +215,18 @@ def test_global_config_dir_env_var_moves_the_catalog(tmp_path: Path) -> None:
     assert "local/coder-32b" in result.stdout
 
 
-def test_defaults_choose_the_model_and_thinking_level(tmp_path: Path) -> None:
+def test_default_model_chooses_the_model_and_thinking_level(tmp_path: Path) -> None:
     project = tmp_path / "project"
     write_config(
         project / ".braid" / "config.toml",
         """
-        [defaults]
-        model = "local/thinker"
-        thinking = "high"
+        default_model = "local/thinker"
+        default_thinking = "high"
 
         [providers.local]
         base_url = "http://127.0.0.1:8000/v1"
 
-        [[providers.local.models]]
-        id = "thinker"
+        [models."local/thinker"]
         context_window = 65536
         max_tokens = 8192
         reasoning = true
@@ -339,8 +354,7 @@ def test_explicit_model_on_resume_is_recorded_and_reused(tmp_path: Path) -> None
         [providers.local]
         base_url = "http://127.0.0.1:8000/v1"
 
-        [[providers.local.models]]
-        id = "thinker"
+        [models."local/thinker"]
         context_window = 65536
         max_tokens = 8192
         """,
@@ -369,6 +383,26 @@ def test_explicit_model_on_resume_is_recorded_and_reused(tmp_path: Path) -> None
     model = resumed["model"]
     assert isinstance(model, dict)
     assert (model["provider"], model["id"]) == ("openai", "gpt-6.1-sol")
+
+
+def test_faux_is_not_marked_unavailable(tmp_path: Path) -> None:
+    """``--script`` 注册的 faux 不在配置里，但它不需要凭证——不能标成不可用。"""
+    project = tmp_path / "project"
+    project.mkdir()
+
+    result = repl(
+        project,
+        tmp_path / "home",
+        "--model",
+        "faux/faux-1",
+        "--script",
+        str(HELLO),
+        stdin="/models\n/quit\n",
+    )
+
+    assert result.returncode == 0, result.stderr
+    row = next(line for line in result.stdout.splitlines() if "faux/faux-1 · Faux Model" in line)
+    assert "不可用" not in row
 
 
 def test_faux_is_still_the_offline_default(tmp_path: Path) -> None:

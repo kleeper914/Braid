@@ -68,6 +68,7 @@ class CommandSpec:
 SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("help", "/help", "列出可用命令与预留接口"),
     CommandSpec("model", "/model [provider/id]", "查看模型目录或切换模型", True),
+    CommandSpec("models", "/models", "查看模型目录、当前选中项与可用性"),
     CommandSpec("mcp", "/mcp", "查看 MCP 服务器状态与工具数量"),
     CommandSpec("status", "/status", "查看会话状态、上下文占用、用量与费用"),
     CommandSpec("context", "/context", "只查看上下文占用与自动压缩阈值"),
@@ -186,7 +187,6 @@ ALIASES: dict[str, str] = {
     "q": "quit",
     "exit": "quit",
     "new": "clear",
-    "models": "model",
     "ctx": "context",
 }
 

@@ -16,10 +16,10 @@ import pytest
 from braid_coding_agent.cli import _resolve_retry_policy, parse_args
 from braid_coding_agent.config import (
     CONFIG_FILE_NAME,
+    AgentConfig,
     ConfigError,
-    ModelCatalog,
     RetrySettings,
-    load_model_catalog,
+    load_config,
 )
 from braid_coding_agent.discovery import CACHE_VERSION, merge_cached
 
@@ -30,15 +30,15 @@ def write(path: Path, body: str) -> Path:
     return path
 
 
-def load(tmp_path: Path) -> ModelCatalog:
-    return load_model_catalog(agent_dir=tmp_path / "agent", cwd=str(tmp_path))
+def load(tmp_path: Path) -> AgentConfig:
+    return load_config(agent_dir=tmp_path / "agent", cwd=str(tmp_path), env={})
 
 
 def test_defaults_match_the_upstream_settings(tmp_path: Path) -> None:
     """没有配置文件时，产品设置逐项等于 ``SETTINGS_DEFAULTS.retry``。"""
-    catalog = load(tmp_path)
+    config = load(tmp_path)
 
-    assert catalog.retry == RetrySettings(
+    assert config.retry == RetrySettings(
         enabled=True, max_retries=3, base_delay_ms=2000, max_agent_delay_ms=60_000
     )
 
@@ -63,9 +63,9 @@ def test_two_config_files_merge_field_by_field(tmp_path: Path) -> None:
         """,
     )
 
-    catalog = load(tmp_path)
+    config = load(tmp_path)
 
-    assert catalog.retry == RetrySettings(
+    assert config.retry == RetrySettings(
         enabled=True, max_retries=2, base_delay_ms=7, max_agent_delay_ms=9000
     )
 
@@ -80,10 +80,10 @@ def test_zero_is_legal_for_retries_and_base_delay(tmp_path: Path) -> None:
         """,
     )
 
-    catalog = load(tmp_path)
+    config = load(tmp_path)
 
-    assert catalog.retry.max_retries == 0
-    assert catalog.retry.base_delay_ms == 0
+    assert config.retry.max_retries == 0
+    assert config.retry.base_delay_ms == 0
 
 
 def test_retry_section_must_be_a_table(tmp_path: Path) -> None:
@@ -153,8 +153,8 @@ def test_endpoint_refresh_keeps_the_retry_settings(tmp_path: Path) -> None:
     }
     write(agent_dir / "models-cache.json", json.dumps(payload, ensure_ascii=False))
 
-    catalog = load(tmp_path)
-    merged = merge_cached(catalog, agent_dir=agent_dir)
+    config = load(tmp_path)
+    merged = merge_cached(config, agent_dir=agent_dir)
 
     assert merged.retry == RetrySettings(max_retries=1, base_delay_ms=3)
     assert merged.find("deepseek", "from-endpoint") is not None

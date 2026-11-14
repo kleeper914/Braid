@@ -22,7 +22,7 @@ import inspect
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import ClassVar, Literal, cast
+from typing import TYPE_CHECKING, ClassVar, Literal, cast
 
 from braid_agent.agent import Agent, default_convert_to_llm
 from braid_agent.tools import AgentTool, tool_declarations
@@ -118,6 +118,12 @@ from braid_coding_agent.session.status import (
     SessionTotals,
 )
 from braid_coding_agent.tools.output_store import ToolOutputStore
+
+if TYPE_CHECKING:
+    # 配置层在导入期会反向拉进本包（config → compaction.prepare → session 包），
+    # 运行期再导入就会撞上"模块只执行了一半"。注解延迟求值，这里只借类型。
+    from braid_coding_agent.config import AgentConfig
+    from braid_coding_agent.credentials import Credentials
 
 logger = logging.getLogger(__name__)
 
@@ -613,6 +619,8 @@ class AgentSession:
     :param retry_sleep: 退避睡眠实现，测试注入假时钟用；缺省用可取消的真实睡眠。
     :param tool_outputs: ``bash`` 完整输出的落盘目录。内存会话在 :meth:`dispose` 时
         整体删除，落盘会话把文件留给保留期（见 :mod:`braid_coding_agent.tools.output_store`）。
+    :param config: 启动时构造一次的配置对象。界面按它列出模型目录、默认模型与来源。
+    :param credentials: 凭证状况。界面按它标出"这个模型现在不可用，原因是什么"。
     """
 
     def __init__(
@@ -629,10 +637,16 @@ class AgentSession:
         extensions: ExtensionRunner | None = None,
         retry_sleep: RetrySleepFn | None = None,
         tool_outputs: ToolOutputStore | None = None,
+        config: AgentConfig | None = None,
+        credentials: Credentials | None = None,
     ) -> None:
         self._agent = agent
         self._session = session
         self._models = models
+        #: 启动时构造一次的配置与凭证。界面按它们显示"模型从哪来、哪些现在不能用"。
+        #: ``None`` 表示库调用方自己拼的会话，没有配置层参与。
+        self._config = config
+        self._credentials = credentials
         #: 调用方给的提示词来源。``_prompt`` 是"算上扩展工具之后"的那份：
         #: 工具集是唯一会随扩展变化的部分，其余字段（分节文本、上下文文件）不动。
         self._base_prompt = prompt_builder
@@ -712,6 +726,20 @@ class AgentSession:
     def model(self) -> Model:
         """当前模型。"""
         return self._agent.state.model
+
+    @property
+    def config(self) -> AgentConfig | None:
+        """启动时构造的配置对象。``None`` 表示库调用方没有装配配置层。
+
+        ``/models`` 与 ``braid models`` 读同一份对象：运行中不重读文件，界面显示的
+        就是装配时用的那份，不会出现"列表里的数字和实际请求按的数字不同"。
+        """
+        return self._config
+
+    @property
+    def credentials(self) -> Credentials | None:
+        """凭证状况来源。``None`` 表示这个会话不知道自己用的是哪个 Key。"""
+        return self._credentials
 
     @property
     def thinking_level(self) -> ModelThinkingLevel:

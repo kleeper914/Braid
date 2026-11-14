@@ -34,7 +34,7 @@ pytestmark = pytest.mark.network
 
 ROOT = Path(__file__).resolve().parents[2]
 API_KEY_ENV = "DEEPSEEK_API_KEY"
-MODEL = "deepseek/deepseek-chat"
+MODEL = "deepseek/deepseek-flash"
 
 #: 进程数硬上限。超过它直接断言失败，宁可测试红也不要继续花钱。
 #: 计数单位是子进程，不是模型请求：一个进程内部可能有多回合往返。

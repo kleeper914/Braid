@@ -1,12 +1,14 @@
-"""模型目录配置：内置目录、两份 TOML 与合并规则。
+"""配置层级与模型目录：六层来源合成一份 :class:`AgentConfig`。
 
-这里用标准库 ``tomllib`` 读 TOML，位置是 ``~/.braid/agent/config.toml`` 与
-``<cwd>/.braid/config.toml``。
+配置在进程启动时读一次，之后所有装配都读同一个对象（``AgentSession.config``）。
+运行中不重读文件：一份中途被改过的配置会让两个回合的压缩阈值、重试次数与模型
+互相矛盾，而用户看到的只是"回答突然变了"。
+
+## 文件形状
 
 ```toml
-[defaults]
-model = "deepseek/deepseek-flash"
-thinking = "high"
+default_model = "deepseek/deepseek-flash"
+default_thinking = "off"
 
 [retry]
 enabled = true
@@ -14,94 +16,91 @@ max_retries = 3
 base_delay_ms = 2000
 max_agent_delay_ms = 60000
 
+[compaction]
+enabled = true
+reserve_tokens = 16384
+keep_recent_tokens = 20000
+
 [providers.deepseek]
 base_url = "https://api.deepseek.com/v1"
 env_key = "DEEPSEEK_API_KEY"
-max_tokens_field = "max_tokens"
-discover = true
 
-[[providers.deepseek.models]]
-id = "deepseek-flash"
+[providers.ollama]
+base_url = "http://127.0.0.1:11434/v1"
+api_key = "ollama"          # 只允许本机端点
+
+[models."deepseek/deepseek-flash"]
 name = "DeepSeek V4.1 Flash"
 context_window = 1048576
 max_tokens = 393216
 input = ["text", "image"]
 reasoning = true
 thinking_levels = ["off", "low", "high", "max"]
-cost = { input = 0.15, output = 0.6, cache_read = 0.003 }
+cost_input = 0.15
+cost_output = 0.6
+cost_cache_read = 0.003
 ```
 
-## 为什么不做"缺字段就用默认值"
+``[providers.<id>]`` 只描述"怎么连上"——地址、凭证、请求字段名、要不要刷新清单。
+``[models."<provider>/<id>"]`` 描述"这个模型有多能打"——上下文窗口、输出上限、
+输入模态、思考档位、价格。两张表用 ``provider/id`` 这个键对齐，与 ``--model``
+的写法、``/models`` 的显示、会话里记录的 ``model_change`` 是同一种标识。
 
-``context_window`` 与 ``max_tokens`` 是必填项。这份配置文件是手写的，给它们设默认值
-只会让一个 8K 输出的模型悄悄按 16K 发请求，或在压缩阈值上按 128K 算账。
-这两件事一个花用户的钱，一个毁用户的上下文，宁可让进程在读配置时停下。
+模型单独成表而不是嵌在 provider 下面，是因为覆盖只发生在模型这一层：项目配置
+想把某个模型的 ``max_tokens`` 调小，不必再抄一遍 ``base_url``；两层文件里同一个
+模型只写各自关心的字段。
 
-``name`` 缺省取 ``id``，``input`` 缺省 ``["text"]``，``reasoning`` 缺省假，
-``cost`` 各项缺省 0，这些要么只影响显示，要么是"更保守"的方向。
+## 优先级
 
-## ``thinking_levels``：模型真实接受的档位
+从低到高：
 
-``reasoning = true`` 只说"这个模型会思考"，没说是哪几档。DeepSeek 现在只收
-``low``/``high``/``max``，OpenAI 的 gpt-6 家族收 ``low``…``max``；把 ``medium`` 发给
-DeepSeek 会被端点以 400 拒绝。``thinking_levels`` 让目录把这件事写清楚，
-``clamp_thinking_level`` 只在声明的档位里挑。不写时按旧规则：``off`` 加上
-``minimal``…``high``。
+1. 内置默认值（``_builtin_providers`` / ``_builtin_models``，只放核对过官方文档的条目）
+2. ``~/.braid/agent/config.toml``（全局）
+3. ``<cwd>/.braid/config.toml``（项目）
+4. ``--config PATH``（可重复，按给出顺序后者覆盖前者）
+5. 环境变量（``BRAID_MODEL``、``BRAID_THINKING``、``BRAID_RETRY_*``、``BRAID_COMPACTION_*``）
+6. 命令行参数（``--model``、``--thinking``、``--no-retry``、``--max-retries``、``--max-tokens``）
 
-## ``discover``：让端点自己报清单
+前四层在 :func:`load_config` 里完成合并，第 5 层同在这里应用，第 6 层由 CLI 在
+装配时压上去——参数只在``run_cli`` 里可见，把它塞进配置对象只会让"这一次的意图"
+变成"这台机器的偏好"。``/models`` 与 ``braid models`` 会把每一层的来源标出来。
 
-``discover = true`` 的 provider 会被 ``--refresh-models`` 访问 ``GET {base_url}/models``，
-把端点列出的模型补进目录（细节见 :mod:`braid_coding_agent.discovery`）。端点只回 id 清单时，
-``discover_context_window`` / ``discover_max_tokens`` 给出补齐用的两个数；两样都没有的
-模型会被跳过，而不是猜一个数字。目录里写着的条目永远优先。
+环境变量优先于文件，是为了让"临时换一个模型跑一次"不必编辑配置；命令行优先于
+环境变量，因为一条命令里的显式参数比 shell 里遗留的导出更接近此刻的意图。
 
-## `[retry]`：产品的自动重试设置
+## 未知字段一律报错
 
-没有独立的设置管理器，``[retry]`` 与模型目录共用同一份 TOML：
-``~/.braid/agent/config.toml`` 与 ``<cwd>/.braid/config.toml``
-按字段覆盖，命令行 ``--no-retry`` / ``--max-retries`` 再压过配置文件。库层的
-``AgentSession`` 仍保持 ``retry_policy=None``（不重试），只有产品装配把设置变成
-:class:`~braid_ai.retry.RetryPolicy` 传进去。
+``[providers.deepseek]`` 里写 ``base_urls``、``[models."x/y"]`` 里写 ``max_token``，
+都会在读取时抛 :class:`ConfigError`，消息带文件路径与字段路径。配置错误留在启动
+阶段修，比留到第一次请求变成 400 便宜得多——尤其是那些"看起来生效了"的错字。
 
-``max_retries`` 与 ``base_delay_ms`` 允许 0（分别等于"一次都不重试"与"不退避"），
-``max_agent_delay_ms`` 必须为正：它是指数退避的封顶值，0 会把所有等待抹掉。
+模型条目把 ``context_window`` 与 ``max_tokens`` 定为必填。它们分别喂给压缩阈值
+与请求体的输出预算：给个默认值意味着 8K 输出的模型按 16K 发请求，或者压缩按
+128K 算账。前者花钱，后者毁上下文。
 
-## 合并规则
+## 静态密钥只给本机端点
 
-``~/.braid/agent/config.toml`` 先读，``<cwd>/.braid/config.toml`` 后读，后者按字段覆盖前者：
-
-- provider 的 ``base_url`` / ``env_key`` / ``max_tokens_field``：后读的文件给了就替换；
-- 模型按 ``id`` 对齐：同一个 ``id`` 只改它写出来的字段，新 ``id`` 追加到末尾；
-- ``[defaults]`` 与 ``[retry]`` 逐字段覆盖。
-
-按字段覆盖，不做整条替换：模型条目有七个字段，
-整条替换意味着"只想把 max_tokens 改小"要把它不记得的五个字段一并抄对。
-
-## ``faux`` 是保留名
-
-``faux`` 由 CLI 按 ``--script`` 现场注册，配置文件里不允许声明同名 provider。
-一个测试用的假 Provider 被配置文件顶掉，症状是"脚本怎么不生效"，排查成本远超
-"这个名字不能用"。
-
-## 读取失败一律报错
-
-文件不存在是正常情况；文件存在但读不出来、不是 TOML、字段类型不对、未知字段、
-默认模型不在目录里，都在 :func:`load_model_catalog` 里抛 :class:`ConfigError`，
-消息带文件路径与字段路径。模型目录是一份声明，写错一半就按写错的跑，比起不来更难查。
+``api_key`` 允许写在配置里，但 ``base_url`` 的主机必须是 ``127.0.0.1``、
+``localhost`` 或 ``::1``。远端端点的密钥应当走环境变量或系统钥匙串
+（``braid auth login``）：一份带真 Key 的 ``config.toml`` 很容易被提交进仓库。
 """
 
 from __future__ import annotations
 
+import os
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from braid_ai import Model, ModelCost, Models, OpenAICompatConfig, OpenAICompatProvider
+from braid_ai.auth import AuthResolver, EnvAuthResolver
 from braid_ai.models import EXTENDED_THINKING_LEVELS
 from braid_ai.types import JsonValue, ModelInput, ModelThinkingLevel
 from braid_ai.utils.clock import Clock
+from braid_coding_agent.compaction.prepare import CompactionSettings
 
 #: 全局配置文件（相对 ``~/.braid/agent``）。
 CONFIG_FILE_NAME = "config.toml"
@@ -109,8 +108,42 @@ CONFIG_FILE_NAME = "config.toml"
 PROJECT_CONFIG_DIR = ".braid"
 #: 本仓库只有 OpenAI 兼容适配器，目录里的模型因此都走这个 api。
 MODEL_API = "openai-completions"
-#: 内置目录的来源标签，出现在错误消息里。
-BUILTIN_SOURCE = "内置目录"
+#: 内置条目的来源标签，出现在错误消息与 ``/models`` 里。
+BUILTIN_SOURCE = "内置默认值"
+#: 本机端点的主机名。写静态 ``api_key`` 时只认这三个。
+LOCAL_ENDPOINT_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+#: 产品装配的重试默认值。
+DEFAULT_RETRY_ENABLED = True
+DEFAULT_RETRY_MAX_RETRIES = 3
+DEFAULT_RETRY_BASE_DELAY_MS = 2_000
+DEFAULT_RETRY_MAX_AGENT_DELAY_MS = 60_000
+
+#: 环境变量：模型与思考级别的默认值。
+ENV_MODEL = "BRAID_MODEL"
+ENV_THINKING = "BRAID_THINKING"
+#: 环境变量：自动重试。
+ENV_RETRY_ENABLED = "BRAID_RETRY_ENABLED"
+ENV_RETRY_MAX_RETRIES = "BRAID_RETRY_MAX_RETRIES"
+ENV_RETRY_BASE_DELAY_MS = "BRAID_RETRY_BASE_DELAY_MS"
+ENV_RETRY_MAX_AGENT_DELAY_MS = "BRAID_RETRY_MAX_AGENT_DELAY_MS"
+#: 环境变量：自动压缩。
+ENV_COMPACTION_ENABLED = "BRAID_COMPACTION_ENABLED"
+ENV_COMPACTION_RESERVE_TOKENS = "BRAID_COMPACTION_RESERVE_TOKENS"
+ENV_COMPACTION_KEEP_RECENT_TOKENS = "BRAID_COMPACTION_KEEP_RECENT_TOKENS"
+
+#: 全部会被读取的环境变量，顺序即文档顺序。``braid auth status`` 与 ``/models`` 用它说明来源。
+ENV_VARS: tuple[str, ...] = (
+    ENV_MODEL,
+    ENV_THINKING,
+    ENV_RETRY_ENABLED,
+    ENV_RETRY_MAX_RETRIES,
+    ENV_RETRY_BASE_DELAY_MS,
+    ENV_RETRY_MAX_AGENT_DELAY_MS,
+    ENV_COMPACTION_ENABLED,
+    ENV_COMPACTION_RESERVE_TOKENS,
+    ENV_COMPACTION_KEEP_RECENT_TOKENS,
+)
 
 type MaxTokensField = Literal["max_tokens", "max_completion_tokens"]
 
@@ -118,8 +151,8 @@ type MaxTokensField = Literal["max_tokens", "max_completion_tokens"]
 _MAX_TOKENS_FIELDS: tuple[MaxTokensField, ...] = ("max_tokens", "max_completion_tokens")
 #: 模型可接受的输入模态。
 _INPUT_MODALITIES: tuple[ModelInput, ...] = ("text", "image")
-#: 单价的四个分项。
-_COST_FIELDS = ("input", "output", "cache_read", "cache_write")
+#: 单价的四个分项，写成 ``cost_<名字>``。
+_COST_PARTS = ("input", "output", "cache_read", "cache_write")
 
 #: 字符串到字面量类型的查表。用 ``dict.get`` 查表，不用 ``in`` 加断言：
 #: 返回值的类型直接就是目标字面量联合，不需要类型转换。
@@ -132,12 +165,15 @@ _THINKING_LEVEL_BY_NAME: Mapping[str, ModelThinkingLevel] = {
     level: level for level in EXTENDED_THINKING_LEVELS
 }
 
+_TOP_LEVEL_KEYS = frozenset(
+    {"default_model", "default_thinking", "retry", "compaction", "providers", "models"}
+)
 _PROVIDER_KEYS = frozenset(
     {
         "base_url",
         "env_key",
+        "api_key",
         "max_tokens_field",
-        "models",
         "discover",
         "discover_context_window",
         "discover_max_tokens",
@@ -145,24 +181,17 @@ _PROVIDER_KEYS = frozenset(
 )
 _MODEL_KEYS = frozenset(
     {
-        "id",
         "name",
         "context_window",
         "max_tokens",
         "input",
         "reasoning",
         "thinking_levels",
-        "cost",
+        *(f"cost_{part}" for part in _COST_PARTS),
     }
 )
-_DEFAULT_KEYS = frozenset({"model", "thinking"})
 _RETRY_KEYS = frozenset({"enabled", "max_retries", "base_delay_ms", "max_agent_delay_ms"})
-
-#: 产品装配的重试默认值。
-DEFAULT_RETRY_ENABLED = True
-DEFAULT_RETRY_MAX_RETRIES = 3
-DEFAULT_RETRY_BASE_DELAY_MS = 2_000
-DEFAULT_RETRY_MAX_AGENT_DELAY_MS = 60_000
+_COMPACTION_KEYS = frozenset({"enabled", "reserve_tokens", "keep_recent_tokens"})
 
 
 class ConfigError(Exception):
@@ -191,10 +220,12 @@ class ProviderEntry:
 
     id: str
     base_url: str
-    #: 凭证环境变量名。``None`` 表示免密端点（本地 vLLM、Ollama 之类）。
+    #: 凭证环境变量名。``None`` 表示不读环境变量。
     env_key: str | None
     max_tokens_field: MaxTokensField
     models: tuple[Model, ...]
+    #: 配置里写的静态密钥。只允许本机端点，见模块文档。
+    api_key: str | None = None
     #: 是否允许 ``--refresh-models`` 拉这个端点的 ``GET /models``。
     discover: bool = False
     #: 端点只回 id 清单时用这两个数补齐（端点自己给了元数据就不看它们）。
@@ -207,33 +238,55 @@ class ProviderEntry:
                 return model
         return None
 
+    @property
+    def credential_names(self) -> tuple[str, ...]:
+        """该 Provider 认的环境变量名，给 ``AuthResolver`` 用。"""
+        return (self.env_key,) if self.env_key else ()
+
 
 @dataclass(slots=True, frozen=True)
-class ModelCatalog:
-    """一次进程启动时读到的完整模型目录。"""
+class AgentConfig:
+    """一次进程启动时读到的完整配置：目录、重试、压缩与各层来源。
+
+    ``providers`` 保持声明顺序：``/models`` 与 ``braid models`` 的显示顺序就是它，
+    内置条目在前、配置文件追加在后。``default_model_source`` 记录"默认模型是哪个
+    文件写的"，用来说明"为什么启动时用的是这个模型"。
+    """
 
     providers: tuple[ProviderEntry, ...]
     default_model: str | None = None
     default_thinking: ModelThinkingLevel | None = None
-    #: 真正读到的配置文件路径，按读取顺序。内置目录不计入。
+    default_model_source: str = BUILTIN_SOURCE
+    default_thinking_source: str = BUILTIN_SOURCE
+    retry: RetrySettings = field(default_factory=RetrySettings)
+    compaction: CompactionSettings = field(default_factory=CompactionSettings)
+    #: 真正读到的配置文件路径，按读取顺序。内置默认值不计入。
     sources: tuple[str, ...] = ()
     #: 由端点刷新得来的 ``provider/id``，用来在 ``/models`` 里标出"这个模型不是手写的"。
     discovered: frozenset[str] = frozenset()
-    #: 产品级自动重试设置。``merge_cached`` / ``refresh_catalog`` 用 ``replace`` 保留它。
-    retry: RetrySettings = field(default_factory=RetrySettings)
+    #: 生效的环境变量名，按 :data:`ENV_VARS` 的顺序。
+    env_overrides: tuple[str, ...] = ()
 
     def provider_ids(self) -> list[str]:
         return [entry.id for entry in self.providers]
+
+    def provider(self, provider_id: str) -> ProviderEntry | None:
+        for entry in self.providers:
+            if entry.id == provider_id:
+                return entry
+        return None
 
     def model_specs(self) -> list[str]:
         """``provider/id`` 清单，顺序即 ``/models`` 的显示顺序。"""
         return [f"{entry.id}/{model.id}" for entry in self.providers for model in entry.models]
 
+    def models(self) -> list[Model]:
+        """把各家的模型摊平成一个列表，顺序与 :meth:`model_specs` 一致。"""
+        return [model for entry in self.providers for model in entry.models]
+
     def find(self, provider_id: str, model_id: str) -> Model | None:
-        for entry in self.providers:
-            if entry.id == provider_id:
-                return entry.find(model_id)
-        return None
+        entry = self.provider(provider_id)
+        return None if entry is None else entry.find(model_id)
 
     def is_discovered(self, provider_id: str, model_id: str) -> bool:
         """这个模型是端点刷新带进来的，还是目录里写着的。"""
@@ -250,6 +303,7 @@ class _ModelDraft:
     ``source`` 记最后写它的那份文件，构建期的"必填项缺失"要指回人真正编辑过的地方。
     """
 
+    provider_id: str
     id: str
     source: str
     name: str | None = None
@@ -268,54 +322,86 @@ class _ProviderDraft:
     source: str
     base_url: str | None = None
     env_key: str | None = None
+    api_key: str | None = None
     max_tokens_field: MaxTokensField = "max_tokens"
     discover: bool = False
     discover_context_window: int | None = None
     discover_max_tokens: int | None = None
-    models: list[_ModelDraft] = field(default_factory=list[_ModelDraft])
-
-    def find_model(self, model_id: str) -> _ModelDraft | None:
-        for draft in self.models:
-            if draft.id == model_id:
-                return draft
-        return None
 
 
 @dataclass(slots=True)
 class _Defaults:
     model: str | None = None
     thinking: ModelThinkingLevel | None = None
+    model_source: str = BUILTIN_SOURCE
+    thinking_source: str = BUILTIN_SOURCE
 
 
 # ------------------------------------------------------------- 读取与合并
 
 
-def load_model_catalog(*, agent_dir: Path, cwd: str) -> ModelCatalog:
-    """读全局与项目配置，合并到内置目录上。
+def load_config(
+    *,
+    agent_dir: Path,
+    cwd: str,
+    extra_files: Sequence[Path] = (),
+    env: Mapping[str, str] | None = None,
+) -> AgentConfig:
+    """按"内置默认值 → 全局 → 项目 → ``--config`` → 环境变量"的顺序合成配置。
 
     :param agent_dir: 全局配置目录（通常是 ``~/.braid/agent``）。
     :param cwd: 工作目录，项目配置在它的 ``.braid/`` 下。
-    :raises ConfigError: 文件读不出来、不是合法 TOML、字段非法或默认模型不存在。
+    :param extra_files: ``--config`` 给出的文件，按给出顺序读取，后者覆盖前者。
+        这些文件是显式指定的，不存在时报错；全局与项目配置不存在属于正常情况。
+    :param env: 环境变量表，缺省读 ``os.environ``。测试注入一个普通 dict 即可离线驱动。
+    :raises ConfigError: 文件读不出来、不是合法 TOML、字段非法或必填项缺失。
     """
-    providers = _builtin_providers()
+    providers: dict[str, _ProviderDraft] = _builtin_providers()
+    models: dict[tuple[str, str], _ModelDraft] = _builtin_models()
     defaults = _Defaults()
     retry = RetrySettings()
+    compaction = CompactionSettings()
     sources: list[str] = []
+
+    explicit = {str(path.expanduser()) for path in extra_files}
     for path in (
         agent_dir / CONFIG_FILE_NAME,
         Path(cwd) / PROJECT_CONFIG_DIR / CONFIG_FILE_NAME,
+        *(path.expanduser() for path in extra_files),
     ):
-        document = _read_document(path)
+        document = _read_document(path, required=str(path) in explicit)
         if document is None:
             continue
-        _merge_document(document, path=path, providers=providers, defaults=defaults)
-        retry = _merge_retry(document, path=path, retry=retry)
+        retry, compaction = _merge_document(
+            document,
+            where=str(path),
+            providers=providers,
+            models=models,
+            defaults=defaults,
+            retry=retry,
+            compaction=compaction,
+        )
         sources.append(str(path))
-    return _build_catalog(providers, defaults, sources, retry)
+
+    defaults, retry, compaction, applied = _apply_env(
+        os.environ if env is None else env,
+        defaults=defaults,
+        retry=retry,
+        compaction=compaction,
+    )
+    return _build_config(
+        providers=providers,
+        models=models,
+        defaults=defaults,
+        retry=retry,
+        compaction=compaction,
+        sources=tuple(sources),
+        env_overrides=applied,
+    )
 
 
 def _builtin_providers() -> dict[str, _ProviderDraft]:
-    """内置目录。只放核对过官方文档的条目，数字后面注明出处。
+    """内置目录里的端点。只放核对过官方文档的条目，数字后面注明出处。
 
     其余端点由配置文件添加。内置条目可以被配置文件逐字段覆盖，
     所以"内置里没有"从来不构成限制。
@@ -332,30 +418,6 @@ def _builtin_providers() -> dict[str, _ProviderDraft]:
             max_tokens_field="max_tokens",
             # 这个端点会回上下文、输出上限、模态与档位，是发现能力最完整的一家。
             discover=True,
-            models=[
-                _ModelDraft(
-                    id="deepseek-flash",
-                    source=BUILTIN_SOURCE,
-                    name="DeepSeek V4.1 Flash",
-                    context_window=1_048_576,
-                    max_tokens=393_216,
-                    input=["text", "image"],
-                    reasoning=True,
-                    thinking_levels=["off", "low", "high", "max"],
-                    cost={"input": 0.15, "output": 0.6, "cache_read": 0.003},
-                ),
-                _ModelDraft(
-                    id="deepseek-v4-pro",
-                    source=BUILTIN_SOURCE,
-                    name="DeepSeek V4 Pro",
-                    context_window=1_048_576,
-                    max_tokens=393_216,
-                    input=["text"],
-                    reasoning=True,
-                    thinking_levels=["off", "low", "high", "max"],
-                    cost={"input": 0.66, "output": 1.98, "cache_read": 0.022},
-                ),
-            ],
         ),
         # 数值来源：models.dev 的 openai 条目（2026-11-08 读取），与
         # https://learn.chatgpt.com/api/docs/models 的模型页一致：上下文 1.05M、
@@ -369,105 +431,120 @@ def _builtin_providers() -> dict[str, _ProviderDraft]:
             base_url="https://api.openai.com/v1",
             env_key="OPENAI_API_KEY",
             max_tokens_field="max_completion_tokens",
-            models=[
-                _ModelDraft(
-                    id="gpt-6.1-sol",
-                    source=BUILTIN_SOURCE,
-                    name="GPT-6.1 Sol",
-                    context_window=1_050_000,
-                    max_tokens=128_000,
-                    input=["text", "image"],
-                    reasoning=True,
-                    thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
-                    cost={
-                        "input": 2.0,
-                        "output": 10.0,
-                        "cache_read": 0.1,
-                        "cache_write": 2.5,
-                    },
-                ),
-                _ModelDraft(
-                    id="gpt-6.1-terra",
-                    source=BUILTIN_SOURCE,
-                    name="GPT-6.1 Terra",
-                    context_window=1_050_000,
-                    max_tokens=128_000,
-                    input=["text", "image"],
-                    reasoning=True,
-                    thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
-                    cost={
-                        "input": 1.0,
-                        "output": 5.0,
-                        "cache_read": 0.05,
-                        "cache_write": 1.25,
-                    },
-                ),
-                _ModelDraft(
-                    id="gpt-6-astra",
-                    source=BUILTIN_SOURCE,
-                    name="GPT-6 Astra",
-                    context_window=1_050_000,
-                    max_tokens=128_000,
-                    input=["text", "image"],
-                    reasoning=True,
-                    thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
-                    cost={
-                        "input": 10.0,
-                        "output": 50.0,
-                        "cache_read": 1.0,
-                        "cache_write": 12.5,
-                    },
-                ),
-                _ModelDraft(
-                    id="gpt-6-sol",
-                    source=BUILTIN_SOURCE,
-                    name="GPT-6 Sol",
-                    context_window=1_050_000,
-                    max_tokens=128_000,
-                    input=["text", "image"],
-                    reasoning=True,
-                    thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
-                    cost={
-                        "input": 2.0,
-                        "output": 10.0,
-                        "cache_read": 0.2,
-                        "cache_write": 2.5,
-                    },
-                ),
-                _ModelDraft(
-                    id="gpt-6-luna",
-                    source=BUILTIN_SOURCE,
-                    name="GPT-6 Luna",
-                    context_window=1_050_000,
-                    max_tokens=128_000,
-                    input=["text", "image"],
-                    reasoning=True,
-                    thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
-                    cost={
-                        "input": 0.1,
-                        "output": 0.5,
-                        "cache_read": 0.01,
-                        "cache_write": 0.125,
-                    },
-                ),
-            ],
         ),
     }
 
 
-def _read_document(path: Path) -> dict[str, JsonValue] | None:
-    """读一个 TOML 文件并规范成 JSON 形状的值树。文件不存在返回 ``None``。"""
+def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
+    """内置目录里的模型，键是 ``(provider id, 模型 id)``。"""
+    thinking: list[ModelThinkingLevel] = ["off", "low", "high", "max"]
+    return {
+        ("deepseek", "deepseek-flash"): _ModelDraft(
+            provider_id="deepseek",
+            id="deepseek-flash",
+            source=BUILTIN_SOURCE,
+            name="DeepSeek V4.1 Flash",
+            context_window=1_048_576,
+            max_tokens=393_216,
+            input=["text", "image"],
+            reasoning=True,
+            thinking_levels=thinking,
+            cost={"input": 0.15, "output": 0.6, "cache_read": 0.003},
+        ),
+        ("deepseek", "deepseek-v4-pro"): _ModelDraft(
+            provider_id="deepseek",
+            id="deepseek-v4-pro",
+            source=BUILTIN_SOURCE,
+            name="DeepSeek V4 Pro",
+            context_window=1_048_576,
+            max_tokens=393_216,
+            input=["text"],
+            reasoning=True,
+            thinking_levels=thinking,
+            cost={"input": 0.66, "output": 1.98, "cache_read": 0.022},
+        ),
+        ("openai", "gpt-6.1-sol"): _ModelDraft(
+            provider_id="openai",
+            id="gpt-6.1-sol",
+            source=BUILTIN_SOURCE,
+            name="GPT-6.1 Sol",
+            context_window=1_050_000,
+            max_tokens=128_000,
+            input=["text", "image"],
+            reasoning=True,
+            thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
+            cost={"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
+        ),
+        ("openai", "gpt-6.1-terra"): _ModelDraft(
+            provider_id="openai",
+            id="gpt-6.1-terra",
+            source=BUILTIN_SOURCE,
+            name="GPT-6.1 Terra",
+            context_window=1_050_000,
+            max_tokens=128_000,
+            input=["text", "image"],
+            reasoning=True,
+            thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
+            cost={"input": 1.0, "output": 5.0, "cache_read": 0.05, "cache_write": 1.25},
+        ),
+        ("openai", "gpt-6-astra"): _ModelDraft(
+            provider_id="openai",
+            id="gpt-6-astra",
+            source=BUILTIN_SOURCE,
+            name="GPT-6 Astra",
+            context_window=1_050_000,
+            max_tokens=128_000,
+            input=["text", "image"],
+            reasoning=True,
+            thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
+            cost={"input": 10.0, "output": 50.0, "cache_read": 1.0, "cache_write": 12.5},
+        ),
+        ("openai", "gpt-6-sol"): _ModelDraft(
+            provider_id="openai",
+            id="gpt-6-sol",
+            source=BUILTIN_SOURCE,
+            name="GPT-6 Sol",
+            context_window=1_050_000,
+            max_tokens=128_000,
+            input=["text", "image"],
+            reasoning=True,
+            thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
+            cost={"input": 2.0, "output": 10.0, "cache_read": 0.2, "cache_write": 2.5},
+        ),
+        ("openai", "gpt-6-luna"): _ModelDraft(
+            provider_id="openai",
+            id="gpt-6-luna",
+            source=BUILTIN_SOURCE,
+            name="GPT-6 Luna",
+            context_window=1_050_000,
+            max_tokens=128_000,
+            input=["text", "image"],
+            reasoning=True,
+            thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
+            cost={"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
+        ),
+    }
+
+
+def _read_document(path: Path, *, required: bool) -> dict[str, JsonValue] | None:
+    """读一个 TOML 文件并规范成 JSON 形状的值树。
+
+    文件不存在时：``required`` 为真就报错（``--config`` 指了一个不存在的路径），
+    否则返回 ``None``（全局与项目配置都可以没有）。
+    """
     if not path.is_file():
+        if required:
+            raise ConfigError(f"{path}: 配置文件不存在（--config 指向的路径必须可读）")
         return None
     try:
         raw = path.read_bytes()
     except OSError as exc:
-        raise ConfigError(f"{path}: 无法读取模型目录配置：{exc}") from exc
+        raise ConfigError(f"{path}: 无法读取配置文件：{exc}") from exc
     try:
         # utf-8-sig：编辑器保存时可能带 BOM，tomllib 不认它。
         parsed: JsonValue = tomllib.loads(raw.decode("utf-8-sig"))
     except UnicodeDecodeError as exc:
-        raise ConfigError(f"{path}: 模型目录配置不是 UTF-8：{exc}") from exc
+        raise ConfigError(f"{path}: 配置文件不是 UTF-8：{exc}") from exc
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"{path}: 不是合法的 TOML：{exc}") from exc
     document = _normalize(parsed, where=str(path))
@@ -494,169 +571,208 @@ def _normalize(value: JsonValue, *, where: str) -> JsonValue:
 def _merge_document(
     document: Mapping[str, JsonValue],
     *,
-    path: Path,
+    where: str,
     providers: dict[str, _ProviderDraft],
+    models: dict[tuple[str, str], _ModelDraft],
     defaults: _Defaults,
-) -> None:
-    unknown = sorted(set(document) - {"providers", "defaults", "retry"})
+    retry: RetrySettings,
+    compaction: CompactionSettings,
+) -> tuple[RetrySettings, CompactionSettings]:
+    """把一份文件并进草稿，返回它带来的新重试与压缩设置。"""
+    unknown = sorted(set(document) - _TOP_LEVEL_KEYS)
     if unknown:
         raise ConfigError(
-            f"{path}: 未知的配置节 {', '.join(unknown)}（可用: providers, defaults, retry）"
+            f"{where}: 未知的配置项 {', '.join(unknown)}"
+            f"（可用: {', '.join(sorted(_TOP_LEVEL_KEYS))}）"
         )
 
-    raw_providers = document.get("providers", {})
-    if not isinstance(raw_providers, dict):
-        raise ConfigError(f"{path}: providers 必须是一个表")
-    for provider_id, raw in raw_providers.items():
-        _merge_provider(provider_id, raw, path=path, providers=providers)
+    raw_providers = document.get("providers")
+    if raw_providers is not None:
+        if not isinstance(raw_providers, dict):
+            raise ConfigError(f"{where}: providers 必须是一个表")
+        for provider_id, raw in raw_providers.items():
+            _merge_provider(provider_id, raw, where=where, providers=providers)
 
-    raw_defaults = document.get("defaults", {})
-    if not isinstance(raw_defaults, dict):
-        raise ConfigError(f"{path}: defaults 必须是一个表")
-    _merge_defaults(raw_defaults, path=path, defaults=defaults)
+    raw_models = document.get("models")
+    if raw_models is not None:
+        if not isinstance(raw_models, dict):
+            raise ConfigError(
+                f'{where}: models 必须是一个表，键写成 "provider/模型 id"'
+                '（例如 [models."deepseek/deepseek-flash"]）'
+            )
+        for spec, raw in raw_models.items():
+            _merge_model(spec, raw, where=where, models=models)
+
+    if "default_model" in document:
+        defaults.model = _non_empty_text(document["default_model"], where=f"{where}: default_model")
+        defaults.model_source = where
+    if "default_thinking" in document:
+        defaults.thinking = _as_thinking_level(
+            document["default_thinking"], where=f"{where}: default_thinking"
+        )
+        defaults.thinking_source = where
+
+    return _merge_retry(document, where=where, retry=retry), _merge_compaction(
+        document, where=where, compaction=compaction
+    )
+
+
+def _merge_compaction(
+    document: Mapping[str, JsonValue], *, where: str, compaction: CompactionSettings
+) -> CompactionSettings:
+    """``[compaction]`` 逐字段覆盖。"""
+    raw = document.get("compaction", {})
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: compaction 必须是一个表")
+    unknown = sorted(set(raw) - _COMPACTION_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"{where}: compaction 里的未知字段 {', '.join(unknown)}"
+            f"（可用: {', '.join(sorted(_COMPACTION_KEYS))}）"
+        )
+    pool = f"{where}: compaction"
+    enabled = compaction.enabled
+    reserve_tokens = compaction.reserve_tokens
+    keep_recent_tokens = compaction.keep_recent_tokens
+    if "enabled" in raw:
+        enabled = _as_bool(raw["enabled"], where=f"{pool}.enabled")
+    if "reserve_tokens" in raw:
+        reserve_tokens = _positive_int(raw["reserve_tokens"], where=f"{pool}.reserve_tokens")
+    if "keep_recent_tokens" in raw:
+        keep_recent_tokens = _positive_int(
+            raw["keep_recent_tokens"], where=f"{pool}.keep_recent_tokens"
+        )
+    return CompactionSettings(
+        enabled=enabled, reserve_tokens=reserve_tokens, keep_recent_tokens=keep_recent_tokens
+    )
 
 
 def _merge_provider(
-    provider_id: str, raw: JsonValue, *, path: Path, providers: dict[str, _ProviderDraft]
+    provider_id: str, raw: JsonValue, *, where: str, providers: dict[str, _ProviderDraft]
 ) -> None:
-    where = f"{path}: providers.{provider_id}"
+    spot = f"{where}: providers.{provider_id}"
     if not provider_id:
-        raise ConfigError(f"{path}: provider 名不能为空")
+        raise ConfigError(f"{where}: provider 名不能为空")
     if provider_id == "faux":
         raise ConfigError(
-            f"{where}: faux 是测试专用 provider，由 --script 现场注册，不能在配置里声明"
+            f"{spot}: faux 是测试专用 provider，由 --script 现场注册，不能在配置里声明"
         )
     if not isinstance(raw, dict):
-        raise ConfigError(f"{where}: 必须是一个表")
+        raise ConfigError(f"{spot}: 必须是一个表")
 
     unknown = sorted(set(raw) - _PROVIDER_KEYS)
     if unknown:
+        hint = ""
+        if "models" in unknown:
+            hint = '；模型现在写在独立的 [models."provider/模型 id"] 表里'
         raise ConfigError(
-            f"{where}: 未知字段 {', '.join(unknown)}（可用: {', '.join(sorted(_PROVIDER_KEYS))}）"
+            f"{spot}: 未知字段 {', '.join(unknown)}"
+            f"（可用: {', '.join(sorted(_PROVIDER_KEYS))}）{hint}"
         )
 
     draft = providers.get(provider_id)
     if draft is None:
-        draft = _ProviderDraft(source=str(path))
+        draft = _ProviderDraft(source=where)
         providers[provider_id] = draft
     elif _PROVIDER_KEYS & set(raw):
         # 有字段被这份文件改写过，构建期的错误就该指到这里。
-        draft.source = str(path)
+        draft.source = where
 
     if "base_url" in raw:
-        draft.base_url = _non_empty_text(raw["base_url"], where=f"{where}.base_url")
+        draft.base_url = _non_empty_text(raw["base_url"], where=f"{spot}.base_url")
     if "env_key" in raw:
-        draft.env_key = _non_empty_text(raw["env_key"], where=f"{where}.env_key")
+        draft.env_key = _non_empty_text(raw["env_key"], where=f"{spot}.env_key")
+    if "api_key" in raw:
+        draft.api_key = _non_empty_text(raw["api_key"], where=f"{spot}.api_key")
     if "max_tokens_field" in raw:
         draft.max_tokens_field = _as_max_tokens_field(
-            raw["max_tokens_field"], where=f"{where}.max_tokens_field"
+            raw["max_tokens_field"], where=f"{spot}.max_tokens_field"
         )
     if "discover" in raw:
-        value = raw["discover"]
-        if not isinstance(value, bool):
-            raise ConfigError(f"{where}.discover: 必须是 true 或 false")
-        draft.discover = value
+        draft.discover = _as_bool(raw["discover"], where=f"{spot}.discover")
     if "discover_context_window" in raw:
         draft.discover_context_window = _positive_int(
-            raw["discover_context_window"], where=f"{where}.discover_context_window"
+            raw["discover_context_window"], where=f"{spot}.discover_context_window"
         )
     if "discover_max_tokens" in raw:
         draft.discover_max_tokens = _positive_int(
-            raw["discover_max_tokens"], where=f"{where}.discover_max_tokens"
+            raw["discover_max_tokens"], where=f"{spot}.discover_max_tokens"
         )
 
-    raw_models = raw.get("models")
-    if raw_models is None:
-        return
-    if not isinstance(raw_models, list):
-        raise ConfigError(f"{where}.models: 必须是模型表数组（[[providers.{provider_id}.models]]）")
-    for index, raw_model in enumerate(raw_models):
-        _merge_model(draft, raw_model, where=f"{where}.models[{index}]", source=path)
 
-
-def _merge_model(draft: _ProviderDraft, raw: JsonValue, *, where: str, source: Path) -> None:
+def _merge_model(
+    spec: str, raw: JsonValue, *, where: str, models: dict[tuple[str, str], _ModelDraft]
+) -> None:
+    provider_id, separator, model_id = spec.partition("/")
+    if not separator or not provider_id or not model_id:
+        raise ConfigError(
+            f'{where}: 模型键要写成 "provider/模型 id"，收到 {spec!r}'
+            '（例如 [models."deepseek/deepseek-flash"]）'
+        )
+    spot = f'{where}: models."{spec}"'
     if not isinstance(raw, dict):
-        raise ConfigError(f"{where}: 必须是一个表")
+        raise ConfigError(f"{spot}: 必须是一个表")
     unknown = sorted(set(raw) - _MODEL_KEYS)
     if unknown:
         raise ConfigError(
-            f"{where}: 未知字段 {', '.join(unknown)}（可用: {', '.join(sorted(_MODEL_KEYS))}）"
+            f"{spot}: 未知字段 {', '.join(unknown)}（可用: {', '.join(sorted(_MODEL_KEYS))}）"
         )
-    if "id" not in raw:
-        raise ConfigError(f"{where}.id: 必填（发给端点的模型名）")
-    model_id = _non_empty_text(raw["id"], where=f"{where}.id")
 
-    model = draft.find_model(model_id)
-    if model is None:
-        model = _ModelDraft(id=model_id, source=str(source))
-        draft.models.append(model)
+    key = (provider_id, model_id)
+    draft = models.get(key)
+    if draft is None:
+        draft = _ModelDraft(provider_id=provider_id, id=model_id, source=where)
+        models[key] = draft
     else:
-        model.source = str(source)
+        draft.source = where
 
     if "name" in raw:
-        model.name = _non_empty_text(raw["name"], where=f"{where}.name")
+        draft.name = _non_empty_text(raw["name"], where=f"{spot}.name")
     if "context_window" in raw:
-        model.context_window = _positive_int(raw["context_window"], where=f"{where}.context_window")
+        draft.context_window = _positive_int(raw["context_window"], where=f"{spot}.context_window")
     if "max_tokens" in raw:
-        model.max_tokens = _positive_int(raw["max_tokens"], where=f"{where}.max_tokens")
+        draft.max_tokens = _positive_int(raw["max_tokens"], where=f"{spot}.max_tokens")
     if "input" in raw:
-        model.input = _as_modalities(raw["input"], where=f"{where}.input")
+        draft.input = _as_modalities(raw["input"], where=f"{spot}.input")
     if "reasoning" in raw:
-        value = raw["reasoning"]
-        if not isinstance(value, bool):
-            raise ConfigError(f"{where}.reasoning: 必须是 true 或 false")
-        model.reasoning = value
+        draft.reasoning = _as_bool(raw["reasoning"], where=f"{spot}.reasoning")
     if "thinking_levels" in raw:
-        model.thinking_levels = _as_thinking_levels(
-            raw["thinking_levels"], where=f"{where}.thinking_levels"
+        draft.thinking_levels = _as_thinking_levels(
+            raw["thinking_levels"], where=f"{spot}.thinking_levels"
         )
-    if "cost" in raw:
-        model.cost.update(_as_cost(raw["cost"], where=f"{where}.cost"))
-
-
-def _merge_defaults(raw: Mapping[str, JsonValue], *, path: Path, defaults: _Defaults) -> None:
-    unknown = sorted(set(raw) - _DEFAULT_KEYS)
-    if unknown:
-        raise ConfigError(
-            f"{path}: defaults 里的未知字段 {', '.join(unknown)}"
-            f"（可用: {', '.join(sorted(_DEFAULT_KEYS))}）"
-        )
-    if "model" in raw:
-        defaults.model = _non_empty_text(raw["model"], where=f"{path}: defaults.model")
-    if "thinking" in raw:
-        defaults.thinking = _as_thinking_level(raw["thinking"], where=f"{path}: defaults.thinking")
+    for part in _COST_PARTS:
+        field_name = f"cost_{part}"
+        if field_name in raw:
+            draft.cost[part] = _as_cost(raw[field_name], where=f"{spot}.{field_name}")
 
 
 def _merge_retry(
-    document: Mapping[str, JsonValue], *, path: Path, retry: RetrySettings
+    document: Mapping[str, JsonValue], *, where: str, retry: RetrySettings
 ) -> RetrySettings:
     """``[retry]`` 逐字段覆盖。写错的字段在装配之前就报错，不留到第一次请求失败。"""
     raw = document.get("retry", {})
     if not isinstance(raw, dict):
-        raise ConfigError(f"{path}: retry 必须是一个表")
+        raise ConfigError(f"{where}: retry 必须是一个表")
     unknown = sorted(set(raw) - _RETRY_KEYS)
     if unknown:
         raise ConfigError(
-            f"{path}: retry 里的未知字段 {', '.join(unknown)}"
+            f"{where}: retry 里的未知字段 {', '.join(unknown)}"
             f"（可用: {', '.join(sorted(_RETRY_KEYS))}）"
         )
-    where = f"{path}: retry"
+    spot = f"{where}: retry"
     enabled = retry.enabled
     max_retries = retry.max_retries
     base_delay_ms = retry.base_delay_ms
     max_agent_delay_ms = retry.max_agent_delay_ms
     if "enabled" in raw:
-        value = raw["enabled"]
-        if not isinstance(value, bool):
-            raise ConfigError(f"{where}.enabled: 必须是 true 或 false")
-        enabled = value
+        enabled = _as_bool(raw["enabled"], where=f"{spot}.enabled")
     if "max_retries" in raw:
-        max_retries = _non_negative_int(raw["max_retries"], where=f"{where}.max_retries")
+        max_retries = _non_negative_int(raw["max_retries"], where=f"{spot}.max_retries")
     if "base_delay_ms" in raw:
-        base_delay_ms = _non_negative_int(raw["base_delay_ms"], where=f"{where}.base_delay_ms")
+        base_delay_ms = _non_negative_int(raw["base_delay_ms"], where=f"{spot}.base_delay_ms")
     if "max_agent_delay_ms" in raw:
         max_agent_delay_ms = _positive_int(
-            raw["max_agent_delay_ms"], where=f"{where}.max_agent_delay_ms"
+            raw["max_agent_delay_ms"], where=f"{spot}.max_agent_delay_ms"
         )
     return RetrySettings(
         enabled=enabled,
@@ -664,6 +780,161 @@ def _merge_retry(
         base_delay_ms=base_delay_ms,
         max_agent_delay_ms=max_agent_delay_ms,
     )
+
+
+# ----------------------------------------------------------------- 环境变量
+
+
+def _apply_env(
+    env: Mapping[str, str],
+    *,
+    defaults: _Defaults,
+    retry: RetrySettings,
+    compaction: CompactionSettings,
+) -> tuple[_Defaults, RetrySettings, CompactionSettings, tuple[str, ...]]:
+    """把环境变量压到文件之上。返回新值与生效的变量名。
+
+    空字符串视为"没有设置"：``BRAID_MODEL=`` 这种写法在 shell 脚本里很常见，
+    它表达的是"这次不覆盖"，而不是"默认模型叫空字符串"。
+    """
+    applied: list[str] = []
+
+    raw_model = _env_text(env, ENV_MODEL)
+    if raw_model is not None:
+        defaults.model = raw_model
+        defaults.model_source = f"环境变量 {ENV_MODEL}"
+        applied.append(ENV_MODEL)
+
+    raw_thinking = _env_text(env, ENV_THINKING)
+    if raw_thinking is not None:
+        defaults.thinking = _as_thinking_level(raw_thinking, where=f"环境变量 {ENV_THINKING}")
+        defaults.thinking_source = f"环境变量 {ENV_THINKING}"
+        applied.append(ENV_THINKING)
+
+    raw_retry_enabled = _env_text(env, ENV_RETRY_ENABLED)
+    if raw_retry_enabled is not None:
+        retry = replace_retry(
+            retry, enabled=_as_env_bool(raw_retry_enabled, where=f"环境变量 {ENV_RETRY_ENABLED}")
+        )
+        applied.append(ENV_RETRY_ENABLED)
+
+    raw_max_retries = _env_text(env, ENV_RETRY_MAX_RETRIES)
+    if raw_max_retries is not None:
+        retry = replace_retry(
+            retry,
+            max_retries=_as_env_int(
+                raw_max_retries, where=f"环境变量 {ENV_RETRY_MAX_RETRIES}", allow_zero=True
+            ),
+        )
+        applied.append(ENV_RETRY_MAX_RETRIES)
+
+    raw_base_delay = _env_text(env, ENV_RETRY_BASE_DELAY_MS)
+    if raw_base_delay is not None:
+        retry = replace_retry(
+            retry,
+            base_delay_ms=_as_env_int(
+                raw_base_delay, where=f"环境变量 {ENV_RETRY_BASE_DELAY_MS}", allow_zero=True
+            ),
+        )
+        applied.append(ENV_RETRY_BASE_DELAY_MS)
+
+    raw_agent_delay = _env_text(env, ENV_RETRY_MAX_AGENT_DELAY_MS)
+    if raw_agent_delay is not None:
+        retry = replace_retry(
+            retry,
+            max_agent_delay_ms=_as_env_int(
+                raw_agent_delay, where=f"环境变量 {ENV_RETRY_MAX_AGENT_DELAY_MS}", allow_zero=False
+            ),
+        )
+        applied.append(ENV_RETRY_MAX_AGENT_DELAY_MS)
+
+    raw_compaction_enabled = _env_text(env, ENV_COMPACTION_ENABLED)
+    if raw_compaction_enabled is not None:
+        compaction = replace_compaction(
+            compaction,
+            enabled=_as_env_bool(
+                raw_compaction_enabled, where=f"环境变量 {ENV_COMPACTION_ENABLED}"
+            ),
+        )
+        applied.append(ENV_COMPACTION_ENABLED)
+
+    raw_reserve = _env_text(env, ENV_COMPACTION_RESERVE_TOKENS)
+    if raw_reserve is not None:
+        compaction = replace_compaction(
+            compaction,
+            reserve_tokens=_as_env_int(
+                raw_reserve, where=f"环境变量 {ENV_COMPACTION_RESERVE_TOKENS}", allow_zero=False
+            ),
+        )
+        applied.append(ENV_COMPACTION_RESERVE_TOKENS)
+
+    raw_keep_recent = _env_text(env, ENV_COMPACTION_KEEP_RECENT_TOKENS)
+    if raw_keep_recent is not None:
+        compaction = replace_compaction(
+            compaction,
+            keep_recent_tokens=_as_env_int(
+                raw_keep_recent,
+                where=f"环境变量 {ENV_COMPACTION_KEEP_RECENT_TOKENS}",
+                allow_zero=False,
+            ),
+        )
+        applied.append(ENV_COMPACTION_KEEP_RECENT_TOKENS)
+
+    return defaults, retry, compaction, tuple(applied)
+
+
+def replace_retry(
+    settings: RetrySettings,
+    *,
+    enabled: bool | None = None,
+    max_retries: int | None = None,
+    base_delay_ms: int | None = None,
+    max_agent_delay_ms: int | None = None,
+) -> RetrySettings:
+    """按字段替换重试设置；``None`` 表示保留原值。"""
+    return RetrySettings(
+        enabled=settings.enabled if enabled is None else enabled,
+        max_retries=settings.max_retries if max_retries is None else max_retries,
+        base_delay_ms=settings.base_delay_ms if base_delay_ms is None else base_delay_ms,
+        max_agent_delay_ms=(
+            settings.max_agent_delay_ms if max_agent_delay_ms is None else max_agent_delay_ms
+        ),
+    )
+
+
+def replace_compaction(
+    settings: CompactionSettings,
+    *,
+    enabled: bool | None = None,
+    reserve_tokens: int | None = None,
+    keep_recent_tokens: int | None = None,
+) -> CompactionSettings:
+    """按字段替换压缩设置；``None`` 表示保留原值。"""
+    return CompactionSettings(
+        enabled=settings.enabled if enabled is None else enabled,
+        reserve_tokens=settings.reserve_tokens if reserve_tokens is None else reserve_tokens,
+        keep_recent_tokens=(
+            settings.keep_recent_tokens if keep_recent_tokens is None else keep_recent_tokens
+        ),
+    )
+
+
+def _env_text(env: Mapping[str, str], name: str) -> str | None:
+    value = env.get(name)
+    if value is None or not value.strip():
+        return None
+    return value.strip()
+
+
+def _as_env_int(raw: str, *, where: str, allow_zero: bool) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{where}: 必须是整数，收到 {raw!r}") from exc
+    if value < 0 or (value == 0 and not allow_zero):
+        bound = "非负整数" if allow_zero else "正整数"
+        raise ConfigError(f"{where}: 必须是{bound}，收到 {raw!r}")
+    return value
 
 
 # ------------------------------------------------------------------ 值校验
@@ -688,6 +959,23 @@ def _non_negative_int(value: JsonValue, *, where: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ConfigError(f"{where}: 必须是非负整数")
     return value
+
+
+def _as_bool(value: JsonValue, *, where: str) -> bool:
+    """配置文件里的布尔字段。TOML 有真布尔类型，写成字符串一律报错。"""
+    if not isinstance(value, bool):
+        raise ConfigError(f"{where}: 必须是 true 或 false，收到 {value!r}")
+    return value
+
+
+def _as_env_bool(raw: str, *, where: str) -> bool:
+    """环境变量里的布尔字段。它只有字符串形态，所以另外认 1/0、yes/no、on/off。"""
+    lowered = raw.strip().lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    raise ConfigError(f"{where}: 只接受 true/false（或 1/0、yes/no、on/off），收到 {raw!r}")
 
 
 def _as_modalities(value: JsonValue, *, where: str) -> list[ModelInput]:
@@ -733,33 +1021,34 @@ def _as_thinking_levels(value: JsonValue, *, where: str) -> list[ModelThinkingLe
     return levels
 
 
-def _as_cost(value: JsonValue, *, where: str) -> dict[str, float]:
-    if not isinstance(value, dict):
-        raise ConfigError(f"{where}: 必须是一个表")
-    unknown = sorted(set(value) - set(_COST_FIELDS))
-    if unknown:
-        raise ConfigError(
-            f"{where}: 未知字段 {', '.join(unknown)}（可用: {', '.join(_COST_FIELDS)}）"
-        )
-    cost: dict[str, float] = {}
-    for key, item in value.items():
-        if isinstance(item, bool) or not isinstance(item, int | float):
-            raise ConfigError(f"{where}.{key}: 必须是非负数字（美元 / 百万 token）")
-        if item < 0:
-            raise ConfigError(f"{where}.{key}: 必须是非负数字（美元 / 百万 token）")
-        cost[key] = float(item)
-    return cost
+def _as_cost(value: JsonValue, *, where: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ConfigError(f"{where}: 必须是非负数字（美元 / 百万 token）")
+    if value < 0:
+        raise ConfigError(f"{where}: 必须是非负数字（美元 / 百万 token）")
+    return float(value)
 
 
 # ------------------------------------------------------------------- 构建
 
 
-def _build_catalog(
+def _build_config(
+    *,
     providers: Mapping[str, _ProviderDraft],
+    models: Mapping[tuple[str, str], _ModelDraft],
     defaults: _Defaults,
-    sources: Sequence[str],
     retry: RetrySettings,
-) -> ModelCatalog:
+    compaction: CompactionSettings,
+    sources: tuple[str, ...],
+    env_overrides: tuple[str, ...],
+) -> AgentConfig:
+    for (provider_id, model_id), draft in models.items():
+        if provider_id not in providers:
+            raise ConfigError(
+                f'{draft.source}: models."{provider_id}/{model_id}" 的 provider '
+                f"{provider_id} 没有声明（先写 [providers.{provider_id}]）"
+            )
+
     entries: list[ProviderEntry] = []
     for provider_id, draft in providers.items():
         where = f"{draft.source}: providers.{provider_id}"
@@ -767,34 +1056,50 @@ def _build_catalog(
             raise ConfigError(
                 f"{where}.base_url: 必填（端点的根地址，例如 https://api.deepseek.com/v1）"
             )
-        if not draft.models:
-            raise ConfigError(f"{where}.models: 至少要声明一个模型")
+        if draft.api_key is not None and not is_local_endpoint(draft.base_url):
+            raise ConfigError(
+                f"{where}.api_key: 静态密钥只允许用于本机端点"
+                f"（{', '.join(sorted(LOCAL_ENDPOINT_HOSTS))}）；远端端点请改用 env_key，"
+                f"或运行 `braid auth login {provider_id}` 把密钥写进系统钥匙串"
+            )
+        provider_models = tuple(
+            _build_model(provider_id, model_draft)
+            for (owner, _), model_draft in models.items()
+            if owner == provider_id
+        )
+        if not provider_models:
+            raise ConfigError(f'{where}: 至少要声明一个模型（[models."{provider_id}/<模型 id>"]）')
         entries.append(
             ProviderEntry(
                 id=provider_id,
                 base_url=draft.base_url,
                 env_key=draft.env_key,
                 max_tokens_field=draft.max_tokens_field,
-                models=tuple(_build_model(provider_id, model) for model in draft.models),
+                models=provider_models,
+                api_key=draft.api_key,
                 discover=draft.discover,
                 discover_context_window=draft.discover_context_window,
                 discover_max_tokens=draft.discover_max_tokens,
             )
         )
 
-    catalog = ModelCatalog(
+    config = AgentConfig(
         providers=tuple(entries),
         default_model=defaults.model,
         default_thinking=defaults.thinking,
-        sources=tuple(sources),
+        default_model_source=defaults.model_source,
+        default_thinking_source=defaults.thinking_source,
         retry=retry,
+        compaction=compaction,
+        sources=sources,
+        env_overrides=env_overrides,
     )
-    _check_default_model(catalog)
-    return catalog
+    _check_default_model(config)
+    return config
 
 
 def _build_model(provider_id: str, draft: _ModelDraft) -> Model:
-    where = f"{draft.source}: providers.{provider_id}.models.{draft.id}"
+    where = f'{draft.source}: models."{provider_id}/{draft.id}"'
     if draft.context_window is None:
         raise ConfigError(f"{where}.context_window: 必填（这个模型能读多少 token）")
     if draft.max_tokens is None:
@@ -825,40 +1130,48 @@ def _build_model(provider_id: str, draft: _ModelDraft) -> Model:
     )
 
 
-def _check_default_model(catalog: ModelCatalog) -> None:
+def _check_default_model(config: AgentConfig) -> None:
     """默认模型必须真的在目录里。写错一个字母不该等到第一次提问才发现。"""
-    if catalog.default_model is None:
+    if config.default_model is None:
         return
-    provider_id, _, model_id = catalog.default_model.partition("/")
+    provider_id, _, model_id = config.default_model.partition("/")
     if not model_id:
         raise ConfigError(
-            f"defaults.model 要写成 provider/id，收到 {catalog.default_model!r}"
-            f"（可用: {', '.join(catalog.model_specs())}）"
+            f"default_model 要写成 provider/id，收到 {config.default_model!r}"
+            f"（可用: {', '.join(config.model_specs())}）"
         )
-    if catalog.find(provider_id, model_id) is None:
+    if config.find(provider_id, model_id) is None:
         raise ConfigError(
-            f"defaults.model 里的 {catalog.default_model} 不在模型目录里"
-            f"（可用: {', '.join(catalog.model_specs())}）"
+            f"default_model 里的 {config.default_model} 不在模型目录里"
+            f"（可用: {', '.join(config.model_specs())}）"
         )
+
+
+def is_local_endpoint(base_url: str) -> bool:
+    """``base_url`` 是否指向本机。静态密钥的准入判据。"""
+    host = urlsplit(base_url).hostname
+    return host is not None and host in LOCAL_ENDPOINT_HOSTS
 
 
 # ------------------------------------------------------------------- 运行时
 
 
-def create_models(catalog: ModelCatalog, *, clock: Clock) -> Models:
+def create_models(config: AgentConfig, *, clock: Clock, auth: AuthResolver | None = None) -> Models:
     """把目录变成运行时注册表：一家端点一个 :class:`OpenAICompatProvider`。
 
-    ``faux`` 不在这里：它由 CLI 按 ``--script`` 注册，属于测试入口。
+    ``faux`` 不在这里：它由 CLI 按 ``--script`` 注册，属于测试入口。``auth`` 缺省
+    只读环境变量；产品装配传入 :class:`~braid_coding_agent.credentials.Credentials`
+    的解析链，钥匙串与配置里的静态值才会参与。
     """
-    models = Models(clock=clock)
-    for entry in catalog.providers:
+    models = Models(auth=auth if auth is not None else EnvAuthResolver(), clock=clock)
+    for entry in config.providers:
         models.set_provider(
             OpenAICompatProvider(
                 OpenAICompatConfig(
                     base_url=entry.base_url, max_tokens_field=entry.max_tokens_field
                 ),
                 provider_id=entry.id,
-                env_keys=(entry.env_key,) if entry.env_key else (),
+                env_keys=entry.credential_names,
                 models=entry.models,
                 clock=clock,
             )
@@ -867,18 +1180,24 @@ def create_models(catalog: ModelCatalog, *, clock: Clock) -> Models:
 
 
 __all__ = [
+    "BUILTIN_SOURCE",
     "CONFIG_FILE_NAME",
     "DEFAULT_RETRY_BASE_DELAY_MS",
     "DEFAULT_RETRY_ENABLED",
     "DEFAULT_RETRY_MAX_AGENT_DELAY_MS",
     "DEFAULT_RETRY_MAX_RETRIES",
+    "ENV_VARS",
+    "LOCAL_ENDPOINT_HOSTS",
     "MODEL_API",
     "PROJECT_CONFIG_DIR",
+    "AgentConfig",
     "ConfigError",
     "MaxTokensField",
-    "ModelCatalog",
     "ProviderEntry",
     "RetrySettings",
     "create_models",
-    "load_model_catalog",
+    "is_local_endpoint",
+    "load_config",
+    "replace_compaction",
+    "replace_retry",
 ]

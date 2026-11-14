@@ -30,7 +30,7 @@ DeepSeek 全都给，OpenAI 只给 id 与 ``created``。缺什么就按下面的
 
 目录里写着的模型永远优先。同一个 ``provider/id`` 已经存在时，端点那份被丢掉——用户显式
 写下的数值是他对端点的判断，不该被一次刷新改回去。新 id 追加在该 provider 名下的末尾，
-并登记进 :attr:`~braid_coding_agent.config.ModelCatalog.discovered`，``/models`` 据此标出
+并登记进 :attr:`~braid_coding_agent.config.AgentConfig.discovered`，``/models`` 据此标出
 "这条是刷出来的"。
 """
 
@@ -38,7 +38,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
 import time
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -49,7 +48,8 @@ import httpx
 from braid_ai import Model, ModelCost
 from braid_ai.models import EXTENDED_THINKING_LEVELS
 from braid_ai.types import JsonValue, ModelInput, ModelThinkingLevel
-from braid_coding_agent.config import MODEL_API, ModelCatalog, ProviderEntry
+from braid_coding_agent.config import MODEL_API, AgentConfig, ProviderEntry
+from braid_coding_agent.credentials import Credentials
 
 #: 缓存文件（相对 agent dir）。
 CACHE_FILE_NAME = "models-cache.json"
@@ -110,12 +110,12 @@ class RefreshReport:
 # ------------------------------------------------------------------- 缓存
 
 
-def merge_cached(catalog: ModelCatalog, *, agent_dir: Path) -> ModelCatalog:
+def merge_cached(config: AgentConfig, *, agent_dir: Path) -> AgentConfig:
     """把缓存里刷出来的模型并进目录。缓存不存在或读不懂时原样返回。"""
     cached = _read_cache(agent_dir / CACHE_FILE_NAME)
     if not cached:
-        return catalog
-    return _merge(catalog, cached)
+        return config
+    return _merge(config, cached)
 
 
 def _read_cache(path: Path) -> dict[str, tuple[Model, ...]]:
@@ -208,15 +208,17 @@ def _write_cache(path: Path, models: Mapping[str, Sequence[Model]], *, fetched_a
 
 
 async def refresh_catalog(
-    catalog: ModelCatalog,
+    config: AgentConfig,
     *,
     agent_dir: Path,
+    credentials: Credentials,
     client: httpx.AsyncClient | None = None,
-) -> tuple[ModelCatalog, RefreshReport]:
+) -> tuple[AgentConfig, RefreshReport]:
     """拉取每个 ``discover`` 端点的模型清单，写缓存并返回合并后的目录。
 
-    只处理 ``discover = true`` 的 provider；凭证按 ``env_key`` 从进程环境取，取不到就跳过
-    并写明。端点错误不影响其余 provider，也不中断进程——这是元数据，不是用户正在等的回答。
+    只处理 ``discover = true`` 的 provider；凭证走 :class:`Credentials` 的同一条链
+    （环境变量 → 系统钥匙串 → 配置静态值），取不到就跳过并写明原因。端点错误不影响
+    其余 provider，也不中断进程——这是元数据，不是用户正在等的回答。
     """
     cache_path = agent_dir / CACHE_FILE_NAME
     cached = _read_cache(cache_path)
@@ -225,16 +227,16 @@ async def refresh_catalog(
     updates: dict[str, tuple[Model, ...]] = dict(cached)
 
     async with _client_scope(client) as http:
-        for entry in catalog.providers:
+        for entry in config.providers:
             if not entry.discover:
                 continue
-            result, models = await _refresh_provider(http, entry)
+            result, models = await _refresh_provider(http, entry, credentials=credentials)
             results.append(result)
             if models is not None:
                 updates[entry.id] = tuple(models)
 
     _write_cache(cache_path, updates, fetched_at=fetched_at)
-    merged = _merge(catalog, updates)
+    merged = _merge(config, updates)
     return merged, RefreshReport(providers=tuple(results), cache_path=str(cache_path))
 
 
@@ -249,15 +251,16 @@ async def _client_scope(client: httpx.AsyncClient | None) -> AsyncGenerator[http
 
 
 async def _refresh_provider(
-    client: httpx.AsyncClient, entry: ProviderEntry
+    client: httpx.AsyncClient, entry: ProviderEntry, *, credentials: Credentials
 ) -> tuple[ProviderRefresh, list[Model] | None]:
     """拉一家端点。返回 ``(结果, 端点给的模型清单或 None)``。
 
     ``None`` 表示"这次没拿到可用清单"，缓存里原有的条目保持不动。
     """
-    api_key = os.environ.get(entry.env_key) if entry.env_key else None
-    if entry.env_key and not api_key:
-        return ProviderRefresh(entry.id, notes=(f"跳过：环境变量 {entry.env_key} 没有设置",)), None
+    status = credentials.status(entry.id)
+    if not status.available:
+        return ProviderRefresh(entry.id, notes=(f"跳过：{status.detail}",)), None
+    api_key = credentials.secret(entry.id)
 
     url = f"{entry.base_url.rstrip('/')}/models"
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
@@ -338,18 +341,18 @@ def _build_model(
     )
 
 
-def _merge(catalog: ModelCatalog, cached: Mapping[str, Sequence[Model]]) -> ModelCatalog:
+def _merge(config: AgentConfig, cached: Mapping[str, Sequence[Model]]) -> AgentConfig:
     """目录优先，缓存里多出来的 id 追加到对应 provider 末尾。"""
-    discovered: set[str] = set(catalog.discovered)
+    discovered: set[str] = set(config.discovered)
     providers: list[ProviderEntry] = []
-    for entry in catalog.providers:
+    for entry in config.providers:
         extra = tuple(model for model in cached.get(entry.id, ()) if entry.find(model.id) is None)
         if not extra:
             providers.append(entry)
             continue
         providers.append(replace(entry, models=entry.models + extra))
         discovered.update(f"{entry.id}/{model.id}" for model in extra)
-    return replace(catalog, providers=tuple(providers), discovered=frozenset(discovered))
+    return replace(config, providers=tuple(providers), discovered=frozenset(discovered))
 
 
 # ------------------------------------------------------------------ 取值

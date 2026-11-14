@@ -4,6 +4,8 @@
 braid                            开启交互会话
 braid "任务"                     开启交互会话，启动时先执行任务
 braid -p ["任务"]                非交互式单发（不给任务时从 stdin 读取）
+braid models [--refresh]         列出模型目录、价格与凭证来源
+braid auth status|login|logout   管理系统钥匙串里的 API Key
 braid [options] [--] [@files...] [message...]
   -p, --print                  非交互式单发：处理完提示就退出
   --repl                       交互模式（显式指定；不给模式时默认就是交互）
@@ -14,6 +16,7 @@ braid [options] [--] [@files...] [message...]
   --max-tokens N               单次回答的输出 token 上限（默认取模型目录值）
   --no-retry                   关闭自动重试（默认开启，最多 3 次）
   --max-retries N              自动重试次数上限（默认 3，0 等于关闭）
+  --config PATH                额外配置文件（可重复，后者覆盖前者）
   --session PATH               恢复指定会话文件
   --no-session                 不落盘（内存会话）
   --session-dir DIR            会话目录（默认 ~/.braid/agent/sessions/--cwd编码--）
@@ -82,6 +85,36 @@ braid [options] [--] [@files...] [message...]
 压缩摘要不走这条路径：摘要请求不设 ``max_tokens``（见
 :mod:`braid_coding_agent.compaction.summarize`），它要用满模型自己的输出上限。
 
+## 配置层级
+
+行为不再由命令行参数单独决定。启动时依次读全局、项目与 ``--config`` 三处文件，
+再叠一层环境变量，命令行参数最后压上去：
+
+```text
+内置默认值 → ~/.braid/agent/config.toml → <cwd>/.braid/config.toml
+           → --config PATH（可重复）→ 环境变量 → 命令行
+```
+
+合并由 :func:`braid_coding_agent.config.load_config` 一次完成，产物
+:class:`~braid_coding_agent.config.AgentConfig` 在启动时构造一次，之后四种模式都读
+同一个对象（``AgentSession.config``）。运行中不重读文件：中途改过的配置会让两个
+回合的压缩阈值与重试次数互相矛盾，而用户看到的只是"回答突然变了"。
+
+配置写错一律停在装配之前：未知字段、非法的数字、默认模型不在目录里，都会以退出码 1
+和一条带文件路径与键名的消息结束。命令行参数与环境的完整说明见
+:mod:`braid_coding_agent.config` 的模块文档。
+
+## 凭证
+
+```text
+StreamOptions(api_key=...) → 环境变量 → 系统钥匙串 → 配置里的 api_key（只限本机端点）
+```
+
+产品层不提供 ``--api-key``：它会出现在 ``ps`` 与 shell 历史里。交互式用户跑
+``braid auth login <provider>``，Key 进系统钥匙串（服务名 ``braid``，账户名是
+provider id）；``braid auth status`` 看每个 provider 的来源，``braid auth logout``
+删除。``/models`` 与 ``braid models`` 会标出"这个 provider 现在没有凭证，原因是什么"。
+
 ## 自动重试
 
 产品装配默认启用 ``RetryPolicy(enabled=True, max_retries=3, base_delay_ms=2000,
@@ -106,16 +139,16 @@ max_agent_delay_ms=60000)``。库层的
 
 ## 模型目录
 
-目录由 :mod:`braid_coding_agent.config` 提供：内置 DeepSeek 与 OpenAI 两条已验证条目，
-再叠加 ``~/.braid/agent/config.toml``（全局）与 ``<cwd>/.braid/config.toml``（项目），
-后者按字段覆盖前者。凭证由 ``EnvAuthResolver`` 从进程环境读取
-（``uv run --env-file .env``），provider 条目里的 ``env_key`` 声明读哪个变量。
+目录由 :mod:`braid_coding_agent.config` 提供：内置 DeepSeek 与 OpenAI 两组已验证条目，
+再叠加全局、项目与 ``--config`` 三处 ``config.toml`` 的同名字段。凭证按
+"环境变量 → 系统钥匙串 → 配置里的静态值" 解析（见 :mod:`braid_coding_agent.credentials`），
+``uv run --env-file .env`` 只是把环境变量那一层填上。
 
 ``--model`` 接受三种写法：``provider/id`` 直接定位；裸 id 搭配 ``--provider``；
 裸 id 单独给出时在整份目录里查找，命中多家就报错而不是猜。错误消息列出全部可选模型。
 
-``--thinking`` 没给时取配置里 ``[defaults] thinking``，再没有就是 ``off``；
-``--model`` 没给时取 ``[defaults] model``，再没有就是 ``faux/faux-1``。
+``--thinking`` 没给时取配置里的 ``default_thinking``，再没有就是 ``off``；
+``--model`` 没给时取 ``default_model``，再没有就是 ``faux/faux-1``。
 
 ``--refresh-models`` 访问开了 ``discover`` 的端点的 ``GET /models``，把清单写进
 ``<agent dir>/models-cache.json`` 并标成"端点刷新"。不带这个参数时缓存照常读——
@@ -170,13 +203,16 @@ from braid_ai.types import (
     TranscriptContext,
 )
 from braid_ai.utils.clock import Clock
-from braid_coding_agent.compaction.prepare import DEFAULT_COMPACTION_SETTINGS
+from braid_coding_agent.commands import CommandError
+from braid_coding_agent.commands.auth import run as run_auth_command
+from braid_coding_agent.commands.models import run as run_models_command
 from braid_coding_agent.config import (
     ConfigError,
     RetrySettings,
     create_models,
-    load_model_catalog,
+    load_config,
 )
+from braid_coding_agent.credentials import Credentials
 from braid_coding_agent.discovery import merge_cached, refresh_catalog
 from braid_coding_agent.extensions import ExtensionError, ExtensionLoadError, ExtensionRunner
 from braid_coding_agent.mcp import McpRuntime, load_mcp_config
@@ -227,6 +263,8 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
   braid "任务"             开启交互会话，启动时先执行任务
   braid -p                 非交互式启动，任务从 stdin 读取
   braid -p "任务"          非交互式执行任务，输出后退出
+  braid models             列出模型目录、价格与凭证来源
+  braid auth status        查看每个 provider 的凭证来源（login / logout 见 braid auth -h）
 
 用法:
   braid [options] [--] [@files...] [message...]
@@ -243,6 +281,7 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
   --max-turns N            单次 run 的回合上限（默认 200，超限以错误结束）
   --no-retry               关闭自动重试（默认开启，最多 3 次）
   --max-retries N          自动重试次数上限（默认 3，0 等于关闭）
+  --config PATH            额外配置文件（可重复，按给出顺序后者覆盖前者）
   --session PATH           恢复指定会话文件并继续
   --no-session             不写会话文件
   --session-dir DIR        会话存储目录
@@ -277,16 +316,16 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
   python -m braid_coding_agent.cli --mode json "hello" --model faux/faux-1 \\
       --script fixtures/scripts/hello.json --no-session
 
-  # 真实端点（需要 DEEPSEEK_API_KEY）
+  # 真实端点（需要 DEEPSEEK_API_KEY，或先跑 braid auth login deepseek）
   python -m braid_coding_agent.cli -p "用一句话介绍会话树。" \\
-      --model deepseek/deepseek-chat
+      --model deepseek/deepseek-flash
 
   # 带扩展（扩展可以加工具、改提示词、拦工具调用）
-  python -m braid_coding_agent.cli -p "现在几点？" --model deepseek/deepseek-chat \\
+  python -m braid_coding_agent.cli -p "现在几点？" --model deepseek/deepseek-flash \\
       --extension examples/extensions/clock_tool.py
 
   # 接 MCP 服务器（配置写在 ~/.braid/agent/mcp.json 或 .braid/mcp.json）
-  python -m braid_coding_agent.cli -p "用 add 算一下 3+4" --model deepseek/deepseek-chat \\
+  python -m braid_coding_agent.cli -p "用 add 算一下 3+4" --model deepseek/deepseek-flash \\
       --mcp fake
 
   # 交互式 REPL（离线 faux；stdin 是管道时逐行驱动）
@@ -294,7 +333,7 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
       --script fixtures/scripts/repl.json
 
   # 交互式 REPL（真实端点）
-  python -m braid_coding_agent.cli --repl --model deepseek/deepseek-chat
+  python -m braid_coding_agent.cli --repl --model deepseek/deepseek-flash
 
   # RPC（长驻；每条命令一行 JSON）
   printf '%s\\n' '{{"id":"1","type":"get_state"}}' | \\
@@ -331,6 +370,7 @@ class CliArgs:
     max_turns: int | None = None
     no_retry: bool = False
     max_retries: int | None = None
+    configs: list[str] = field(default_factory=list[str])
     session: str | None = None
     no_session: bool = False
     session_dir: str | None = None
@@ -446,6 +486,12 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
                 args.error(f'--max-retries requires a non-negative integer (got "{raw}")')
             else:
                 args.max_retries = int(raw)
+                i += 1
+        elif arg == "--config":
+            if i + 1 >= len(values):
+                args.error("--config requires a path")
+            else:
+                args.configs.append(values[i + 1])
                 i += 1
         elif arg == "--session":
             if i + 1 >= len(values):
@@ -783,6 +829,24 @@ class SessionBuilder(Protocol):
     def __call__(self, target: SessionManager, *, compaction: bool = False) -> AgentSession: ...
 
 
+#: 子命令名。出现在第一个位置时不由主解析器处理——``braid models`` 后面的东西
+#: 永远不是提示文本。
+SUBCOMMANDS = frozenset({"models", "auth"})
+
+
+async def _run_subcommand(argv: Sequence[str]) -> int:
+    """跑一个子命令。``CommandError`` 翻成 ``CliError``，退出码约定只有一份。"""
+    name = argv[0]
+    rest = list(argv[1:])
+    cwd = os.getcwd()
+    try:
+        if name == "models":
+            return await run_models_command(rest, agent_dir=_agent_dir(), cwd=cwd)
+        return run_auth_command(rest, agent_dir=_agent_dir(), cwd=cwd)
+    except CommandError as exc:
+        raise CliError(str(exc)) from exc
+
+
 #: 一次从 stdin 读多少字节。管道上 ``read1`` 有多少给多少，这个值只是上限。
 _STDIN_CHUNK = 65536
 
@@ -919,6 +983,9 @@ async def _connect_mcp(args: CliArgs, cwd: str) -> McpRuntime | None:
 
 async def run_cli(argv: Sequence[str]) -> int:
     """解析 → 装配 → 按模式跑。返回进程退出码。"""
+    # 子命令先分流：``braid models`` 后面的东西永远不是提示文本。
+    if argv and argv[0] in SUBCOMMANDS:
+        return await _run_subcommand(argv)
     args = parse_args(argv)
     if args.help:
         print(USAGE)
@@ -948,24 +1015,31 @@ async def run_cli(argv: Sequence[str]) -> int:
 
     cwd = os.path.abspath(args.cwd) if args.cwd else os.getcwd()
 
-    # ---- 模型目录：内置条目 + 全局 config.toml + 项目 config.toml。
+    # ---- 配置：内置默认值 + 全局 + 项目 + --config + 环境变量，在这里一次定稿。
     # 配置写错在装配之前停下：一条写错的 base_url 不该等到第一次提问才变成 404。
     try:
-        catalog = load_model_catalog(agent_dir=_agent_dir(), cwd=cwd)
+        config = load_config(
+            agent_dir=_agent_dir(),
+            cwd=cwd,
+            extra_files=tuple(Path(value) for value in args.configs),
+        )
     except ConfigError as exc:
         raise CliError(str(exc)) from exc
+    credentials = Credentials(config)
 
     # ---- 端点刷新：缓存是离线数据，启动时先并进来；--refresh-models 才联网。
     # 摘要写 stderr：stdout 是协议通道（JSON / RPC 模式）。
-    catalog = merge_cached(catalog, agent_dir=_agent_dir())
+    config = merge_cached(config, agent_dir=_agent_dir())
     if args.refresh_models:
-        catalog, report = await refresh_catalog(catalog, agent_dir=_agent_dir())
+        config, report = await refresh_catalog(
+            config, agent_dir=_agent_dir(), credentials=credentials
+        )
         for line in report.lines():
             print(line, file=sys.stderr)
 
     # ---- 自动重试：默认开启，配置与命令行参数在这里一次定稿。
     # build_session 是四种模式共用的闭包，/clear 与 new_session 也会复用这个策略。
-    retry_policy = _resolve_retry_policy(args, catalog.retry)
+    retry_policy = _resolve_retry_policy(args, config.retry)
 
     # ---- 恢复的会话要先打开：它记录的模型是"这次该用哪个"的最后一条依据。
     # 顺序是 --model → 会话记录 → 配置默认 → faux：命令行最优先，会话记录压过配置默认，
@@ -984,13 +1058,13 @@ async def run_cli(argv: Sequence[str]) -> int:
         if recorded is not None:
             recorded_spec = f"{recorded.provider}/{recorded.model_id}"
 
-    spec = args.model or recorded_spec or catalog.default_model or "faux/faux-1"
+    spec = args.model or recorded_spec or config.default_model or "faux/faux-1"
     # faux 走固定时钟：会话头与消息时间戳可复现。
     faux_clock = FakeClock(now=1760000000000, monotonic=0)
     clock: Clock = (
         faux_clock if args.script is not None or spec.startswith("faux/") else SystemClock()
     )
-    models = create_models(catalog, clock=clock)
+    models = create_models(config, clock=clock, auth=credentials.resolver())
     if args.script is not None:
         models.set_provider(_faux_provider(args.script, faux_clock))
 
@@ -1005,7 +1079,7 @@ async def run_cli(argv: Sequence[str]) -> int:
             f"--script 只对 faux/* 模型有效，收到了 {agent_model.provider}/{agent_model.id}"
         )
     thinking: ModelThinkingLevel = (
-        args.thinking if args.thinking is not None else (catalog.default_thinking or "off")
+        args.thinking if args.thinking is not None else (config.default_thinking or "off")
     )
 
     # ---- MCP 服务器：先连上，工具名才能进 --tools 白名单的校验。
@@ -1103,12 +1177,15 @@ async def run_cli(argv: Sequence[str]) -> int:
                 models=models,
                 prompt_builder=builder,
                 clock=clock,
-                # REPL 的会话活得更久，需要 /compact 与自动压缩；print 模式一次性
-                # 往返用不上，故不启用。
-                compaction_settings=DEFAULT_COMPACTION_SETTINGS if compaction else None,
+                # REPL 与 RPC 的会话活得更久，需要 /compact 与自动压缩；print 模式
+                # 一次性往返用不上，故不启用。阈值来自配置的 ``[compaction]``。
+                compaction_settings=config.compaction if compaction else None,
                 extensions=extension_runner,
                 tool_outputs=store,
                 retry_policy=retry_policy,
+                # 配置与凭证在启动时构造一次，界面读同一份，运行中不重读文件。
+                config=config,
+                credentials=credentials,
             )
 
         # ---- 会话：--session 恢复（上面已经打开）；--no-session 内存；默认按 cwd
@@ -1165,7 +1242,6 @@ async def run_cli(argv: Sequence[str]) -> int:
                 options=ReplOptions(width=style.width, color=style.color, theme=theme),
                 clock=clock,
                 mcp=mcp_runtime,
-                discovered=catalog.discovered,
             )
             file_text, _ = _load_file_args(args.file_args, cwd)
             parts = [part for part in (file_text, *args.messages) if part]

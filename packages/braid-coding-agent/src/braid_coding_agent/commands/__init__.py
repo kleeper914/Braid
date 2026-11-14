@@ -1,0 +1,46 @@
+"""``braid models`` 与 ``braid auth`` 两个子命令的公共部分。
+
+子命令在 ``run_cli`` 解析参数之前分流：``braid models`` 是"看目录"，``braid auth``
+是"管钥匙串"，两者都不发起模型请求，也不建会话。把它们做成子命令而不是 ``--models``
+这样的开关，是因为它们与"这次跑哪个提示"没有关系——``braid models`` 后面跟的东西
+永远不是提示文本。
+
+两个子命令共用同一套配置读取（:func:`load_base_config`）与错误类型
+（:class:`CommandError`）；``run_cli`` 把后者翻成 :class:`~braid_coding_agent.cli.CliError`，
+退出码与 stderr 的约定因此只有一份。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from braid_coding_agent.config import AgentConfig, ConfigError, load_config
+from braid_coding_agent.discovery import merge_cached
+
+
+class CommandError(Exception):
+    """子命令的用法错误或配置错误。``run_cli`` 翻成 ``CliError``。"""
+
+
+def load_base_config(
+    *, agent_dir: Path, cwd: str, extra_files: tuple[Path, ...] = ()
+) -> AgentConfig:
+    """读配置并把端点刷新缓存并进去。
+
+    缓存是派生数据，启动路径不联网；``braid models --refresh`` 才会走到网络那一步。
+    """
+    try:
+        config = load_config(agent_dir=agent_dir, cwd=cwd, extra_files=extra_files)
+    except ConfigError as exc:
+        raise CommandError(str(exc)) from exc
+    return merge_cached(config, agent_dir=agent_dir)
+
+
+def take_value(argv: list[str], index: int, *, flag: str) -> tuple[str, int]:
+    """取一个选项的值。返回值与新的下标（调用方负责再 +1）。"""
+    if index + 1 >= len(argv):
+        raise CommandError(f"{flag} 需要一个值")
+    return argv[index + 1], index + 1
+
+
+__all__ = ["CommandError", "load_base_config", "take_value"]

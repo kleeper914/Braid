@@ -98,6 +98,7 @@ def test_specs_cover_every_command_the_repl_dispatches() -> None:
     assert {spec.name for spec in SPECS} == {
         "help",
         "model",
+        "models",
         "mcp",
         "status",
         "context",

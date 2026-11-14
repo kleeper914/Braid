@@ -1,4 +1,4 @@
-"""RPC：真实端点实测（DeepSeek ``deepseek-chat``）。
+"""RPC：真实端点实测（DeepSeek ``deepseek-flash``）。
 
 会花真钱，默认被 ``-m "not network"`` 排除。运行方式::
 
@@ -28,7 +28,7 @@ from _rpc_process import RpcProcess, assistant_messages, text_of
 pytestmark = pytest.mark.network
 
 API_KEY_ENV = "DEEPSEEK_API_KEY"
-MODEL = "deepseek/deepseek-chat"
+MODEL = "deepseek/deepseek-flash"
 
 #: 一次回答最多几次模型调用。写死在这里，测试写错就立刻失败，不至于烧钱。
 REQUEST_BUDGET = 3
@@ -77,7 +77,7 @@ def test_rpc_session_over_a_real_endpoint() -> None:
         rpc.send({"id": "s0", "type": "get_state"})
         state0 = rpc.read_until(lambda record: record.get("id") == "s0")
         assert state0["data"]["model"]["provider"] == "deepseek"
-        assert state0["data"]["model"]["id"] == "deepseek-chat"
+        assert state0["data"]["model"]["id"] == "deepseek-flash"
         assert state0["data"]["messageCount"] == 1
         assert state0["data"]["isStreaming"] is False
 
@@ -104,13 +104,13 @@ def test_rpc_session_over_a_real_endpoint() -> None:
         assert [message["role"] for message in messages] == ["system", "user", "assistant"]
         assert text_of(messages[-1]) == answer1
 
-        # ---- 0 次请求：思考级别按模型能力钳制（deepseek-chat 不支持推理）
+        # ---- 0 次请求：思考级别按模型目录声明的档位钳制（deepseek-flash 只收 low/high/max）
         rpc.send({"id": "t", "type": "set_thinking_level", "level": "xhigh"})
         assert rpc.read_until(lambda record: record.get("id") == "t")["success"] is True
         rpc.send({"id": "s1", "type": "get_state"})
         assert (
             rpc.read_until(lambda record: record.get("id") == "s1")["data"]["thinkingLevel"]
-            == "off"
+            == "max"
         )
 
         # ---- 第 2 次请求：同一个进程里历史被带进上下文

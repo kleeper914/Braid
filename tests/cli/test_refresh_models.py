@@ -39,8 +39,7 @@ CONFIG = """
 base_url = "http://127.0.0.1:{port}/v1"
 discover = true
 
-[[providers.local.models]]
-id = "hand-written"
+[models."local/hand-written"]
 context_window = 8000
 max_tokens = 1000
 """
@@ -242,8 +241,7 @@ def test_config_without_discover_is_never_contacted(tmp_path: Path) -> None:
                 [providers.local]
                 base_url = "http://127.0.0.1:{port}/v1"
 
-                [[providers.local.models]]
-                id = "hand-written"
+                [models."local/hand-written"]
                 context_window = 8000
                 max_tokens = 1000
                 """

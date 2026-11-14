@@ -1,8 +1,8 @@
-"""模型目录配置：内置条目、两份 TOML 的合并与校验。
+"""配置里的模型目录：内置条目、四层文件的合并与字段校验。
 
-这一层是纯数据，所以断言直接对着 :class:`ModelCatalog` 写：哪些 provider、每个模型的
+这一层是纯数据，所以断言直接对着 :class:`AgentConfig` 写：哪些 provider、每个模型的
 上下文与输出上限、默认值来自哪份文件、写错的字段报什么错。进程级行为在
-``tests/cli/test_model_catalog.py``。
+``tests/cli/test_model_catalog.py``，配置层级与优先级在 ``test_config_layers.py``。
 """
 
 from __future__ import annotations
@@ -16,12 +16,13 @@ import pytest
 from braid_ai import FakeClock
 from braid_ai.providers.openai_compat import OpenAICompatProvider
 from braid_coding_agent.config import (
+    BUILTIN_SOURCE,
     CONFIG_FILE_NAME,
+    AgentConfig,
     ConfigError,
-    ModelCatalog,
     ProviderEntry,
     create_models,
-    load_model_catalog,
+    load_config,
 )
 
 
@@ -31,20 +32,23 @@ def write(path: Path, body: str) -> Path:
     return path
 
 
-def load(tmp_path: Path) -> ModelCatalog:
-    return load_model_catalog(agent_dir=tmp_path / "agent", cwd=str(tmp_path))
+def load(tmp_path: Path) -> AgentConfig:
+    return load_config(agent_dir=tmp_path / "agent", cwd=str(tmp_path), env={})
 
 
-def provider_of(catalog: ModelCatalog, provider_id: str) -> ProviderEntry:
-    return next(entry for entry in catalog.providers if entry.id == provider_id)
+def provider_of(config: AgentConfig, provider_id: str) -> ProviderEntry:
+    entry = config.provider(provider_id)
+    assert entry is not None
+    return entry
 
 
 def test_builtin_catalog_needs_no_config_file(tmp_path: Path) -> None:
-    catalog = load(tmp_path)
+    config = load(tmp_path)
 
-    assert catalog.sources == ()
-    assert catalog.default_model is None
-    assert catalog.model_specs() == [
+    assert config.sources == ()
+    assert config.default_model is None
+    assert config.default_model_source == BUILTIN_SOURCE
+    assert config.model_specs() == [
         "deepseek/deepseek-flash",
         "deepseek/deepseek-v4-pro",
         "openai/gpt-6.1-sol",
@@ -54,7 +58,7 @@ def test_builtin_catalog_needs_no_config_file(tmp_path: Path) -> None:
         "openai/gpt-6-luna",
     ]
 
-    deepseek = catalog.find("deepseek", "deepseek-flash")
+    deepseek = config.find("deepseek", "deepseek-flash")
     assert deepseek is not None
     assert deepseek.context_window == 1_048_576
     assert deepseek.max_tokens == 393_216
@@ -63,7 +67,7 @@ def test_builtin_catalog_needs_no_config_file(tmp_path: Path) -> None:
     assert deepseek.reasoning is True
     assert deepseek.thinking_levels == ("off", "low", "high", "max")
 
-    openai = catalog.find("openai", "gpt-6.1-sol")
+    openai = config.find("openai", "gpt-6.1-sol")
     assert openai is not None
     assert openai.context_window == 1_050_000
     assert openai.thinking_levels == ("off", "low", "medium", "high", "xhigh", "max")
@@ -77,18 +81,17 @@ def test_project_file_adds_a_provider_and_model(tmp_path: Path) -> None:
         base_url = "http://127.0.0.1:8000/v1"
         env_key = "LOCAL_API_KEY"
 
-        [[providers.local.models]]
-        id = "qwen2.5-coder-32b"
+        [models."local/qwen2.5-coder-32b"]
         name = "Qwen2.5 Coder"
         context_window = 32768
         max_tokens = 4096
         """,
     )
 
-    catalog = load(tmp_path)
+    config = load(tmp_path)
 
-    assert catalog.provider_ids() == ["deepseek", "openai", "local"]
-    model = catalog.find("local", "qwen2.5-coder-32b")
+    assert config.provider_ids() == ["deepseek", "openai", "local"]
+    model = config.find("local", "qwen2.5-coder-32b")
     assert model is not None
     assert model.name == "Qwen2.5 Coder"
     assert model.context_window == 32_768
@@ -97,15 +100,14 @@ def test_project_file_adds_a_provider_and_model(tmp_path: Path) -> None:
     assert model.input == ["text"]
     assert model.reasoning is False
     assert model.cost.output == 0.0
-    assert catalog.sources == (str(tmp_path / ".braid" / CONFIG_FILE_NAME),)
+    assert config.sources == (str(tmp_path / ".braid" / CONFIG_FILE_NAME),)
 
 
 def test_model_entry_overrides_only_the_fields_it_writes(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
         """
-        [[providers.deepseek.models]]
-        id = "deepseek-flash"
+        [models."deepseek/deepseek-flash"]
         context_window = 64000
         """,
     )
@@ -149,27 +151,28 @@ def test_defaults_are_read_from_both_files(tmp_path: Path) -> None:
     write(
         tmp_path / "agent" / CONFIG_FILE_NAME,
         """
-        [defaults]
-        model = "deepseek/deepseek-flash"
-        thinking = "low"
+        default_model = "deepseek/deepseek-flash"
+        default_thinking = "low"
         """,
     )
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
         """
-        [defaults]
-        thinking = "high"
+        default_thinking = "high"
         """,
     )
 
-    catalog = load(tmp_path)
+    config = load(tmp_path)
 
-    assert catalog.default_model == "deepseek/deepseek-flash"
-    assert catalog.default_thinking == "high"
+    assert config.default_model == "deepseek/deepseek-flash"
+    assert config.default_thinking == "high"
+    # 默认模型的来源指向真正写它的那份文件：`/models` 用它回答"为什么是这个模型"。
+    assert config.default_model_source == str(tmp_path / "agent" / CONFIG_FILE_NAME)
+    assert config.default_thinking_source == str(tmp_path / ".braid" / CONFIG_FILE_NAME)
 
 
 def test_unknown_provider_field_is_rejected(tmp_path: Path) -> None:
-    write(
+    path = write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
         """
         [providers.deepseek]
@@ -177,7 +180,28 @@ def test_unknown_provider_field_is_rejected(tmp_path: Path) -> None:
         """,
     )
 
-    with pytest.raises(ConfigError, match="未知字段 baseUrl"):
+    with pytest.raises(
+        ConfigError, match=re.escape(f"{path}: providers.deepseek: 未知字段 baseUrl")
+    ):
+        load(tmp_path)
+
+
+def test_models_cannot_be_nested_in_a_provider_block(tmp_path: Path) -> None:
+    """旧写法（``[[providers.x.models]]``）要报错并指出新位置，不能安静地不生效。"""
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        """
+        [providers.deepseek]
+        base_url = "http://127.0.0.1:8000/v1"
+
+        [[providers.deepseek.models]]
+        id = "x"
+        context_window = 8000
+        max_tokens = 1000
+        """,
+    )
+
+    with pytest.raises(ConfigError, match=r'独立的 \[models\."provider/模型 id"\] 表'):
         load(tmp_path)
 
 
@@ -185,8 +209,7 @@ def test_unknown_model_field_is_rejected(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
         """
-        [[providers.deepseek.models]]
-        id = "deepseek-flash"
+        [models."deepseek/deepseek-flash"]
         contextWindow = 128000
         """,
     )
@@ -195,19 +218,48 @@ def test_unknown_model_field_is_rejected(tmp_path: Path) -> None:
         load(tmp_path)
 
 
+def test_model_key_must_name_a_provider(tmp_path: Path) -> None:
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        """
+        [models.deepseek-flash]
+        context_window = 128000
+        max_tokens = 8192
+        """,
+    )
+
+    with pytest.raises(ConfigError, match='模型键要写成 "provider/模型 id"'):
+        load(tmp_path)
+
+
+def test_model_key_must_name_a_declared_provider(tmp_path: Path) -> None:
+    path = write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        """
+        [models."nowhere/m"]
+        context_window = 128000
+        max_tokens = 8192
+        """,
+    )
+
+    with pytest.raises(
+        ConfigError, match=re.escape(f'{path}: models."nowhere/m" 的 provider nowhere 没有声明')
+    ):
+        load(tmp_path)
+
+
 def test_context_window_is_required(tmp_path: Path) -> None:
     path = write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
         """
-        [[providers.deepseek.models]]
-        id = "brand-new"
+        [models."deepseek/brand-new"]
         max_tokens = 4096
         """,
     )
 
     # 错误指向真正写了这条模型的那份文件，而不是内置目录。
     with pytest.raises(
-        ConfigError, match=re.escape(f"{path}: providers.deepseek.models.brand-new.context_window")
+        ConfigError, match=re.escape(f'{path}: models."deepseek/brand-new".context_window')
     ):
         load(tmp_path)
 
@@ -216,14 +268,13 @@ def test_max_tokens_is_required(tmp_path: Path) -> None:
     path = write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
         """
-        [[providers.deepseek.models]]
-        id = "brand-new"
+        [models."deepseek/brand-new"]
         context_window = 128000
         """,
     )
 
     with pytest.raises(
-        ConfigError, match=re.escape(f"{path}: providers.deepseek.models.brand-new.max_tokens")
+        ConfigError, match=re.escape(f'{path}: models."deepseek/brand-new".max_tokens')
     ):
         load(tmp_path)
 
@@ -233,8 +284,7 @@ def test_context_window_must_be_a_positive_integer(tmp_path: Path, value: str) -
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
         f"""
-        [[providers.deepseek.models]]
-        id = "deepseek-flash"
+        [models."deepseek/deepseek-flash"]
         context_window = {value}
         """,
     )
@@ -260,8 +310,7 @@ def test_unknown_input_modality_is_rejected(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
         """
-        [[providers.deepseek.models]]
-        id = "deepseek-flash"
+        [models."deepseek/deepseek-flash"]
         input = ["text", "audio"]
         """,
     )
@@ -274,13 +323,25 @@ def test_negative_cost_is_rejected(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
         """
-        [[providers.deepseek.models]]
-        id = "deepseek-flash"
-        cost = { input = -1.0 }
+        [models."deepseek/deepseek-flash"]
+        cost_input = -1.0
         """,
     )
 
     with pytest.raises(ConfigError, match="必须是非负数字"):
+        load(tmp_path)
+
+
+def test_unknown_cost_field_is_rejected(tmp_path: Path) -> None:
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        """
+        [models."deepseek/deepseek-flash"]
+        cost_per_request = 0.01
+        """,
+    )
+
+    with pytest.raises(ConfigError, match="未知字段 cost_per_request"):
         load(tmp_path)
 
 
@@ -296,8 +357,7 @@ def test_toml_datetime_is_rejected(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
         """
-        [[providers.deepseek.models]]
-        id = "deepseek-flash"
+        [models."deepseek/deepseek-flash"]
         released = 2026-11-07
         """,
     )
@@ -323,8 +383,7 @@ def test_thinking_levels_can_be_declared(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
         """
-        [[providers.deepseek.models]]
-        id = "deepseek-flash"
+        [models."deepseek/deepseek-flash"]
         thinking_levels = ["off", "high"]
         """,
     )
@@ -339,8 +398,7 @@ def test_thinking_levels_need_reasoning(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
         """
-        [[providers.deepseek.models]]
-        id = "no-thinking"
+        [models."deepseek/no-thinking"]
         context_window = 8000
         max_tokens = 1000
         reasoning = false
@@ -356,8 +414,7 @@ def test_unknown_thinking_level_is_rejected(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
         """
-        [[providers.deepseek.models]]
-        id = "deepseek-flash"
+        [models."deepseek/deepseek-flash"]
         thinking_levels = ["off", "extreme"]
         """,
     )
@@ -370,8 +427,7 @@ def test_duplicate_thinking_level_is_rejected(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
         """
-        [[providers.deepseek.models]]
-        id = "deepseek-flash"
+        [models."deepseek/deepseek-flash"]
         thinking_levels = ["off", "high", "high"]
         """,
     )
@@ -390,8 +446,7 @@ def test_discover_flags_are_read(tmp_path: Path) -> None:
         discover_context_window = 32000
         discover_max_tokens = 4000
 
-        [[providers.local.models]]
-        id = "one"
+        [models."local/one"]
         context_window = 8000
         max_tokens = 1000
         """,
@@ -406,10 +461,10 @@ def test_discover_flags_are_read(tmp_path: Path) -> None:
 
 def test_builtin_deepseek_is_discoverable_but_openai_is_not(tmp_path: Path) -> None:
     """DeepSeek 的 ``/models`` 带完整元数据，OpenAI 的只回 id 清单。"""
-    catalog = load(tmp_path)
+    config = load(tmp_path)
 
-    assert provider_of(catalog, "deepseek").discover is True
-    assert provider_of(catalog, "openai").discover is False
+    assert provider_of(config, "deepseek").discover is True
+    assert provider_of(config, "openai").discover is False
 
 
 def test_provider_without_base_url_is_rejected(tmp_path: Path) -> None:
@@ -418,8 +473,7 @@ def test_provider_without_base_url_is_rejected(tmp_path: Path) -> None:
         """
         [providers.mystery]
 
-        [[providers.mystery.models]]
-        id = "x"
+        [models."mystery/x"]
         context_window = 8000
         max_tokens = 1000
         """,
@@ -438,7 +492,7 @@ def test_provider_without_models_is_rejected(tmp_path: Path) -> None:
         """,
     )
 
-    with pytest.raises(ConfigError, match=r"providers\.mystery\.models: 至少要声明一个模型"):
+    with pytest.raises(ConfigError, match=r"providers\.mystery: 至少要声明一个模型"):
         load(tmp_path)
 
 
@@ -446,8 +500,7 @@ def test_default_model_must_exist(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
         """
-        [defaults]
-        model = "deepseek/deepseek-chta"
+        default_model = "deepseek/deepseek-chta"
         """,
     )
 
@@ -459,8 +512,7 @@ def test_default_model_must_be_provider_qualified(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
         """
-        [defaults]
-        model = "deepseek-chat"
+        default_model = "deepseek-chat"
         """,
     )
 
@@ -477,8 +529,20 @@ def test_unknown_top_level_section_is_rejected(tmp_path: Path) -> None:
         """,
     )
 
-    with pytest.raises(ConfigError, match="未知的配置节 model"):
+    with pytest.raises(ConfigError, match="未知的配置项 model"):
         load(tmp_path)
+
+
+def test_missing_explicit_config_file_is_rejected(tmp_path: Path) -> None:
+    missing = tmp_path / "nope.toml"
+
+    with pytest.raises(ConfigError, match=f"{missing}: 配置文件不存在"):
+        load_config(
+            agent_dir=tmp_path / "agent",
+            cwd=str(tmp_path),
+            extra_files=(missing,),
+            env={},
+        )
 
 
 def test_create_models_registers_every_provider(tmp_path: Path) -> None:
@@ -489,15 +553,14 @@ def test_create_models_registers_every_provider(tmp_path: Path) -> None:
         base_url = "http://127.0.0.1:8000/v1"
         max_tokens_field = "max_completion_tokens"
 
-        [[providers.local.models]]
-        id = "local-model"
+        [models."local/local-model"]
         context_window = 8000
         max_tokens = 1000
         """,
     )
-    catalog = load(tmp_path)
+    config = load(tmp_path)
 
-    models = create_models(catalog, clock=FakeClock(now=1_760_000_000_000, monotonic=0))
+    models = create_models(config, clock=FakeClock(now=1_760_000_000_000, monotonic=0))
 
     assert [model.id for model in models.list_models()] == [
         "deepseek-flash",

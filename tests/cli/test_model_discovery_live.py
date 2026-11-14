@@ -37,8 +37,7 @@ base_url = "https://api.deepseek.com/v1"
 env_key = "DEEPSEEK_API_KEY"
 discover = true
 
-[[providers.ds-alt.models]]
-id = "placeholder"
+[models."ds-alt/placeholder"]
 context_window = 8000
 max_tokens = 1000
 """
