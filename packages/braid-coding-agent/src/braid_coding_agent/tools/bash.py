@@ -22,11 +22,13 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
 
 from braid_agent.tools import AgentTool, AgentToolResult, ToolUpdateSink
 from braid_ai.cancel import CancelToken
 from braid_ai.types import JsonValue, TextContent
+from braid_coding_agent.sandbox.proxy import NetworkDenial
 from braid_coding_agent.tools.args import optional_number_arg, string_arg
 from braid_coding_agent.tools.operations import (
     CommandTimedOut,
@@ -37,6 +39,10 @@ from braid_coding_agent.tools.operations import (
 from braid_coding_agent.tools.output_accumulator import OutputAccumulator, OutputSnapshot
 from braid_coding_agent.tools.output_store import ToolOutputStore
 from braid_coding_agent.tools.truncate import DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, format_size
+
+if TYPE_CHECKING:
+    # 运行时不导入：``sandbox.operations`` 依赖 ``tools.operations``，导入会成环。
+    from braid_coding_agent.sandbox.operations import SandboxOperations
 
 BASH_UPDATE_THROTTLE_MS = 100
 
@@ -70,15 +76,22 @@ def create_bash_tool(
     env: Mapping[str, str] | None = None,
     max_lines: int = DEFAULT_MAX_LINES,
     max_bytes: int = DEFAULT_MAX_BYTES,
+    sandbox: SandboxOperations | None = None,
 ) -> AgentTool:
     """构造 ``bash`` 工具。
 
     :param output_store: 完整输出的落盘目录。会话级，负责数量上限与保留期。
     :param command_prefix: 每条命令前先执行的一段脚本（例如 ``source .venv/bin/activate``）。
     :param env: 额外环境变量；``None`` 表示继承当前进程环境。
+    :param sandbox: 沙箱执行层。给了就把它当作 ``operations``，并把「这次生效的边界」
+        写进结果——模型看不到进程边界，只能从结果里读出来。
     """
     ops: ShellOperations = (
-        operations if operations is not None else LocalShellOperations(shell=shell)
+        sandbox
+        if sandbox is not None
+        else operations
+        if operations is not None
+        else LocalShellOperations(shell=shell)
     )
 
     async def execute(
@@ -131,7 +144,13 @@ def create_bash_tool(
         output.close()
         full_output = output.read_full_output()
 
+        # 拒绝记录在命令退出后取：代理是异步的，执行期间可能刚好记下一条。
+        denials = sandbox.take_denials() if sandbox is not None else ()
         formatted = _format_output(snapshot)
+        text = formatted.text
+        if denials:
+            text = _append_status(text, _denial_text(denials))
+
         structured: dict[str, JsonValue] = {
             "output": full_output.content,
             "truncated": full_output.truncated,
@@ -140,33 +159,45 @@ def create_bash_tool(
         }
         if full_output.truncated and snapshot.full_output_path is not None:
             structured["full_output_path"] = snapshot.full_output_path
+        if sandbox is not None:
+            structured["sandbox"] = {
+                **sandbox.info.to_json(),
+                "network_denials": [denial.to_json() for denial in denials],
+            }
 
         if exit_code != 0:
             return AgentToolResult(
                 content=[
-                    TextContent(
-                        text=_append_status(formatted.text, f"Command exited with code {exit_code}")
-                    )
+                    TextContent(text=_append_status(text, f"Command exited with code {exit_code}"))
                 ],
                 details=formatted.details,
                 structured_content=structured,
                 is_error=True,
             )
         return AgentToolResult(
-            content=[TextContent(text=formatted.text)],
+            content=[TextContent(text=text)],
             details=formatted.details,
             structured_content=structured,
+        )
+
+    description = (
+        "Execute a bash command in the current working directory. Returns stdout and "
+        f"stderr. Output is truncated to last {max_lines} lines or {max_bytes // 1024}KB "
+        "(whichever is hit first). If truncated, full output is saved to a temp file. "
+        "Optionally provide a timeout in seconds."
+    )
+    if sandbox is not None:
+        info = sandbox.info
+        description += (
+            f" Sandbox: {info.mode} (filesystem {info.filesystem}, network {info.network})."
+            " Writes outside the workspace and temp dirs are denied; network egress is"
+            " filtered by policy and denied hosts are reported in the result."
         )
 
     return AgentTool(
         name="bash",
         label="bash",
-        description=(
-            "Execute a bash command in the current working directory. Returns stdout and "
-            f"stderr. Output is truncated to last {max_lines} lines or {max_bytes // 1024}KB "
-            "(whichever is hit first). If truncated, full output is saved to a temp file. "
-            "Optionally provide a timeout in seconds."
-        ),
+        description=description,
         parameters=BASH_PARAMETERS,
         execute=execute,
     )
@@ -233,6 +264,22 @@ def _format_output(
 
 def _append_status(text: str, status: str) -> str:
     return f"{text}\n\n{status}" if text else status
+
+
+def _denial_text(denials: Sequence[NetworkDenial]) -> str:
+    """把被拒绝的出站连接写成模型能行动的一段话。
+
+    只说 ``exit code 1`` 时模型会重试同一条命令；写清主机与被哪条策略拦下，它才有
+    机会换域名、换方案或请用户加白名单。
+    """
+    lines = ["[sandbox] network requests denied:"]
+    for denial in denials:
+        lines.append(f"- {denial.method} {denial.host}:{denial.port} — {denial.reason}")
+    lines.append(
+        "Add the host to [sandbox] allow_domains, pass --sandbox-allow-domain, or set"
+        ' network = "allow" if the user really wants unrestricted egress.'
+    )
+    return "\n".join(lines)
 
 
 class _Reporter:

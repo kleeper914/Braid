@@ -337,7 +337,7 @@ flowchart LR
 | 切片 | 目标 |
 |---|---|
 | S34 / S35（已完成） | 配置层级、模型目录、项目规则与 `/init` |
-| S36（已完成） / S37 / S38 | 权限引擎与运行模式、操作系统沙箱与网络边界、检查点与撤销 |
+| S36 / S37（已完成） / S38 | 权限引擎与运行模式、操作系统沙箱与网络边界、检查点与撤销 |
 | S39 / S40 | 计划与任务清单、澄清工具、子代理与工作树 |
 | S41 / S42 / S43 | MCP 与网络工具完整接入、Skills 发现与加载、LSP 与验证闭环 |
 | S44 / S45 | TUI 产品化、HTTP 服务与 Python SDK |
@@ -359,7 +359,7 @@ uv run --env-file .env pytest tests/test_mcp_live.py -m network -q -s
 uv run --env-file .env python examples/s20_tui.py --model deepseek/deepseek-chat --prompt "你好"
 ```
 
-`bash` 等工具执行前先经过 S36 权限引擎的规则与运行模式判定；沙箱仍未提供，命令一旦放行就以当前用户权限运行。进程级隔离见 S37 切片，在此之前请用容器或受限 `Operations` 实现。
+`bash` 等工具执行前先经过 S36 权限引擎的规则与运行模式判定，再由 S37 沙箱决定「放行之后最多能做到什么」：`--sandbox workspace-write` 用 macOS Seatbelt / Linux bubblewrap 把写权限限制在工作区与临时目录，`--sandbox network-only` 只用本地出口代理按域名过滤。默认 `off`，沙箱要求后端可用，探测失败时进程拒绝启动而不是静默降级。设计与取舍见 [操作系统沙箱与网络边界](./docs/user_docs/os-sandbox.md)。
 
 ## 仓库结构
 

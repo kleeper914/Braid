@@ -1,0 +1,17 @@
+{
+  "description": "S37 网络边界：bash 里访问一个被拒绝的域名，看模型收到什么",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_curl",
+          "name": "bash",
+          "arguments": { "command": "curl -sS -f -m 5 http://example.com/" }
+        }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "网络请求被拒绝了。", "stop_reason": "stop" }
+  ]
+}

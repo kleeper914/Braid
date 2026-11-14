@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import os
 import signal as signal_module
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Final, Protocol
 
 from braid_ai.cancel import CancelToken
@@ -188,12 +188,18 @@ class ShellOperations(Protocol):
 
 class LocalShellOperations:
     """用 ``bash -c`` 在本机执行。``start_new_session=True`` 让命令成为新进程组的组长，
-    这样"杀一组"等价于"杀 shell 和它启动的全部子进程"。"""
+    这样"杀一组"等价于"杀 shell 和它启动的全部子进程"。
 
-    __slots__ = ("_shell",)
+    ``prefix`` 是插在 ``bash`` 之前的 argv（例如 ``sandbox-exec -p <profile>``）。
+    沙箱不需要另写一个 ``exec`` 实现：进程创建、输出泵、超时与取消杀组的逻辑只该
+    有一份，边界只是命令前面多的几个参数。
+    """
 
-    def __init__(self, shell: str = "bash") -> None:
+    __slots__ = ("_prefix", "_shell")
+
+    def __init__(self, shell: str = "bash", prefix: Sequence[str] = ()) -> None:
         self._shell = shell
+        self._prefix = tuple(prefix)
 
     async def exec(
         self,
@@ -208,6 +214,7 @@ class LocalShellOperations:
         if not os.path.isdir(cwd):
             raise FileNotFoundError(f"Working directory does not exist: {cwd}")
         process = await asyncio.create_subprocess_exec(
+            *self._prefix,
             self._shell,
             "-c",
             command,
@@ -245,7 +252,8 @@ class LocalShellOperations:
         return code if code >= 0 else 128 + abs(code)
 
     def __repr__(self) -> str:
-        return f"LocalShellOperations(shell={self._shell!r})"
+        prefix = f", prefix={len(self._prefix)} argv" if self._prefix else ""
+        return f"LocalShellOperations(shell={self._shell!r}{prefix})"
 
 
 async def _pump(stream: asyncio.StreamReader | None, on_data: Callable[[bytes], None]) -> None:

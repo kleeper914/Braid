@@ -28,6 +28,16 @@ read = "allow"
 "~/.ssh/**" = "deny"
 "**/.env" = "deny"
 
+[sandbox]
+mode = "workspace-write"      # off | network-only | workspace-write | read-only
+backend = "auto"              # auto | seatbelt | bubblewrap
+network = "proxy"             # deny | proxy | allow
+read = "all"                  # all | workspace
+allow_domains = ["api.deepseek.com"]
+deny_domains = ["*.internal.example"]
+writable_paths = ["/tmp/build"]
+executable = "/opt/homebrew/bin/bwrap"
+
 [retry]
 enabled = true
 max_retries = 3
@@ -72,6 +82,12 @@ cost_cache_read = 0.003
 项目配置再写一条 ``rm -rf * = deny``，两条都生效。判定时按规则的具体程度排序，
 最具体的那一组里 deny 优先于 ask、ask 优先于 allow，见
 :mod:`braid_coding_agent.permissions.engine`。
+
+``[sandbox]`` 是另一条轴：权限回答"要不要问用户"，沙箱回答"放行之后最多能做到什么"。
+默认 ``mode = "off"``——沙箱要求系统提供可用的后端（macOS 的 ``sandbox-exec``、
+Linux 的 ``bwrap``），"开箱就起不来"不该是默认体验。显式开启后，后端探测失败会让
+进程退出码 1：静默退回无沙箱执行会让用户以为自己在笼子里。字段语义见
+:mod:`braid_coding_agent.sandbox.policy`。
 
 ## 优先级
 
@@ -132,6 +148,18 @@ from braid_coding_agent.permissions.engine import (
     PermissionAction,
     PermissionMode,
     PermissionSettings,
+)
+from braid_coding_agent.sandbox.policy import (
+    BACKEND_NAMES,
+    NETWORK_MODES,
+    READ_SCOPES,
+    SANDBOX_MODES,
+    BackendName,
+    NetworkMode,
+    ReadScope,
+    SandboxMode,
+    SandboxSettings,
+    dedupe_domains,
 )
 
 #: 全局配置文件（相对 ``~/.braid/agent``）。
@@ -212,6 +240,7 @@ _TOP_LEVEL_KEYS = frozenset(
         "providers",
         "models",
         "permission",
+        "sandbox",
     }
 )
 _PROVIDER_KEYS = frozenset(
@@ -242,6 +271,24 @@ _PERMISSION_KEYS = frozenset(
     {"default", "mode", "approval_timeout_seconds", "tools", "bash", "paths"}
 )
 _PERMISSION_RULE_TABLES: tuple[str, ...] = ("tools", "bash", "paths")
+#: ``[sandbox]`` 的字段。数组字段整体替换，标量逐字段覆盖。
+_SANDBOX_KEYS = frozenset(
+    {
+        "mode",
+        "backend",
+        "network",
+        "read",
+        "allow_domains",
+        "deny_domains",
+        "writable_paths",
+        "readable_paths",
+        "executable",
+    }
+)
+_SANDBOX_MODE_BY_NAME: Mapping[str, SandboxMode] = {mode: mode for mode in SANDBOX_MODES}
+_NETWORK_MODE_BY_NAME: Mapping[str, NetworkMode] = {mode: mode for mode in NETWORK_MODES}
+_READ_SCOPE_BY_NAME: Mapping[str, ReadScope] = {scope: scope for scope in READ_SCOPES}
+_BACKEND_BY_NAME: Mapping[str, BackendName] = {name: name for name in BACKEND_NAMES}
 #: tomllib 在 Python 3.12 的错误消息里带 ``at line N, column M``，没有该属性可查。
 _TOML_LINE = re.compile(r"at line (\d+), column (\d+)")
 
@@ -322,6 +369,8 @@ class AgentConfig:
     instructions: tuple[str, ...] = ()
     #: 权限判定与运行模式。三张规则表在读取时冻结，运行中不重读文件。
     permission: PermissionSettings = field(default_factory=PermissionSettings)
+    #: 操作系统沙箱与网络边界。``mode = "off"``（默认）表示不做任何干预。
+    sandbox: SandboxSettings = field(default_factory=SandboxSettings)
 
     def provider_ids(self) -> list[str]:
         return [entry.id for entry in self.providers]
@@ -418,6 +467,7 @@ def load_config(
     retry = RetrySettings()
     compaction = CompactionSettings()
     permission = PermissionSettings()
+    sandbox = SandboxSettings()
     instructions: list[str] = []
     sources: list[str] = []
 
@@ -430,7 +480,7 @@ def load_config(
         document = _read_document(path, required=str(path) in explicit)
         if document is None:
             continue
-        retry, compaction, permission = _merge_document(
+        retry, compaction, permission, sandbox = _merge_document(
             document,
             where=str(path),
             providers=providers,
@@ -439,6 +489,7 @@ def load_config(
             retry=retry,
             compaction=compaction,
             permission=permission,
+            sandbox=sandbox,
             instructions=instructions,
         )
         sources.append(str(path))
@@ -459,6 +510,7 @@ def load_config(
         env_overrides=applied,
         instructions=tuple(instructions),
         permission=permission,
+        sandbox=sandbox,
     )
 
 
@@ -643,8 +695,9 @@ def _merge_document(
     retry: RetrySettings,
     compaction: CompactionSettings,
     permission: PermissionSettings,
+    sandbox: SandboxSettings,
     instructions: list[str],
-) -> tuple[RetrySettings, CompactionSettings, PermissionSettings]:
+) -> tuple[RetrySettings, CompactionSettings, PermissionSettings, SandboxSettings]:
     """把一份文件并进草稿，返回它带来的新重试、压缩与权限设置。"""
     unknown = sorted(set(document) - _TOP_LEVEL_KEYS)
     if unknown:
@@ -695,6 +748,72 @@ def _merge_document(
         _merge_retry(document, where=where, retry=retry),
         _merge_compaction(document, where=where, compaction=compaction),
         _merge_permission(document, where=where, permission=permission),
+        _merge_sandbox(document, where=where, sandbox=sandbox),
+    )
+
+
+def _merge_sandbox(
+    document: Mapping[str, JsonValue], *, where: str, sandbox: SandboxSettings
+) -> SandboxSettings:
+    """``[sandbox]`` 的标量与四个数组。数组整体替换，标量逐字段覆盖。
+
+    数组为什么整体替换：``allow_domains`` 想「删掉一条」时，拼接语义会让它删不掉；
+    而域名的合并已经在 :meth:`SandboxSettings.network_policy` 里做（模型域名自动并入）。
+    """
+    raw = document.get("sandbox", {})
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: sandbox 必须是一个表")
+    unknown = sorted(set(raw) - _SANDBOX_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"{where}: sandbox 里的未知字段 {', '.join(unknown)}"
+            f"（可用: {', '.join(sorted(_SANDBOX_KEYS))}）"
+        )
+    spot = f"{where}: sandbox"
+    mode = sandbox.mode
+    backend = sandbox.backend
+    network = sandbox.network
+    read = sandbox.read
+    allow_domains = sandbox.allow_domains
+    deny_domains = sandbox.deny_domains
+    writable_paths = sandbox.writable_paths
+    readable_paths = sandbox.readable_paths
+    executable = sandbox.executable
+
+    if "mode" in raw:
+        mode = _as_sandbox_mode(raw["mode"], where=f"{spot}.mode")
+    if "backend" in raw:
+        backend = _as_backend_name(raw["backend"], where=f"{spot}.backend")
+    if "network" in raw:
+        network = _as_network_mode(raw["network"], where=f"{spot}.network")
+    if "read" in raw:
+        read = _as_read_scope(raw["read"], where=f"{spot}.read")
+    if "allow_domains" in raw:
+        allow_domains = _as_string_list(raw["allow_domains"], where=f"{spot}.allow_domains")
+    if "deny_domains" in raw:
+        deny_domains = _as_string_list(raw["deny_domains"], where=f"{spot}.deny_domains")
+    if "writable_paths" in raw:
+        writable_paths = _as_string_list(raw["writable_paths"], where=f"{spot}.writable_paths")
+    if "readable_paths" in raw:
+        readable_paths = _as_string_list(raw["readable_paths"], where=f"{spot}.readable_paths")
+    if "executable" in raw:
+        executable = _non_empty_text(raw["executable"], where=f"{spot}.executable")
+
+    if mode == "network-only" and network == "allow":
+        raise ConfigError(
+            f'{spot}: mode = "network-only" 必须有网络策略，不能配 network = "allow"'
+            '（那样沙箱什么都不做；要关闭沙箱请写 mode = "off"）'
+        )
+    return SandboxSettings(
+        mode=mode,
+        backend=backend,
+        network=network,
+        read=read,
+        allow_domains=allow_domains,
+        deny_domains=deny_domains,
+        writable_paths=writable_paths,
+        readable_paths=readable_paths,
+        executable=executable,
     )
 
 
@@ -1065,6 +1184,32 @@ def replace_permission(
     )
 
 
+def replace_sandbox(
+    settings: SandboxSettings,
+    *,
+    mode: SandboxMode | None = None,
+    allow_domains: Sequence[str] | None = None,
+) -> SandboxSettings:
+    """按字段替换沙箱设置。命令行只覆盖模式与额外放行的域名，其余读配置。"""
+    merged_allow = settings.allow_domains
+    if allow_domains is not None:
+        merged_allow = (
+            *settings.allow_domains,
+            *(domain for domain in dedupe_domains(list(allow_domains))),
+        )
+    return SandboxSettings(
+        mode=settings.mode if mode is None else mode,
+        backend=settings.backend,
+        network=settings.network,
+        read=settings.read,
+        allow_domains=merged_allow,
+        deny_domains=settings.deny_domains,
+        writable_paths=settings.writable_paths,
+        readable_paths=settings.readable_paths,
+        executable=settings.executable,
+    )
+
+
 def _env_text(env: Mapping[str, str], name: str) -> str | None:
     value = env.get(name)
     if value is None or not value.strip():
@@ -1191,6 +1336,50 @@ def _as_permission_mode(value: JsonValue, *, where: str) -> PermissionMode:
     raise ConfigError(f"{where}: 必须是 {', '.join(PERMISSION_MODES)} 之一，收到 {value!r}")
 
 
+def _as_sandbox_mode(value: JsonValue, *, where: str) -> SandboxMode:
+    if isinstance(value, str):
+        mode = _SANDBOX_MODE_BY_NAME.get(value)
+        if mode is not None:
+            return mode
+    raise ConfigError(f"{where}: 必须是 {', '.join(SANDBOX_MODES)} 之一，收到 {value!r}")
+
+
+def _as_network_mode(value: JsonValue, *, where: str) -> NetworkMode:
+    if isinstance(value, str):
+        mode = _NETWORK_MODE_BY_NAME.get(value)
+        if mode is not None:
+            return mode
+    raise ConfigError(f"{where}: 必须是 {', '.join(NETWORK_MODES)} 之一，收到 {value!r}")
+
+
+def _as_read_scope(value: JsonValue, *, where: str) -> ReadScope:
+    if isinstance(value, str):
+        scope = _READ_SCOPE_BY_NAME.get(value)
+        if scope is not None:
+            return scope
+    raise ConfigError(f"{where}: 必须是 {', '.join(READ_SCOPES)} 之一，收到 {value!r}")
+
+
+def _as_backend_name(value: JsonValue, *, where: str) -> BackendName:
+    if isinstance(value, str):
+        name = _BACKEND_BY_NAME.get(value)
+        if name is not None:
+            return name
+    raise ConfigError(f"{where}: 必须是 {', '.join(BACKEND_NAMES)} 之一，收到 {value!r}")
+
+
+def _as_string_list(value: JsonValue, *, where: str) -> tuple[str, ...]:
+    """字符串数组字段。空数组合法（表示"没有额外项"），空字符串不合法。"""
+    if not isinstance(value, list):
+        raise ConfigError(f"{where}: 必须是字符串数组")
+    items: list[str] = []
+    for index, item in enumerate(value):
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError(f"{where}[{index}]: 必须是非空字符串")
+        items.append(item)
+    return tuple(items)
+
+
 def _as_positive_float(value: JsonValue, *, where: str) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
         raise ConfigError(f"{where}: 必须是正数（秒），收到 {value!r}")
@@ -1217,6 +1406,7 @@ def _build_config(
     env_overrides: tuple[str, ...],
     instructions: tuple[str, ...],
     permission: PermissionSettings,
+    sandbox: SandboxSettings,
 ) -> AgentConfig:
     for (provider_id, model_id), draft in models.items():
         if provider_id not in providers:
@@ -1271,6 +1461,7 @@ def _build_config(
         env_overrides=env_overrides,
         instructions=instructions,
         permission=permission,
+        sandbox=sandbox,
     )
     _check_default_model(config)
     return config
@@ -1377,5 +1568,7 @@ __all__ = [
     "is_local_endpoint",
     "load_config",
     "replace_compaction",
+    "replace_permission",
     "replace_retry",
+    "replace_sandbox",
 ]

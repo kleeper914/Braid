@@ -160,6 +160,7 @@ SPECS: tuple[CommandSpec, ...] = (
         "查看权限模式、最近判定与批准记录；reset 清空本会话批准",
         True,
     ),
+    CommandSpec("sandbox", "/sandbox", "查看沙箱模式、后端、网络策略与最近的拒绝记录"),
 )
 
 _SPEC_BY_NAME: dict[str, CommandSpec] = {spec.name: spec for spec in SPECS}

@@ -1,0 +1,17 @@
+{
+  "description": "S37 白名单：bash 访问被显式放行的本机端口",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_local",
+          "name": "bash",
+          "arguments": { "command": "curl -sS -f -m 5 http://127.0.0.1:$TARGET_PORT/ok" }
+        }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "白名单生效。", "stop_reason": "stop" }
+  ]
+}

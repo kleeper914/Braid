@@ -22,9 +22,12 @@ braid [options] [--] [@files...] [message...]
   --session-dir DIR            会话目录（默认 ~/.braid/agent/sessions/--cwd编码--）
   --tools LIST                 逗号分隔的工具白名单（默认全部七个）
   --permission-mode MODE       运行模式：read-only/plan/accept-edits/full（默认取配置）
+  --sandbox MODE               沙箱：off/network-only/workspace-write/read-only（默认取配置）
+  --sandbox-allow-domain HOST  额外放行的出站域名（可重复；模型 API 域名自动放行）
   --extension PATH             加载一个扩展文件（Python，模块级 activate(api)），可重复
   --mcp NAME                   只启用指定的 MCP 服务器（配置文件里定义），可重复
   --no-mcp                     不连接任何 MCP 服务器
+  --trust-mcp                  信任全部 MCP 服务器，跳过首次连接的风险确认
   --refresh-models             拉取 discover 端点的最新模型清单并写入缓存
   --theme light|dark           界面主题（默认 light；NO_COLOR 或非 TTY 输出纯文本）
   --cwd PATH                   工作目录（工具与 @file 的基准）
@@ -177,6 +180,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, TextIO, cast
+from urllib.parse import urlsplit
 
 from braid_agent import Agent
 from braid_agent.types import DEFAULT_MAX_TURNS
@@ -209,16 +213,26 @@ from braid_coding_agent.commands import CommandError
 from braid_coding_agent.commands.auth import run as run_auth_command
 from braid_coding_agent.commands.models import run as run_models_command
 from braid_coding_agent.config import (
+    AgentConfig,
     ConfigError,
     RetrySettings,
     create_models,
     load_config,
     replace_permission,
+    replace_sandbox,
 )
 from braid_coding_agent.credentials import Credentials
 from braid_coding_agent.discovery import merge_cached, refresh_catalog
 from braid_coding_agent.extensions import ExtensionError, ExtensionLoadError, ExtensionRunner
 from braid_coding_agent.mcp import McpRuntime, load_mcp_config
+from braid_coding_agent.mcp.config import McpServerConfig
+from braid_coding_agent.mcp.trust import (
+    is_trusted,
+    load_trust,
+    remember,
+    risk_notice,
+    save_trust,
+)
 from braid_coding_agent.messages import convert_to_llm
 from braid_coding_agent.modes import (
     NewSessionFn,
@@ -251,6 +265,12 @@ from braid_coding_agent.permissions.engine import (
 from braid_coding_agent.prompt import InstructionFileError, ProjectContext, strip_bom
 from braid_coding_agent.render.stream import RenderStyle, StreamRenderer
 from braid_coding_agent.render.theme import resolve_theme
+from braid_coding_agent.sandbox import (
+    SANDBOX_MODES,
+    SandboxMode,
+    SandboxUnavailableError,
+    build_sandbox_operations,
+)
 from braid_coding_agent.session import (
     AgentSession,
     PromptBuilder,
@@ -298,10 +318,13 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
   --session-dir DIR        会话存储目录
   --tools LIST             逗号分隔的工具白名单（默认 read,write,edit,bash,grep,find,ls）
   --permission-mode MODE   运行模式: read-only, plan, accept-edits, full（默认取配置）
+  --sandbox MODE           沙箱: off, network-only, workspace-write, read-only（默认取配置）
+  --sandbox-allow-domain H 额外放行的出站域名（可重复；模型 API 域名自动放行）
   --keep-tool-output       保留全部完整命令输出（默认每会话留最近 20 个、7 天后清扫）
   --extension PATH         加载一个扩展文件（Python 模块，需定义 activate(api)），可重复
   --mcp NAME               只启用指定的 MCP 服务器（配置文件里定义），可重复
   --no-mcp                 不连接任何 MCP 服务器
+  --trust-mcp              信任全部 MCP 服务器，跳过首次连接的风险确认
   --refresh-models         拉取 discover 端点的最新模型清单并写入缓存
   --cwd PATH               工作目录（默认当前目录）
   --no-context-files       不加载 AGENTS.md / CLAUDE.md（别名 -nc、--no-project-context）
@@ -344,6 +367,14 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
   # 交互式 REPL（离线 faux；stdin 是管道时逐行驱动）
   python -m braid_coding_agent.cli --repl --model faux/faux-1 \\
       --script fixtures/scripts/repl.json
+
+  # 沙箱（写入限工作区、网络按代理策略）
+  python -m braid_coding_agent.cli -p "跑一下测试" --model deepseek/deepseek-flash \\
+      --sandbox workspace-write --sandbox-allow-domain pypi.org
+
+  # 只做出口过滤（内核沙箱不可用时的中间档）
+  python -m braid_coding_agent.cli -p "curl 一下这个接口" --model deepseek/deepseek-flash \\
+      --sandbox network-only
 
   # 交互式 REPL（真实端点）
   python -m braid_coding_agent.cli --repl --model deepseek/deepseek-flash
@@ -389,10 +420,13 @@ class CliArgs:
     session_dir: str | None = None
     tools: str | None = None
     permission_mode: PermissionMode | None = None
+    sandbox: SandboxMode | None = None
+    sandbox_allow_domains: list[str] = field(default_factory=list[str])
     keep_tool_output: bool = False
     extensions: list[str] = field(default_factory=list[str])
     mcp: list[str] = field(default_factory=list[str])
     no_mcp: bool = False
+    trust_mcp: bool = False
     refresh_models: bool = False
     cwd: str | None = None
     no_context_files: bool = False
@@ -537,6 +571,21 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
                 args.error(
                     f'Invalid permission mode "{name}". Valid values: {", ".join(PERMISSION_MODES)}'
                 )
+        elif arg == "--sandbox":
+            name = values[i + 1] if i + 1 < len(values) else ""
+            if name in SANDBOX_MODES:
+                args.sandbox = name  # type: ignore[assignment]
+                i += 1
+            else:
+                args.error(
+                    f'Invalid sandbox mode "{name}". Valid values: {", ".join(SANDBOX_MODES)}'
+                )
+        elif arg == "--sandbox-allow-domain":
+            if i + 1 >= len(values):
+                args.error("--sandbox-allow-domain requires a host")
+            else:
+                args.sandbox_allow_domains.append(values[i + 1])
+                i += 1
         elif arg == "--keep-tool-output":
             args.keep_tool_output = True
         elif arg == "--extension":
@@ -553,6 +602,8 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
                 i += 1
         elif arg == "--no-mcp":
             args.no_mcp = True
+        elif arg == "--trust-mcp":
+            args.trust_mcp = True
         elif arg == "--refresh-models":
             args.refresh_models = True
         elif arg == "--cwd":
@@ -712,6 +763,21 @@ def _provider_ids(models: Models) -> list[str]:
     for model in models.list_models():
         seen.setdefault(model.provider, None)
     return list(seen)
+
+
+def _provider_hosts(config: AgentConfig) -> tuple[str, ...]:
+    """模型 API 的域名。沙箱网络策略的默认允许列表就是它。
+
+    沙箱开启后 ``bash`` 里唯一"必须能通"的出站目标是模型端点（例如一个调用模型的
+    脚本）。把它自动并进允许列表，用户就不必为了跑通自己的工具再抄一遍域名；
+    其余域名仍然要显式放行。
+    """
+    hosts: list[str] = []
+    for entry in config.providers:
+        host = urlsplit(entry.base_url).hostname
+        if host and host not in hosts:
+            hosts.append(host)
+    return tuple(hosts)
 
 
 def _names_faux(spec: str, provider: str | None) -> bool:
@@ -986,6 +1052,11 @@ async def _connect_mcp(args: CliArgs, cwd: str) -> McpRuntime | None:
     配置错误写 stderr 后继续：一条写坏的条目不该让整个进程起不来。``--mcp`` 指名的
     服务器不存在则是用法错误——用户明确要的东西给不出来，退出比"少了一个工具"清楚。
 
+    连接之前先过一道信任确认：MCP 服务器是外部进程，不经过操作系统沙箱。首次连接
+    要么在终端里回答一次（记进 ``~/.braid/agent/mcp_trust.json``），要么用
+    ``--trust-mcp`` / 条目上的 ``"trusted": true`` 显式表达。无终端又不确认的服务器
+    直接跳过——「悄悄启动一个不受保护的进程」不该是默认行为。
+
     连接失败同样只写 stderr：服务器状态记在运行时里，``/mcp`` 与 ``mcp_status``
     能看到原因，模型只是少了那批工具。
     """
@@ -1004,12 +1075,58 @@ async def _connect_mcp(args: CliArgs, cwd: str) -> McpRuntime | None:
         selected = list(loaded.servers.values())
     if not selected:
         return None
-    runtime = McpRuntime(selected, cwd=cwd)
+    approved = _mcp_trust_gate(selected, trust_all=args.trust_mcp)
+    if not approved:
+        return None
+    runtime = McpRuntime(approved, cwd=cwd)
     await runtime.connect()
     for status in runtime.statuses():
         if status.error is not None:
             print(f"{APP_NAME}: MCP 服务器 {status.name} 连接失败：{status.error}", file=sys.stderr)
     return runtime
+
+
+def _mcp_trust_gate(
+    servers: Sequence[McpServerConfig], *, trust_all: bool
+) -> list[McpServerConfig]:
+    """逐个确认 MCP 服务器的信任，返回允许连接的子集。
+
+    :param trust_all: ``--trust-mcp``。一次命令行里的显式批准，只对本次运行有效；
+        想跨进程记住就回答一次交互提问，或写进配置。
+    """
+    agent_dir = _agent_dir()
+    records = load_trust(agent_dir)
+    interactive = sys.stdin.isatty()
+    approved: list[McpServerConfig] = []
+    changed = False
+    for server in servers:
+        if trust_all or server.trusted or is_trusted(records, server):
+            approved.append(server)
+            continue
+        print(f"{APP_NAME}: {risk_notice(server)}", file=sys.stderr)
+        if interactive and _ask_yes_no(f"{APP_NAME}: 仍然连接服务器 {server.name}？[y/N] "):
+            remember(records, server)
+            changed = True
+            approved.append(server)
+            continue
+        print(
+            f"{APP_NAME}: 已跳过 MCP 服务器 {server.name}（未确认信任）。"
+            '确认方式：加 --trust-mcp，或在 mcp.json 的该条目里写 "trusted": true',
+            file=sys.stderr,
+        )
+    if changed:
+        save_trust(agent_dir, records)
+    return approved
+
+
+def _ask_yes_no(prompt: str) -> bool:
+    """在终端问一次是/否。读不到输入按否处理——失败关闭。"""
+    print(prompt, end="", file=sys.stderr, flush=True)
+    try:
+        answer = sys.stdin.readline()
+    except (OSError, KeyboardInterrupt):
+        return False
+    return answer.strip().lower() in ("y", "yes")
 
 
 async def run_cli(argv: Sequence[str]) -> int:
@@ -1086,6 +1203,28 @@ async def run_cli(argv: Sequence[str]) -> int:
         if handler is None:
             return ApprovalAnswer(scope="deny", note="当前运行模式没有批准通道")
         return await handler(prompt, signal)
+
+    # ---- 沙箱：权限回答「要不要问用户」，沙箱回答「放行之后最多能做到什么」。
+    # 请求了内核沙箱而后端不可用时直接失败：静默退回无沙箱执行会让用户以为自己在
+    # 笼子里。network-only 不需要后端，只需要出口代理。
+    sandbox_settings = replace_sandbox(
+        config.sandbox,
+        mode=args.sandbox,
+        allow_domains=tuple(args.sandbox_allow_domains) if args.sandbox_allow_domains else None,
+    )
+    try:
+        sandbox_operations = await build_sandbox_operations(
+            sandbox_settings, workspace=cwd, model_hosts=_provider_hosts(config)
+        )
+    except SandboxUnavailableError as exc:
+        raise CliError(exc.message()) from exc
+    if sandbox_operations is not None:
+        info = sandbox_operations.info
+        # 生效的边界与被削弱的边界都写在 stderr：stdout 是协议通道，但"你现在其实
+        # 没有文件边界"这种话必须让人看到。
+        print(f"{APP_NAME}: 沙箱 {info.summary()}", file=sys.stderr)
+        if info.note is not None:
+            print(f"{APP_NAME}: 注意：{info.note}", file=sys.stderr)
 
     # ---- 恢复的会话要先打开：它记录的模型是"这次该用哪个"的最后一条依据。
     # 顺序是 --model → 会话记录 → 配置默认 → faux：命令行最优先，会话记录压过配置默认，
@@ -1200,7 +1339,9 @@ async def run_cli(argv: Sequence[str]) -> int:
             store = ToolOutputStore.for_session(target, keep=args.keep_tool_output)
             tools = [
                 tool
-                for tool in create_encoding_tools(cwd, output_store=store)
+                for tool in create_encoding_tools(
+                    cwd, output_store=store, sandbox=sandbox_operations
+                )
                 if tool.name in selected
             ]
             builder = PromptBuilder(
@@ -1247,6 +1388,8 @@ async def run_cli(argv: Sequence[str]) -> int:
                 permission_engine=PermissionEngine(
                     settings=permission_settings, cwd=cwd, approval=dispatch_approval
                 ),
+                # 沙箱进程级共享：代理端口与后端在启动时定下，换会话不该换端口。
+                sandbox=sandbox_operations,
             )
 
         # ---- 会话：--session 恢复（上面已经打开）；--no-session 内存；默认按 cwd
@@ -1367,6 +1510,9 @@ async def run_cli(argv: Sequence[str]) -> int:
     finally:
         if mcp_runtime is not None:
             await mcp_runtime.close()
+        if sandbox_operations is not None:
+            # 代理端口随进程结束一起收；显式关掉是为了让测试不必等事件循环退出。
+            await sandbox_operations.close()
 
 
 def main(argv: Sequence[str] | None = None) -> int:

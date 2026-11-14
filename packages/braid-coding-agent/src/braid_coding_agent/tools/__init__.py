@@ -38,6 +38,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from braid_agent.tools import AgentTool, tool_declaration, tool_declarations
 from braid_coding_agent.tools import bash as _bash
 from braid_coding_agent.tools import edit as _edit
@@ -54,6 +56,10 @@ from braid_coding_agent.tools.ls import LS_PARAMETERS, create_ls_tool
 from braid_coding_agent.tools.output_store import ToolOutputStore
 from braid_coding_agent.tools.read import READ_PARAMETERS, create_read_tool
 from braid_coding_agent.tools.write import WRITE_PARAMETERS, create_write_tool
+
+if TYPE_CHECKING:
+    # 只为类型标注导入：``sandbox`` 反过来依赖 ``tools.operations``，运行时导入会成环。
+    from braid_coding_agent.sandbox.operations import SandboxOperations
 
 #: 七个工具的名字，按"先看再改、最后执行"的顺序排列（提示词里的呈现顺序）。
 ENCODING_TOOL_NAMES: tuple[str, ...] = ("read", "write", "edit", "bash", "grep", "find", "ls")
@@ -81,17 +87,24 @@ PROMPT_GUIDELINES: dict[str, tuple[str, ...]] = {
 }
 
 
-def create_encoding_tools(cwd: str, *, output_store: ToolOutputStore) -> list[AgentTool]:
+def create_encoding_tools(
+    cwd: str,
+    *,
+    output_store: ToolOutputStore,
+    sandbox: SandboxOperations | None = None,
+) -> list[AgentTool]:
     """一次构造整套编码工具。顺序与 :data:`ENCODING_TOOL_NAMES` 一致。
 
-    ``output_store`` 是完整命令输出的落盘目录（会话级）：``bash`` 超过展示上限时
-    把原始字节写进去，目录与保留策略见 :mod:`braid_coding_agent.tools.output_store`。
+    :param output_store: 完整命令输出的落盘目录（会话级）：``bash`` 超过展示上限时
+        把原始字节写进去，目录与保留策略见 :mod:`braid_coding_agent.tools.output_store`。
+    :param sandbox: 操作系统沙箱。给了就交给 ``bash``——只有命令执行需要它，
+        文件工具走的是权限引擎那条判定链。
     """
     return [
         create_read_tool(cwd),
         create_write_tool(cwd),
         create_edit_tool(cwd),
-        create_bash_tool(cwd, output_store=output_store),
+        create_bash_tool(cwd, output_store=output_store, sandbox=sandbox),
         create_grep_tool(cwd),
         create_find_tool(cwd),
         create_ls_tool(cwd),

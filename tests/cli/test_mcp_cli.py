@@ -57,7 +57,11 @@ class Workspace:
         return path
 
     def args(self, script: Path) -> list[str]:
-        """公共参数：faux 模型、脚本、项目目录、不读 AGENTS.md。"""
+        """公共参数：faux 模型、脚本、项目目录、不读 AGENTS.md。
+
+        ``--trust-mcp`` 是这些用例的共同前提：它们测的是"连上之后工具能否用"，
+        不是信任确认本身（那道门由 ``test_mcp_trust.py`` 单独覆盖）。
+        """
         return [
             "--model",
             MODEL,
@@ -66,6 +70,7 @@ class Workspace:
             "--cwd",
             str(self.project),
             "--no-context-files",
+            "--trust-mcp",
         ]
 
     def session_files(self) -> list[Path]:
@@ -395,6 +400,7 @@ def test_unreachable_server_is_reported_without_stopping_the_run(workspace: Work
         "--cwd",
         str(workspace.project),
         "--no-session",
+        "--trust-mcp",
         home=workspace.home,
     )
 

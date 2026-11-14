@@ -635,6 +635,8 @@ class Repl:
                 self._cmd_hooks()
             case "permissions":
                 self._cmd_permissions(command.args)
+            case "sandbox":
+                self._cmd_sandbox()
             case "quit":
                 self._renderer.notice("再见")
                 return False
@@ -679,6 +681,37 @@ class Repl:
             role = "err" if decision.action == "deny" else "ok"
             self._renderer.write_line(
                 f"{decision.tool_name} {decision.action} · {decision.rule}", role
+            )
+
+    def _cmd_sandbox(self) -> None:
+        """展示命令执行的技术边界：模式、后端、网络策略与最近的拒绝记录。
+
+        这是唯一一处用户能直接看到「刚才那条 ``curl`` 为什么失败」的地方：权限引擎的
+        拒绝进的是工具结果，沙箱的拒绝只有代理知道，``/sandbox`` 把两边都摊开。
+        """
+        sandbox = self._session.sandbox
+        self._renderer.section("沙箱")
+        if sandbox is None:
+            self._renderer.notice('未启用：bash 以当前用户权限运行（[sandbox] mode = "off"）')
+            self._renderer.notice("启用：--sandbox workspace-write，或在配置里写 [sandbox] mode")
+            return
+        info = sandbox.info
+        self._renderer.notice(info.summary())
+        if info.note is not None:
+            self._renderer.notice(f"注意：{info.note}")
+        policy = sandbox.policy
+        if policy is not None:
+            allow = "、".join(policy.allow) if policy.allow else "（空，按放行处理）"
+            deny = "、".join(policy.deny) if policy.deny else "（无）"
+            self._renderer.notice(f"允许域名：{allow}")
+            self._renderer.notice(f"拒绝域名：{deny}")
+        denials = sandbox.take_denials()
+        if not denials:
+            self._renderer.notice("最近没有被拒绝的出站请求")
+            return
+        for denial in denials:
+            self._renderer.write_line(
+                f"{denial.method} {denial.host}:{denial.port} · {denial.reason}", "err"
             )
 
     async def _run_extension_command(self, command: SlashCommand) -> None:

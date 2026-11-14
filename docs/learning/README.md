@@ -49,6 +49,7 @@
 | 041 | [配置层级与模型目录：一份配置对象，五层来源加命令行](./041-config-hierarchy-and-model-catalog.md) | S34 | 完成 |
 | 042 | [项目规则、额外指令与 /init：一份可刷新的上下文快照](./042-project-rules-instructions-and-init.md) | S35 | 完成 |
 | 043 | [权限引擎与运行模式：一次工具调用之前的 allow / ask / deny](./043-permission-engine-and-run-modes.md) | S36 | 完成 |
+| 044 | [操作系统沙箱与网络边界：边界是能力，权限是意图](./044-os-sandbox-and-network-boundary.md) | S37 | 完成 |
 
 相关文档：
 
@@ -237,6 +238,14 @@
   模式共用一个批准分派闭包的装配顺序，§3.3 给出会话批准指纹的粒度依据。
   改 `_install_tool_hooks` 的顺序、`evaluate_rules` 的胜负规则、RPC 的
   `permission_request` 字段或 `/permissions` 之前先读 §2 与 §3。
+- `044` 的 §2.3 说明**为什么后端探测不能是 `which`**（macOS 27 上
+  `sandbox_apply: Operation not permitted` 的真机输出），§2.4 逐段解释 Seatbelt profile
+  的四个段落与"读全盘、写白名单"的取舍，§2.5 记 Linux 上"要么全断、要么协作式过滤"
+  的两难。§2.6 是出口代理的判定与拒绝记录，§2.8 说明 MCP 为什么必须单独一道信任门。
+  §3.2 与 §3.3 分别回答两个最常被质疑的设计（为什么读不设边界、`network-only` 算不算
+  自欺），§4.3 记了两次真实端点调用的 6 次请求与一次判据写错的教训。改
+  `seatbelt_profile`、`bubblewrap_argv`、`EgressProxy` 的判定顺序或 `/sandbox` 的
+  输出之前先读 §2 与 §3。
 
 ## 阅读顺序
 

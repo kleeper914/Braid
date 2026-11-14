@@ -126,6 +126,7 @@ if TYPE_CHECKING:
     # 运行期再导入就会撞上"模块只执行了一半"。注解延迟求值，这里只借类型。
     from braid_coding_agent.config import AgentConfig
     from braid_coding_agent.credentials import Credentials
+    from braid_coding_agent.sandbox.operations import SandboxOperations
 
 logger = logging.getLogger(__name__)
 
@@ -646,6 +647,7 @@ class AgentSession:
         credentials: Credentials | None = None,
         project_context: ProjectContext | None = None,
         permission_engine: PermissionEngine | None = None,
+        sandbox: SandboxOperations | None = None,
     ) -> None:
         self._agent = agent
         self._session = session
@@ -663,6 +665,8 @@ class AgentSession:
         self._extensions = extensions
         #: 权限判定属于会话状态：换会话要连"本会话已批准"一起换掉。
         self._permission_engine = permission_engine
+        #: 命令执行的技术边界。进程级共享（代理端口只该有一个），界面通过 ``/sandbox`` 读它。
+        self._sandbox = sandbox
         self._tool_outputs = tool_outputs
         self._clock: Clock = clock if clock is not None else SystemClock()
         self._recorder = SessionRecorder(session)
@@ -738,6 +742,11 @@ class AgentSession:
     def permission_engine(self) -> PermissionEngine | None:
         """当前会话的权限引擎。``None`` 表示这次运行没有装配权限判定。"""
         return self._permission_engine
+
+    @property
+    def sandbox(self) -> SandboxOperations | None:
+        """命令执行的沙箱。``None`` 表示 ``mode = "off"``，命令以当前用户权限运行。"""
+        return self._sandbox
 
     @property
     def model(self) -> Model:

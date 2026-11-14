@@ -1,0 +1,17 @@
+{
+  "description": "S37 沙箱：让 bash 打印生效的沙箱模式与代理地址",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_env",
+          "name": "bash",
+          "arguments": { "command": "echo MODE=$BRAID_SANDBOX; echo PROXY=$HTTP_PROXY" }
+        }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "沙箱环境变量已读取。", "stop_reason": "stop" }
+  ]
+}

@@ -71,6 +71,8 @@ class McpServerConfig:
     env: dict[str, str] = field(default_factory=dict[str, str])
     description: str | None = None
     timeout_s: float = DEFAULT_TIMEOUT_SECONDS
+    #: 配置里显式写了 ``"trusted": true``。没有它就要走一次风险确认（见 ``mcp/trust.py``）。
+    trusted: bool = False
 
     @property
     def timeout_ms(self) -> float:
@@ -195,6 +197,10 @@ def _parse_server(
     if raw_description is not None and not isinstance(raw_description, str):
         return None, f"{where}: description 必须是字符串"
 
+    raw_trusted = entry.get("trusted", False)
+    if not isinstance(raw_trusted, bool):
+        return None, f"{where}: trusted 必须是 true 或 false"
+
     raw_timeout = entry.get("timeout", DEFAULT_TIMEOUT_SECONDS)
     if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int | float):
         return None, f"{where}: timeout 必须是正数（秒）"
@@ -210,6 +216,7 @@ def _parse_server(
             env=env,
             description=raw_description,
             timeout_s=float(raw_timeout),
+            trusted=raw_trusted,
         ),
         None,
     )
