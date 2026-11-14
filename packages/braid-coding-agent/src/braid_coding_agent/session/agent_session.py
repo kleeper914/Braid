@@ -96,6 +96,7 @@ from braid_coding_agent.extensions import (
     render_prompt_sections,
 )
 from braid_coding_agent.prompt.context_files import ContextFile
+from braid_coding_agent.prompt.project_context import ProjectContext
 from braid_coding_agent.prompt.system_prompt import (
     build_system_prompt_sections,
     diff_system_prompt_sections,
@@ -639,6 +640,7 @@ class AgentSession:
         tool_outputs: ToolOutputStore | None = None,
         config: AgentConfig | None = None,
         credentials: Credentials | None = None,
+        project_context: ProjectContext | None = None,
     ) -> None:
         self._agent = agent
         self._session = session
@@ -647,8 +649,10 @@ class AgentSession:
         #: ``None`` 表示库调用方自己拼的会话，没有配置层参与。
         self._config = config
         self._credentials = credentials
+        #: 可刷新的规则文件来源。每次 prompt 之前重读磁盘，变化时更新两份 builder。
+        self._project_context = project_context
         #: 调用方给的提示词来源。``_prompt`` 是"算上扩展工具之后"的那份：
-        #: 工具集是唯一会随扩展变化的部分，其余字段（分节文本、上下文文件）不动。
+        #: 工具集与上下文文件都会随会话变化，其余分节文本不动。
         self._base_prompt = prompt_builder
         self._prompt = prompt_builder
         self._extensions = extensions
@@ -740,6 +744,14 @@ class AgentSession:
     def credentials(self) -> Credentials | None:
         """凭证状况来源。``None`` 表示这个会话不知道自己用的是哪个 Key。"""
         return self._credentials
+
+    @property
+    def project_context(self) -> ProjectContext | None:
+        """规则文件的可刷新状态。``/context`` 按它列出文件、字符数与变化时间。
+
+        ``None`` 表示库调用方自己拼的会话，没有配置层与规则文件发现。
+        """
+        return self._project_context
 
     @property
     def thinking_level(self) -> ModelThinkingLevel:
@@ -1862,6 +1874,19 @@ class AgentSession:
 
         self._agent.transform_context = transform
 
+    def _refresh_project_context(self) -> None:
+        """规则文件变了就把新快照装进两份 builder，让分节差分算出补丁。
+
+        先刷工具再刷上下文：``_refresh_tools`` 会用 ``replace(_base_prompt, tools=...)``
+        重建 ``_prompt``，只改其中一份会在下一次工具变化时被覆盖回旧规则。
+        """
+        context = self._project_context
+        if context is None or not context.refresh():
+            return
+        files = context.files
+        self._base_prompt = replace(self._base_prompt, context_files=files)
+        self._prompt = replace(self._prompt, context_files=files)
+
     async def _prepare_prompts(
         self, text: str, images: Sequence[ImageContent] | None
     ) -> list[AgentMessage]:
@@ -1871,6 +1896,7 @@ class AgentSession:
         用户消息之前（它们是"这次 run 的背景"，不是"用户说的话"）。
         """
         self._refresh_tools()
+        self._refresh_project_context()
         sections: Mapping[str, str] | None = None
         extra: Sequence[AgentMessage] = ()
         if self._extensions is not None and self._extensions.has_handlers("before_agent_start"):

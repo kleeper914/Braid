@@ -78,13 +78,29 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.key_processor import KeyPressEvent
 from prompt_toolkit.output import Output
 
+from braid_ai.cancel import CancelToken
 from braid_ai.models import EXTENDED_THINKING_LEVELS, Models, get_supported_thinking_levels
-from braid_ai.types import AssistantMessage, Model, ToolResultMessage, UserMessage
+from braid_ai.types import (
+    AssistantMessage,
+    JsonValue,
+    Model,
+    ToolResultMessage,
+    UserMessage,
+)
 from braid_ai.utils.clock import Clock, SystemClock
 from braid_ai.wire import content_text
 from braid_coding_agent import __version__
 from braid_coding_agent.mcp import McpRuntime
 from braid_coding_agent.models_view import catalog_lines
+from braid_coding_agent.project_init import (
+    INIT_TIMEOUT_SECONDS,
+    InitError,
+    build_init_instruction,
+    compose_draft,
+    diff_lines,
+    request_rules_draft,
+    scan_repository,
+)
 from braid_coding_agent.render.stream import RenderStyle, StreamRenderer
 from braid_coding_agent.render.theme import LIGHT_THEME, Theme
 from braid_coding_agent.session.agent_session import AgentSession, SessionEvent
@@ -571,6 +587,8 @@ class Repl:
                 self._cmd_status()
             case "context":
                 self._cmd_context()
+            case "init":
+                await self._cmd_init()
             case "compact":
                 await self._cmd_compact(command.args)
             case "resume":
@@ -926,9 +944,10 @@ class Repl:
         self._renderer.notice(f"工具：{status.tool_count} 个（{names}）")
 
     def _cmd_context(self) -> None:
-        """只显示上下文占用与自动压缩状态，不含账单与装配信息。"""
+        """显示上下文占用、自动压缩状态与规则文件的加载明细。"""
         status = self._session.context_status()
         self._renderer.section("上下文状态：")
+        self._show_project_context()
         if self._renderer.visual:
             self._renderer.key_value(
                 [
@@ -954,6 +973,103 @@ class Repl:
             return
         for line in _context_lines(status):
             self._renderer.notice(line)
+
+    def _show_project_context(self) -> None:
+        """规则文件的加载明细：来源开关、逐文件字符数、截断与最近变化时间。"""
+        context = self._session.project_context
+        if context is None:
+            self._renderer.notice("项目规则：此会话未装配规则文件来源")
+            return
+        for line in context.status_lines():
+            self._renderer.notice(line)
+
+    async def _cmd_init(self) -> None:
+        """扫描仓库 → 独立模型请求 → diff 预览 → 确认写入 → 记一条 custom 条目。
+
+        独立请求使用会话的 ``stream_fn``，但上下文是新建的两条消息，主转录里不会
+        留下提示词、草稿或这次请求的用户消息。
+        """
+        cwd = Path(self._session.session.get_cwd())
+        target = cwd / "AGENTS.md"
+        try:
+            facts = scan_repository(cwd)
+            existing = target.read_text(encoding="utf-8") if target.is_file() else ""
+            instruction = build_init_instruction(facts, existing)
+        except (OSError, UnicodeDecodeError, ValueError, InitError) as exc:
+            self._renderer.error(f"/init 无法扫描仓库：{exc}")
+            return
+
+        session = self._session
+        model = session.model
+        label = f"{model.provider}/{model.id}"
+        self._renderer.notice(f"/init 独立请求：模型 {label} · 材料 {len(instruction)} 字符")
+        token = CancelToken()
+        try:
+            async with asyncio.timeout(INIT_TIMEOUT_SECONDS):
+                draft = await request_rules_draft(
+                    model=model,
+                    stream_fn=session.agent.stream_fn,
+                    instruction=instruction,
+                    signal=token,
+                    clock=self._clock,
+                )
+        except TimeoutError:
+            token.cancel("timeout")
+            self._renderer.error(f"/init 请求超过 {INIT_TIMEOUT_SECONDS:.0f} 秒，已取消")
+            return
+        except asyncio.CancelledError:
+            token.cancel("cancelled")
+            self._renderer.notice("/init 已取消")
+            return
+        except (InitError, OSError, ValueError) as exc:
+            self._renderer.error(f"/init 生成草稿失败：{exc}")
+            return
+
+        proposed = compose_draft(facts, draft.text, existing)
+        patches = diff_lines(target, existing, proposed)
+        if patches:
+            self._renderer.section(f"待写入 {target.name} 的差异：")
+            for line in patches[:_DIFF_MAX_LINES]:
+                role: str | None = None
+                if line.startswith("+") and not line.startswith("+++"):
+                    role = "ok"
+                elif line.startswith("-") and not line.startswith("---"):
+                    role = "err"
+                self._renderer.write_line(line, role)
+            if len(patches) > _DIFF_MAX_LINES:
+                self._renderer.notice(f"差异共 {len(patches)} 行，只显示前 {_DIFF_MAX_LINES} 行")
+            answer = await self._input.read_line("写入 AGENTS.md？[y/N] ")
+            confirmed = answer is not None and answer.strip().lower() in ("y", "yes")
+        else:
+            self._renderer.notice("没有需要写入的改动")
+            confirmed = False
+
+        if confirmed:
+            try:
+                target.write_text(proposed, encoding="utf-8")
+            except OSError as exc:
+                self._renderer.error(f"无法写入 {target}：{exc}")
+                return
+            self._renderer.notice(f"已写入 {target}（下一次提问会看到新规则）")
+        else:
+            self._renderer.notice("未写入：磁盘上的 AGENTS.md 保持不变")
+
+        payload: dict[str, JsonValue] = {
+            "path": str(target),
+            "model": label,
+            "applied": confirmed,
+            "draft": proposed,
+            "verification_commands": ", ".join(facts.verification_commands),
+            "input_tokens": draft.usage.input,
+            "output_tokens": draft.usage.output,
+            "total_tokens": draft.usage.total_tokens,
+        }
+        session.session.append_custom("init_rules", payload)
+        # 纯 custom 条目默认不触发首次落盘；显式刷一次，恢复会话才看得到这次生成。
+        session.session.flush()
+        self._renderer.notice(
+            f"/init 用量：输入 {draft.usage.input} · 输出 {draft.usage.output} tokens"
+        )
 
     def _status_line_text(self) -> str:
         """底部状态行：模型、上下文百分比、费用、工具数与快捷键。"""

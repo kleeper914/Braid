@@ -606,18 +606,28 @@ class SessionManager:
         if not self._flushed:
             if not self._has_conversation():
                 return
-            # 首次落盘：先占住文件，再独占创建（O_EXCL 撞车只会发生在没抢到锁的时候）。
-            self._ensure_lock()
-            descriptor = os.open(self._session_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
-                for item in self._file_entries:
-                    handle.write(_dumps(item) + "\n")
-                _flush_and_sync(handle, self._fsync)
-            self._flushed = True
+            self.flush()
         else:
             with open(self._session_file, "a", encoding="utf-8", newline="\n") as handle:
                 handle.write(_dumps(entry) + "\n")
                 _flush_and_sync(handle, self._fsync)
+
+    def flush(self) -> None:
+        """显式把当前会话树落盘，即使还没有 user/assistant 消息。
+
+        ``/init`` 这类命令只产生 ``custom`` 条目。首次落盘默认要等一次真实对话，
+        否则用户生成草稿后直接退出，恢复会话时看不到这次生成的结果。
+        """
+        if not self._persist or self._session_file is None or self._flushed:
+            return
+        # 首次落盘：先占住文件，再独占创建（O_EXCL 撞车只会发生在没抢到锁的时候）。
+        self._ensure_lock()
+        descriptor = os.open(self._session_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            for item in self._file_entries:
+                handle.write(_dumps(item) + "\n")
+            _flush_and_sync(handle, self._fsync)
+        self._flushed = True
 
     def _rewrite_file(self) -> None:
         if not self._persist or self._session_file is None:

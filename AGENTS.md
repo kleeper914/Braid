@@ -35,7 +35,7 @@ Braid 是独立的、基于 Python 的 Agent Harness 客户端工具。它连接
 9. **注释与文档使用中文，术语保留英文。** 代码里只写必要的 docstring 与解释非显然设计决策的关键注释；重构过程、学习记录、切片编号与历史背景写进 `docs/learning/`，不要写进源码。
 10. **保护工作区。** 修改前检查 `git status` 与现有实现，保留用户未提交的改动；不执行 `git reset --hard`、`git clean`、`git stash`，不擅自提交、推送或覆盖文件。禁止用 Git 回滚代码，需要恢复时用文件编辑工具手动改回。
 11. **禁止用程序化方式修改代码。** 不用脚本、heredoc、sed、perl 等批量改写源码，统一使用文件编辑工具。
-12. **索引与源码同步。** 每次改动结束更新 `docs/learning/README.md`，并重建 graphify 图谱索引；`tests/test_provenance.py` 会检查图谱不比源码旧，`make verify` 因此会拦住过期索引。
+12. **索引与源码同步。** 每次改动结束更新 `docs/learning/README.md` 索引。
 
 ## 每项任务的执行流程
 

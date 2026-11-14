@@ -358,8 +358,7 @@ TMPDIR="$(mktemp -d /Users/roy/Workspace/ppi-tmp/s34-XXXXXX)" make verify
 ```
 
 沙箱会拦截系统临时目录里 `pytest-of-root` 的创建，`TMPDIR` 必须指到工作区外的新建目录；
-每次运行都要新目录，复用会撞上 `EEXIST`。源码改动之后 `tests/test_provenance.py` 会要求
-重建图谱，`graphify extract . --code-only` 之后它是绿的。
+每次运行都要新目录，复用会撞上 `EEXIST`。
 
 ---
 

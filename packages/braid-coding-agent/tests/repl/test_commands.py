@@ -167,7 +167,6 @@ def test_reserved_commands_declare_their_dependency() -> None:
     reserved = {spec.name for spec in SPECS if spec.status == "reserved"}
     assert reserved == {
         "rewind",
-        "init",
         "memory",
         "btw",
         "plan",

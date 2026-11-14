@@ -47,6 +47,7 @@
 | 039 | [TUI 界面美化设计（第二阶段）](../refactor/2026-11-13-tui-visual-design.md) | 界面设计 | 完成 |
 | 040 | [TUI 界面美化集成（第三阶段 · 任务执行记录）](../refactor/2026-11-13-tui-integration.md) | 界面集成 | 完成 |
 | 041 | [配置层级与模型目录：一份配置对象，五层来源加命令行](./041-config-hierarchy-and-model-catalog.md) | S34 | 完成 |
+| 042 | [项目规则、额外指令与 /init：一份可刷新的上下文快照](./042-project-rules-instructions-and-init.md) | S35 | 完成 |
 
 相关文档：
 
@@ -182,7 +183,7 @@
   清单里的逐文件哈希挡住过期生成物，`generate-models.ts` 把"不要手改"写进文件头），
   它解释了本仓库为什么把校验写成测试。§2.2 是定位 commit 的办法
   （拿目录树哈希去比对候选提交），§2.5 说明为什么不额外维护逐文件清单。
-  换 `pi/` 快照、改 `tests/test_provenance.py` 或动 `source-baseline.md` 的表格之前先读 §2。
+  换 `pi/` 快照或动 `source-baseline.md` 的表格之前先读 §2。
 - `030` 的 §3.1 是**五个字段的五个下游读者**对照表（`context_window` 决定压缩阈值、
   `max_tokens` 决定请求体、`input` 决定能力校验…），它解释了"模型目录可配置"为什么会落到
   这五个下游读者身上。§3.2 讲默认值的方向性（显示类可默认、花钱与上下文类不可），
@@ -222,6 +223,13 @@
   §4.4 的三条反向实验分别撤掉 `--config` 合并、调换凭证顺序、删掉静态密钥的主机校验。
   改 `load_config` 的合并顺序、`[models.*]` 的键形状、凭证优先级或 `braid models`
   的输出之前先读 §2 与 §3。
+- `042` 的 §1.2 把 Codex CLI、Claude Code 与 OpenCode 的规则文件发现、容量上限与
+  `/init` 行为放在一张表里，三家的共同点决定了 S35 的形状；§2.2 是**刷新链路**的
+  流程图（装配期快照 → 每次 `prompt` 之前比较原文哈希 → 分节补丁），§2.4 解释哈希
+  为什么必须按截断前的原文计算。§3.2 讲验证命令章节为什么由代码生成，§3.4 讲增量
+  写入为什么由实现层保证。§4.3 记了 DeepSeek 真实端点的 4 次请求与三条结论，§4.4
+  的两条反向实验分别撤掉刷新接线与原文保留。改 `ProjectContext`、`compose_draft`
+  或 `/init` 的写入流程之前先读 §2 与 §3。
 
 ## 阅读顺序
 
@@ -234,12 +242,4 @@
 - 编号即顺序，不复用、不跳号。
 - 文档一旦发现自己写错（例如把某个实现的行为说反了），**先改文档再改代码**，并在原处留一句说明改了什么。
 - 每份文档都必须有「如何验证」，且写的是**真实跑过的命令与输出**，不是「应该可以」。
-- 交付前跑一次图谱状态检查：
-
-  ```bash
-  python3 ~/.workbuddy/skills/graphify-codebase/scripts/graph_status.py "$PWD"
-  ```
-
-  `fresh: no` 时不能说图谱已更新。`graphify update .` 报 `EEXIST` 就换
-  `graphify extract . --code-only`。`tests/test_provenance.py` 把这条做成了会失败的断言，
-  `make verify` 因此也会拦住过期索引。
+- 每次改动结束更新本索引，让编号与源码保持同步。

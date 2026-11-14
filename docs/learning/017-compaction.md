@@ -184,4 +184,3 @@ uv run --no-sync --env-file .env pytest \
 - 回合间的阈值检查通过 `transform_context` 在每次请求前执行（含首轮），上游 `prepareNextTurnWithContext` 的"只在回合间"语义被覆盖面更大的检查吸收——多出的那次首轮检查幂等（压缩后的投影不再越线）。
 - `session_before_compact` / `session_compact_failed` 扩展事件属 S18；当前失败可见性由 `CompactionEndEvent.error_message` 承担。
 - 分支摘要（`/tree` 离开分支时的概括）是 PLAN 标注的 S15b，未实现。
-- graphify 索引待同步：交付后运行 `graphify update /Users/roy/Workspace/ppi --force`。

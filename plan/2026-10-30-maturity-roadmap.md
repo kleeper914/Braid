@@ -717,7 +717,7 @@ flowchart LR
 4. 所有外部命令、网络请求与 MCP 调用必须可取消、可超时、可审计。
 5. 安全相关默认值必须失败关闭：规则损坏、沙箱不可用、权限服务离线时拒绝执行。
 6. 真实 provider 测试使用显式预算，禁止把 API Key 写入仓库。
-7. 每个切片完成后运行最小相关测试与 `make verify`，更新 `docs/learning/README.md` 与 graphify 索引。
+7. 每个切片完成后运行最小相关测试与 `make verify`，更新 `docs/learning/README.md`。
 
 ## 建议的首批交付
 

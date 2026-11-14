@@ -237,7 +237,7 @@ from braid_coding_agent.modes.repl import (
     StdinInput,
 )
 from braid_coding_agent.modes.repl_commands import SPECS
-from braid_coding_agent.prompt import load_project_context_files, strip_bom
+from braid_coding_agent.prompt import InstructionFileError, ProjectContext, strip_bom
 from braid_coding_agent.render.stream import RenderStyle, StreamRenderer
 from braid_coding_agent.render.theme import resolve_theme
 from braid_coding_agent.session import (
@@ -293,6 +293,7 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
   --refresh-models         拉取 discover 端点的最新模型清单并写入缓存
   --cwd PATH               工作目录（默认当前目录）
   --no-context-files       不加载 AGENTS.md / CLAUDE.md（别名 -nc、--no-project-context）
+  --no-instructions        不加载配置里的 instructions 额外指令文件
   --append-system-prompt T 追加一段系统提示词；T 是已存在的文件时读它的正文，可重复
   --script PATH            testing-only: faux 响应脚本，只对 faux/* 模型有效
   --theme light|dark       界面主题（默认 light；NO_COLOR 或非 TTY 输出纯文本）
@@ -382,6 +383,7 @@ class CliArgs:
     refresh_models: bool = False
     cwd: str | None = None
     no_context_files: bool = False
+    no_instructions: bool = False
     append_system_prompt: list[str] = field(default_factory=list[str])
     script: str | None = None
     theme: str = "light"
@@ -539,6 +541,8 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
                 i += 1
         elif arg in ("--no-context-files", "-nc", "--no-project-context"):
             args.no_context_files = True
+        elif arg == "--no-instructions":
+            args.no_instructions = True
         elif arg == "--append-system-prompt":
             if i + 1 >= len(values):
                 args.error("--append-system-prompt requires a value")
@@ -1104,12 +1108,21 @@ async def run_cli(argv: Sequence[str]) -> int:
         else:
             selected = ENCODING_TOOL_NAMES
 
-        # ---- 项目上下文：全局 AGENTS.md → 外层目录 → cwd，顺序由加载器保证。
-        # 一次装配只读一次，`/clear` 与 `new_session` 复用同一份；会话中途改文件属于
-        # 资源重载，下一次进程启动才生效。
-        context_files = (
-            [] if args.no_context_files else load_project_context_files(cwd, agent_dir=_agent_dir())
-        )
+        # ---- 项目规则：自动发现的 AGENTS.md 家族 + 配置里的 instructions。
+        # ProjectContext 保存加载参数，每次 prompt 之前重读磁盘并比较原文哈希；
+        # 变化时由既有的提示词分节差分写出 project_context 补丁。
+        try:
+            project_context = ProjectContext(
+                cwd=cwd,
+                agent_dir=_agent_dir(),
+                instructions=config.instructions,
+                project_files=not args.no_context_files,
+                extra_instructions=not args.no_instructions,
+                clock=clock,
+            )
+        except InstructionFileError as exc:
+            raise CliError(str(exc)) from exc
+        context_files = project_context.files
         appended = [_prompt_input(value) for value in args.append_system_prompt]
         append_prompt = "\n\n".join(text for text in appended if text.strip())
 
@@ -1186,6 +1199,8 @@ async def run_cli(argv: Sequence[str]) -> int:
                 # 配置与凭证在启动时构造一次，界面读同一份，运行中不重读文件。
                 config=config,
                 credentials=credentials,
+                # 规则文件是例外：它要在两次提问之间刷新，见 ProjectContext。
+                project_context=project_context,
             )
 
         # ---- 会话：--session 恢复（上面已经打开）；--no-session 内存；默认按 cwd

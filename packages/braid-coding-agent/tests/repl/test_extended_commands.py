@@ -36,7 +36,6 @@ T0 = 1_760_000_000_000
 
 RESERVED_NAMES = (
     "rewind",
-    "init",
     "memory",
     "btw",
     "plan",

@@ -9,6 +9,7 @@
 ```toml
 default_model = "deepseek/deepseek-flash"
 default_thinking = "off"
+instructions = ["CONTRIBUTING.md", "docs/guidelines.md", "packages/*/AGENTS.md"]
 
 [retry]
 enabled = true
@@ -166,7 +167,15 @@ _THINKING_LEVEL_BY_NAME: Mapping[str, ModelThinkingLevel] = {
 }
 
 _TOP_LEVEL_KEYS = frozenset(
-    {"default_model", "default_thinking", "retry", "compaction", "providers", "models"}
+    {
+        "default_model",
+        "default_thinking",
+        "instructions",
+        "retry",
+        "compaction",
+        "providers",
+        "models",
+    }
 )
 _PROVIDER_KEYS = frozenset(
     {
@@ -266,6 +275,8 @@ class AgentConfig:
     discovered: frozenset[str] = frozenset()
     #: 生效的环境变量名，按 :data:`ENV_VARS` 的顺序。
     env_overrides: tuple[str, ...] = ()
+    #: 额外指令文件：相对路径、绝对路径或 glob。排在自动发现的规则文件之后渲染。
+    instructions: tuple[str, ...] = ()
 
     def provider_ids(self) -> list[str]:
         return [entry.id for entry in self.providers]
@@ -361,6 +372,7 @@ def load_config(
     defaults = _Defaults()
     retry = RetrySettings()
     compaction = CompactionSettings()
+    instructions: list[str] = []
     sources: list[str] = []
 
     explicit = {str(path.expanduser()) for path in extra_files}
@@ -380,6 +392,7 @@ def load_config(
             defaults=defaults,
             retry=retry,
             compaction=compaction,
+            instructions=instructions,
         )
         sources.append(str(path))
 
@@ -397,6 +410,7 @@ def load_config(
         compaction=compaction,
         sources=tuple(sources),
         env_overrides=applied,
+        instructions=tuple(instructions),
     )
 
 
@@ -577,6 +591,7 @@ def _merge_document(
     defaults: _Defaults,
     retry: RetrySettings,
     compaction: CompactionSettings,
+    instructions: list[str],
 ) -> tuple[RetrySettings, CompactionSettings]:
     """把一份文件并进草稿，返回它带来的新重试与压缩设置。"""
     unknown = sorted(set(document) - _TOP_LEVEL_KEYS)
@@ -611,6 +626,18 @@ def _merge_document(
             document["default_thinking"], where=f"{where}: default_thinking"
         )
         defaults.thinking_source = where
+
+    if "instructions" in document:
+        raw_instructions = document["instructions"]
+        if not isinstance(raw_instructions, list):
+            raise ConfigError(f"{where}: instructions 必须是字符串数组")
+        parsed = [
+            _non_empty_text(value, where=f"{where}: instructions[{index}]")
+            for index, value in enumerate(raw_instructions)
+        ]
+        # 数组整体替换：拼两层清单会让"删掉一条规则"写不出来。
+        instructions.clear()
+        instructions.extend(parsed)
 
     return _merge_retry(document, where=where, retry=retry), _merge_compaction(
         document, where=where, compaction=compaction
@@ -1041,6 +1068,7 @@ def _build_config(
     compaction: CompactionSettings,
     sources: tuple[str, ...],
     env_overrides: tuple[str, ...],
+    instructions: tuple[str, ...],
 ) -> AgentConfig:
     for (provider_id, model_id), draft in models.items():
         if provider_id not in providers:
@@ -1093,6 +1121,7 @@ def _build_config(
         compaction=compaction,
         sources=sources,
         env_overrides=env_overrides,
+        instructions=instructions,
     )
     _check_default_model(config)
     return config

@@ -342,7 +342,6 @@ fixtures/                 golden：消息 wire、事件序列、SSE 录制、会
 docs/learning/            各切片的设计与验证记录
 docs/user_docs/           面向使用者的架构讲解
 plan/                     开发计划与行为差异台账
-graphify-out/             本地代码图谱索引（不纳入版本控制）
 Makefile                  verify / test / lint / fmt
 ```
 
