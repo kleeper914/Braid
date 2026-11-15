@@ -193,6 +193,7 @@ braid [options] [--] [@files...] [message...]
   --extension PATH       加载 Python 扩展文件（可重复）
   --mcp NAME             只启用指定的 MCP 服务器（配置文件里定义，可重复）
   --no-mcp               不连接任何 MCP 服务器
+  --no-checkpoint        不记录文件快照（/undo、/redo 与会话 diff 不可用）
   --refresh-models       拉取 discover 端点的模型清单并写入缓存
   --theme light|dark     界面主题（默认 light；NO_COLOR 或非 TTY 输出纯文本）
   --script PATH          faux 响应脚本（testing-only）
@@ -200,9 +201,9 @@ braid [options] [--] [@files...] [message...]
 
 不给 `-p`、`--repl`、`--mode` 时默认进入交互会话；显式给出 `--mode text` 仍保持单发语义。
 
-REPL 内命令分两组。可用命令：`/help` `/model` `/models` `/mcp` `/status` `/context` `/compact` `/resume` `/clear` `/quit` `/branch` `/export` `/effort` `/diff` `/hooks` `/permissions`（别名 `?` `h` `q` `exit` `new` `ctx`）。`/models` 列出目录与每个模型的可用性，`/model <provider/id>` 切换；`/branch` 从当前会话的某条消息开新会话，`/export [路径]` 把对话导出为 Markdown，`/effort [级别]` 设置推理强度，`/diff` 只读地查看 `git diff`，`/hooks` 列出已装载扩展钩子与支持的事件，`/permissions` 列出权限模式与最近判定。在行首输入 `/` 会显示命令候选，按 Tab 把候选写入输入行；方向键与 Shift+Tab 在候选之间移动。
+REPL 内命令分两组。可用命令：`/help` `/model` `/models` `/mcp` `/status` `/context` `/init` `/compact` `/resume` `/clear` `/quit` `/branch` `/export` `/effort` `/diff` `/undo` `/redo` `/commit` `/worktree` `/git` `/hooks` `/permissions` `/sandbox`（别名 `?` `h` `q` `exit` `new` `ctx`）。`/models` 列出目录与每个模型的可用性，`/model <provider/id>` 切换；`/branch` 从当前会话的某条消息开新会话，`/export [路径]` 把对话导出为 Markdown，`/effort [级别]` 设置推理强度，`/diff` 列出本次会话改过的文件与 diff（`/diff --git` 退回工作树的 `git diff`），`/undo` 与 `/redo` 按用户回合回退与重做文件改动，`/commit` 确认后提交当前仓库，`/worktree` 与 `/git` 管工作树、分支与历史，`/hooks` 列出已装载扩展钩子与支持的事件，`/permissions` 列出权限模式与最近判定，`/sandbox` 列出沙箱后端与最近的网络拒绝。在行首输入 `/` 会显示命令候选，按 Tab 把候选写入输入行；方向键与 Shift+Tab 在候选之间移动。
 
-预留接口（只保留指令入口，未实现执行能力）：`/rewind` `/init` `/memory` `/btw` `/plan` `/review` `/agents` `/tasks` `/skills` `/plugin`。执行时给出对应依赖说明，逐条记录见 `docs/refactor/`。`/status` 显示全部状态，`/context` 只显示上下文占用与压缩阈值。进程契约：stdout 永远是协议通道，诊断走 stderr；`SIGINT` 取消当前 run（退出码 130）。
+预留接口（只保留指令入口，未实现执行能力）：`/rewind` `/memory` `/btw` `/plan` `/review` `/agents` `/tasks` `/skills` `/plugin`。执行时给出对应依赖说明，逐条记录见 `docs/refactor/`。`/status` 显示全部状态（含工作区与检查点计数），`/context` 只显示上下文占用与压缩阈值。进程契约：stdout 永远是协议通道，诊断走 stderr；`SIGINT` 取消当前 run（退出码 130）。
 
 交互终端用 `--theme light|dark` 切换主题，默认 `light`。TTY 下启动时显示会话卡，`/help` 等命令输出按显示宽度排成两列，底部状态行原地刷新，上下文占用画成进度条；`NO_COLOR` 或非 TTY 时全部退化为纯文本行，事件顺序与管道输出保持不变。实现见 `docs/refactor/2026-11-13-tui-integration.md`。
 
@@ -337,7 +338,7 @@ flowchart LR
 | 切片 | 目标 |
 |---|---|
 | S34 / S35（已完成） | 配置层级、模型目录、项目规则与 `/init` |
-| S36 / S37（已完成） / S38 | 权限引擎与运行模式、操作系统沙箱与网络边界、检查点与撤销 |
+| S36 / S37 / S38（已完成） | 权限引擎与运行模式、操作系统沙箱与网络边界、检查点与撤销 |
 | S39 / S40 | 计划与任务清单、澄清工具、子代理与工作树 |
 | S41 / S42 / S43 | MCP 与网络工具完整接入、Skills 发现与加载、LSP 与验证闭环 |
 | S44 / S45 | TUI 产品化、HTTP 服务与 Python SDK |
@@ -360,6 +361,8 @@ uv run --env-file .env python examples/s20_tui.py --model deepseek/deepseek-chat
 ```
 
 `bash` 等工具执行前先经过 S36 权限引擎的规则与运行模式判定，再由 S37 沙箱决定「放行之后最多能做到什么」：`--sandbox workspace-write` 用 macOS Seatbelt / Linux bubblewrap 把写权限限制在工作区与临时目录，`--sandbox network-only` 只用本地出口代理按域名过滤。默认 `off`，沙箱要求后端可用，探测失败时进程拒绝启动而不是静默降级。设计与取舍见 [操作系统沙箱与网络边界](./docs/user_docs/os-sandbox.md)。
+
+文件改动由 S38 的检查点兜住：每个会话在 `<会话目录>/<会话 id>/snapshots` 下有一个影子 git 仓库（`GIT_DIR` 指它、`GIT_WORK_TREE` 指工作目录，用户的 `.git` 完全不动），每个用户回合记录前后两棵内容树，`write` / `edit` 之前另外记一份文件前像——`.gitignore` 里的文件靠它才能还原。`/undo` 恢复上一回合的改动，`/redo` 重新应用被撤销的回合，`/diff` 看本次会话改了什么，`/commit`、`/worktree`、`/git branch` 操作的是用户自己的仓库。快照按内容寻址去重，符号链接、硬链接与 2MB 以上的文件跳过并在 `/status` 里列出。设计与取舍见 [检查点、撤销与 Git 集成](./docs/user_docs/checkpoints-and-undo.md)。
 
 ## 仓库结构
 

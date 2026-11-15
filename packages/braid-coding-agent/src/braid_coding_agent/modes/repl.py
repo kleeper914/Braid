@@ -90,6 +90,14 @@ from braid_ai.types import (
 from braid_ai.utils.clock import Clock, SystemClock
 from braid_ai.wire import content_text
 from braid_coding_agent import __version__
+from braid_coding_agent.checkpoint import (
+    CheckpointError,
+    FileChange,
+    GitWorkspace,
+    GitWorkspaceError,
+    UndoResult,
+)
+from braid_coding_agent.checkpoint.git import GitError
 from braid_coding_agent.mcp import McpRuntime
 from braid_coding_agent.models_view import catalog_lines
 from braid_coding_agent.permissions.engine import ApprovalAnswer, PermissionPrompt
@@ -147,6 +155,12 @@ STATUS_TICK_SECONDS = 0.08
 #: ``/diff`` 的只读 git 命令超时与最多显示行数；超时后收掉子进程。
 _DIFF_TIMEOUT_SECONDS = 10.0
 _DIFF_MAX_LINES = 200
+
+#: ``/status`` 里工作区一节的显示上限：状态行与改动明细各留这么多。
+_STATUS_MAX_LINES = 40
+
+#: 改动类型的显示符号。``+`` 新增、``~`` 修改、``-`` 删除。
+_CHANGE_SYMBOLS: dict[str, str] = {"added": "+", "modified": "~", "deleted": "-"}
 
 #: 与 extensions/api.py 的 ExtensionEventName 一致，只用于 ``/hooks`` 的只读展示。
 _HOOK_EVENTS: tuple[str, ...] = (
@@ -612,7 +626,7 @@ class Repl:
             case "mcp":
                 self._cmd_mcp()
             case "status":
-                self._cmd_status()
+                await self._cmd_status()
             case "context":
                 self._cmd_context()
             case "init":
@@ -629,8 +643,18 @@ class Repl:
                 self._cmd_export(command.args)
             case "effort":
                 await self._cmd_effort(command.args)
+            case "undo":
+                await self._cmd_undo()
+            case "redo":
+                await self._cmd_redo()
             case "diff":
-                await self._cmd_diff()
+                await self._cmd_diff(command.args)
+            case "commit":
+                await self._cmd_commit(command.args)
+            case "worktree":
+                await self._cmd_worktree(command.args)
+            case "git":
+                await self._cmd_git(command.args)
             case "hooks":
                 self._cmd_hooks()
             case "permissions":
@@ -902,7 +926,98 @@ class Repl:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         return Path(self._session.session.get_cwd()) / f"braid-export-{stamp}.md"
 
-    async def _cmd_diff(self) -> None:
+    def _workspace(self) -> GitWorkspace:
+        """用户仓库的入口。每次现造：它没有状态，只记住 cwd。"""
+        return GitWorkspace(cwd=self._session.session.get_cwd())
+
+    def _write_patch(self, patch: str) -> None:
+        """按行着色输出 diff：新增绿、删除红，其余原样。"""
+        for line in patch.splitlines():
+            role: str | None = None
+            if line.startswith("+") and not line.startswith("+++"):
+                role = "ok"
+            elif line.startswith("-") and not line.startswith("---"):
+                role = "err"
+            self._renderer.write_line(line, role)
+
+    def _report_changes(self, changes: Sequence[FileChange]) -> None:
+        """逐个文件说明这次恢复动了什么。"""
+        for change in changes:
+            symbol = _CHANGE_SYMBOLS.get(change.status, "?")
+            role = "err" if change.status == "deleted" else "ok"
+            self._renderer.write_line(f"{symbol} {change.path}", role)
+
+    def _stack_line(self, result: UndoResult) -> str:
+        if result.undo_depth == 0 and result.redo_depth == 0:
+            return "撤销栈已空"
+        return f"可撤销 {result.undo_depth} 个回合 · 可重做 {result.redo_depth} 个回合"
+
+    async def _cmd_undo(self) -> None:
+        """把文件恢复到最近一次用户回合之前。"""
+        checkpoints = self._session.checkpoints
+        if checkpoints is None:
+            self._renderer.notice(
+                "检查点未启用：本次运行不记录文件快照，无法撤销"
+                "（会话目录可写时默认开启；--no-checkpoint 会关掉）"
+            )
+            return
+        try:
+            result = await checkpoints.undo()
+        except (CheckpointError, GitError) as exc:
+            self._renderer.error(f"无法撤销：{exc}")
+            return
+        self._renderer.section("撤销")
+        self._renderer.notice(result.message)
+        self._report_changes(result.changes)
+        self._renderer.notice(self._stack_line(result))
+
+    async def _cmd_redo(self) -> None:
+        """重新应用被撤销的那一回合。"""
+        checkpoints = self._session.checkpoints
+        if checkpoints is None:
+            self._renderer.notice("检查点未启用：本次运行不记录文件快照，无法重做")
+            return
+        try:
+            result = await checkpoints.redo()
+        except (CheckpointError, GitError) as exc:
+            self._renderer.error(f"无法重做：{exc}")
+            return
+        self._renderer.section("重做")
+        self._renderer.notice(result.message)
+        self._report_changes(result.changes)
+        self._renderer.notice(self._stack_line(result))
+
+    async def _cmd_diff(self, args: str) -> None:
+        """默认看"本次会话改了什么"；``--git`` 退回工作树相对索引的原始差异。"""
+        mode = args.strip()
+        if mode == "--git":
+            await self._diff_with_git()
+            return
+        if mode:
+            self._renderer.error(f"/diff 只接受 --git（收到：{mode}）")
+            return
+        checkpoints = self._session.checkpoints
+        if checkpoints is None:
+            self._renderer.notice("检查点未启用：改为显示工作树的 git diff")
+            await self._diff_with_git()
+            return
+        try:
+            diff = await checkpoints.diff(max_lines=_DIFF_MAX_LINES)
+        except (CheckpointError, GitError) as exc:
+            self._renderer.error(f"无法读取会话改动：{exc}")
+            return
+        self._renderer.section("本次会话的文件改动：")
+        if not diff.changes:
+            self._renderer.notice("本次会话没有改动文件")
+            return
+        self._renderer.notice(f"{len(diff.changes)} 个文件（相对会话开始时的工作区）")
+        self._report_changes(diff.changes)
+        if diff.patch:
+            self._write_patch(diff.patch)
+        if diff.truncated:
+            self._renderer.notice(f"差异超过 {_DIFF_MAX_LINES} 行，只显示前 {_DIFF_MAX_LINES} 行")
+
+    async def _diff_with_git(self) -> None:
         """只读查看工作树改动；命令回显、超时与终止子进程让外部调用可审计、可取消。"""
         cwd = self._session.session.get_cwd()
         command = ("git", "-C", cwd, "diff", "--no-color")
@@ -955,6 +1070,156 @@ class Repl:
             process.kill()
             await process.wait()
 
+    async def _show_workspace(self) -> None:
+        """``/status`` 的工作区一节：分支与改动、检查点计数、被跳过的文件。"""
+        self._renderer.section("工作区：")
+        try:
+            status = await self._workspace().status_short()
+        except GitWorkspaceError:
+            self._renderer.notice(
+                "不是 Git 仓库（/commit、/worktree、/git 不可用；文件检查点不受影响）"
+            )
+        except GitError as exc:
+            self._renderer.error(f"无法读取 git 状态：{exc}")
+        else:
+            lines = status.splitlines()
+            if lines:
+                self._renderer.notice(f"{lines[0].removeprefix('## ')} · 改动 {len(lines) - 1} 处")
+                for line in lines[1 : _STATUS_MAX_LINES + 1]:
+                    self._renderer.write_line(line)
+                if len(lines) - 1 > _STATUS_MAX_LINES:
+                    self._renderer.notice(
+                        f"共 {len(lines) - 1} 处改动，只显示前 {_STATUS_MAX_LINES} 处"
+                    )
+        checkpoints = self._session.checkpoints
+        if checkpoints is None:
+            self._renderer.notice("检查点：未启用（内存会话或 --no-checkpoint）")
+            return
+        snapshot = checkpoints.status()
+        self._renderer.notice(f"检查点：{snapshot.summary()}")
+        if snapshot.last_error is not None:
+            self._renderer.error(f"检查点最近一次失败：{snapshot.last_error}")
+        skipped = snapshot.skipped[:5]
+        if skipped:
+            detail = "、".join(item.describe() for item in skipped)
+            more = f" 等 {len(snapshot.skipped)} 个" if len(snapshot.skipped) > len(skipped) else ""
+            self._renderer.notice(f"未纳入快照：{detail}{more}")
+
+    async def _cmd_commit(self, args: str) -> None:
+        """看状态 → 看差异 → 确认 → 提交。不确认就不暂存。"""
+        workspace = self._workspace()
+        try:
+            await workspace.require_repo()
+            status = await workspace.status_short()
+        except (GitWorkspaceError, GitError) as exc:
+            self._renderer.error(str(exc))
+            return
+        lines = status.splitlines()
+        entries = lines[1:]
+        if not entries:
+            self._renderer.notice("工作树是干净的，没有需要提交的改动")
+            return
+        self._renderer.section("待提交的改动：")
+        for line in entries[:_STATUS_MAX_LINES]:
+            self._renderer.write_line(line)
+        if len(entries) > _STATUS_MAX_LINES:
+            self._renderer.notice(f"共 {len(entries)} 处改动，只显示前 {_STATUS_MAX_LINES} 处")
+        try:
+            stat = await workspace.diff_stat()
+        except GitError as exc:
+            self._renderer.error(f"无法读取差异统计：{exc}")
+            return
+        for line in stat.splitlines()[-3:]:
+            self._renderer.notice(line)
+        message = args.strip() or f"更新 {len(entries)} 个文件"
+        self._renderer.notice(f"提交消息：{message}")
+        answer = await self._input.read_line("提交这些改动？[y/N] ")
+        if answer is None or answer.strip().lower() not in ("y", "yes"):
+            self._renderer.notice("未提交：工作树与暂存区保持原样")
+            return
+        try:
+            result = await workspace.commit(message)
+        except (GitWorkspaceError, GitError) as exc:
+            self._renderer.error(f"提交失败：{exc}")
+            return
+        self._renderer.notice(f"已提交 {result.short_hash} · {result.subject}")
+
+    async def _cmd_worktree(self, args: str) -> None:
+        """工作树：默认列清单，``add`` 与 ``remove`` 明确要求参数。"""
+        workspace = self._workspace()
+        parts = args.split()
+        subcommand = parts[0] if parts else "list"
+        try:
+            if subcommand == "list":
+                entries = await workspace.worktrees()
+                self._renderer.section("工作树：")
+                for entry in entries:
+                    self._renderer.notice(entry.describe())
+                return
+            if subcommand == "add":
+                if len(parts) != 3:
+                    self._renderer.error("用法：/worktree add <路径> <新分支名>")
+                    return
+                await workspace.add_worktree(parts[1], parts[2])
+                self._renderer.notice(f"已创建工作树 {parts[1]}（分支 {parts[2]}）")
+                return
+            if subcommand == "remove":
+                if len(parts) != 2:
+                    self._renderer.error("用法：/worktree remove <路径>")
+                    return
+                await workspace.remove_worktree(parts[1])
+                self._renderer.notice(f"已删除工作树 {parts[1]}")
+                return
+        except (GitWorkspaceError, GitError) as exc:
+            self._renderer.error(f"/worktree 失败：{exc}")
+            return
+        self._renderer.error(f"未知子命令 {subcommand}（可用：list / add / remove）")
+
+    async def _cmd_git(self, args: str) -> None:
+        """``branch`` 与 ``log``。``/branch`` 已是会话分支，Git 分支走这里。"""
+        workspace = self._workspace()
+        parts = args.split()
+        subcommand = parts[0] if parts else ""
+        if subcommand not in ("branch", "log"):
+            self._renderer.error(
+                "用法：/git branch [list|create <名>|switch <名>|delete <名>] · /git log"
+            )
+            return
+        action = parts[1] if len(parts) > 1 else "list"
+        if subcommand == "branch" and action not in ("list", "create", "switch", "delete"):
+            self._renderer.error(f"未知子命令 {action}（可用：list / create / switch / delete）")
+            return
+        try:
+            if subcommand == "log":
+                self._renderer.section("最近提交：")
+                for line in (await workspace.log(limit=10)).splitlines():
+                    self._renderer.notice(line)
+                return
+            if action == "list":
+                current = await workspace.current_branch()
+                self._renderer.section("本地分支：")
+                for name in await workspace.branches():
+                    marker = "*" if name == current else " "
+                    self._renderer.notice(f"{marker} {name}")
+                return
+            if len(parts) != 3:
+                self._renderer.error(f"用法：/git branch {action} <分支名>")
+                return
+            name = parts[2]
+            if action == "create":
+                await workspace.create_branch(name)
+                self._renderer.notice(f"已创建分支 {name}")
+            elif action == "switch":
+                await workspace.switch_branch(name)
+                self._renderer.notice(f"已切换到分支 {name}")
+            else:
+                await workspace.delete_branch(name)
+                self._renderer.notice(f"已删除分支 {name}")
+        except (GitWorkspaceError, GitError) as exc:
+            self._renderer.error(f"/git 失败：{exc}")
+            return
+        self._renderer.error(f"未知子命令 {action}（可用：list / create / switch / delete）")
+
     async def _cmd_branch(self, args: str) -> None:
         """列出当前分支的消息条目，或从指定序号分叉出一条新会话。"""
         entries = [
@@ -992,8 +1257,8 @@ class Repl:
         self._renderer.notice(f"已装载扩展：{'、'.join(names) if names else '无'}")
         self._renderer.notice(f"支持的事件：{' / '.join(_HOOK_EVENTS)}")
 
-    def _cmd_status(self) -> None:
-        """全量状态：模型、运行、转录、上下文、累计用量与费用、工具。"""
+    async def _cmd_status(self) -> None:
+        """全量状态：模型、运行、转录、上下文、用量、工具，以及工作区与检查点。"""
         session = self._session
         status = session.context_status()
         self._renderer.section("会话状态：")
@@ -1020,6 +1285,7 @@ class Repl:
                     ("工具", f"{status.tool_count} 个（{names}）"),
                 ]
             )
+            await self._show_workspace()
             return
         self._renderer.notice(
             f"模型 {status.model} · 思考 {session.thinking_level} · "
@@ -1038,6 +1304,7 @@ class Repl:
         self._renderer.notice(f"累计费用：${totals.cost_total:.4f}")
         names = "、".join(status.tool_names) or "无"
         self._renderer.notice(f"工具：{status.tool_count} 个（{names}）")
+        await self._show_workspace()
 
     def _cmd_context(self) -> None:
         """显示上下文占用、自动压缩状态与规则文件的加载明细。"""

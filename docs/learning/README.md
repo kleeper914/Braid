@@ -50,6 +50,7 @@
 | 042 | [项目规则、额外指令与 /init：一份可刷新的上下文快照](./042-project-rules-instructions-and-init.md) | S35 | 完成 |
 | 043 | [权限引擎与运行模式：一次工具调用之前的 allow / ask / deny](./043-permission-engine-and-run-modes.md) | S36 | 完成 |
 | 044 | [操作系统沙箱与网络边界：边界是能力，权限是意图](./044-os-sandbox-and-network-boundary.md) | S37 | 完成 |
+| 045 | [检查点、撤销与 Git 集成：把"改坏了"变成一条可以退回去的路径](./045-checkpoints-undo-and-git.md) | S38 | 完成 |
 
 相关文档：
 

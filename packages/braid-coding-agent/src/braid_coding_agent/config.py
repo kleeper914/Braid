@@ -141,6 +141,7 @@ from braid_ai.auth import AuthResolver, EnvAuthResolver
 from braid_ai.models import EXTENDED_THINKING_LEVELS
 from braid_ai.types import JsonValue, ModelInput, ModelThinkingLevel
 from braid_ai.utils.clock import Clock
+from braid_coding_agent.checkpoint import CheckpointSettings
 from braid_coding_agent.compaction.prepare import CompactionSettings
 from braid_coding_agent.permissions.engine import (
     PERMISSION_ACTIONS,
@@ -241,6 +242,7 @@ _TOP_LEVEL_KEYS = frozenset(
         "models",
         "permission",
         "sandbox",
+        "checkpoint",
     }
 )
 _PROVIDER_KEYS = frozenset(
@@ -267,6 +269,7 @@ _MODEL_KEYS = frozenset(
 )
 _RETRY_KEYS = frozenset({"enabled", "max_retries", "base_delay_ms", "max_agent_delay_ms"})
 _COMPACTION_KEYS = frozenset({"enabled", "reserve_tokens", "keep_recent_tokens"})
+_CHECKPOINT_KEYS = frozenset({"enabled", "max_file_bytes", "exclude"})
 _PERMISSION_KEYS = frozenset(
     {"default", "mode", "approval_timeout_seconds", "tools", "bash", "paths"}
 )
@@ -371,6 +374,8 @@ class AgentConfig:
     permission: PermissionSettings = field(default_factory=PermissionSettings)
     #: 操作系统沙箱与网络边界。``mode = "off"``（默认）表示不做任何干预。
     sandbox: SandboxSettings = field(default_factory=SandboxSettings)
+    #: 文件检查点：影子仓库快照、``/undo`` 与 ``/redo`` 的依据。
+    checkpoint: CheckpointSettings = field(default_factory=CheckpointSettings)
 
     def provider_ids(self) -> list[str]:
         return [entry.id for entry in self.providers]
@@ -468,6 +473,7 @@ def load_config(
     compaction = CompactionSettings()
     permission = PermissionSettings()
     sandbox = SandboxSettings()
+    checkpoint = CheckpointSettings()
     instructions: list[str] = []
     sources: list[str] = []
 
@@ -480,7 +486,7 @@ def load_config(
         document = _read_document(path, required=str(path) in explicit)
         if document is None:
             continue
-        retry, compaction, permission, sandbox = _merge_document(
+        retry, compaction, permission, sandbox, checkpoint = _merge_document(
             document,
             where=str(path),
             providers=providers,
@@ -490,6 +496,7 @@ def load_config(
             compaction=compaction,
             permission=permission,
             sandbox=sandbox,
+            checkpoint=checkpoint,
             instructions=instructions,
         )
         sources.append(str(path))
@@ -511,6 +518,7 @@ def load_config(
         instructions=tuple(instructions),
         permission=permission,
         sandbox=sandbox,
+        checkpoint=checkpoint,
     )
 
 
@@ -696,9 +704,12 @@ def _merge_document(
     compaction: CompactionSettings,
     permission: PermissionSettings,
     sandbox: SandboxSettings,
+    checkpoint: CheckpointSettings,
     instructions: list[str],
-) -> tuple[RetrySettings, CompactionSettings, PermissionSettings, SandboxSettings]:
-    """把一份文件并进草稿，返回它带来的新重试、压缩与权限设置。"""
+) -> tuple[
+    RetrySettings, CompactionSettings, PermissionSettings, SandboxSettings, CheckpointSettings
+]:
+    """把一份文件并进草稿，返回它带来的新重试、压缩、权限、沙箱与检查点设置。"""
     unknown = sorted(set(document) - _TOP_LEVEL_KEYS)
     if unknown:
         raise ConfigError(
@@ -749,7 +760,34 @@ def _merge_document(
         _merge_compaction(document, where=where, compaction=compaction),
         _merge_permission(document, where=where, permission=permission),
         _merge_sandbox(document, where=where, sandbox=sandbox),
+        _merge_checkpoint(document, where=where, checkpoint=checkpoint),
     )
+
+
+def _merge_checkpoint(
+    document: Mapping[str, JsonValue], *, where: str, checkpoint: CheckpointSettings
+) -> CheckpointSettings:
+    """``[checkpoint]``：一个开关、一个上限与一张排除表。数组整体替换。"""
+    raw = document.get("checkpoint", {})
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: checkpoint 必须是一个表")
+    unknown = sorted(set(raw) - _CHECKPOINT_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"{where}: checkpoint 里的未知字段 {', '.join(unknown)}"
+            f"（可用: {', '.join(sorted(_CHECKPOINT_KEYS))}）"
+        )
+    spot = f"{where}: checkpoint"
+    enabled = checkpoint.enabled
+    max_file_bytes = checkpoint.max_file_bytes
+    exclude = checkpoint.exclude
+    if "enabled" in raw:
+        enabled = _as_bool(raw["enabled"], where=f"{spot}.enabled")
+    if "max_file_bytes" in raw:
+        max_file_bytes = _positive_int(raw["max_file_bytes"], where=f"{spot}.max_file_bytes")
+    if "exclude" in raw:
+        exclude = _as_string_list(raw["exclude"], where=f"{spot}.exclude")
+    return CheckpointSettings(enabled=enabled, max_file_bytes=max_file_bytes, exclude=exclude)
 
 
 def _merge_sandbox(
@@ -1407,6 +1445,7 @@ def _build_config(
     instructions: tuple[str, ...],
     permission: PermissionSettings,
     sandbox: SandboxSettings,
+    checkpoint: CheckpointSettings,
 ) -> AgentConfig:
     for (provider_id, model_id), draft in models.items():
         if provider_id not in providers:
@@ -1462,6 +1501,7 @@ def _build_config(
         instructions=instructions,
         permission=permission,
         sandbox=sandbox,
+        checkpoint=checkpoint,
     )
     _check_default_model(config)
     return config

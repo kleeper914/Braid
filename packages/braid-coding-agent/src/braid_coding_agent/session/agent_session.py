@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -67,6 +68,7 @@ from braid_ai.types import (
 )
 from braid_ai.utils.clock import Clock, SystemClock
 from braid_ai.wire import content_text
+from braid_coding_agent.checkpoint import CheckpointStore
 from braid_coding_agent.compaction.prepare import (
     DEFAULT_COMPACTION_SETTINGS,
     CompactionPreparation,
@@ -627,6 +629,9 @@ class AgentSession:
     :param project_context: 可刷新的规则文件快照。
     :param permission_engine: 工具执行前的权限判定。``None`` 表示不启用权限引擎。
         它与扩展钩子装在同一个 ``before_tool_call`` 上，权限先判、扩展后判。
+    :param checkpoints: 文件检查点。给了就启用三件事：``write`` / ``edit`` 执行前
+        记下目标文件内容，``bash`` 前后记工作区状态，每次 run 的边界开合一个回合。
+        它排在权限判定之后、扩展之前：被拒绝的调用不该产生任何快照。
     """
 
     def __init__(
@@ -648,6 +653,7 @@ class AgentSession:
         project_context: ProjectContext | None = None,
         permission_engine: PermissionEngine | None = None,
         sandbox: SandboxOperations | None = None,
+        checkpoints: CheckpointStore | None = None,
     ) -> None:
         self._agent = agent
         self._session = session
@@ -667,10 +673,15 @@ class AgentSession:
         self._permission_engine = permission_engine
         #: 命令执行的技术边界。进程级共享（代理端口只该有一个），界面通过 ``/sandbox`` 读它。
         self._sandbox = sandbox
+        #: 文件检查点。与会话同生命周期：``/clear`` 换会话也换快照目录。
+        self._checkpoints = checkpoints
         self._tool_outputs = tool_outputs
         self._clock: Clock = clock if clock is not None else SystemClock()
         self._recorder = SessionRecorder(session)
         self._listeners: list[SessionListener] = []
+        #: 正在跑 ``_run`` 的任务。``dispose`` 要等它把收尾（检查点回合、完成证据、
+        #: ``agent_settled``）全部做完，否则收尾会在监听器被清空之后才发生。
+        self._run_task: asyncio.Task[None] | None = None
         self._steering_texts: list[str] = []
         self._follow_up_texts: list[str] = []
         self._abort_requested = False
@@ -710,7 +721,7 @@ class AgentSession:
         if compaction_settings is not None:
             self._install_request_projection()
         self._unsubscribe_extension_errors: Callable[[], None] = lambda: None
-        if extensions is not None or permission_engine is not None:
+        if extensions is not None or permission_engine is not None or checkpoints is not None:
             self._install_tool_hooks()
         if extensions is not None:
             extensions.bind_append_entry(self._session.append_custom)
@@ -747,6 +758,11 @@ class AgentSession:
     def sandbox(self) -> SandboxOperations | None:
         """命令执行的沙箱。``None`` 表示 ``mode = "off"``，命令以当前用户权限运行。"""
         return self._sandbox
+
+    @property
+    def checkpoints(self) -> CheckpointStore | None:
+        """文件检查点。``None`` 表示这次运行不记录文件快照，``/undo`` 不可用。"""
+        return self._checkpoints
 
     @property
     def model(self) -> Model:
@@ -1116,6 +1132,12 @@ class AgentSession:
         self.abort_compaction()
         self._agent.abort()
         await self._agent.wait_for_idle()
+        # ``wait_for_idle`` 只等到**内核** run 结束。会话层的收尾（检查点回合、完成
+        # 证据、``agent_settled``）在它之后，可能还在等一次磁盘 I/O。不等这一步就
+        # 清监听器，客户端会永远收不到 settle 事件。
+        task = self._run_task
+        if task is not None and task is not asyncio.current_task():
+            await asyncio.gather(task, return_exceptions=True)
         if self._extensions is not None:
             # 扩展在这里关掉自己开的资源。放在退订之前：处理器里可能还会读会话状态。
             await self._extensions.emit(SessionShutdownEvent(reason="quit"))
@@ -1182,6 +1204,11 @@ class AgentSession:
         self._abort_requested = False
         self._evidence.reset()
         self._completion_evidence = None
+        self._run_task = asyncio.current_task()
+        # 检查点的回合边界包住整次 run：自动重试、溢出恢复与后续追问都属于
+        # "用户的一次要求"，撤销的粒度就是它。
+        if self._checkpoints is not None:
+            await self._checkpoints.begin_turn()
         try:
             await self._agent.prompt(list(prompts))
             while not self._abort_requested:
@@ -1192,6 +1219,8 @@ class AgentSession:
                     continue
                 break
         finally:
+            if self._checkpoints is not None:
+                await self._checkpoints.end_turn()
             if self._abort_requested:
                 await self._finish_cancelled_retry()
             self._failed_response = None
@@ -1201,6 +1230,7 @@ class AgentSession:
             await self._dispatch(
                 AgentSettledEvent(aborted=self._abort_requested, usage=status.totals)
             )
+            self._run_task = None
 
     async def _on_agent_event(self, event: AgentEvent, signal: CancelToken | None) -> None:
         """Agent 事件 → 落盘 → 重试记账 → 转发。
@@ -1850,16 +1880,18 @@ class AgentSession:
         return tools
 
     def _install_tool_hooks(self) -> None:
-        """把工具钩子接到权限引擎与扩展运行时上。
+        """把工具钩子接到权限引擎、检查点与扩展运行时上。
 
         直接**替换** ``Agent`` 上的钩子：会话是这两个钩子的所有者。构造 ``Agent``
         时传进来的钩子会被覆盖——想让两段逻辑共存，把它写成扩展。
 
-        顺序是权限先判、``before_tool_call`` 扩展后判：被拒绝的调用不该触发任何
-        扩展处理器，否则一个"记录每次工具调用"的扩展会把被拦下的调用也记成成功。
+        顺序是权限先判、检查点再记、``before_tool_call`` 扩展最后看：被拒绝的调用
+        不该产生任何快照，也不该触发"记录每次工具调用"的扩展。检查点排在扩展之前，
+        是因为扩展可能在钩子里改写参数——检查点记的是**即将被执行**的那份参数。
         """
         extensions = self._extensions
         engine = self._permission_engine
+        checkpoints = self._checkpoints
 
         async def before(
             context: BeforeToolCallContext, signal: CancelToken | None
@@ -1873,19 +1905,32 @@ class AgentSession:
                 )
                 if decision.action == "deny":
                     return BeforeToolCallResult(block=True, reason=decision.reason)
+            if checkpoints is not None:
+                # 快照失败会抛出去，循环把它折成 is_error 结果：一次改不动的编辑，
+                # 好过一次撤不回的编辑。
+                await checkpoints.before_tool(
+                    context.tool_call.id, context.tool_call.name, context.args, signal
+                )
             if extensions is not None:
                 return await extensions.emit_before_tool_call(context)
             return None
 
         self._agent.before_tool_call = before
-        if extensions is None:
+
+        if extensions is None and checkpoints is None:
             return
         runner = extensions
 
         async def after(
             context: AfterToolCallContext, signal: CancelToken | None
         ) -> AfterToolCallResult | None:
-            del signal  # 取消由循环在钩子前后各查一次，钩子自己不必再判。
+            """收尾：先让检查点记账，再交给扩展改写结果。"""
+            if checkpoints is not None:
+                await checkpoints.after_tool(
+                    context.tool_call.id, context.tool_call.name, context.args, signal
+                )
+            if runner is None:
+                return None
             return await runner.emit_after_tool_call(context)
 
         self._agent.after_tool_call = after

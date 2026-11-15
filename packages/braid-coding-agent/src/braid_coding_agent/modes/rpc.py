@@ -4,7 +4,7 @@
 
 ## 四类记录
 
-- **命令**（stdin）：``{"id"?: str, "type": str, ...}``，支持 12 个类型；
+- **命令**（stdin）：``{"id"?: str, "type": str, ...}``，支持 15 个类型；
 - **响应**（stdout）：``{"id"?: str, "type": "response", "command": str, "success": bool}``，
   成功时带 ``data``，失败时带 ``error``；
 - **事件**（stdout）：与 ``--mode json`` 完全同形（:func:`session_event_to_wire`），
@@ -51,6 +51,13 @@ from typing import Any, Final, cast
 
 from braid_ai.cancel import CancelToken
 from braid_ai.types import ImageContent, JsonValue, Model, ModelThinkingLevel
+from braid_coding_agent.checkpoint import (
+    CheckpointError,
+    CheckpointStore,
+    SessionDiff,
+    UndoResult,
+)
+from braid_coding_agent.checkpoint.git import GitError
 from braid_coding_agent.compaction.summarize import SummarizationError
 from braid_coding_agent.mcp import McpRuntime, McpServerStatus
 from braid_coding_agent.modes.json_mode import (
@@ -208,6 +215,53 @@ def _mcp_status_to_wire(status: McpServerStatus) -> JsonRecord:
     if status.error is not None:
         record["error"] = status.error
     return record
+
+
+def _undo_to_wire(result: UndoResult) -> JsonRecord:
+    """撤销/重做的结果 → wire。
+
+    ``applied=false`` 是正常结果（栈空、回合没有结束状态），不是错误：客户端据
+    ``message`` 决定提示什么，协议层不需要再造一个错误码。
+    """
+    record: JsonRecord = {
+        "applied": result.applied,
+        "message": result.message,
+        "files": [{"path": change.path, "status": change.status} for change in result.changes],
+        "undoDepth": result.undo_depth,
+        "redoDepth": result.redo_depth,
+    }
+    if result.turn is not None:
+        record["turn"] = {"id": result.turn.id, "sequence": result.turn.sequence}
+    return record
+
+
+def _diff_to_wire(diff: SessionDiff) -> JsonRecord:
+    """会话 diff → wire。``files`` 给列表视图，``patch`` 给完整文本。"""
+    return {
+        "patch": diff.patch,
+        "truncated": diff.truncated,
+        "baseline": diff.baseline_tree,
+        "files": [
+            {
+                "path": change.path,
+                "status": change.status,
+                "before": change.before,
+                "after": change.after,
+            }
+            for change in diff.changes
+        ],
+    }
+
+
+def _checkpoint_to_wire(store: CheckpointStore) -> JsonRecord:
+    snapshot = store.status()
+    return {
+        "enabled": snapshot.enabled,
+        "turns": snapshot.turns,
+        "undoable": snapshot.undoable,
+        "redoable": snapshot.redoable,
+        "broken": snapshot.broken,
+    }
 
 
 def _require_str(command: Mapping[str, JsonValue], key: str, kind: str) -> str:
@@ -449,6 +503,12 @@ class RpcServer:
                 return await self._set_thinking_level(request_id, command)
             case "compact":
                 return await self._compact(request_id, command)
+            case "undo":
+                return await self._undo(request_id, kind)
+            case "redo":
+                return await self._redo(request_id, kind)
+            case "get_diff":
+                return await self._get_diff(request_id, kind)
             case "new_session":
                 return await self._new_session(request_id, command)
             case "mcp_status":
@@ -551,6 +611,47 @@ class RpcServer:
             return _error(request_id, kind, str(exc))
         return _success(request_id, kind, compaction_result_to_wire(result))
 
+    # ---------------------------------------------------------------- 检查点
+
+    def _require_checkpoints(self) -> CheckpointStore:
+        """检查点没启用时回一条明确的错误，不让客户端以为"撤销成功但什么都没变"。"""
+        checkpoints = self._session.checkpoints
+        if checkpoints is None:
+            raise _InvalidCommand("Checkpointing is disabled in this runtime")
+        return checkpoints
+
+    def _require_idle(self) -> None:
+        """跑着的时候不许撤销。
+
+        模型可能正在写文件，此时把工作区拨回上一个回合，接下来的工具调用会落在
+        一个半新半旧的工作区上。撤销是一次全量恢复，必须独占。
+        """
+        if self._is_busy():
+            raise _InvalidCommand("Cannot undo or redo while a run is in progress")
+
+    async def _undo(self, request_id: str | None, kind: str) -> JsonRecord:
+        self._require_idle()
+        try:
+            result = await self._require_checkpoints().undo()
+        except (CheckpointError, GitError) as exc:
+            return _error(request_id, kind, str(exc))
+        return _success(request_id, kind, _undo_to_wire(result))
+
+    async def _redo(self, request_id: str | None, kind: str) -> JsonRecord:
+        self._require_idle()
+        try:
+            result = await self._require_checkpoints().redo()
+        except (CheckpointError, GitError) as exc:
+            return _error(request_id, kind, str(exc))
+        return _success(request_id, kind, _undo_to_wire(result))
+
+    async def _get_diff(self, request_id: str | None, kind: str) -> JsonRecord:
+        try:
+            diff = await self._require_checkpoints().diff()
+        except (CheckpointError, GitError) as exc:
+            return _error(request_id, kind, str(exc))
+        return _success(request_id, kind, _diff_to_wire(diff))
+
     async def _new_session(
         self, request_id: str | None, command: Mapping[str, JsonValue]
     ) -> JsonRecord:
@@ -598,6 +699,8 @@ class RpcServer:
             "sessionId": manager.get_session_id(),
         }
         state.update(status_wire_parts(session.context_status()))
+        if session.checkpoints is not None:
+            state["checkpoint"] = _checkpoint_to_wire(session.checkpoints)
         session_file = manager.get_session_file()
         if session_file is not None:
             state["sessionFile"] = session_file

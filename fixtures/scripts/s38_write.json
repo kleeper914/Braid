@@ -1,0 +1,17 @@
+{
+  "description": "S38 检查点：写一个新文件，然后改一个已有文件",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_write",
+          "name": "write",
+          "arguments": { "path": "notes.txt", "content": "line one\n" }
+        }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "写好了。", "stop_reason": "stop" }
+  ]
+}

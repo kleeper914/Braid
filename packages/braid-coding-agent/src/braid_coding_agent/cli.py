@@ -24,6 +24,7 @@ braid [options] [--] [@files...] [message...]
   --permission-mode MODE       运行模式：read-only/plan/accept-edits/full（默认取配置）
   --sandbox MODE               沙箱：off/network-only/workspace-write/read-only（默认取配置）
   --sandbox-allow-domain HOST  额外放行的出站域名（可重复；模型 API 域名自动放行）
+  --no-checkpoint              不记录文件快照（/undo、/redo 与会话 diff 不可用）
   --extension PATH             加载一个扩展文件（Python，模块级 activate(api)），可重复
   --mcp NAME                   只启用指定的 MCP 服务器（配置文件里定义），可重复
   --no-mcp                     不连接任何 MCP 服务器
@@ -209,6 +210,7 @@ from braid_ai.types import (
     TranscriptContext,
 )
 from braid_ai.utils.clock import Clock
+from braid_coding_agent.checkpoint import CheckpointStore
 from braid_coding_agent.commands import CommandError
 from braid_coding_agent.commands.auth import run as run_auth_command
 from braid_coding_agent.commands.models import run as run_models_command
@@ -321,6 +323,7 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
   --sandbox MODE           沙箱: off, network-only, workspace-write, read-only（默认取配置）
   --sandbox-allow-domain H 额外放行的出站域名（可重复；模型 API 域名自动放行）
   --keep-tool-output       保留全部完整命令输出（默认每会话留最近 20 个、7 天后清扫）
+  --no-checkpoint          不记录文件快照（/undo、/redo 与会话 diff 不可用）
   --extension PATH         加载一个扩展文件（Python 模块，需定义 activate(api)），可重复
   --mcp NAME               只启用指定的 MCP 服务器（配置文件里定义），可重复
   --no-mcp                 不连接任何 MCP 服务器
@@ -422,6 +425,7 @@ class CliArgs:
     permission_mode: PermissionMode | None = None
     sandbox: SandboxMode | None = None
     sandbox_allow_domains: list[str] = field(default_factory=list[str])
+    no_checkpoint: bool = False
     keep_tool_output: bool = False
     extensions: list[str] = field(default_factory=list[str])
     mcp: list[str] = field(default_factory=list[str])
@@ -588,6 +592,8 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
                 i += 1
         elif arg == "--keep-tool-output":
             args.keep_tool_output = True
+        elif arg == "--no-checkpoint":
+            args.no_checkpoint = True
         elif arg == "--extension":
             if i + 1 >= len(values):
                 args.error("--extension requires a path")
@@ -1226,6 +1232,17 @@ async def run_cli(argv: Sequence[str]) -> int:
         if info.note is not None:
             print(f"{APP_NAME}: 注意：{info.note}", file=sys.stderr)
 
+    # ---- 检查点：每个会话一个影子仓库（``<session_dir>/<id>/snapshots``）。
+    # 没有 git 就没有影子仓库，这时明确说一句并关掉：静默失败会让 /undo 变成
+    # 一条永远没有效果的命令。内存会话（--no-session）没有会话目录，同样不启用。
+    checkpointing = config.checkpoint.enabled and not args.no_checkpoint
+    if checkpointing and shutil.which("git") is None:
+        print(
+            f"{APP_NAME}: 检查点不可用（找不到 git）；/undo 与 /redo 本次不可用",
+            file=sys.stderr,
+        )
+        checkpointing = False
+
     # ---- 恢复的会话要先打开：它记录的模型是"这次该用哪个"的最后一条依据。
     # 顺序是 --model → 会话记录 → 配置默认 → faux：命令行最优先，会话记录压过配置默认，
     # 否则"配了个默认模型"会把每个恢复的旧会话悄悄换掉。
@@ -1344,6 +1361,19 @@ async def run_cli(argv: Sequence[str]) -> int:
                 )
                 if tool.name in selected
             ]
+            # 检查点跟着会话走：快照目录以会话 id 命名，/clear 换的是另一个目录。
+            # 内存会话没有会话目录，因此不启用（/undo 会明确说明）。
+            checkpoints = (
+                CheckpointStore(
+                    cwd=cwd,
+                    session_dir=target.get_session_dir(),
+                    session_id=target.get_session_id(),
+                    clock=clock,
+                    settings=config.checkpoint,
+                )
+                if checkpointing and target.is_persisted()
+                else None
+            )
             builder = PromptBuilder(
                 cwd=cwd,
                 tools=tools,
@@ -1390,6 +1420,9 @@ async def run_cli(argv: Sequence[str]) -> int:
                 ),
                 # 沙箱进程级共享：代理端口与后端在启动时定下，换会话不该换端口。
                 sandbox=sandbox_operations,
+                # 检查点跟着会话走：快照目录以会话 id 命名，/clear 换的是另一个目录。
+                # 内存会话没有会话目录，因此不启用（/undo 会明确说明）。
+                checkpoints=checkpoints,
             )
 
         # ---- 会话：--session 恢复（上面已经打开）；--no-session 内存；默认按 cwd
