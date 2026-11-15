@@ -212,7 +212,7 @@ def test_context_panel_keeps_plain_lines_without_color() -> None:
 
 def test_reserved_command_keeps_its_text_with_color() -> None:
     repl, out = build_repl(color=True)
-    spec = reserved_spec("plan")
+    spec = reserved_spec("review")
     assert spec is not None
     repl._cmd_reserved(spec)
     assert "只保留指令接口" in out.getvalue()

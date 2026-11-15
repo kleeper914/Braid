@@ -74,6 +74,7 @@ from braid_coding_agent.session.agent_session import (
     ContextWarningEvent,
     ExtensionErrorEvent,
     ModelChangedEvent,
+    PlanUpdateEvent,
     QueueUpdateEvent,
     SessionEvent,
     SessionManager,
@@ -83,6 +84,7 @@ from braid_coding_agent.session.agent_session import (
     ThinkingLevelChangedEvent,
 )
 from braid_coding_agent.session.entries import agent_message_to_wire
+from braid_coding_agent.session.plan import plan_to_wire
 from braid_coding_agent.session.status import usage_wire
 
 __all__ = [
@@ -256,6 +258,8 @@ def session_event_to_wire(event: SessionEvent) -> dict[str, Any]:
                 "steering": list(event.steering),
                 "followUp": list(event.follow_up),
             }
+        case PlanUpdateEvent():
+            return {"type": "plan_update", "plan": plan_to_wire(event.state)}
         case ExtensionErrorEvent():
             # 错误被隔离了，但订阅方要能看见：一条静默的失败等于没有这条规则。
             return {

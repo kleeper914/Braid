@@ -175,7 +175,6 @@ def test_reserved_commands_declare_their_dependency() -> None:
         "rewind",
         "memory",
         "btw",
-        "plan",
         "review",
         "agents",
         "tasks",

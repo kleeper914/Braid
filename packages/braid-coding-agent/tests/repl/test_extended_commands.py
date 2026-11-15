@@ -39,7 +39,6 @@ RESERVED_NAMES = (
     "rewind",
     "memory",
     "btw",
-    "plan",
     "review",
     "agents",
     "tasks",

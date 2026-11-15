@@ -19,6 +19,7 @@ from braid_coding_agent.session.entries import (
     SessionMessageEntry,
     UsageEntry,
 )
+from braid_coding_agent.session.plan import PlanState, plan_to_wire
 
 __all__ = [
     "CONTEXT_WARNING_RATIO",
@@ -26,6 +27,7 @@ __all__ = [
     "SessionTotals",
     "context_wire",
     "cost_wire",
+    "plan_wire",
     "status_wire_parts",
     "tools_wire",
     "usage_wire",
@@ -126,6 +128,9 @@ class ContextStatus:
     totals: SessionTotals
     tool_names: tuple[str, ...]
     queue_length: int
+    #: 当前计划。这次运行没装配 ``update_plan`` 时为 ``None``；有计划但还没提交过
+    #: 步骤时是空的 :class:`PlanState`（``total == 0``）。
+    plan: PlanState | None = None
 
     @property
     def tool_count(self) -> int:
@@ -179,6 +184,17 @@ def tools_wire(status: ContextStatus) -> dict[str, JsonValue]:
         "names": list(status.tool_names),
         "queueLength": status.queue_length,
     }
+
+
+def plan_wire(status: ContextStatus) -> dict[str, JsonValue] | None:
+    """当前计划 → wire。没装配、没提交过步骤时都是 ``None``。
+
+    客户端不必区分"这个版本没有计划功能"与"有功能但还没用"：两种情况下
+    ``/plan`` 的界面都是"还没有计划"。
+    """
+    if status.plan is None or status.plan.is_empty:
+        return None
+    return plan_to_wire(status.plan)
 
 
 def status_wire_parts(status: ContextStatus) -> dict[str, JsonValue]:

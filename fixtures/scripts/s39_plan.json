@@ -1,0 +1,28 @@
+{
+  "description": "S39 计划：先给两步计划，再读文件，然后结束",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_plan",
+          "name": "update_plan",
+          "arguments": {
+            "steps": [
+              { "step": "读 notes.txt", "status": "in_progress" },
+              { "step": "总结内容", "status": "pending" }
+            ]
+          }
+        }
+      ],
+      "stop_reason": "toolUse"
+    },
+    {
+      "tool_calls": [
+        { "id": "call_read", "name": "read", "arguments": { "path": "notes.txt" } }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "notes.txt 的内容是：第一行。", "stop_reason": "stop" }
+  ]
+}

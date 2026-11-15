@@ -61,6 +61,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+import re
 import signal
 import sys
 from collections.abc import Callable, Iterator, Sequence
@@ -110,6 +111,7 @@ from braid_coding_agent.project_init import (
     request_rules_draft,
     scan_repository,
 )
+from braid_coding_agent.questions import QuestionAnswer, QuestionRequest
 from braid_coding_agent.render.stream import RenderStyle, StreamRenderer
 from braid_coding_agent.render.theme import LIGHT_THEME, Theme
 from braid_coding_agent.session.agent_session import AgentSession, SessionEvent
@@ -608,6 +610,52 @@ class Repl:
             return ApprovalAnswer(scope="session")
         return ApprovalAnswer(scope="deny", note="用户在终端拒绝")
 
+    async def request_question(
+        self, request: QuestionRequest, signal: CancelToken | None
+    ) -> QuestionAnswer:
+        """提问工具的交互通道：列出选项，读一行输入。
+
+        与 :meth:`request_approval` 同一条规则：工具执行期间主循环没有在读 stdin，
+        这里可以用同一个 ``ReplInput``；循环的并行预检是串行的，不会出现两次提问
+        抢同一行输入。
+
+        解析规则刻意保守：
+
+        - **全部是合法序号** → 按选项回答。多选时重复序号只算一次，单选只取第一个；
+        - **其余任何输入** → 原样作为补充文本回答（用户打字比迁就格式重要）；
+        - **空行 / ``n`` / ``取消``** → 取消。工具会把它折成 ``is_error`` 结果，
+          并提示模型改用默认假设。
+        """
+        del signal
+        self._renderer.section("提问")
+        if request.header:
+            self._renderer.notice(request.header)
+        self._renderer.write_line(request.question)
+        for index, option in enumerate(request.options, start=1):
+            line = f"  {index}. {option.label}"
+            if option.description:
+                line += f"（{option.description}）"
+            self._renderer.write_line(line, "dim")
+        mode = "可多选（逗号分隔序号）" if request.multiple else "单选"
+        self._renderer.notice(f"输入序号（{mode}）、直接输入文字回答；回车或 n 取消")
+        answer = await self._input.read_line("")
+        text = (answer or "").strip()
+        if not text or text.lower() in ("n", "no", "skip", "取消"):
+            return QuestionAnswer(cancelled=True)
+        tokens = [token for token in re.split(r"[,，、\s]+", text) if token]
+        if tokens and all(token.isdigit() for token in tokens):
+            values = [int(token) for token in tokens]
+            if all(1 <= value <= len(request.options) for value in values):
+                if not request.multiple:
+                    values = values[:1]
+                selected: list[str] = []
+                for value in values:
+                    label = request.options[value - 1].label
+                    if label not in selected:
+                        selected.append(label)
+                return QuestionAnswer(selected=tuple(selected))
+        return QuestionAnswer(custom=text)
+
     # -------------------------------------------------------------- 命令
 
     async def _handle_command(self, command: SlashCommand) -> bool:
@@ -657,6 +705,8 @@ class Repl:
                 await self._cmd_git(command.args)
             case "hooks":
                 self._cmd_hooks()
+            case "plan":
+                self._cmd_plan()
             case "permissions":
                 self._cmd_permissions(command.args)
             case "sandbox":
@@ -673,6 +723,31 @@ class Repl:
     def _cmd_reserved(self, spec: CommandSpec) -> None:
         """预留接口统一说明依赖，用户能直接看出这条命令还缺哪一层能力。"""
         self._renderer.notice(f"/{spec.name} 只保留指令接口：{spec.note}")
+
+    def _cmd_plan(self) -> None:
+        """展示当前计划的每一步与完成状态。
+
+        计划存树上（``custom`` 条目），不随压缩消失：恢复会话之后 ``/plan`` 仍能
+        答出"做到哪一步"，这正是计划不写进模型上下文的收益之一。
+        """
+        plan = self._session.plan
+        if plan is None:
+            self._renderer.notice("本次运行没有装配 update_plan 工具，计划不可用")
+            return
+        state = plan.state
+        if state.is_empty:
+            self._renderer.notice(
+                "还没有计划。多步骤任务直接交给模型（它会先调用 update_plan）；"
+                "只读审阅用 --permission-mode plan 启动"
+            )
+            return
+        self._renderer.section("计划")
+        updated = state.updated_at or "未知时间"
+        self._renderer.notice(
+            f"第 {state.revision} 版 · {state.completed}/{state.total} 完成 · 更新于 {updated}"
+        )
+        for line in state.lines():
+            self._renderer.write_line("  " + line)
 
     def _cmd_permissions(self, args: str) -> None:
         """展示当前权限模式与最近判定；``reset`` 清空本会话批准记忆。"""
@@ -1435,12 +1510,15 @@ class Repl:
         )
 
     def _status_line_text(self) -> str:
-        """底部状态行：模型、上下文百分比、费用、工具数与快捷键。"""
+        """底部状态行：模型、上下文百分比、费用、工具数、计划进度与快捷键。"""
         status = self._session.context_status()
+        plan_part = ""
+        if status.plan is not None and not status.plan.is_empty:
+            plan_part = f" · 计划 {status.plan.progress_text()}"
         return (
             f"{status.model} · 上下文 {status.percent:.1f}% · "
-            f"${status.totals.cost_total:.4f} · 工具 {status.tool_count} 个 · "
-            "/help 帮助 · Ctrl+C 取消"
+            f"${status.totals.cost_total:.4f} · 工具 {status.tool_count} 个"
+            f"{plan_part} · /help 帮助 · Ctrl+C 取消"
         )
 
     async def _cmd_compact(self, args: str) -> None:

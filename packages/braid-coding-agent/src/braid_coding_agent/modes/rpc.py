@@ -2,20 +2,24 @@
 
 实现分成"运行循环 + 命令分发 + 行读取器"三段，命令分发用一次 ``match``。
 
-## 四类记录
+## 记录类型
 
-- **命令**（stdin）：``{"id"?: str, "type": str, ...}``，支持 15 个类型；
+- **命令**（stdin）：``{"id"?: str, "type": str, ...}``；
 - **响应**（stdout）：``{"id"?: str, "type": "response", "command": str, "success": bool}``，
   成功时带 ``data``，失败时带 ``error``；
 - **事件**（stdout）：与 ``--mode json`` 完全同形（:func:`session_event_to_wire`），
-  不带命令 ``id``。
-- **权限**（stdout）：``permission_request`` 与 ``permission_response``。权限引擎
+  不带命令 ``id``；
+- **权限**（stdout/stdin）：``permission_request`` 与 ``permission_response``。权限引擎
   判定为 ``ask`` 时写出前一条并挂起这次工具调用，客户端用同名命令把批准范围送回来；
   服务端收到后写出后一条作为审计确认。
+- **提问**（stdout/stdin）：``question_request`` 与 ``question_response``。``question``
+  工具需要用户回答时写出前一条并挂起，客户端带 ``selected``/``custom`` 回答；
+  双缺省按取消处理，服务端收到后同样写出审计确认。
 
 ``id`` 是客户端自选的关联键，响应原样带回。事件与响应都是"会话活动"或"命令结果"，
 两者会交错，所以写入必须串行（见 :attr:`RpcServer._write_lock`）。
-权限请求自带 ``requestId``：它关联的是一次工具调用，不是一条客户端命令。
+权限与提问的 ``requestId`` 关联的是一次工具调用，不是一条客户端命令；
+两类请求的编号空间分开（``permission-N`` / ``question-N``），按 ``requestId`` 配对。
 
 ## 为什么 RPC 不发会话头
 
@@ -33,7 +37,7 @@
   按到达顺序串行处理。
 - **任何异常都变成错误响应**，异常信息只进日志（stderr 侧），stdout 上永远只有协议记录。
 - **关掉 stdin 就是优雅退出**：退订事件、``dispose`` 会话（取消在跑的 run）、
-  等后台任务收尾，然后返回。
+  等后台任务收尾，然后返回。挂起的权限与提问全部按拒绝/取消收尾。
 - **``SIGTERM`` / ``SIGHUP`` 也走同一条收尾**：停止读循环，取消在跑的
   run，等它把 ``aborted`` 消息写进会话，刷 stdout，返回 143 / 129。服务化部署时
   进程管理器发的就是 ``SIGTERM``，客户端因此仍能收到 ``agent_settled``。
@@ -70,8 +74,9 @@ from braid_coding_agent.permissions.engine import (
     ApprovalAnswer,
     PermissionPrompt,
 )
+from braid_coding_agent.questions import QuestionAnswer, QuestionRequest
 from braid_coding_agent.session.agent_session import AgentSession, SessionEvent
-from braid_coding_agent.session.status import status_wire_parts
+from braid_coding_agent.session.status import plan_wire, status_wire_parts
 
 from .lifecycle import TerminationHandler, shutdown_session
 
@@ -117,6 +122,14 @@ class _PendingPermission:
 
     future: asyncio.Future[ApprovalAnswer]
     tool: str
+
+
+@dataclass(slots=True)
+class _PendingQuestion:
+    """一条等待客户端回答的提问。``question`` 只用于审计记录。"""
+
+    future: asyncio.Future[QuestionAnswer]
+    question: str
 
 
 # ------------------------------------------------------------------ 行切分
@@ -334,6 +347,9 @@ class RpcServer:
         #: 权限请求按 requestId 配对；客户端离线时全部按拒绝收尾。
         self._pending_permissions: dict[str, _PendingPermission] = {}
         self._permission_counter = 0
+        #: 提问请求同样按 requestId 配对；收尾语义与权限一致（按取消）。
+        self._pending_questions: dict[str, _PendingQuestion] = {}
+        self._question_counter = 0
         self._client_online = False
 
     # ------------------------------------------------------------ 只读状态
@@ -393,10 +409,11 @@ class RpcServer:
             # 先停读循环再释放会话：新的命令不该在收尾途中被接受。
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
-            # 客户端走了就没有批准来源：把挂起的调用按拒绝收尾，run 才能结束，
+            # 客户端走了就没有批准与回答来源：挂起的调用按拒绝/取消收尾，run 才能结束，
             # shutdown_session 才不会一直等一个永远不醒的后台任务。
             self._client_online = False
             self._deny_pending_permissions("客户端已离线")
+            self._deny_pending_questions("客户端已离线")
             await shutdown_session(
                 self._session,
                 unsubscribe=self._detach_events,
@@ -427,9 +444,10 @@ class RpcServer:
         except UnicodeDecodeError as exc:
             await self._emit(_error(None, "parse", f"Failed to parse command: {exc}"))
         finally:
-            # stdin 关闭就等于批准通道消失，不必等权限引擎的超时上限。
+            # stdin 关闭就等于批准与回答通道消失，不必等引擎的超时上限。
             self._client_online = False
             self._deny_pending_permissions("客户端已离线")
+            self._deny_pending_questions("客户端已离线")
 
     async def _handle_line(self, line: str) -> None:
         """一行 → 解析 → 处理 → 写响应。解析失败不打断循环。"""
@@ -480,10 +498,13 @@ class RpcServer:
                 return await self._queue(request_id, command, kind)
             case "abort":
                 self._deny_pending_permissions("运行被取消")
+                self._deny_pending_questions("运行被取消")
                 await self._session.abort()
                 return _success(request_id, kind)
             case "permission_response":
                 return await self._permission_response(request_id, command)
+            case "question_response":
+                return await self._question_response(request_id, command)
             case "get_state":
                 return _success(request_id, kind, self._state())
             case "get_messages":
@@ -667,6 +688,7 @@ class RpcServer:
         current = self._session
         replacement = await self._new_session_factory(current, parent)
         self._deny_pending_permissions("会话已切换")
+        self._deny_pending_questions("会话已切换")
         self._detach_events()
         await current.dispose()
         self._session = replacement
@@ -699,6 +721,9 @@ class RpcServer:
             "sessionId": manager.get_session_id(),
         }
         state.update(status_wire_parts(session.context_status()))
+        plan = plan_wire(session.context_status())
+        if plan is not None:
+            state["plan"] = plan
         if session.checkpoints is not None:
             state["checkpoint"] = _checkpoint_to_wire(session.checkpoints)
         session_file = manager.get_session_file()
@@ -807,6 +832,89 @@ class RpcServer:
         for pending in self._pending_permissions.values():
             if not pending.future.done():
                 pending.future.set_result(ApprovalAnswer(scope="deny", note=note))
+
+    # ---------------------------------------------------------- 提问通道
+
+    async def request_question(
+        self, request: QuestionRequest, signal: CancelToken | None
+    ) -> QuestionAnswer:
+        """写一条 ``question_request``，等配对的 ``question_response`` 命令。
+
+        ``requestId`` 形如 ``question-N``，与权限请求的编号空间分开：两类请求可以
+        同时挂起，客户端不必区分"下一个回应谁"——按 ``requestId`` 配对就够了。
+        """
+        del signal
+        if self._stdout is None or not self._client_online:
+            return QuestionAnswer(cancelled=True)
+        self._question_counter += 1
+        request_id = f"question-{self._question_counter}"
+        future: asyncio.Future[QuestionAnswer] = asyncio.get_running_loop().create_future()
+        self._pending_questions[request_id] = _PendingQuestion(
+            future=future, question=request.question
+        )
+        await self._emit(
+            {
+                "type": "question_request",
+                "requestId": request_id,
+                "question": request.question,
+                "header": request.header,
+                "options": [
+                    {"label": option.label, "description": option.description}
+                    for option in request.options
+                ],
+                "multiple": request.multiple,
+            }
+        )
+        try:
+            return await future
+        finally:
+            self._pending_questions.pop(request_id, None)
+
+    async def _question_response(
+        self, request_id: str | None, command: Mapping[str, JsonValue]
+    ) -> JsonRecord:
+        """接收客户端对一次提问的回答。
+
+        ``selected`` / ``custom`` 都缺省时按取消处理——与 REPL 的空行语义一致，
+        工具会把取消折成 ``is_error`` 结果并提示模型采用默认假设。
+        """
+        kind = "question_response"
+        target = _require_str(command, "requestId", kind)
+        raw_selected = command.get("selected")
+        selected: list[str] = []
+        if raw_selected is not None:
+            if not isinstance(raw_selected, list) or not all(
+                isinstance(item, str) for item in raw_selected
+            ):
+                raise _InvalidCommand("'selected' must be an array of strings")
+            selected = [item for item in raw_selected if isinstance(item, str)]
+        custom = _opt_str(command, "custom", kind) or ""
+        pending = self._pending_questions.get(target)
+        if pending is None or pending.future.done():
+            return _error(request_id, kind, f"Unknown or settled question request: {target}")
+        answer = (
+            QuestionAnswer(selected=tuple(selected), custom=custom)
+            if selected or custom
+            else QuestionAnswer(cancelled=True)
+        )
+        pending.future.set_result(answer)
+        await self._emit(
+            {
+                "type": "question_response",
+                "requestId": target,
+                "selected": selected,
+                "custom": custom,
+                "cancelled": answer.cancelled,
+            }
+        )
+        return _success(request_id, kind, {"requestId": target, "cancelled": answer.cancelled})
+
+    def _deny_pending_questions(self, note: str) -> None:
+        """与权限同一套收尾：提问没有回答来源时按取消处理。"""
+        del note  # 取消没有原因字段：对模型来说"用户没有回答"就是全部信息。
+        for pending in self._pending_questions.values():
+            if not pending.future.done():
+                pending.future.set_result(QuestionAnswer(cancelled=True))
 
     # ---------------------------------------------------------------- 输出
 

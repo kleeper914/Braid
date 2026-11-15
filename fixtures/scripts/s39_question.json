@@ -1,0 +1,23 @@
+{
+  "description": "S39 提问：先向用户问一个问题，再按回答结束",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_question",
+          "name": "question",
+          "arguments": {
+            "question": "用哪个数据库？",
+            "options": [
+              { "label": "MySQL", "description": "已有实例" },
+              { "label": "SQLite" }
+            ]
+          }
+        }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "好的，按你选的数据库继续。", "stop_reason": "stop" }
+  ]
+}

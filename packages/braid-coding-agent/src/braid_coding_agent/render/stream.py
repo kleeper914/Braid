@@ -89,6 +89,7 @@ from braid_coding_agent.session.agent_session import (
     ContextWarningEvent,
     ExtensionErrorEvent,
     ModelChangedEvent,
+    PlanUpdateEvent,
     QueueUpdateEvent,
     SessionEvent,
 )
@@ -450,6 +451,9 @@ class StreamRenderer:
                 f"（{event.remaining_percent:.1f}%）"
             )
             return
+        if isinstance(event, PlanUpdateEvent):
+            self._on_plan_update(event)
+            return
 
     # ------------------------------------------------------------ 普通输出
 
@@ -697,6 +701,26 @@ class StreamRenderer:
         files = "、".join(event.modified_paths[:3])
         more = f" 等 {len(event.modified_paths)} 个文件" if len(event.modified_paths) > 3 else ""
         self.warning(f"未验证：改了 {files}{more}，这次 run 没有执行任何验证命令")
+
+    def _on_plan_update(self, event: PlanUpdateEvent) -> None:
+        """计划每次真实变化都完整重印一遍。
+
+        行式渲染没有"原地更新第 3 行"的能力，也不该有：终端回滚时用户翻到的每一版
+        计划都是当时的事实。清空计划时只说一句——一份空列表印出来等于噪音。
+        """
+        self._close_status()
+        state = event.state
+        if state.is_empty:
+            self.notice("计划已清空")
+            return
+        header = (
+            f"计划（第 {state.revision} 版 · {state.completed}/{state.total} 完成"
+            + (f" · 正在做：{state.current.step}" if state.current is not None else "")
+            + "）："
+        )
+        self._write(self._paint(f"· {header}", "dim") + "\n")
+        for line in state.lines():
+            self._write("  " + line + "\n")
 
     # ---------------------------------------------------------------- 底层
 

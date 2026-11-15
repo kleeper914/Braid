@@ -115,6 +115,7 @@ from braid_coding_agent.session.entries import (
 )
 from braid_coding_agent.session.evidence import RunEvidence
 from braid_coding_agent.session.manager import SessionManager
+from braid_coding_agent.session.plan import PlanState, PlanStore
 from braid_coding_agent.session.projection import ModelRef
 from braid_coding_agent.session.status import (
     CONTEXT_WARNING_RATIO,
@@ -567,6 +568,21 @@ class ContextWarningEvent:
     type: ClassVar[Literal["context_warning"]] = "context_warning"
 
 
+@dataclass(slots=True, kw_only=True)
+class PlanUpdateEvent:
+    """计划真的变了：版本号前进了一步。
+
+    只在 ``update_plan`` 工具**成功执行**且内容与上一版不同时发出。重复提交同一份
+    表、被参数校验或权限拒绝的调用都不发事件——界面不该为一个没有发生的变化重画。
+    计划本身存树上的 ``custom`` 条目（见 :mod:`.plan`），事件里带的是**派生状态**，
+    客户端重放会话文件也能算出同样的表。
+    """
+
+    state: PlanState
+
+    type: ClassVar[Literal["plan_update"]] = "plan_update"
+
+
 #: 会话对外发出的事件：Agent 事件原样转发，外加会话级事件、重试事件与压缩事件。
 type SessionEvent = (
     AgentEvent
@@ -579,6 +595,7 @@ type SessionEvent = (
     | CompletionEvidenceEvent
     | ContextWarningEvent
     | ExtensionErrorEvent
+    | PlanUpdateEvent
     | QueueUpdateEvent
     | ModelChangedEvent
     | SummarizationRetryAttemptStartEvent
@@ -654,6 +671,7 @@ class AgentSession:
         permission_engine: PermissionEngine | None = None,
         sandbox: SandboxOperations | None = None,
         checkpoints: CheckpointStore | None = None,
+        plan: PlanStore | None = None,
     ) -> None:
         self._agent = agent
         self._session = session
@@ -675,6 +693,11 @@ class AgentSession:
         self._sandbox = sandbox
         #: 文件检查点。与会话同生命周期：``/clear`` 换会话也换快照目录。
         self._checkpoints = checkpoints
+        #: 计划状态。``None`` 表示这次运行没有 ``update_plan`` 工具，也就没有事件。
+        self._plan = plan
+        #: 已经通知过界面的计划版本。构造时取当前版本：``/resume`` 恢复出的旧计划
+        #: 不该再发一次"新计划"事件。
+        self._plan_notified_revision = plan.state.revision if plan is not None else 0
         self._tool_outputs = tool_outputs
         self._clock: Clock = clock if clock is not None else SystemClock()
         self._recorder = SessionRecorder(session)
@@ -763,6 +786,11 @@ class AgentSession:
     def checkpoints(self) -> CheckpointStore | None:
         """文件检查点。``None`` 表示这次运行不记录文件快照，``/undo`` 不可用。"""
         return self._checkpoints
+
+    @property
+    def plan(self) -> PlanStore | None:
+        """当前会话的计划。``None`` 表示这次运行没有装配 ``update_plan``。"""
+        return self._plan
 
     @property
     def model(self) -> Model:
@@ -887,6 +915,7 @@ class AgentSession:
             totals=SessionTotals.from_entries(self._session.get_entries()),
             tool_names=tuple(tool.name for tool in self._effective_tools()),
             queue_length=len(self._steering_texts) + len(self._follow_up_texts),
+            plan=self._plan.state if self._plan is not None else None,
         )
 
     def get_steering_messages(self) -> list[str]:
@@ -1242,10 +1271,13 @@ class AgentSession:
         """
         del signal  # 会话层不消费取消令牌：取消由 Agent 处理，状态由事件反映。
         retry_end: AutoRetryEndEvent | None = None
+        plan_tool_end: ToolExecutionEndEvent | None = None
         if isinstance(event, ToolExecutionStartEvent):
             self._evidence.note_start(event.tool_call_id, event.tool_name, event.args)
         elif isinstance(event, ToolExecutionEndEvent):
             self._evidence.note_end(event.tool_call_id, event.tool_name, is_error=event.is_error)
+            # 计划事件排到转发之后：订阅者先看到"工具执行完了"，再看到"计划变成了什么"。
+            plan_tool_end = event
         elif isinstance(event, MessageEndEvent):
             entry_id = self._recorder.record(event.message)
             if entry_id is not None:
@@ -1277,6 +1309,8 @@ class AgentSession:
             )
         else:
             await self._dispatch(event)
+        if plan_tool_end is not None:
+            await self._maybe_notify_plan(plan_tool_end)
         if retry_end is not None:
             await self._dispatch(retry_end)
 
@@ -1295,6 +1329,23 @@ class AgentSession:
                 steering=list(self._steering_texts), follow_up=list(self._follow_up_texts)
             )
         )
+
+    async def _maybe_notify_plan(self, event: ToolExecutionEndEvent) -> None:
+        """``update_plan`` 成功且内容真的变了时，发一条 ``plan_update``。
+
+        事件在 ``tool_execution_end`` **之后**发出：订阅者先看到"工具执行完了"，
+        再看到"计划变成了什么"，两次渲染不会把同一次变化画成两份。版本号去重让
+        "模型每个回合都重复同一份表"退化成一次事件；版本号在构造时取当前值，
+        ``/resume`` 恢复出的旧计划因此不再发一次"新计划"。
+        """
+        plan = self._plan
+        if plan is None or event.tool_name != "update_plan" or event.is_error:
+            return
+        state = plan.state
+        if state.revision == self._plan_notified_revision:
+            return
+        self._plan_notified_revision = state.revision
+        await self._dispatch(PlanUpdateEvent(state=state))
 
     async def _dispatch(self, event: SessionEvent) -> None:
         for listener in list(self._listeners):

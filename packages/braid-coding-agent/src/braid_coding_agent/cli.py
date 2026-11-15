@@ -265,6 +265,7 @@ from braid_coding_agent.permissions.engine import (
     PermissionPrompt,
 )
 from braid_coding_agent.prompt import InstructionFileError, ProjectContext, strip_bom
+from braid_coding_agent.questions import QuestionAnswer, QuestionHandler, QuestionRequest
 from braid_coding_agent.render.stream import RenderStyle, StreamRenderer
 from braid_coding_agent.render.theme import resolve_theme
 from braid_coding_agent.sandbox import (
@@ -275,16 +276,19 @@ from braid_coding_agent.sandbox import (
 )
 from braid_coding_agent.session import (
     AgentSession,
+    PlanStore,
     PromptBuilder,
     SessionLockedError,
     SessionManager,
 )
 from braid_coding_agent.tools import (
-    ENCODING_TOOL_NAMES,
+    BUILTIN_TOOL_NAMES,
     PROMPT_GUIDELINES,
     PROMPT_SNIPPETS,
     ToolOutputStore,
     create_encoding_tools,
+    create_question_tool,
+    create_update_plan_tool,
 )
 
 APP_NAME = "braid"
@@ -1024,6 +1028,7 @@ async def _run_rpc(
     session: AgentSession,
     new_session: NewSessionFn,
     bind_approval: Callable[[ApprovalHandler], None],
+    bind_question: Callable[[QuestionHandler], None],
     mcp: McpRuntime | None = None,
 ) -> int:
     """跑到 stdin 关闭或收到终止信号。协议内的失败都是响应，不是进程失败。
@@ -1043,6 +1048,7 @@ async def _run_rpc(
     with contextlib.redirect_stdout(sys.stderr):
         server = RpcServer(session=session, new_session=new_session, mcp=mcp)
         bind_approval(server.request_approval)
+        bind_question(server.request_question)
         code = await server.run(
             _stdin_chunks(), _record_writer(stdout), flush=lambda: stdout.flush()
         )
@@ -1210,6 +1216,18 @@ async def run_cli(argv: Sequence[str]) -> int:
             return ApprovalAnswer(scope="deny", note="当前运行模式没有批准通道")
         return await handler(prompt, signal)
 
+    # ---- 提问通道与权限通道同一套路：REPL / RPC 构造完成后再绑定真实现。
+    # print / json 没有交互方，question 工具的每次提问都按取消收尾。
+    question_handler: QuestionHandler | None = None
+
+    async def dispatch_question(
+        request: QuestionRequest, signal: CancelToken | None
+    ) -> QuestionAnswer:
+        handler = question_handler
+        if handler is None:
+            return QuestionAnswer(cancelled=True)
+        return await handler(request, signal)
+
     # ---- 沙箱：权限回答「要不要问用户」，沙箱回答「放行之后最多能做到什么」。
     # 请求了内核沙箱而后端不可用时直接失败：静默退回无沙箱执行会让用户以为自己在
     # 笼子里。network-only 不需要后端，只需要出口代理。
@@ -1289,22 +1307,22 @@ async def run_cli(argv: Sequence[str]) -> int:
     # 否则一个写错的 --tools 会留下一个没人管的 MCP 服务端。
     mcp_runtime = await _connect_mcp(args, cwd)
     try:
-        # ---- 工具白名单（内建七件套 + MCP 工具）。只校验名字，工具实例在
-        # ``build_session`` 里按会话重建：``bash`` 的完整输出目录属于会话。
+        # ---- 工具白名单（内建九件套 + MCP 工具）。只校验名字，工具实例在
+        # ``build_session`` 里按会话重建：``bash`` 的完整输出目录与计划 store 属于会话。
         mcp_names = set(mcp_runtime.tool_names()) if mcp_runtime is not None else set[str]()
         if args.tools is not None:
             wanted = {name.strip() for name in args.tools.split(",") if name.strip()}
-            known = set(ENCODING_TOOL_NAMES) | mcp_names
+            known = set(BUILTIN_TOOL_NAMES) | mcp_names
             unknown = wanted - known
             if unknown:
                 raise CliError(
                     f"未知工具: {', '.join(sorted(unknown))}（可用: {', '.join(sorted(known))}）"
                 )
-            selected = tuple(name for name in ENCODING_TOOL_NAMES if name in wanted)
+            selected = tuple(name for name in BUILTIN_TOOL_NAMES if name in wanted)
             if mcp_runtime is not None:
                 mcp_runtime.set_tool_filter(wanted)
         else:
-            selected = ENCODING_TOOL_NAMES
+            selected = BUILTIN_TOOL_NAMES
 
         # ---- 项目规则：自动发现的 AGENTS.md 家族 + 配置里的 instructions。
         # ProjectContext 保存加载参数，每次 prompt 之前重读磁盘并比较原文哈希；
@@ -1361,6 +1379,13 @@ async def run_cli(argv: Sequence[str]) -> int:
                 )
                 if tool.name in selected
             ]
+            # 计划 store 跟着会话走：计划条目在会话树上，换会话换 store。
+            # 工具与会话必须拿同一个实例，否则 update_plan 写的计划对 /plan 不可见。
+            plan_store = PlanStore(session=target) if "update_plan" in selected else None
+            if plan_store is not None:
+                tools.append(create_update_plan_tool(plan_store))
+            if "question" in selected:
+                tools.append(create_question_tool(dispatch_question))
             # 检查点跟着会话走：快照目录以会话 id 命名，/clear 换的是另一个目录。
             # 内存会话没有会话目录，因此不启用（/undo 会明确说明）。
             checkpoints = (
@@ -1377,7 +1402,9 @@ async def run_cli(argv: Sequence[str]) -> int:
             builder = PromptBuilder(
                 cwd=cwd,
                 tools=tools,
-                tool_snippets={name: PROMPT_SNIPPETS[name] for name in selected},
+                tool_snippets={
+                    name: PROMPT_SNIPPETS[name] for name in selected if name in PROMPT_SNIPPETS
+                },
                 tool_guidelines={
                     name: PROMPT_GUIDELINES[name] for name in selected if name in PROMPT_GUIDELINES
                 },
@@ -1423,6 +1450,8 @@ async def run_cli(argv: Sequence[str]) -> int:
                 # 检查点跟着会话走：快照目录以会话 id 命名，/clear 换的是另一个目录。
                 # 内存会话没有会话目录，因此不启用（/undo 会明确说明）。
                 checkpoints=checkpoints,
+                # 计划 store 与工具同源：见上文 plan_store 的构造。
+                plan=plan_store,
             )
 
         # ---- 会话：--session 恢复（上面已经打开）；--no-session 内存；默认按 cwd
@@ -1454,10 +1483,15 @@ async def run_cli(argv: Sequence[str]) -> int:
                 nonlocal approval_handler
                 approval_handler = handler
 
+            def bind_question(handler: QuestionHandler) -> None:
+                nonlocal question_handler
+                question_handler = handler
+
             return await _run_rpc(
                 session=session,
                 new_session=new_session,
                 bind_approval=bind_approval,
+                bind_question=bind_question,
                 mcp=mcp_runtime,
             )
 
@@ -1490,6 +1524,7 @@ async def run_cli(argv: Sequence[str]) -> int:
                 mcp=mcp_runtime,
             )
             approval_handler = repl.request_approval
+            question_handler = repl.request_question
             file_text, _ = _load_file_args(args.file_args, cwd)
             parts = [part for part in (file_text, *args.messages) if part]
             return await repl.run("\n\n".join(parts) if parts else None)

@@ -1,0 +1,34 @@
+{
+  "description": "S39 计划模式：模型试图写文件（被权限拒绝），随后改用只读工具",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_plan",
+          "name": "update_plan",
+          "arguments": {
+            "steps": [
+              { "step": "写报告文件", "status": "in_progress" },
+              { "step": "运行测试", "status": "pending" }
+            ]
+          }
+        }
+      ],
+      "stop_reason": "toolUse"
+    },
+    {
+      "tool_calls": [
+        { "id": "call_write", "name": "write", "arguments": { "path": "report.md", "content": "# 报告" } }
+      ],
+      "stop_reason": "toolUse"
+    },
+    {
+      "tool_calls": [
+        { "id": "call_read", "name": "read", "arguments": { "path": "notes.txt" } }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "计划模式下不能写文件，我改用只读工具看完了 notes.txt。", "stop_reason": "stop" }
+  ]
+}

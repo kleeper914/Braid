@@ -124,10 +124,8 @@ SPECS: tuple[CommandSpec, ...] = (
     CommandSpec(
         "plan",
         "/plan",
-        "进入计划模式",
+        "查看当前计划与各步骤完成状态",
         False,
-        "reserved",
-        "计划模式尚未实现（S39）；进入计划需要改变 run 的执行策略",
     ),
     CommandSpec(
         "review",

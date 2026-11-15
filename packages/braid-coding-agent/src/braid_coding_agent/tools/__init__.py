@@ -1,4 +1,5 @@
-"""编码工具集：``read`` / ``write`` / ``edit`` / ``bash`` / ``grep`` / ``find`` / ``ls``。
+"""编码工具集：``read`` / ``write`` / ``edit`` / ``bash`` / ``grep`` / ``find`` / ``ls``，
+外加两个会话级工具 ``update_plan`` / ``question``。
 
 **工具是工厂函数，不是一个全局单例**。理由有三条：
 
@@ -20,6 +21,8 @@
 | :mod:`.output_store` | 完整输出的会话级目录、数量上限与保留期 |
 | :mod:`.args` | schema 校验之后的类型收窄（``assert``，就地失败） |
 | 七个工具模块 | 参数声明、执行流程、结果形态 |
+| :mod:`.plan` | ``update_plan``：多步骤任务的步骤表 |
+| :mod:`.question` | ``question``：向用户发起结构化提问 |
 
 ## ``tool_declarations``
 
@@ -41,11 +44,15 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from braid_agent.tools import AgentTool, tool_declaration, tool_declarations
+from braid_coding_agent.questions import QuestionHandler
+from braid_coding_agent.session.plan import PlanStore
 from braid_coding_agent.tools import bash as _bash
 from braid_coding_agent.tools import edit as _edit
 from braid_coding_agent.tools import find as _find
 from braid_coding_agent.tools import grep as _grep
 from braid_coding_agent.tools import ls as _ls
+from braid_coding_agent.tools import plan as _plan_tool
+from braid_coding_agent.tools import question as _question_tool
 from braid_coding_agent.tools import read as _read
 from braid_coding_agent.tools import write as _write
 from braid_coding_agent.tools.bash import BASH_PARAMETERS, create_bash_tool
@@ -54,6 +61,14 @@ from braid_coding_agent.tools.find import FIND_PARAMETERS, create_find_tool
 from braid_coding_agent.tools.grep import GREP_PARAMETERS, create_grep_tool
 from braid_coding_agent.tools.ls import LS_PARAMETERS, create_ls_tool
 from braid_coding_agent.tools.output_store import ToolOutputStore
+from braid_coding_agent.tools.plan import (
+    UPDATE_PLAN_PARAMETERS,
+    create_update_plan_tool,
+)
+from braid_coding_agent.tools.question import (
+    QUESTION_PARAMETERS,
+    create_question_tool,
+)
 from braid_coding_agent.tools.read import READ_PARAMETERS, create_read_tool
 from braid_coding_agent.tools.write import WRITE_PARAMETERS, create_write_tool
 
@@ -61,8 +76,15 @@ if TYPE_CHECKING:
     # 只为类型标注导入：``sandbox`` 反过来依赖 ``tools.operations``，运行时导入会成环。
     from braid_coding_agent.sandbox.operations import SandboxOperations
 
-#: 七个工具的名字，按"先看再改、最后执行"的顺序排列（提示词里的呈现顺序）。
+#: 七个文件/命令工具的名字，按"先看再改、最后执行"的顺序排列（提示词里的呈现顺序）。
 ENCODING_TOOL_NAMES: tuple[str, ...] = ("read", "write", "edit", "bash", "grep", "find", "ls")
+
+#: 两个会话级工具。它们不碰文件系统，单独成组：``--tools`` 白名单、权限引擎与
+#: 提示词规则都以"是否选中"为准，而不是与编码工具绑在一起。
+PLAN_TOOL_NAMES: tuple[str, ...] = ("update_plan", "question")
+
+#: 全部内建工具。``--tools`` 校验与默认选择都用它。
+BUILTIN_TOOL_NAMES: tuple[str, ...] = (*ENCODING_TOOL_NAMES, *PLAN_TOOL_NAMES)
 
 #: 工具名 → 系统提示词里的一行介绍。缺某个工具就是不把它列进 ``tools`` 节。
 PROMPT_SNIPPETS: dict[str, str] = {
@@ -73,6 +95,8 @@ PROMPT_SNIPPETS: dict[str, str] = {
     "grep": _grep.PROMPT_SNIPPET,
     "find": _find.PROMPT_SNIPPET,
     "ls": _ls.PROMPT_SNIPPET,
+    "update_plan": _plan_tool.PROMPT_SNIPPET,
+    "question": _question_tool.PROMPT_SNIPPET,
 }
 
 #: 工具名 → 该工具贡献的规则条目。顺序即最终 ``rules`` 节里的顺序。
@@ -84,6 +108,8 @@ PROMPT_GUIDELINES: dict[str, tuple[str, ...]] = {
     "grep": _grep.PROMPT_GUIDELINES,
     "find": _find.PROMPT_GUIDELINES,
     "ls": _ls.PROMPT_GUIDELINES,
+    "update_plan": _plan_tool.PROMPT_GUIDELINES,
+    "question": _question_tool.PROMPT_GUIDELINES,
 }
 
 
@@ -111,16 +137,34 @@ def create_encoding_tools(
     ]
 
 
+def create_session_tools(
+    *,
+    plan: PlanStore,
+    question: QuestionHandler | None,
+) -> list[AgentTool]:
+    """构造两个会话级工具，顺序与 :data:`PLAN_TOOL_NAMES` 一致。
+
+    ``plan`` 是这个会话的计划 store：工具与会话必须拿**同一个实例**，否则
+    ``update_plan`` 写的计划对 ``/plan`` 与 ``plan_update`` 事件不可见。
+    ``question`` 是提问通道；``None`` 表示这次运行没有交互方，每次提问都按取消收尾。
+    """
+    return [create_update_plan_tool(plan), create_question_tool(question)]
+
+
 __all__ = [
     "BASH_PARAMETERS",
+    "BUILTIN_TOOL_NAMES",
     "EDIT_PARAMETERS",
     "ENCODING_TOOL_NAMES",
     "FIND_PARAMETERS",
     "GREP_PARAMETERS",
     "LS_PARAMETERS",
+    "PLAN_TOOL_NAMES",
     "PROMPT_GUIDELINES",
     "PROMPT_SNIPPETS",
+    "QUESTION_PARAMETERS",
     "READ_PARAMETERS",
+    "UPDATE_PLAN_PARAMETERS",
     "WRITE_PARAMETERS",
     "ToolOutputStore",
     "create_bash_tool",
@@ -129,7 +173,10 @@ __all__ = [
     "create_find_tool",
     "create_grep_tool",
     "create_ls_tool",
+    "create_question_tool",
     "create_read_tool",
+    "create_session_tools",
+    "create_update_plan_tool",
     "create_write_tool",
     "tool_declaration",
     "tool_declarations",

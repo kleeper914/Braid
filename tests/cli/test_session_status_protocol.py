@@ -107,7 +107,7 @@ def test_get_state_fields_are_type_stable_and_accumulate() -> None:
     assert before["context"]["contextWindow"] == 128000
     assert before["context"]["threshold"] == 128000 - 16384
     assert before["autoCompactionEnabled"] is True
-    assert before["tools"]["count"] == 7
+    assert before["tools"]["count"] == 9
     assert before["usage"]["totalTokens"] == 0
     assert after["usage"]["totalTokens"] > 0
     assert after["context"]["tokens"] == (

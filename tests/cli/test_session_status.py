@@ -157,7 +157,8 @@ def test_status_matches_the_usage_written_into_the_session_file() -> None:
     assert "累计费用：$0.0000" in out
     assert "占用：" in out and "tokens（usage " in out
     assert "自动压缩：开 · 预留 16384 · 触发线 111616 tokens" in out
-    assert "工具：7 个" in out
+    # S39 起 update_plan 与 question 是默认工具：内建九件套。
+    assert "工具：9 个" in out
 
 
 # ------------------------------------------------------------------ 验收 2
