@@ -1,0 +1,134 @@
+"""后台任务登记表：状态、并发上限、结果字段与收尾等待。"""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from braid_coding_agent.subagents.registry import SubagentLimitError, SubagentRegistry
+
+
+def test_create_and_finish_a_task() -> None:
+    registry = SubagentRegistry(max_background=2)
+    task = registry.create(
+        task_id="task-1",
+        agent="explore",
+        prompt="找认证代码",
+        background=False,
+        depth=1,
+        cwd="/work",
+        started_ms=10,
+    )
+    assert task.status == "running"
+    assert registry.get("task-1") is task
+    assert registry.running() == (task,)
+
+    registry.finish(
+        "task-1",
+        status="completed",
+        summary="认证在 auth/login.py",
+        files=("auth/login.py",),
+        usage={"input": 120, "output": 30, "totalTokens": 150},
+        finished_ms=25,
+    )
+    assert task.status == "completed"
+    assert task.summary == "认证在 auth/login.py"
+    assert task.duration_ms == 15
+    assert registry.running() == ()
+    assert "auth/login.py" in task.result_text()
+    assert task.wire()["status"] == "completed"
+
+
+def test_ids_are_sequential_when_not_given() -> None:
+    registry = SubagentRegistry(max_background=4)
+    first = registry.create(agent="general", prompt="一", background=False, depth=1, cwd="/work")
+    second = registry.create(agent="general", prompt="二", background=False, depth=1, cwd="/work")
+    assert (first.id, second.id) == ("task-1", "task-2")
+
+
+def test_background_limit_counts_only_running_background_tasks() -> None:
+    registry = SubagentRegistry(max_background=2)
+    registry.create(
+        task_id="sync", agent="general", prompt="同步", background=False, depth=1, cwd="/w"
+    )
+    registry.create(
+        task_id="bg1", agent="general", prompt="后台一", background=True, depth=1, cwd="/w"
+    )
+    registry.create(
+        task_id="bg2", agent="general", prompt="后台二", background=True, depth=1, cwd="/w"
+    )
+    with pytest.raises(SubagentLimitError) as excinfo:
+        registry.create(
+            task_id="bg3", agent="general", prompt="后台三", background=True, depth=1, cwd="/w"
+        )
+    assert "2" in str(excinfo.value)
+    registry.finish("bg1", status="completed")
+    third = registry.create(
+        task_id="bg3", agent="general", prompt="后台三", background=True, depth=1, cwd="/w"
+    )
+    assert third.id == "bg3"
+
+
+def test_failed_task_keeps_the_error_in_wire_and_text() -> None:
+    registry = SubagentRegistry(max_background=1)
+    registry.create(
+        task_id="task-9", agent="explore", prompt="查", background=False, depth=1, cwd="/w"
+    )
+    registry.finish("task-9", status="failed", error="RuntimeError: git 不可用")
+    wire = registry.get("task-9").wire()  # type: ignore[union-attr]
+    assert wire["status"] == "failed"
+    assert "RuntimeError" in str(wire["error"])
+    assert "RuntimeError" in registry.get("task-9").result_text()  # type: ignore[union-attr]
+
+
+def test_diff_is_in_the_result_text_but_capped_in_the_wire() -> None:
+    registry = SubagentRegistry(max_background=1)
+    task = registry.create(
+        task_id="task-3", agent="general", prompt="改", background=True, depth=1, cwd="/w"
+    )
+    registry.finish("task-3", status="completed", diff="+added\n-removed")
+    assert "+added" in task.result_text()
+    assert task.wire()["diff"] == "+added\n-removed"
+
+
+async def test_wait_all_waits_for_attached_handles() -> None:
+    registry = SubagentRegistry(max_background=2)
+    registry.create(
+        task_id="bg", agent="general", prompt="后台", background=True, depth=1, cwd="/w"
+    )
+    done: list[str] = []
+
+    async def work() -> None:
+        await asyncio.sleep(0.01)
+        done.append("done")
+
+    registry.attach("bg", asyncio.create_task(work()))
+    await registry.wait_all()
+    assert done == ["done"]
+
+
+async def test_cancel_all_cancels_pending_handles() -> None:
+    registry = SubagentRegistry(max_background=2)
+    registry.create(
+        task_id="bg", agent="general", prompt="后台", background=True, depth=1, cwd="/w"
+    )
+
+    async def forever() -> None:
+        await asyncio.Event().wait()
+
+    handle = asyncio.create_task(forever())
+    registry.attach("bg", handle)
+    registry.cancel_all()
+    await registry.wait_all()
+    assert handle.cancelled() or handle.done()
+
+
+def test_one_line_is_short_enough_for_a_status_row() -> None:
+    registry = SubagentRegistry(max_background=1)
+    task = registry.create(
+        task_id="task-4", agent="explore", prompt="查", background=True, depth=1, cwd="/w"
+    )
+    registry.finish("task-4", status="completed", summary="结论在 auth/login.py")
+    assert "task-4" in task.one_line()
+    assert "completed" in task.one_line()

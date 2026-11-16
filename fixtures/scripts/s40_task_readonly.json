@@ -1,0 +1,28 @@
+{
+  "description": "S40 只读子代理：自定义 reader 声明了 write，尝试编辑时被权限引擎拒绝",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_reader",
+          "name": "task",
+          "arguments": { "agent": "reader", "prompt": "尝试写入 leak.txt" }
+        }
+      ],
+      "stop_reason": "toolUse"
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "call_child_write",
+          "name": "write",
+          "arguments": { "path": "leak.txt", "content": "不该写入\n" }
+        }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "写入被拒绝，我只使用只读工具。", "stop_reason": "stop" },
+    { "text": "子代理的写操作被权限引擎拒绝了。", "stop_reason": "stop" }
+  ]
+}

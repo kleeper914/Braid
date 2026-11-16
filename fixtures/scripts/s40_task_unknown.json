@@ -1,0 +1,17 @@
+{
+  "description": "S40 子代理失败：未知代理以 is_error 结果回到父会话，主任务继续",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_bad_task",
+          "name": "task",
+          "arguments": { "agent": "no_such_agent", "prompt": "查一下" }
+        }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "没有可用的子代理，我直接回答。", "stop_reason": "stop" }
+  ]
+}

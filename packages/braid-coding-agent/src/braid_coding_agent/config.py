@@ -49,6 +49,11 @@ enabled = true
 reserve_tokens = 16384
 keep_recent_tokens = 20000
 
+[agents]
+max_depth = 1               # 1 或 2
+max_background = 2
+timeout_seconds = 300
+
 [providers.deepseek]
 base_url = "https://api.deepseek.com/v1"
 env_key = "DEEPSEEK_API_KEY"
@@ -162,6 +167,7 @@ from braid_coding_agent.sandbox.policy import (
     SandboxSettings,
     dedupe_domains,
 )
+from braid_coding_agent.subagents.settings import MAX_ALLOWED_DEPTH, SubagentSettings
 
 #: 全局配置文件（相对 ``~/.braid/agent``）。
 CONFIG_FILE_NAME = "config.toml"
@@ -243,6 +249,7 @@ _TOP_LEVEL_KEYS = frozenset(
         "permission",
         "sandbox",
         "checkpoint",
+        "agents",
     }
 )
 _PROVIDER_KEYS = frozenset(
@@ -270,6 +277,7 @@ _MODEL_KEYS = frozenset(
 _RETRY_KEYS = frozenset({"enabled", "max_retries", "base_delay_ms", "max_agent_delay_ms"})
 _COMPACTION_KEYS = frozenset({"enabled", "reserve_tokens", "keep_recent_tokens"})
 _CHECKPOINT_KEYS = frozenset({"enabled", "max_file_bytes", "exclude"})
+_AGENTS_KEYS = frozenset({"max_depth", "max_background", "timeout_seconds"})
 _PERMISSION_KEYS = frozenset(
     {"default", "mode", "approval_timeout_seconds", "tools", "bash", "paths"}
 )
@@ -376,6 +384,8 @@ class AgentConfig:
     sandbox: SandboxSettings = field(default_factory=SandboxSettings)
     #: 文件检查点：影子仓库快照、``/undo`` 与 ``/redo`` 的依据。
     checkpoint: CheckpointSettings = field(default_factory=CheckpointSettings)
+    #: 子代理的嵌套深度、后台并发与单任务超时。
+    subagents: SubagentSettings = field(default_factory=SubagentSettings)
 
     def provider_ids(self) -> list[str]:
         return [entry.id for entry in self.providers]
@@ -474,6 +484,7 @@ def load_config(
     permission = PermissionSettings()
     sandbox = SandboxSettings()
     checkpoint = CheckpointSettings()
+    subagents = SubagentSettings()
     instructions: list[str] = []
     sources: list[str] = []
 
@@ -486,7 +497,7 @@ def load_config(
         document = _read_document(path, required=str(path) in explicit)
         if document is None:
             continue
-        retry, compaction, permission, sandbox, checkpoint = _merge_document(
+        retry, compaction, permission, sandbox, checkpoint, subagents = _merge_document(
             document,
             where=str(path),
             providers=providers,
@@ -497,6 +508,7 @@ def load_config(
             permission=permission,
             sandbox=sandbox,
             checkpoint=checkpoint,
+            subagents=subagents,
             instructions=instructions,
         )
         sources.append(str(path))
@@ -519,6 +531,7 @@ def load_config(
         permission=permission,
         sandbox=sandbox,
         checkpoint=checkpoint,
+        subagents=subagents,
     )
 
 
@@ -705,11 +718,17 @@ def _merge_document(
     permission: PermissionSettings,
     sandbox: SandboxSettings,
     checkpoint: CheckpointSettings,
+    subagents: SubagentSettings,
     instructions: list[str],
 ) -> tuple[
-    RetrySettings, CompactionSettings, PermissionSettings, SandboxSettings, CheckpointSettings
+    RetrySettings,
+    CompactionSettings,
+    PermissionSettings,
+    SandboxSettings,
+    CheckpointSettings,
+    SubagentSettings,
 ]:
-    """把一份文件并进草稿，返回它带来的新重试、压缩、权限、沙箱与检查点设置。"""
+    """把一份文件并进草稿，返回它带来的各项设置。"""
     unknown = sorted(set(document) - _TOP_LEVEL_KEYS)
     if unknown:
         raise ConfigError(
@@ -761,6 +780,48 @@ def _merge_document(
         _merge_permission(document, where=where, permission=permission),
         _merge_sandbox(document, where=where, sandbox=sandbox),
         _merge_checkpoint(document, where=where, checkpoint=checkpoint),
+        _merge_subagents(document, where=where, subagents=subagents),
+    )
+
+
+def _merge_subagents(
+    document: Mapping[str, JsonValue], *, where: str, subagents: SubagentSettings
+) -> SubagentSettings:
+    """``[agents]``：嵌套深度、后台并发与超时。逐字段覆盖，取值越界报错。"""
+    raw = document.get("agents", {})
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: agents 必须是一个表")
+    unknown = sorted(set(raw) - _AGENTS_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"{where}: agents 里的未知字段 {', '.join(unknown)}"
+            f"（可用: {', '.join(sorted(_AGENTS_KEYS))}）"
+        )
+    spot = f"{where}: agents"
+    max_depth = subagents.max_depth
+    max_background = subagents.max_background
+    timeout_seconds = subagents.timeout_seconds
+    if "max_depth" in raw:
+        value = raw["max_depth"]
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not 1 <= value <= MAX_ALLOWED_DEPTH
+        ):
+            raise ConfigError(
+                f"{spot}.max_depth: 只能是 1 或 {MAX_ALLOWED_DEPTH}（禁止无限嵌套），收到 {value!r}"
+            )
+        max_depth = value
+    if "max_background" in raw:
+        max_background = _positive_int(raw["max_background"], where=f"{spot}.max_background")
+    if "timeout_seconds" in raw:
+        timeout_seconds = _as_positive_float(
+            raw["timeout_seconds"], where=f"{spot}.timeout_seconds"
+        )
+    return SubagentSettings(
+        max_depth=max_depth,
+        max_background=max_background,
+        timeout_seconds=timeout_seconds,
     )
 
 
@@ -1446,6 +1507,7 @@ def _build_config(
     permission: PermissionSettings,
     sandbox: SandboxSettings,
     checkpoint: CheckpointSettings,
+    subagents: SubagentSettings,
 ) -> AgentConfig:
     for (provider_id, model_id), draft in models.items():
         if provider_id not in providers:
@@ -1502,6 +1564,7 @@ def _build_config(
         permission=permission,
         sandbox=sandbox,
         checkpoint=checkpoint,
+        subagents=subagents,
     )
     _check_default_model(config)
     return config

@@ -1,0 +1,28 @@
+{
+  "description": "S40 同步子代理：主代理调用 task(explore)，子代理读文件后总结，主代理给出最终回答",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_task",
+          "name": "task",
+          "arguments": {
+            "agent": "explore",
+            "prompt": "读取 notes.txt 并说明它的内容",
+            "run_in_background": false
+          }
+        }
+      ],
+      "stop_reason": "toolUse"
+    },
+    {
+      "tool_calls": [
+        { "id": "call_child_read", "name": "read", "arguments": { "path": "notes.txt" } }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "子代理结论：notes.txt 只有一行内容。", "stop_reason": "stop" },
+    { "text": "已让 explore 子代理查过：notes.txt 只有一行内容。", "stop_reason": "stop" }
+  ]
+}

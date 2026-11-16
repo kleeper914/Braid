@@ -119,6 +119,7 @@ from braid_coding_agent.session.entries import SessionMessageEntry
 from braid_coding_agent.session.lock import SessionLockedError
 from braid_coding_agent.session.manager import SessionManager
 from braid_coding_agent.session.status import ContextStatus
+from braid_coding_agent.subagents.runtime import SubagentRuntime
 
 from .lifecycle import TerminationHandler, exit_code_for, exit_process, shutdown_session
 from .repl_commands import (
@@ -396,6 +397,7 @@ class Repl:
         新会话的 header 才能复现。
     :param mcp: MCP 运行时，``/mcp`` 从这里读服务器状态。``None`` 表示这次进程没有
         接任何 MCP 服务器。
+    :param subagents: 子代理运行时，``/agents`` 与 ``/tasks`` 从这里读定义与任务状态。
     """
 
     def __init__(
@@ -410,12 +412,14 @@ class Repl:
         options: ReplOptions | None = None,
         clock: Clock | None = None,
         mcp: McpRuntime | None = None,
+        subagents: SubagentRuntime | None = None,
     ) -> None:
         self._session = session
         self._build_session = build_session
         self._models = models
         self._input = input
         self._mcp = mcp
+        self._subagents = subagents
         self._out: TextIO = output if output is not None else sys.stdout
         self._options = options if options is not None else ReplOptions()
         self._renderer = (
@@ -707,6 +711,10 @@ class Repl:
                 self._cmd_hooks()
             case "plan":
                 self._cmd_plan()
+            case "agents":
+                await self._cmd_agents(command.args)
+            case "tasks":
+                self._cmd_tasks()
             case "permissions":
                 self._cmd_permissions(command.args)
             case "sandbox":
@@ -748,6 +756,106 @@ class Repl:
         )
         for line in state.lines():
             self._renderer.write_line("  " + line)
+
+    def _definition_lines(self) -> list[str]:
+        runtime = self._subagents
+        if runtime is None:
+            return []
+        lines: list[str] = []
+        for spec in runtime.specs():
+            tools = ", ".join(spec.tools)
+            label = f"{spec.name} · {tools} · {spec.permission_mode}"
+            model = f" · 模型 {spec.model}" if spec.model is not None else ""
+            lines.append(f"  {label}{model}\n    {spec.description}\n    来源 {spec.source}")
+        return lines
+
+    def _task_lines(self) -> list[str]:
+        runtime = self._subagents
+        if runtime is None:
+            return []
+        lines: list[str] = []
+        for task in runtime.registry.tasks():
+            lines.append("  " + task.one_line())
+            if task.worktree:
+                lines.append(f"    工作树：{task.worktree}（分支 {task.branch or '未知'}）")
+            if task.session_file:
+                lines.append(f"    子会话：{task.session_file}")
+        return lines
+
+    def _cmd_tasks(self) -> None:
+        """后台任务清单。没有运行时或没有任务时都要说清原因。"""
+        runtime = self._subagents
+        if runtime is None:
+            self._renderer.notice("本次运行没有装配子代理运行时，/tasks 不可用")
+            return
+        lines = self._task_lines()
+        settings = runtime.settings
+        self._renderer.section("子代理任务")
+        self._renderer.notice(
+            f"嵌套上限 {settings.max_depth} 层 · 后台并发上限 {settings.max_background} · "
+            f"单任务超时 {settings.timeout_seconds:g} 秒"
+        )
+        if not lines:
+            self._renderer.notice("还没有派生过子代理")
+            return
+        for line in lines:
+            self._renderer.write_line(line)
+
+    async def _cmd_agents(self, args: str) -> None:
+        """``/agents`` 看定义与任务；给任务号看完整结果；``switch`` 切换到子会话。"""
+        runtime = self._subagents
+        if runtime is None:
+            self._renderer.notice("本次运行没有装配子代理运行时，/agents 不可用")
+            return
+        text = args.strip()
+        if text.startswith("switch "):
+            await self._switch_to_child(text[len("switch ") :].strip())
+            return
+        if text:
+            task = runtime.registry.get(text)
+            if task is None:
+                self._renderer.error(f"没有任务 {text}；用 /tasks 查看任务号")
+                return
+            self._renderer.section(f"子代理任务 {task.id}")
+            for line in task.result_text().splitlines():
+                self._renderer.write_line(line)
+            return
+
+        self._renderer.section("可用子代理")
+        for line in self._definition_lines():
+            self._renderer.write_line(line)
+        settings = runtime.settings
+        self._renderer.notice(
+            f"嵌套上限 {settings.max_depth} 层 · 后台并发上限 {settings.max_background} · "
+            f"单任务超时 {settings.timeout_seconds:g} 秒"
+        )
+        tasks = self._task_lines()
+        self._renderer.section("任务")
+        if not tasks:
+            self._renderer.notice("还没有派生过子代理；模型用 task 工具派生，/tasks 查状态")
+            return
+        for line in tasks:
+            self._renderer.write_line(line)
+        self._renderer.notice("用 /agents <任务号> 看完整结果；/agents switch <会话文件> 切换过去")
+
+    async def _switch_to_child(self, raw: str) -> None:
+        """把当前会话换成子代理的会话文件，便于直接读它的完整转录。"""
+        if not raw:
+            self._renderer.error("/agents switch 需要子会话文件路径")
+            return
+        path = os.path.expanduser(raw)
+        if not Path(path).exists():
+            self._renderer.error(f"会话文件不存在：{raw}")
+            return
+        try:
+            manager = SessionManager.open(path)
+        except SessionLockedError as exc:
+            self._renderer.error(str(exc))
+            return
+        except (OSError, ValueError) as exc:
+            self._renderer.error(f"无法打开会话 {raw}：{exc}")
+            return
+        await self._switch_session(manager)
 
     def _cmd_permissions(self, args: str) -> None:
         """展示当前权限模式与最近判定；``reset`` 清空本会话批准记忆。"""
@@ -1515,10 +1623,15 @@ class Repl:
         plan_part = ""
         if status.plan is not None and not status.plan.is_empty:
             plan_part = f" · 计划 {status.plan.progress_text()}"
+        agent_part = ""
+        if self._subagents is not None:
+            running = len(self._subagents.registry.running_background())
+            if running:
+                agent_part = f" · 后台子代理 {running}"
         return (
             f"{status.model} · 上下文 {status.percent:.1f}% · "
             f"${status.totals.cost_total:.4f} · 工具 {status.tool_count} 个"
-            f"{plan_part} · /help 帮助 · Ctrl+C 取消"
+            f"{plan_part}{agent_part} · /help 帮助 · Ctrl+C 取消"
         )
 
     async def _cmd_compact(self, args: str) -> None:

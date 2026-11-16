@@ -1,0 +1,27 @@
+{
+  "description": "S40 后台子代理：主代理派一个后台任务，运行时在独立工作树中执行并回传结果",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_bg",
+          "name": "task",
+          "arguments": {
+            "agent": "explore",
+            "prompt": "查看项目结构并给出结论",
+            "run_in_background": true
+          }
+        }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "后台任务已经派出。", "stop_reason": "stop" },
+    { "text": "子代理正在独立会话中工作。", "stop_reason": "stop" },
+    { "text": "已收到后台子代理的结果。", "stop_reason": "stop" },
+    { "text": "汇总完毕。", "stop_reason": "stop" },
+    { "text": "汇总完毕。", "stop_reason": "stop" },
+    { "text": "汇总完毕。", "stop_reason": "stop" },
+    { "text": "汇总完毕。", "stop_reason": "stop" }
+  ]
+}

@@ -40,11 +40,12 @@ RESERVED_NAMES = (
     "memory",
     "btw",
     "review",
-    "agents",
-    "tasks",
     "skills",
     "plugin",
 )
+
+#: S40 之后这两条命令已经实现；没接运行时时要给出明确的说明，而不是当成预留接口。
+READY_SUBAGENT_NAMES = ("agents", "tasks")
 
 
 @dataclass(slots=True)
@@ -180,6 +181,15 @@ async def test_reserved_commands_explain_the_missing_capability(workdir: Path, n
     output = out.getvalue()
     assert f"/{name}" in output
     assert "只保留指令接口" in output
+
+
+@pytest.mark.parametrize("name", READY_SUBAGENT_NAMES)
+async def test_subagent_commands_report_the_missing_runtime(workdir: Path, name: str) -> None:
+    repl, out = build_repl(workdir, [f"/{name}", "/quit"])
+    assert await repl.run() == 0
+    output = out.getvalue()
+    assert f"/{name}" in output
+    assert "没有装配子代理运行时" in output
 
 
 async def test_permissions_command_reports_the_mode(workdir: Path) -> None:

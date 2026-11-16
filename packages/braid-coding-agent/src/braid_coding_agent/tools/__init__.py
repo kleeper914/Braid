@@ -1,5 +1,5 @@
 """编码工具集：``read`` / ``write`` / ``edit`` / ``bash`` / ``grep`` / ``find`` / ``ls``，
-外加两个会话级工具 ``update_plan`` / ``question``。
+外加三个会话级工具 ``update_plan`` / ``question`` / ``task``。
 
 **工具是工厂函数，不是一个全局单例**。理由有三条：
 
@@ -23,6 +23,7 @@
 | 七个工具模块 | 参数声明、执行流程、结果形态 |
 | :mod:`.plan` | ``update_plan``：多步骤任务的步骤表 |
 | :mod:`.question` | ``question``：向用户发起结构化提问 |
+| :mod:`~braid_coding_agent.subagents` | ``task``：派生独立会话（工厂在 ``subagents/runtime.py``） |
 
 ## ``tool_declarations``
 
@@ -46,6 +47,11 @@ from typing import TYPE_CHECKING
 from braid_agent.tools import AgentTool, tool_declaration, tool_declarations
 from braid_coding_agent.questions import QuestionHandler
 from braid_coding_agent.session.plan import PlanStore
+from braid_coding_agent.subagents.contract import (
+    TASK_PROMPT_GUIDELINES,
+    TASK_PROMPT_SNIPPET,
+    TASK_TOOL_NAME,
+)
 from braid_coding_agent.tools import bash as _bash
 from braid_coding_agent.tools import edit as _edit
 from braid_coding_agent.tools import find as _find
@@ -83,8 +89,15 @@ ENCODING_TOOL_NAMES: tuple[str, ...] = ("read", "write", "edit", "bash", "grep",
 #: 提示词规则都以"是否选中"为准，而不是与编码工具绑在一起。
 PLAN_TOOL_NAMES: tuple[str, ...] = ("update_plan", "question")
 
+#: 派生子代理的工具。它本身不碰文件系统，但会装配独立会话，单独成组。
+TASK_TOOL_NAMES: tuple[str, ...] = (TASK_TOOL_NAME,)
+
 #: 全部内建工具。``--tools`` 校验与默认选择都用它。
-BUILTIN_TOOL_NAMES: tuple[str, ...] = (*ENCODING_TOOL_NAMES, *PLAN_TOOL_NAMES)
+BUILTIN_TOOL_NAMES: tuple[str, ...] = (
+    *ENCODING_TOOL_NAMES,
+    *PLAN_TOOL_NAMES,
+    *TASK_TOOL_NAMES,
+)
 
 #: 工具名 → 系统提示词里的一行介绍。缺某个工具就是不把它列进 ``tools`` 节。
 PROMPT_SNIPPETS: dict[str, str] = {
@@ -97,6 +110,7 @@ PROMPT_SNIPPETS: dict[str, str] = {
     "ls": _ls.PROMPT_SNIPPET,
     "update_plan": _plan_tool.PROMPT_SNIPPET,
     "question": _question_tool.PROMPT_SNIPPET,
+    TASK_TOOL_NAME: TASK_PROMPT_SNIPPET,
 }
 
 #: 工具名 → 该工具贡献的规则条目。顺序即最终 ``rules`` 节里的顺序。
@@ -110,6 +124,7 @@ PROMPT_GUIDELINES: dict[str, tuple[str, ...]] = {
     "ls": _ls.PROMPT_GUIDELINES,
     "update_plan": _plan_tool.PROMPT_GUIDELINES,
     "question": _question_tool.PROMPT_GUIDELINES,
+    TASK_TOOL_NAME: TASK_PROMPT_GUIDELINES,
 }
 
 
@@ -164,6 +179,7 @@ __all__ = [
     "PROMPT_SNIPPETS",
     "QUESTION_PARAMETERS",
     "READ_PARAMETERS",
+    "TASK_TOOL_NAMES",
     "UPDATE_PLAN_PARAMETERS",
     "WRITE_PARAMETERS",
     "ToolOutputStore",

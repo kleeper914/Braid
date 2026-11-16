@@ -77,6 +77,7 @@ from braid_coding_agent.permissions.engine import (
 from braid_coding_agent.questions import QuestionAnswer, QuestionRequest
 from braid_coding_agent.session.agent_session import AgentSession, SessionEvent
 from braid_coding_agent.session.status import plan_wire, status_wire_parts
+from braid_coding_agent.subagents.runtime import SubagentRuntime
 
 from .lifecycle import TerminationHandler, shutdown_session
 
@@ -324,6 +325,7 @@ class RpcServer:
     :param new_session: 造新会话的回调。``None`` 表示这个运行时没有会话管理能力，
         ``new_session`` 命令会回一条错误响应，不假装成功。
     :param mcp: MCP 运行时。``mcp_status`` 从这里读状态；``None`` 时回空列表。
+    :param subagents: 子代理运行时。``get_agents`` 从这里读定义与任务状态。
 
     生命周期只有一次：:meth:`run` 退订、释放会话、等后台任务收尾，然后返回。
     """
@@ -334,10 +336,12 @@ class RpcServer:
         session: AgentSession,
         new_session: NewSessionFn | None = None,
         mcp: McpRuntime | None = None,
+        subagents: SubagentRuntime | None = None,
     ) -> None:
         self._session = session
         self._new_session_factory = new_session
         self._mcp = mcp
+        self._subagents = subagents
         self._stdout: Stdout | None = None
         self._write_lock: asyncio.Lock | None = None
         self._unsubscribe: Callable[[], None] | None = None
@@ -538,6 +542,8 @@ class RpcServer:
                     kind,
                     {"servers": [_mcp_status_to_wire(status) for status in self._mcp_statuses()]},
                 )
+            case "get_agents":
+                return _success(request_id, kind, self._agents_state())
             case _:
                 return _error(request_id, kind, f"Unknown command: {kind}")
 
@@ -737,6 +743,18 @@ class RpcServer:
     def _mcp_statuses(self) -> Sequence[McpServerStatus]:
         """MCP 服务器状态快照；这次进程没接 MCP 时为空。"""
         return () if self._mcp is None else tuple(self._mcp.statuses())
+
+    def _agents_state(self) -> JsonRecord:
+        """子代理定义、运行参数与任务状态。客户端一次查询就能画出一个面板。"""
+        runtime = self._subagents
+        if runtime is None:
+            return {"available": False, "agents": [], "tasks": [], "settings": {}}
+        return {
+            "available": True,
+            "agents": runtime.agents_wire(),
+            "tasks": runtime.tasks_wire(),
+            "settings": runtime.settings_wire(),
+        }
 
     # ---------------------------------------------------------- 后台 run
 

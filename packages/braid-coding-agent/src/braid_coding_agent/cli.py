@@ -178,7 +178,7 @@ import signal
 import sys
 import threading
 from collections.abc import AsyncIterator, Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol, TextIO, cast
 from urllib.parse import urlsplit
@@ -281,10 +281,15 @@ from braid_coding_agent.session import (
     SessionLockedError,
     SessionManager,
 )
+from braid_coding_agent.subagents.definitions import DefinitionError, load_definitions
+from braid_coding_agent.subagents.runtime import SpawnRequest, SubagentRuntime
+from braid_coding_agent.subagents.settings import SubagentSpec, clamp_permission_mode
 from braid_coding_agent.tools import (
     BUILTIN_TOOL_NAMES,
+    ENCODING_TOOL_NAMES,
     PROMPT_GUIDELINES,
     PROMPT_SNIPPETS,
+    TASK_TOOL_NAMES,
     ToolOutputStore,
     create_encoding_tools,
     create_question_tool,
@@ -1030,6 +1035,7 @@ async def _run_rpc(
     bind_approval: Callable[[ApprovalHandler], None],
     bind_question: Callable[[QuestionHandler], None],
     mcp: McpRuntime | None = None,
+    subagents: SubagentRuntime | None = None,
 ) -> int:
     """跑到 stdin 关闭或收到终止信号。协议内的失败都是响应，不是进程失败。
 
@@ -1046,7 +1052,7 @@ async def _run_rpc(
     """
     stdout = sys.stdout
     with contextlib.redirect_stdout(sys.stderr):
-        server = RpcServer(session=session, new_session=new_session, mcp=mcp)
+        server = RpcServer(session=session, new_session=new_session, mcp=mcp, subagents=subagents)
         bind_approval(server.request_approval)
         bind_question(server.request_question)
         code = await server.run(
@@ -1174,6 +1180,16 @@ async def run_cli(argv: Sequence[str]) -> int:
             raise CliError("--mode rpc 不接受位置参数与 @file：提示要通过 prompt 命令从 stdin 发送")
 
     cwd = os.path.abspath(args.cwd) if args.cwd else os.getcwd()
+
+    # ---- 子代理定义：坏文件在连 MCP、建会话之前就停下，错误里带完整路径。
+    try:
+        agent_definitions = load_definitions(
+            agent_dir=_agent_dir(),
+            cwd=cwd,
+            known_tools=(*ENCODING_TOOL_NAMES, *TASK_TOOL_NAMES),
+        )
+    except DefinitionError as exc:
+        raise CliError(str(exc)) from exc
 
     # ---- 配置：内置默认值 + 全局 + 项目 + --config + 环境变量，在这里一次定稿。
     # 配置写错在装配之前停下：一条写错的 base_url 不该等到第一次提问才变成 404。
@@ -1305,9 +1321,10 @@ async def run_cli(argv: Sequence[str]) -> int:
     # ---- MCP 服务器：先连上，工具名才能进 --tools 白名单的校验。
     # 从这里往后所有路径都在 try/finally 里：装配中途的配置错误也要把子进程收掉，
     # 否则一个写错的 --tools 会留下一个没人管的 MCP 服务端。
+    subagent_runtime: SubagentRuntime | None = None
     mcp_runtime = await _connect_mcp(args, cwd)
     try:
-        # ---- 工具白名单（内建九件套 + MCP 工具）。只校验名字，工具实例在
+        # ---- 工具白名单（内建工具 + MCP 工具）。只校验名字，工具实例在
         # ``build_session`` 里按会话重建：``bash`` 的完整输出目录与计划 store 属于会话。
         mcp_names = set(mcp_runtime.tool_names()) if mcp_runtime is not None else set[str]()
         if args.tools is not None:
@@ -1361,98 +1378,159 @@ async def run_cli(argv: Sequence[str]) -> int:
                 unsubscribe_load_errors()
             extension_runner = runner
 
-        def build_session(target: SessionManager, *, compaction: bool = False) -> AgentSession:
+        def build_session(
+            target: SessionManager,
+            *,
+            compaction: bool = False,
+            spec: SubagentSpec | None = None,
+            child_cwd: str | None = None,
+            depth: int = 0,
+        ) -> AgentSession:
             """按当前装配参数为新会话造一个 Agent。
 
-            ``/resume`` 与 ``/clear`` 会换掉 ``SessionManager``，但 Provider、提示词、
-            时钟都是同一套——所以装配写成一个闭包，而不是复制一份。REPL 只拿到
-            "给一个 manager，还我一个 session" 的契约（见 ``modes/repl.py``）。
+            父会话与子会话共用这一处装配：``spec`` 为空时按命令行参数装主会话，
+            给了定义就按定义装一个独立上下文的子会话。写在同一处是因为工具集、
+            权限、提示词与时钟只要错开一次，子代理的行为就会悄悄和主会话不一致。
 
-            工具与输出目录按目标会话重建：``bash`` 的完整输出属于那一个会话，
-            换会话就该换目录（上一份由旧会话的 ``dispose`` 处理）。
+            ``/resume`` 与 ``/clear`` 会换掉 ``SessionManager``，但 Provider、
+            提示词、时钟都是同一套——所以装配写成一个闭包。REPL 只拿到
+            "给一个 manager，还我一个 session" 的契约（见 ``modes/repl.py``）。
             """
+            runtime = subagent_runtime
+            if runtime is None:
+                raise RuntimeError("子代理运行时还没有装配完成")
+            session_cwd = child_cwd if child_cwd is not None else cwd
+            owner = runtime.new_owner(depth=depth)
+            allowed = selected if spec is None else tuple(spec.tools)
+
             store = ToolOutputStore.for_session(target, keep=args.keep_tool_output)
             tools = [
                 tool
                 for tool in create_encoding_tools(
-                    cwd, output_store=store, sandbox=sandbox_operations
+                    session_cwd, output_store=store, sandbox=sandbox_operations
                 )
-                if tool.name in selected
+                if tool.name in allowed
             ]
-            # 计划 store 跟着会话走：计划条目在会话树上，换会话换 store。
-            # 工具与会话必须拿同一个实例，否则 update_plan 写的计划对 /plan 不可见。
-            plan_store = PlanStore(session=target) if "update_plan" in selected else None
+            # 计划与提问工具只属于主会话：子代理的工具集由定义里的白名单决定。
+            plan_store = (
+                PlanStore(session=target) if spec is None and "update_plan" in allowed else None
+            )
             if plan_store is not None:
                 tools.append(create_update_plan_tool(plan_store))
-            if "question" in selected:
+            if spec is None and "question" in allowed:
                 tools.append(create_question_tool(dispatch_question))
-            # 检查点跟着会话走：快照目录以会话 id 命名，/clear 换的是另一个目录。
-            # 内存会话没有会话目录，因此不启用（/undo 会明确说明）。
+            # 主会话遵守 --tools 白名单；子会话由嵌套深度决定是否还能派生。
+            # 到达上限的会话连工具声明都没有，模型不会白试一次。
+            if depth < config.subagents.max_depth and (spec is not None or "task" in allowed):
+                tools.append(runtime.make_task_tool(owner))
+
+            # 子代理不装检查点：它的文件改动由独立会话与工作树隔离，撤销是父会话
+            # 的能力，diff 是后台任务的交付物；再开一个影子仓库没有收益。
             checkpoints = (
                 CheckpointStore(
-                    cwd=cwd,
+                    cwd=session_cwd,
                     session_dir=target.get_session_dir(),
                     session_id=target.get_session_id(),
                     clock=clock,
                     settings=config.checkpoint,
                 )
-                if checkpointing and target.is_persisted()
+                if spec is None and checkpointing and target.is_persisted()
                 else None
             )
             builder = PromptBuilder(
-                cwd=cwd,
+                cwd=session_cwd,
                 tools=tools,
                 tool_snippets={
-                    name: PROMPT_SNIPPETS[name] for name in selected if name in PROMPT_SNIPPETS
+                    name: PROMPT_SNIPPETS[name] for name in allowed if name in PROMPT_SNIPPETS
                 },
                 tool_guidelines={
-                    name: PROMPT_GUIDELINES[name] for name in selected if name in PROMPT_GUIDELINES
+                    name: PROMPT_GUIDELINES[name] for name in allowed if name in PROMPT_GUIDELINES
                 },
                 context_files=context_files,
+                custom_prompt=spec.system_prompt if spec is not None else None,
                 append_system_prompt=append_prompt,
                 clock=clock,
             )
+            child_model = agent_model
+            if spec is not None and spec.model is not None:
+                provider_id, _, model_id = spec.model.partition("/")
+                found = models.get_model(provider_id, model_id)
+                if found is None:
+                    raise ValueError(f"子代理 {spec.name} 指定的模型 {spec.model} 不在模型目录里")
+                child_model = found
             agent = Agent(
                 stream_fn=models.stream,
-                model=agent_model,
+                model=child_model,
                 thinking_level=thinking,
                 clock=clock,
                 convert_to_llm=convert_to_llm,
                 # None 表示不设上限：Provider 用模型目录的 max_tokens 填请求体。
                 stream_options=SimpleStreamOptions(max_tokens=args.max_tokens),
-                # 没给 --max-turns 时用内核默认值；``None`` 在这里表示"不设上限"，
-                # 与"没指定"是两件事，所以显式取默认常量。
-                max_turns=args.max_turns if args.max_turns is not None else DEFAULT_MAX_TURNS,
+                max_turns=(
+                    spec.max_turns
+                    if spec is not None
+                    else (args.max_turns if args.max_turns is not None else DEFAULT_MAX_TURNS)
+                ),
             )
-            return AgentSession(
+            # 子代理的权限模式不能比派生它的会话更宽，否则只读主会话能借子代理写文件。
+            child_mode = (
+                clamp_permission_mode(permission_settings.mode, spec.permission_mode)
+                if spec is not None
+                else permission_settings.mode
+            )
+            session = AgentSession(
                 agent=agent,
                 session=target,
                 models=models,
                 prompt_builder=builder,
                 clock=clock,
-                # REPL 与 RPC 的会话活得更久，需要 /compact 与自动压缩；print 模式
-                # 一次性往返用不上，故不启用。阈值来自配置的 ``[compaction]``。
-                compaction_settings=config.compaction if compaction else None,
-                extensions=extension_runner,
+                # 子代理是有界的一次性任务，靠 max_turns 与 timeout 收口，不压缩。
+                compaction_settings=config.compaction if compaction and spec is None else None,
+                # 扩展与 MCP 工具不继承：子代理的工具白名单是唯一的边界。
+                extensions=extension_runner if spec is None else None,
                 tool_outputs=store,
                 retry_policy=retry_policy,
-                # 配置与凭证在启动时构造一次，界面读同一份，运行中不重读文件。
                 config=config,
                 credentials=credentials,
-                # 规则文件是例外：它要在两次提问之间刷新，见 ProjectContext。
-                project_context=project_context,
-                # 每个会话一份引擎：/clear 与 new_session 换掉会话批准记忆。
+                project_context=project_context if spec is None else None,
                 permission_engine=PermissionEngine(
-                    settings=permission_settings, cwd=cwd, approval=dispatch_approval
+                    settings=replace(permission_settings, mode=child_mode),
+                    cwd=session_cwd,
+                    # 子代理没有交互批准通道：ask 一律按拒绝处理（失败关闭）。
+                    approval=dispatch_approval if spec is None else None,
                 ),
-                # 沙箱进程级共享：代理端口与后端在启动时定下，换会话不该换端口。
                 sandbox=sandbox_operations,
-                # 检查点跟着会话走：快照目录以会话 id 命名，/clear 换的是另一个目录。
-                # 内存会话没有会话目录，因此不启用（/undo 会明确说明）。
                 checkpoints=checkpoints,
-                # 计划 store 与工具同源：见上文 plan_store 的构造。
                 plan=plan_store,
             )
+            owner.session = session
+            runtime.bind(owner)
+            return session
+
+        def spawn_child(request: SpawnRequest) -> AgentSession:
+            """子代理运行时的装配入口：一份独立会话文件 + 一次同样的 build_session。"""
+            manager = SessionManager.create(
+                request.cwd,
+                request.session_dir,
+                parent_session=request.parent_session_file,
+                clock=clock,
+            )
+            return build_session(
+                manager,
+                spec=request.spec,
+                child_cwd=request.cwd,
+                depth=request.depth,
+            )
+
+        subagent_runtime = SubagentRuntime(
+            settings=config.subagents,
+            specs=agent_definitions,
+            spawn=spawn_child,
+            session_root=str(_agent_dir() / "subagents"),
+            worktree_root=str(_agent_dir() / "worktrees"),
+            parent_cwd=cwd,
+            clock=clock,
+        )
 
         # ---- 会话：--session 恢复（上面已经打开）；--no-session 内存；默认按 cwd
         # 编码目录新建。clock 与 Agent 同源：faux 模式下 header 时间戳也可复现。
@@ -1493,6 +1571,7 @@ async def run_cli(argv: Sequence[str]) -> int:
                 bind_approval=bind_approval,
                 bind_question=bind_question,
                 mcp=mcp_runtime,
+                subagents=subagent_runtime,
             )
 
         # ---- 交互式 REPL：与 -p / --repl 之外的模式互斥，且这里不能碰 stdin 的
@@ -1522,6 +1601,7 @@ async def run_cli(argv: Sequence[str]) -> int:
                 options=ReplOptions(width=style.width, color=style.color, theme=theme),
                 clock=clock,
                 mcp=mcp_runtime,
+                subagents=subagent_runtime,
             )
             approval_handler = repl.request_approval
             question_handler = repl.request_question
@@ -1576,6 +1656,10 @@ async def run_cli(argv: Sequence[str]) -> int:
         finally:
             loop.remove_signal_handler(signal.SIGINT)
     finally:
+        if subagent_runtime is not None:
+            # 后台子代理要写自己的会话文件与工作树；进程退出前等齐它们，
+            # 顺序排在关沙箱与关 MCP 之前，否则它们手里的资源会先被收走。
+            await subagent_runtime.wait_background()
         if mcp_runtime is not None:
             await mcp_runtime.close()
         if sandbox_operations is not None:

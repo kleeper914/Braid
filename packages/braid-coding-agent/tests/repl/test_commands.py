@@ -176,8 +176,6 @@ def test_reserved_commands_declare_their_dependency() -> None:
         "memory",
         "btw",
         "review",
-        "agents",
-        "tasks",
         "skills",
         "plugin",
     }
