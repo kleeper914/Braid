@@ -55,6 +55,7 @@
 | 047 | [子代理与工作树：把长任务拆成独立上下文](./047-subagents-and-worktrees.md) | S40 | 完成 |
 | 048 | [命令行安装包：把 workspace 变成可分发的本地产物](./048-app-packaging.md) | S48 分发 | 完成 |
 | 049 | [一键安装：把六种手动步骤收成一条命令](./049-one-command-install.md) | S48 安装 | 完成 |
+| 050 | [/plan 带目标：一次只读规划请求的临时模式切换](./050-plan-command-with-goal.md) | /plan 修复 | 完成 |
 
 相关文档：
 
@@ -256,6 +257,11 @@
   的四条边界；§4.7 记了包内测试文件重名导致 `import file mismatch` 的收集错误。
   改 `build_session` 的 `spec / depth` 分支、`SubagentRuntime.bind()` 或工作树根目录
   之前先读 §3 与 §4。
+- `050` 的 §2.3 解释**临时模式切换为什么必须在引擎对象上原地做**（工具钩子捕获的是
+  对象引用，换对象不改引用会让 `write` 继续按旧模式放行）；§2.4 是缺少权限引擎时
+  失败关闭的理由；§4.3 记了 DeepSeek 真实端点的 5 次请求、只读约束拦下一次 `bash`，
+  以及第一次因目标措辞太泛、预算花在探索上而没出计划的调整过程。改 `/plan` 的分发、
+  `PermissionEngine.set_mode` 或 `AgentSession.prompt_plan` 之前先读 §2。
 
 ## 阅读顺序
 

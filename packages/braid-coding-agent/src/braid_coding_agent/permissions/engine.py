@@ -352,6 +352,21 @@ class PermissionEngine:
     def clear_approvals(self) -> None:
         self._approved.clear()
 
+    def set_mode(self, mode: PermissionMode) -> PermissionMode:
+        """原地切换运行模式，返回切换前的模式。
+
+        工具钩子持有的是本对象引用，判定每次都读 ``self._settings``；因此原地替换
+        设置就能让下一次 ``authorize`` 按新模式走，无需重建会话或钩子。调用方用
+        返回值在 ``finally`` 里恢复，保证一次临时模式切换不会泄漏到后续回合。
+
+        拒绝未知模式：模式拼错时立刻报错，而不是静默落到一个更宽松的默认值上。
+        """
+        if mode not in PERMISSION_MODES:
+            raise ValueError(f"未知权限模式：{mode}")
+        previous = self._settings.mode
+        self._settings = replace(self._settings, mode=mode)
+        return previous
+
     async def authorize(
         self,
         tool_name: str,

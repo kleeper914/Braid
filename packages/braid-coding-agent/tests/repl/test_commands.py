@@ -148,6 +148,8 @@ def test_specs_cover_every_command_the_repl_dispatches() -> None:
         ("/export", "export", ""),
         ("/export 会话.md", "export", "会话.md"),
         ("/plan", "plan", ""),
+        ("/plan 给出一个贪吃蛇项目规划", "plan", "给出一个贪吃蛇项目规划"),
+        ("/plan   先读需求   再列步骤   ", "plan", "先读需求   再列步骤"),
         ("/effort", "effort", ""),
         ("/effort high", "effort", "high"),
         ("/diff", "diff", ""),

@@ -8,10 +8,11 @@
 │prompt_ │──►│ run 循环              │──►│ StreamRenderer      │
 │toolkit /│   │  ├ parse_slash_command│   │  （render/stream.py）│
 │ stdin   │◄──│  ├ session.prompt     │◄──│  订阅 SessionEvent   │
+│         │   │  ├ session.prompt_plan│   │                      │
 └────────┘   │  └ session.compact/…  │   └────────────────────┘
              └──────────┬───────────┘
-                        │ 只调这三个公开动作
-                   AgentSession（prompt / abort / compact / set_model）
+                        │ 只调这几个公开动作
+           AgentSession（prompt / prompt_plan / abort / compact / set_model）
 ```
 
 这条边界的意义：**REPL 不实现循环，只订阅事件、渲染、转发输入**。
@@ -553,6 +554,29 @@ class Repl:
             self._router.end()
             await self._drain_aborts()
 
+    async def _turn_planned(self, text: str) -> None:
+        """/plan <目标> 的一次规划回合：对外与 _turn 同形，内部走 prompt_plan。
+
+        路由、中断、状态行与异常收口都跟普通回合一致；区别只在会话层临时切到 plan
+        模式并注入规划指引。那段模式切换属于 AgentSession 的职责，REPL 只负责转发。
+        """
+        self._router.begin()
+        self._install_interrupt()
+        ticker = self._start_status_ticker()
+        try:
+            await self._session.prompt_plan(text)
+        except BrokenPipeError:
+            raise
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # 交互界面必须把失败变成一行提示，不能吐 traceback
+            self._renderer.error(str(exc) or type(exc).__name__)
+        finally:
+            await self._stop_status_ticker(ticker)
+            self._remove_interrupt()
+            self._router.end()
+            await self._drain_aborts()
+
     def _start_status_ticker(self) -> asyncio.Task[None] | None:
         """工具运行期间按固定节拍推进状态行的 spinner。
 
@@ -710,7 +734,10 @@ class Repl:
             case "hooks":
                 self._cmd_hooks()
             case "plan":
-                self._cmd_plan()
+                if command.args:
+                    await self._turn_planned(command.args)
+                else:
+                    self._cmd_plan()
             case "agents":
                 await self._cmd_agents(command.args)
             case "tasks":

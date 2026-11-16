@@ -123,9 +123,9 @@ SPECS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec(
         "plan",
-        "/plan",
-        "查看当前计划与各步骤完成状态",
-        False,
+        "/plan [目标]",
+        "查看当前计划；带目标时进入规划模式，只读探索并产出计划",
+        True,
     ),
     CommandSpec(
         "review",

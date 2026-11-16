@@ -10,6 +10,8 @@ import asyncio
 from dataclasses import replace
 from typing import Any
 
+import pytest
+
 from braid_ai.cancel import CancelToken
 from braid_ai.types import JsonValue
 from braid_coding_agent.permissions.engine import (
@@ -318,3 +320,41 @@ async def test_recent_decisions_keep_the_call_order() -> None:
 
     assert [item.tool_call_id for item in engine.recent] == ["call_1", "call_2"]
     assert [item.action for item in engine.recent] == ["allow", "deny"]
+
+
+def test_set_mode_returns_previous_and_updates_settings() -> None:
+    engine = PermissionEngine(settings=rules(mode="full", default="allow"), cwd=CWD)
+
+    previous = engine.set_mode("plan")
+
+    assert previous == "full"
+    assert engine.settings.mode == "plan"
+
+
+async def test_set_mode_takes_effect_for_later_authorization() -> None:
+    """钩子持有的是引擎对象引用：原地改 mode 后，下一次判定立刻按新 mode 走。"""
+    engine = PermissionEngine(settings=rules(mode="full", default="allow"), cwd=CWD)
+
+    # full 模式下"问"直接放行；切到 plan 后同样的调用变成模式级拒绝。
+    write_args = {"path": "src/main.py", "content": "x"}
+    assert (await engine.authorize("write", "c1", write_args)).action == "allow"
+
+    engine.set_mode("plan")
+    plan_decision = await engine.authorize("write", "c2", write_args)
+    assert plan_decision.action == "deny"
+    assert "plan" in plan_decision.reason
+
+    # 计划工具在 plan 模式下放行。
+    assert (await engine.authorize("update_plan", "c3", {"steps": []})).action == "allow"
+
+    # 恢复原 mode 后写操作重新放行。
+    engine.set_mode("full")
+    assert (await engine.authorize("write", "c4", write_args)).action == "allow"
+
+
+def test_set_mode_rejects_unknown_mode() -> None:
+    engine = PermissionEngine(settings=rules(mode="full"), cwd=CWD)
+
+    with pytest.raises(ValueError):
+        engine.set_mode("yolo")  # type: ignore[arg-type]
+    assert engine.settings.mode == "full"

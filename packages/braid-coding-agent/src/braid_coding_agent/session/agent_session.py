@@ -141,6 +141,15 @@ _THINKING_LEVELS: frozenset[str] = frozenset(
     {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
 )
 
+#: `/plan <目标>` 临时注入的规划指引。plan 权限模式负责硬约束（拒绝写源码），
+#: 这段提示词负责让模型理解意图：先只读探索、用 update_plan 出计划、停下来等确认。
+PLAN_MODE_INSTRUCTION = (
+    "当前处于规划模式（/plan）。针对用户给出的目标，只用只读工具（read / grep / find / ls）"
+    "探索代码与需求，然后调用 update_plan 工具产出分步计划；不要修改任何源码文件，"
+    "也不要执行写操作。产出计划后用一段话说明方案与关键取舍，停下来等待用户确认，"
+    "不要开始实施。"
+)
+
 
 # ------------------------------------------------------------------ 用量统计
 
@@ -981,6 +990,36 @@ class AgentSession:
                 await self._check_compaction(last_assistant, skip_aborted_check=False)
 
         await self._run(await self._prepare_prompts(text, images))
+
+    async def prompt_plan(self, text: str, images: Sequence[ImageContent] | None = None) -> None:
+        """针对 ``text`` 做一次只读规划：临时切 plan 模式并注入规划指引。
+
+        与直接 :meth:`prompt` 的区别有两处，其余（事件顺序、落盘、压缩、护栏）完全一致：
+
+        1. 运行模式临时切到 ``plan``——权限引擎拒绝写源码，只放行只读工具与计划工具。
+        2. 系统提示词临时追加 :data:`PLAN_MODE_INSTRUCTION`，让模型先探索、出计划、停下等确认。
+
+        两者都在 ``finally`` 里恢复：一次规划请求不能把会话永久留在 plan 模式，也不能把
+        规划指引泄漏进后续普通回合的提示词。没有权限引擎时拒绝执行——否则"规划模式"
+        只剩提示词约束，模型仍可能改文件，这与 plan 模式的失败关闭约定冲突。
+        """
+        engine = self._permission_engine
+        if engine is None:
+            raise RuntimeError(
+                "规划模式需要权限引擎：本次运行没有装配 PermissionEngine，无法保证只读。"
+            )
+
+        previous_mode = engine.set_mode("plan")
+        previous_append = self._base_prompt.append_system_prompt
+        combined = f"{previous_append}\n\n{PLAN_MODE_INSTRUCTION}".strip()
+        self._base_prompt = replace(self._base_prompt, append_system_prompt=combined)
+        self._prompt = replace(self._prompt, append_system_prompt=combined)
+        try:
+            await self.prompt(text, images)
+        finally:
+            engine.set_mode(previous_mode)
+            self._base_prompt = replace(self._base_prompt, append_system_prompt=previous_append)
+            self._prompt = replace(self._prompt, append_system_prompt=previous_append)
 
     async def steer(
         self, text: str, images: Sequence[ImageContent] | None = None

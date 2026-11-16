@@ -27,9 +27,11 @@ from braid_ai import (
     faux_tool_call,
 )
 from braid_ai.cancel import CancelToken
+from braid_ai.transcript import get_current_system_text
 from braid_ai.types import AssistantMessage, TextContent, ToolResultMessage
 from braid_coding_agent.messages import convert_to_llm
 from braid_coding_agent.modes.repl import Repl, ReplOptions
+from braid_coding_agent.permissions.engine import PermissionEngine, PermissionSettings
 from braid_coding_agent.questions import QuestionAnswer, QuestionOption, QuestionRequest
 from braid_coding_agent.render import RenderStyle, StreamRenderer
 from braid_coding_agent.session import AgentSession, PromptBuilder, SessionManager
@@ -94,6 +96,7 @@ def _session_for(
     clock: FakeClock,
     *,
     with_tools: bool = True,
+    with_permission: bool = False,
 ) -> tuple[AgentSession, PlanStore]:
     """一个会话与其计划 store。**同一个实例**必须同时交给工具与会话，两者才不脱节。"""
     store = PlanStore(session=manager)
@@ -108,6 +111,11 @@ def _session_for(
         convert_to_llm=convert_to_llm,
     )
     agent.state.tools = tools
+    engine = (
+        PermissionEngine(settings=PermissionSettings(mode="full", default="allow"), cwd="/proj")
+        if with_permission
+        else None
+    )
     session = AgentSession(
         agent=agent,
         session=manager,
@@ -115,6 +123,7 @@ def _session_for(
         prompt_builder=builder,
         clock=clock,
         plan=store if with_tools else None,
+        permission_engine=engine,
     )
     return session, store
 
@@ -240,6 +249,89 @@ async def test_plan_command_without_the_tool(workdir: Path) -> None:
     await run_repl(repl)
 
     assert "没有装配 update_plan" in out.getvalue()
+
+
+# ------------------------------------------------------------------ /plan <目标>
+
+
+async def test_plan_with_goal_switches_to_plan_mode_then_restores(workdir: Path) -> None:
+    """/plan 带目标：请求期间切到 plan 模式，结束后恢复原模式。"""
+    harness = Harness.build(workdir)
+    session, _ = _session_for(harness.manager, harness.models, harness.clock, with_permission=True)
+    engine = session.permission_engine
+    assert engine is not None
+    assert engine.settings.mode == "full"
+
+    modes_during_request: list[str] = []
+
+    def capture_mode(
+        context: object, options: object, state: object, request_model: object
+    ) -> object:
+        modes_during_request.append(engine.settings.mode)
+        return faux_message("规划完成")
+
+    harness.faux.set_responses([capture_mode])  # type: ignore[arg-type]
+    await session.prompt_plan("给出一个贪吃蛇项目规划")
+
+    assert modes_during_request == ["plan"]
+    assert engine.settings.mode == "full"
+
+
+async def test_plan_with_goal_injects_planning_instruction(workdir: Path) -> None:
+    """/plan 带目标：给模型注入只读探索 + 先出计划的指引。"""
+    harness = Harness.build(workdir)
+    session, _ = _session_for(harness.manager, harness.models, harness.clock, with_permission=True)
+    seen_system: list[str] = []
+
+    def capture(context: object, options: object, state: object, request_model: object) -> object:
+        seen_system.append(get_current_system_text(context.messages))  # type: ignore[arg-type]
+        return faux_message("规划完成")
+
+    harness.faux.set_responses([capture])  # type: ignore[arg-type]
+    await session.prompt_plan("给出一个贪吃蛇项目规划")
+
+    system_text = "\n".join(seen_system)
+    assert "只读" in system_text
+    assert "update_plan" in system_text
+    assert "不要修改" in system_text or "禁止修改" in system_text
+
+
+async def test_plan_with_goal_persists_plan_and_renders(workdir: Path) -> None:
+    """/plan 带目标：模型调用 update_plan 产出计划，随后 /plan 能看到它。"""
+    harness = Harness.build(workdir)
+    session, store = _session_for(
+        harness.manager, harness.models, harness.clock, with_permission=True
+    )
+    harness.session = session
+    harness.respond(
+        _plan_call(
+            [
+                {"step": "设计数据结构", "status": "in_progress"},
+                {"step": "实现移动逻辑", "status": "pending"},
+            ],
+            call_id="call_plan",
+        ),
+        faux_message("方案：先定数据结构，再实现移动。"),
+    )
+    repl, _, out = harness.build_repl(["/plan 给出一个贪吃蛇项目规划", "/plan", "/quit"])
+
+    await run_repl(repl)
+
+    assert store.state.total == 2
+    text = out.getvalue()
+    assert "[>] 1. 设计数据结构" in text
+    assert "0/2 完成" in text
+
+
+async def test_plan_without_goal_still_shows_the_stored_plan(workdir: Path) -> None:
+    """/plan 无参数保持原行为：展示已有计划，不发模型请求。"""
+    harness = Harness.build(workdir)
+    harness.store.update([PlanStep(step="写文档", status="completed")])
+    repl, _, out = harness.build_repl(["/plan", "/quit"])
+
+    await run_repl(repl)
+
+    assert "[x] 1. 写文档" in out.getvalue()
 
 
 # ------------------------------------------------------------------ 渲染与状态行

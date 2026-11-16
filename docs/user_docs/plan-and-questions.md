@@ -76,7 +76,12 @@ flowchart TB
 
 ### 3.5 plan 运行模式
 
-S36 权限引擎的四种模式之一（`read-only` / `plan` / `accept-edits` / `full`）。`plan` 模式放行四个只读工具 + 两个计划工具 + `plan.md` 写入，拒绝其余一切写操作。启动方式：`braid --permission-mode plan`。
+S36 权限引擎的四种模式之一（`read-only` / `plan` / `accept-edits` / `full`）。`plan` 模式放行四个只读工具 + 两个计划工具 + `plan.md` 写入，拒绝其余一切写操作。进入方式有两种：
+
+- 启动时定下：`braid --permission-mode plan`，整段会话都处于 plan 模式；
+- 单次请求临时进入：在 REPL 里执行 `/plan <目标>`，只把这一次规划请求切到 plan 模式，请求结束自动恢复原模式（见 §7.3）。
+
+后者的实现是 `PermissionEngine.set_mode()` 原地切换、`AgentSession.prompt_plan()` 在 `finally` 里恢复。恢复这一步很关键：确认计划后用户要能照常执行，不能永久停在只读状态。
 
 ---
 
@@ -315,6 +320,10 @@ print/json 模式不回填 → 每次提问按取消收尾。**没有交互方�
 
 拒绝是一条数据（`is_error` 结果 + 中文理由），不是异常：模型看到"plan 模式拒绝调用 write"后可以继续探索，用户在界面上看到拒绝原因（验收 2）。
 
+这张表对两种进入方式同样成立。`--permission-mode plan` 让整段会话都按它判定；`/plan <目标>` 让它只在这一次规划请求里生效。临时切换靠 `PermissionEngine.set_mode()` 原地替换设置——工具钩子持有的是引擎对象引用，判定每次都读引擎上的当前模式，所以切换对下一次工具调用立即生效，不必重建会话或重装钩子。请求结束后 `prompt_plan()` 在 `finally` 里恢复原模式。
+
+> 边界：没有装配权限引擎时，`/plan <目标>` 直接报错退出，不会退化成"只靠提示词劝模型别改文件"。规划模式的只读保证落在工具层，提示词只是引导；少了权限引擎这层硬约束，宁可失败关闭。
+
 ---
 
 ## 7 用户看到什么
@@ -343,7 +352,11 @@ faux/faux-1 · 上下文 2.0% · $0.0000 · 工具 10 个 · 计划 1/2 · 正�
 
 计划为空时这一段整个消失，不给状态行加噪音。
 
-### 7.3 `/plan`：完整视图
+### 7.3 `/plan`：查看计划，或按目标做一次规划
+
+`/plan` 有两种用法，按有没有参数区分。
+
+**不带参数**：展示当前计划的完整视图。
 
 ```
 braid> /plan
@@ -354,8 +367,30 @@ braid> /plan
   [ ] 3. 运行 pytest
 ```
 
+**带目标**：进入一次只读规划请求，模型只读探索、用 `update_plan` 出计划、停下来等确认，不改源码。
+
+```
+braid> /plan 根据 notes.txt 给出一个贪吃蛇项目规划
+· 计划（第 1 版 · 0/3 完成 · 正在做：设计数据结构）：
+  [>] 1. 设计数据结构：定义棋盘尺寸、蛇身坐标队列、食物位置
+  [ ] 2. 实现移动与吃食物：推进蛇头、判碰撞、生成食物并计分
+  [ ] 3. 运行验证：跑通移动、吃食物、碰撞结束流程
+（模型给出一段方案说明后停下，等待你确认）
+```
+
+带目标时具体发生这些事：
+
+1. 命令解析接受参数（保留内部空格），`Repl` 分流到 `_turn_planned()`；
+2. `AgentSession.prompt_plan()` 把权限引擎临时切到 plan 模式，并在系统提示词末尾追加一段规划指引；
+3. 模型按指引只读探索、产出计划；写源码与 `bash` 被 plan 模式在工具层拒绝；
+4. 请求结束，`finally` 恢复原权限模式与原提示词，确认后可以照常执行。
+
+目标措辞会明显影响结果。让模型**先调用 update_plan、再只读补充细节**，比笼统的"给出规划"更稳——真实端点实测里，笼统的目标把预算花在反复探索上，没来得及出计划（见 `docs/learning/050` §4.3）。
+
+两种用法共同的边界：
+
 - 没装工具时明说"本次运行没有装配 update_plan 工具"；
-- 还没有计划时提示"多步骤任务直接交给模型；只读审阅用 `--permission-mode plan` 启动"；
+- 不带参数且还没有计划时提示"多步骤任务直接交给模型；只读审阅用 `--permission-mode plan` 启动"，也可用 `/plan <目标>` 开一次规划；
 - **恢复会话后立刻可用**——计划在树上，不在被压缩的上下文里。
 
 ### 7.4 提问的交互
@@ -421,9 +456,11 @@ flowchart TD
 |---|---|---|---|---|
 | 计划工具 | Task/TodoWrite | 内置 `update_plan` | `todowrite` | `update_plan` |
 | 计划存储 | 会话内任务列表 | 会话内 | 会话内 + todo API | **会话树 custom 条目**（跨压缩/恢复） |
-| 计划模式 | Plan 权限模式 | 沙箱+审批 | Build/Plan 双主代理 | `--permission-mode plan` |
+| 计划模式 | Plan 权限模式（`/plan <目标>` 进入） | 沙箱+审批（`/plan` 命令） | Build/Plan 双主代理（Tab 切换） | `--permission-mode plan` 或 `/plan <目标>` 单次临时进入 |
 | 澄清 | SDK 批准回调 | 运行中引导消息 | `question` 工具 | `question` 工具 |
 | 提问协议 | 进程内回调 | 流内引导 | 工具权限 | `question_request`/`question_response` 配对 |
+
+三家的 `/plan` 都是进入 Plan 模式的入口，可带任务种子；Braid 的 `/plan <目标>` 是单次请求级的临时切换，请求结束即恢复，常驻模式仍用 `--permission-mode plan`。
 
 Braid 的差异点集中在**持久层**：多数工具把计划放在会话内存里，压缩后靠摘要续命；Braid 把它放树上的 `custom` 条目，投影返回零条消息，恢复即得。
 
@@ -484,6 +521,9 @@ Braid 的差异点集中在**持久层**：多数工具把计划放在会话内�
 | `abort` / `new_session` | 同上 |
 | `--tools` 排除两个计划工具 | 模型调用得到"未知工具"错误；`/plan` 显示"没有装配" |
 | plan 模式下 `write` 非计划文件 | 权限拒绝，理由进工具结果，磁盘无副作用 |
+| `/plan` 不带参数 | 展示已有计划，不发模型请求 |
+| `/plan <目标>` 无权限引擎 | 直接报"规划模式需要权限引擎"，不退化成只靠提示词约束 |
+| `/plan <目标>` 请求结束 | 自动恢复原权限模式与原提示词，确认后可照常执行 |
 | 模型不守规则（不更新计划、多个 in_progress） | 提示词只是引导，不做强制；护栏（回合上限、重复调用拦截）兜底 |
 | `--cwd` 不存在的目录 + 检查点开启 | git 子进程起不来，报"找不到 git"（errno 混淆，S38 已知边界，见 learning/046 §3.7） |
 
@@ -496,8 +536,11 @@ Braid 的差异点集中在**持久层**：多数工具把计划放在会话内�
 uv run braid
 > 为认证模块补测试并运行
 
-# 只读审阅：计划模式
+# 只读审阅：整段会话的计划模式
 uv run braid --permission-mode plan
+
+# 交互中按目标做一次规划（只读出计划，结束自动恢复）
+braid> /plan 为认证模块补测试列一个分步计划
 
 # 排除计划工具
 uv run braid --tools read,bash,edit
@@ -506,4 +549,4 @@ uv run braid --tools read,bash,edit
 # （见 README「RPC」一节与 tests/cli/test_plan_mode.py 的进程级用例）
 ```
 
-相关文档：`docs/learning/046-plan-tasks-and-questions.md`（设计与验证记录）、`docs/user_docs/braid-agent-loop.md`（Agent 循环全景）、`docs/user_docs/checkpoints-and-undo.md`（撤销与检查点）、`docs/learning/043-permission-engine-and-run-modes.md`（plan 模式的判定规则）。
+相关文档：`docs/learning/046-plan-tasks-and-questions.md`（S39 设计与验证记录）、`docs/learning/050-plan-command-with-goal.md`（`/plan <目标>` 的改动与实测记录）、`docs/user_docs/braid-agent-loop.md`（Agent 循环全景）、`docs/user_docs/checkpoints-and-undo.md`（撤销与检查点）、`docs/learning/043-permission-engine-and-run-modes.md`（plan 模式的判定规则）。
