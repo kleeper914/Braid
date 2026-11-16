@@ -3,6 +3,8 @@ name = "braid-ai"
 version = "0.1.0"
 description = "模型边界层：消息协议、流式事件与 Provider 适配"
 requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
     # Provider 需要异步 HTTP、流式读取与 MockTransport。
     "httpx>=0.28",

@@ -607,7 +607,7 @@ Codex 支持 OpenTelemetry，记录用户提示、工具审批、工具结果、
 
 ### 分发
 
-`packages/braid-coding-agent/pyproject.toml` 没有 `[project.scripts]` 入口，用户只能通过 `python -m braid_coding_agent.cli` 启动。成熟工具需要稳定命令、版本检查、升级说明与安装文档。
+`packages/braid-coding-agent/pyproject.toml` 提供 `braid = "braid_coding_agent.cli:main"` 入口，`uv sync` 之后生成 `braid` 命令，`braid --version` 可用。默认分发形态是本地 wheel 与 sdist。`make dist` 把五个包构建到 `dist/`，`make smoke` 在干净虚拟环境里离线安装并验证启动。五个包同版本同批构建，内部依赖带同版本区间约束，wheel 自带 MIT 许可证。发布到 PyPI 之前要核查包名占用情况并配置上传凭证。
 
 ### 后续切片
 
@@ -665,18 +665,11 @@ Codex 支持 OpenTelemetry，记录用户提示、工具审批、工具结果、
 
 实施内容：
 
-1. 在 `packages/braid-coding-agent/pyproject.toml` 增加：
-
-```toml
-[project.scripts]
-braid = "braid_coding_agent.cli:main"
-```
-
+1. `braid` 命令入口与 `braid --version` 已在位，缺的是升级检查，升级由用户确认后执行。
 2. 增加 `braid doctor`，检查 Python 版本与配置文件，检查 API Key，检查沙箱工具与 MCP 服务器，再检查终端能力。
-3. 增加 `braid --version` 与升级检查，升级由用户确认后执行。
-4. 提供 macOS、Linux、Windows 的安装说明。
-5. 提供默认配置文件模板与迁移逻辑。
-6. 发布前运行 `make verify`、确定性评测与安装烟雾测试。
+3. 提供 macOS、Linux、Windows 的安装说明。
+4. 提供默认配置文件模板与迁移逻辑。
+5. 发布前运行 `make verify`、确定性评测与安装烟雾测试。
 
 验收场景：
 

@@ -53,6 +53,8 @@
 | 045 | [检查点、撤销与 Git 集成：把"改坏了"变成一条可以退回去的路径](./045-checkpoints-undo-and-git.md) | S38 | 完成 |
 | 046 | [计划、任务清单与澄清工具：把多步骤任务变成可审阅、可恢复的步骤表](./046-plan-tasks-and-questions.md) | S39 | 完成 |
 | 047 | [子代理与工作树：把长任务拆成独立上下文](./047-subagents-and-worktrees.md) | S40 | 完成 |
+| 048 | [命令行安装包：把 workspace 变成可分发的本地产物](./048-app-packaging.md) | S48 分发 | 完成 |
+| 049 | [一键安装：把六种手动步骤收成一条命令](./049-one-command-install.md) | S48 安装 | 完成 |
 
 相关文档：
 

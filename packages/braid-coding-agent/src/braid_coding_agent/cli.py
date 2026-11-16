@@ -810,6 +810,22 @@ def _model_specs(models: Models) -> str:
     return ", ".join(f"{model.provider}/{model.id}" for model in models.list_models())
 
 
+def infer_model_spec(config: AgentConfig, credentials: Credentials) -> str | None:
+    """没有显式默认时，从凭证可用的 provider 里挑一个 ``provider/id``。
+
+    用户 ``braid auth login`` 之后裸跑 ``braid`` 应当直接用那家端点启动。按配置里的
+    声明顺序找第一个「凭证可用且名下有模型」的 provider，取它的第一个模型。免密端点
+    也算可用。没有任何可用 provider 时返回 ``None``，调用方保留原来的 faux 兜底与
+    引导错误。
+    """
+    for entry in config.providers:
+        if not entry.models:
+            continue
+        if credentials.status(entry.id).available:
+            return f"{entry.id}/{entry.models[0].id}"
+    return None
+
+
 def _load_file_args(paths: Sequence[str], cwd: str) -> tuple[str, list[ImageContent]]:
     """``@file`` → 文本拼进首条提示；图片转 base64 附件（相对 --cwd 解析）。"""
     texts: list[str] = []
@@ -1294,7 +1310,16 @@ async def run_cli(argv: Sequence[str]) -> int:
         if recorded is not None:
             recorded_spec = f"{recorded.provider}/{recorded.model_id}"
 
-    spec = args.model or recorded_spec or config.default_model or "faux/faux-1"
+    # 没有显式模型时，先看配置默认；再按凭证推断一家可用端点。只有两者都没有时才
+    # 落 faux。faux 是测试入口，需要 --script；把已登录的真实端点放在它前面，裸跑
+    # braid 才不会一启动就撞上「faux 需要脚本」的报错。
+    # 给了 --script 就是明确要用 faux 做确定性测试，跳过凭证推断，保留 faux 兜底。
+    inferred_spec = (
+        None
+        if config.default_model is not None or args.script is not None
+        else infer_model_spec(config, credentials)
+    )
+    spec = args.model or recorded_spec or config.default_model or inferred_spec or "faux/faux-1"
     # faux 走固定时钟：会话头与消息时间戳可复现。
     faux_clock = FakeClock(now=1760000000000, monotonic=0)
     clock: Clock = (

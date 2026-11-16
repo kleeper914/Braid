@@ -2,7 +2,7 @@
 
 .DEFAULT_GOAL := verify
 
-.PHONY: sync verify test lint fmt
+.PHONY: sync verify test lint fmt dist smoke install uninstall
 
 sync: ## 按 uv.lock 安装/更新 workspace 环境
 	uv sync
@@ -23,3 +23,20 @@ lint: ## 只跑静态检查
 fmt: ## 自动修复格式与可自动修复的 lint
 	uv run ruff format .
 	uv run ruff check --fix .
+
+dist: ## 构建五个成员包的 wheel 与 sdist 到 dist/
+	uv build --all --out-dir dist
+
+# 烟雾测试在 .scratch/smoke-venv 建干净环境，全程离线从 dist/ 解析依赖，
+# 只验证本地产物能装能启动；真实 provider 的联网调用属于手工抽查。
+smoke: dist ## 干净环境离线安装本地产物并验证 braid 可启动
+	uv venv .scratch/smoke-venv --clear
+	uv pip install --python .scratch/smoke-venv/bin/python --offline --find-links dist/ "braid-coding-agent==0.1.0"
+	.scratch/smoke-venv/bin/braid --version
+	.scratch/smoke-venv/bin/braid -p --model faux/faux-1 --script fixtures/scripts/hello.json --no-session "你好"
+
+install: dist ## 一键安装 braid 命令到本机（等价于 ./install.sh）
+	./install.sh
+
+uninstall: ## 卸载本机 braid 命令
+	uv tool uninstall braid-coding-agent

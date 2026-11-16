@@ -35,6 +35,22 @@ make verify      # lint + 格式 + 类型 + 全部离线测试
 
 `uv sync` 之后会生成 `braid` 命令，也可以继续用 `uv run python -m braid_coding_agent.cli` 启动。
 
+### 本地产物安装
+
+不安装工作区、只拿构建产物时，先构建五个包，再在干净环境里从 `dist/` 一次性安装齐：
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"   # uv 不在默认 PATH 的机器上需要先加
+make dist                              # 五个包各出一个 wheel 与一个 sdist，放在 dist/
+python3 -m venv demo-venv
+demo-venv/bin/python -m pip install --find-links dist/ "braid-coding-agent==0.1.0"
+demo-venv/bin/braid --version          # 输出 braid 0.1.0
+```
+
+五个成员包版本一致、同批构建，内部依赖声明了同版本区间约束，`pip` 靠 `--find-links dist/` 在本目录里解析出 `braid-ai`、`braid-agent`、`braid-mcp`。安装缺少任意一个 wheel 都会解析失败，分发时要带上 `dist/` 里全部五个 wheel。仓库自带 `make smoke`，会在 `.scratch/smoke-venv` 建干净环境、离线安装并运行一次 faux 单发验证。
+
+这一步产出的是本地可安装产物。发布到 PyPI 之前还要核查 `braid-ai` 等包名是否已被占用，并配置上传凭证。
+
 ### 零 Key 离线跑通
 
 faux Provider 是脚本化的假模型，整条链路不需要网络：

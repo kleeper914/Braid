@@ -1,0 +1,242 @@
+# Braid 使用指南
+
+这份文档讲安装之后怎么配置凭证、怎么选模型、四种运行模式各自怎么用，以及常见问题。安装步骤见[安装指南](./installation.md)：一条 `make install` 就能装好，装完在新终端里直接敲 `braid`。手动装进虚拟环境的用户，把文中的 `braid` 换成 `.venv/bin/braid` 这样的完整路径即可。
+
+## 配置凭证
+
+内置目录只有 DeepSeek 与 OpenAI 两组条目。接真实模型要先给对应 provider 配好密钥。密钥来源按优先级排列：进程环境变量、系统钥匙串、配置文件里的静态值。
+
+### 方式一：写入系统钥匙串
+
+推荐这种方式。密钥存在 macOS 钥匙串、Windows 凭据管理器或 Linux Secret Service 里，不出现在 shell 历史和配置文件中。
+
+```bash
+braid auth login deepseek      # 终端提示时粘贴 Key，回车
+braid auth status              # 查看每个 provider 的凭证来自哪里
+braid auth logout deepseek     # 移除
+```
+
+脚本里要自动写入时，用 `--key-stdin` 从标准输入读一行：
+
+```bash
+printf '%s\n' '<你的 Key>' | braid auth login deepseek --key-stdin
+```
+
+### 方式二：环境变量
+
+在当前 shell 里导出一次：
+
+```bash
+export DEEPSEEK_API_KEY='sk-...'
+braid -p --model deepseek/deepseek-flash "用一句话解释什么是会话树"
+```
+
+只给一条命令用时，把赋值写在命令前面：
+
+```bash
+DEEPSEEK_API_KEY='sk-...' braid -p --model deepseek/deepseek-flash "你好"
+```
+
+产品层不提供 `--api-key` 参数，密钥一旦出现在命令行里就会被 `ps` 与 shell 历史记录。
+
+### 查看可用性
+
+```bash
+braid models
+```
+
+输出会列出每个模型的上下文窗口、输出上限、思考档位、价格与是否可用，末尾写明凭证来源。密钥没配好的模型标为「不可用」并给出原因。加 `--refresh` 会从声明了 `discover = true` 的端点拉取最新清单。
+
+## 选模型
+
+`--model` 接受 `provider/id` 形式，例如 `deepseek/deepseek-flash`。也可以只写裸 id，Braid 在整份目录里查找，命中多家时报错，此时补一个 `--provider`。
+
+默认模型可以用配置文件设，也可以写在环境变量 `BRAID_MODEL` 里。两者都没设时，从命令行参数和会话记录决定。配置优先级从低到高：
+
+```text
+内置默认值 → 全局配置 → 项目配置 → --config 指定的文件 → 环境变量 → 命令行参数
+```
+
+全局配置在 `~/.braid/agent/config.toml`，项目配置在当前工作目录的 `.braid/config.toml`。`--config PATH` 可以重复，按给出顺序后者覆盖前者。设置 `BRAID_AGENT_DIR` 可以把整个全局目录搬到别处。
+
+## 四种运行模式
+
+### 交互会话
+
+不带模式参数时进入交互会话。可以直接输入任务，也可以用 slash 命令管理会话。
+
+```bash
+braid                          # 开一个空会话
+braid "把 README 的错别字修掉"   # 开会话时先执行这个任务
+braid --repl                   # 显式指定交互模式
+```
+
+输入 `/help` 查看全部命令。常用的几组：
+
+| 命令 | 用途 |
+|---|---|
+| `/model`、`/models` | 查看目录、切换模型、检查每个模型为什么可用或不可用 |
+| `/status`、`/context` | 会话状态、上下文占用、累计用量与费用 |
+| `/compact` | 手动压缩上下文，可带一句摘要侧重点 |
+| `/resume`、`/clear`、`/branch` | 切换会话、开新会话、从某条消息分叉 |
+| `/export` | 把对话导出成 Markdown |
+| `/diff`、`/undo`、`/redo` | 查看文件改动、回退与重做 |
+| `/permissions`、`/sandbox` | 查看权限判定与沙箱状态 |
+| `/quit` | 退出会话 |
+
+空闲时按 Ctrl+C 或 Ctrl+D 退出；回答生成中按 Ctrl+C 取消当前任务并保留已产生的内容。
+
+### 单发模式
+
+`-p` 让程序处理一条提示后退出，适合脚本和管道。
+
+```bash
+braid -p "用一句话解释差分渲染"
+printf '把这段 JSON 格式化：%s' "$payload" | braid -p
+```
+
+不给提示时从 stdin 读取。输出是最终回答，事件流细节不打印。
+
+### JSON 事件流
+
+`--mode json` 把每一步事件按 JSONL 写到 stdout，适合程序化消费。stdout 永远是协议通道，诊断信息走 stderr。
+
+```bash
+braid --mode json -p "讲一下会话树" > events.jsonl
+```
+
+事件按 `agent_start → turn_start → message_* → tool_execution_* → turn_end → agent_end` 的顺序发出。最后一条 `agent_settled` 带整段会话的累计用量，消费端不必自己累加每条消息。
+
+### RPC 模式
+
+`--mode rpc` 启动长驻进程，用 stdin/stdout 的 JSONL 协议驱动。每行一条命令，每行一条响应。
+
+```bash
+printf '%s\n' \
+  '{"id":"1","type":"get_state"}' \
+  '{"id":"2","type":"prompt","message":"你好"}' \
+  | braid --mode rpc --no-session
+```
+
+`get_state` 返回模型、上下文占用、用量、费用、工具列表与计划状态。权限请求在这个模式下写成 `permission_request` 记录，客户端回一条 `permission_response` 继续。
+
+### 离线自检
+
+没有密钥、没有网络时，用 faux provider 验证整条链路。先准备响应脚本 `reply.json`：
+
+```json
+{"provider":{"seed":0,"chunk_size":[4,4]},"script":[{"text":"安装验证通过。","stop_reason":"stop"}]}
+```
+
+然后：
+
+```bash
+braid -p --model faux/faux-1 --script ./reply.json --no-session "你好"
+```
+
+faux 模型必须有 `--script`，脚本文件要自己准备，安装包里不含示例脚本。输出 `安装验证通过。` 表示链路正常。
+
+## 常用参数
+
+| 参数 | 作用 |
+|---|---|
+| `--model provider/id` | 指定模型 |
+| `--thinking LEVEL` | 思考档位：`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` |
+| `--max-tokens N` | 单次回答的输出 token 上限 |
+| `--max-turns N` | 单次任务的回合上限，默认 200 |
+| `--no-retry`、`--max-retries N` | 关闭或调整自动重试，默认最多 3 次 |
+| `--session PATH`、`--no-session` | 恢复指定会话、关闭会话落盘 |
+| `--session-dir DIR` | 修改会话存放目录 |
+| `--permission-mode MODE` | 运行模式：`read-only`、`plan`、`accept-edits`、`full` |
+| `--sandbox MODE` | 沙箱：`off`、`network-only`、`workspace-write`、`read-only` |
+| `--tools LIST` | 工具白名单，逗号分隔 |
+| `--config PATH` | 额外配置文件，可重复 |
+| `--cwd PATH` | 指定工作目录 |
+| `--theme light\|dark` | 界面主题，非终端输出时自动退化为纯文本 |
+
+完整清单用 `braid --help` 查看。
+
+## 会话与文件改动
+
+默认情况下每次会话都落盘，目录在 `~/.braid/agent/sessions/` 下按工作目录归类。需要干净环境时用 `--no-session`。
+
+Braid 有七个读写文件的内建工具：`read`、`write`、`edit`、`bash`、`grep`、`find`、`ls`。工具执行前经过权限引擎判定：
+
+| 模式 | 行为 |
+|---|---|
+| `read-only` | 只放行读类工具 |
+| `plan` | 只读工具之外，另放行计划工具 |
+| `accept-edits` | 文件写入自动允许，`bash` 仍按规则询问 |
+| `full` | 按规则执行，不发起交互批准 |
+
+文件改动由检查点兜住：每个用户回合记录前后两棵内容树，交互会话里用 `/diff` 查看改动、`/undo` 回退、`/redo` 重做。加 `--no-checkpoint` 会关掉这套能力。
+
+沙箱决定「放行之后最多能做到什么」。`--sandbox workspace-write` 把写权限限制在工作区和临时目录，`--sandbox network-only` 按域名过滤网络出口。默认是 `off`。沙箱后端不可用时程序拒绝启动并给出安装说明，不会静默降级。
+
+## 配置文件
+
+配置文件用 TOML。下面这份示例覆盖模型、重试与权限三组常用设置，存成 `~/.braid/agent/config.toml` 或项目里的 `.braid/config.toml`：
+
+```toml
+default_model = "deepseek/deepseek-flash"
+default_thinking = "off"
+
+[retry]
+enabled = true
+max_retries = 3
+base_delay_ms = 2000
+max_agent_delay_ms = 60000
+
+[permission]
+default = "ask"
+mode = "full"
+
+[permission.tools]
+read = "allow"
+
+[permission.bash]
+"git status*" = "allow"
+"rm -rf *" = "deny"
+```
+
+接非内置端点时，在同一个文件里声明 provider 与模型：
+
+```toml
+[providers.local]
+base_url = "http://127.0.0.1:8000/v1"
+env_key = "LOCAL_API_KEY"
+
+[models."local/qwen2.5-coder-32b"]
+name = "Qwen2.5 Coder"
+context_window = 32768
+max_tokens = 4096
+```
+
+`context_window` 与 `max_tokens` 是必填项，分别用于上下文压缩阈值和请求体的输出上限。未知键、非法数字与缺失必填项都在启动时报错，消息带文件路径与键名。远端端点的密钥只走环境变量或系统钥匙串；配置里的静态 `api_key` 只接受 `127.0.0.1`、`localhost` 或 `::1` 这类本机地址。
+
+MCP 服务器写在 `~/.braid/agent/mcp.json` 或 `<工作目录>/.braid/mcp.json`，形状是其它 MCP 客户端共用的 `mcpServers` 对象：
+
+```json
+{
+  "mcpServers": {
+    "fake": { "command": "python", "args": ["server.py"], "timeout": 60 }
+  }
+}
+```
+
+服务器声明的工具以 `mcp__<服务器>__<工具>` 出现在模型面前。首次连接会做风险确认，`--trust-mcp` 跳过确认。远程 `url` 传输尚未支持。
+
+## 故障排查
+
+| 现象 | 原因与处理 |
+|---|---|
+| `braid: command not found` | 虚拟环境未激活，用完整路径或先激活 |
+| 模型显示「不可用」 | 运行 `braid models` 查看原因，按提示配密钥 |
+| 提示 `faux 模型需要 --script` | faux 模式必须给响应脚本，真实端点改用 `--model <provider>/<模型>` |
+| 配置报错带字段路径 | 字段名拼错或必填项缺失，按消息改配置文件 |
+| 权限请求在 `-p` 下直接拒绝 | 非交互模式没有批准通道，改用交互会话或用 `--permission-mode` 调整 |
+| 沙箱启动失败 | 系统缺少 `sandbox-exec` 或 `bubblewrap`，按提示安装，或保留默认 `off` |
+| 会话文件被占用 | 另一个进程正写同一个会话，等它结束或换 `--session-dir` |
+| 输出是纯文本没有颜色 | `NO_COLOR` 已设置或 stdout 不是终端，这是预期行为 |
+
+真实模型调用按 token 计费。控制成本用 `--max-tokens` 限制单次输出、`--max-turns` 限制回合数，必要时加 `--no-retry`。
