@@ -40,7 +40,7 @@ from braid_mcp.protocol import (
     message_to_wire,
     parse_json_rpc_message,
 )
-from braid_mcp.transports.base import McpTransport, SendOptions
+from braid_mcp.transports.base import McpTransport, ProtocolVersionAware, SendOptions
 from braid_mcp.types import (
     LATEST_PROTOCOL_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,
@@ -250,6 +250,9 @@ class McpClient:
             self._server_info = initialize_result.server_info
             self._server_capabilities_raw = initialize_result.capabilities.raw
             self._instructions = initialize_result.instructions
+            # HTTP 传输要把协商版本放进后续每个请求头；stdio 不需要，所以这是可选能力。
+            if isinstance(transport, ProtocolVersionAware):
+                transport.set_protocol_version(initialize_result.protocol_version)
             await self._notify_internal("notifications/initialized", None, allow_connecting=True)
             self._state = "connected"
             return initialize_result

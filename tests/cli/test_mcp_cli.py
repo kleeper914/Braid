@@ -220,7 +220,9 @@ def test_mcp_tools_are_declared_and_callable(workspace: Workspace) -> None:
     ends = tool_ends(records, "mcp__fake__add")
     assert len(ends) == 1
     assert ends[0]["isError"] is False
-    assert text_of(ends[0]["result"]) == "7"  # type: ignore[arg-type]
+    result_text = text_of(ends[0]["result"])  # type: ignore[arg-type]
+    assert '<untrusted-content source="mcp:fake/add">' in result_text
+    assert "\n7\n" in result_text
 
     # 转录里也是同一份内容，且带结构化结果与服务端来源。
     tool_results = [

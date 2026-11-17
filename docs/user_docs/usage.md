@@ -160,14 +160,16 @@ faux 模型必须有 `--script`，脚本文件要自己准备，安装包里不�
 
 默认情况下每次会话都落盘，目录在 `~/.braid/agent/sessions/` 下按工作目录归类。需要干净环境时用 `--no-session`。
 
-Braid 有七个读写文件的内建工具：`read`、`write`、`edit`、`bash`、`grep`、`find`、`ls`。工具执行前经过权限引擎判定：
+Braid 有七个读写文件的内建工具：`read`、`write`、`edit`、`bash`、`grep`、`find`、`ls`，以及两个网络工具 `webfetch`、`websearch`。工具执行前经过权限引擎判定：
 
 | 模式 | 行为 |
 |---|---|
-| `read-only` | 只放行读类工具 |
-| `plan` | 只读工具之外，另放行计划工具 |
-| `accept-edits` | 文件写入自动允许，`bash` 仍按规则询问 |
+| `read-only` | 只放行读类工具与网络工具；网络工具仍按规则询问 |
+| `plan` | 只读工具之外，另放行计划工具与 `plan.md` 的写入 |
+| `accept-edits` | 文件写入自动允许，`bash` 与网络工具仍按规则询问 |
 | `full` | 按规则执行，不发起交互批准 |
+
+网络工具的目标主机由 `[permission.domains]` 判定，批准「本会话同类操作」之后，同一主机的后续抓取不再询问。`webfetch` 默认拒绝回环与私有网段（`[web] allow_private_hosts = true` 可以打开内网访问，链路本地地址永远拒绝），结果按 `<untrusted-content source="…">` 包裹。
 
 文件改动由检查点兜住：每个用户回合记录前后两棵内容树，交互会话里用 `/diff` 查看改动、`/undo` 回退、`/redo` 重做。加 `--no-checkpoint` 会关掉这套能力。
 
@@ -175,7 +177,7 @@ Braid 有七个读写文件的内建工具：`read`、`write`、`edit`、`bash`�
 
 ## 配置文件
 
-配置文件用 TOML。下面这份示例覆盖模型、重试与权限三组常用设置，存成 `~/.braid/agent/config.toml` 或项目里的 `.braid/config.toml`：
+配置文件用 TOML。下面这份示例覆盖模型、重试、权限、网络工具四组常用设置，存成 `~/.braid/agent/config.toml` 或项目里的 `.braid/config.toml`：
 
 ```toml
 default_model = "deepseek/deepseek-flash"
@@ -197,6 +199,16 @@ read = "allow"
 [permission.bash]
 "git status*" = "allow"
 "rm -rf *" = "deny"
+
+[permission.domains]
+"*.internal.example" = "deny"
+"docs.python.org" = "allow"
+
+[web]
+search_provider = "bing"
+search_max_results = 5
+fetch_max_chars = 20000
+allow_private_hosts = false
 ```
 
 接非内置端点时，在同一个文件里声明 provider 与模型：
@@ -214,17 +226,29 @@ max_tokens = 4096
 
 `context_window` 与 `max_tokens` 是必填项，分别用于上下文压缩阈值和请求体的输出上限。未知键、非法数字与缺失必填项都在启动时报错，消息带文件路径与键名。远端端点的密钥只走环境变量或系统钥匙串；配置里的静态 `api_key` 只接受 `127.0.0.1`、`localhost` 或 `::1` 这类本机地址。
 
-MCP 服务器写在 `~/.braid/agent/mcp.json` 或 `<工作目录>/.braid/mcp.json`，形状是其它 MCP 客户端共用的 `mcpServers` 对象：
+MCP 服务器写在 `~/.braid/agent/mcp.json` 或 `<工作目录>/.braid/mcp.json`，形状是其它 MCP 客户端共用的 `mcpServers` 对象。本地服务器用 `command`，远程服务器用 `url`：
 
 ```json
 {
   "mcpServers": {
-    "fake": { "command": "python", "args": ["server.py"], "timeout": 60 }
+    "fake": { "command": "python", "args": ["server.py"], "timeout": 60 },
+    "issue-tracker": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "headers": { "X-Tenant": "${TENANT_ID}" },
+      "oauth": { "scopes": ["issues.read"] }
+    }
   }
 }
 ```
 
-服务器声明的工具以 `mcp__<服务器>__<工具>` 出现在模型面前。首次连接会做风险确认，`--trust-mcp` 跳过确认。远程 `url` 传输尚未支持。
+服务器声明的工具以 `mcp__<服务器>__<工具>` 出现在模型面前。首次连接会做风险确认，`--trust-mcp` 跳过确认。非回环地址必须用 `https`。远程服务器的授权与令牌由子命令管理：
+
+```bash
+braid mcp status              # 传输、信任与令牌状态
+braid mcp login issue-tracker # 浏览器授权一次（--no-browser 只打印地址）
+braid mcp logout issue-tracker
+```
 
 ## 故障排查
 

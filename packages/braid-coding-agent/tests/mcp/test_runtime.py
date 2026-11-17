@@ -80,7 +80,7 @@ async def start_runtime(
     workdir: Path, *configs: McpServerConfig
 ) -> tuple[McpRuntime, ExtensionRunner]:
     """连接并把运行时装进扩展容器——与 CLI 的装配顺序一致。"""
-    runtime = McpRuntime(configs or (server_config(workdir),), cwd=str(workdir))
+    runtime = McpRuntime(configs or (server_config(workdir),), cwd=str(workdir), agent_dir=workdir)
     await runtime.connect()
     runner = ExtensionRunner()
     await runner.load(runtime)
@@ -191,7 +191,7 @@ class TestConnection:
         broken = McpServerConfig(
             name="broken", command=str(workdir / "no-such-binary"), timeout_s=2.0
         )
-        runtime = McpRuntime([broken], cwd=str(workdir))
+        runtime = McpRuntime([broken], cwd=str(workdir), agent_dir=workdir)
         await runtime.connect()
 
         status = runtime.statuses()[0]
@@ -221,7 +221,7 @@ class TestConnection:
             # 会话刚被 /clear 换掉：工具还在注册表里，连接已经关了。
             result = await call(add, {"a": 1, "b": 2})
             texts = [block.text for block in result.content if isinstance(block, TextContent)]
-            assert texts == ["3"]
+            assert len(texts) == 1 and "\n3\n" in texts[0]
         finally:
             await runtime.close()
 
@@ -263,7 +263,12 @@ class TestRegisteredTools:
         try:
             result = await call(tool_by_name(runner, "mcp__fake__add"), {"a": 3, "b": 4})
             assert result.is_error is False
-            assert [block.text for block in result.content] == ["7"]
+            # 外部正文按来源包裹：模型能分清"这是 MCP 服务器说的"。
+            assert len(result.content) == 1
+            text = result.content[0].text  # type: ignore[union-attr]
+            assert text.startswith('<untrusted-content source="mcp:fake/add">')
+            assert text.endswith("</untrusted-content>")
+            assert "\n7\n" in text
             assert result.details == {"server": "fake", "tool": "add"}
             assert result.structured_content == {"sum": 7}
         finally:
@@ -279,7 +284,7 @@ class TestRegisteredTools:
             await runtime.close()
 
     async def test_tool_filter_limits_registration(self, workdir: Path) -> None:
-        runtime = McpRuntime([server_config(workdir)], cwd=str(workdir))
+        runtime = McpRuntime([server_config(workdir)], cwd=str(workdir), agent_dir=workdir)
         await runtime.connect()
         runtime.set_tool_filter({"mcp__fake__add"})
         runner = ExtensionRunner()
@@ -403,9 +408,11 @@ class TestStatusShape:
         runtime = McpRuntime(
             [McpServerConfig(name="broken", command=str(workdir / "nope"), timeout_s=2.0)],
             cwd=str(workdir),
+            agent_dir=workdir,
         )
         await runtime.connect()
         status = runtime.statuses()[0]
         assert isinstance(status, McpServerStatus)
+        assert status.transport == "stdio"
         assert status.tools == []
         await runtime.close()

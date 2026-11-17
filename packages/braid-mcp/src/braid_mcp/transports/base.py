@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from braid_ai.cancel import CancelToken
 from braid_ai.types import JsonValue
@@ -68,6 +68,18 @@ class McpTransport(Protocol):
         ...
 
 
+@runtime_checkable
+class ProtocolVersionAware(Protocol):
+    """能记住协商结果版本的传输。
+
+    stdio 的版本只存在于 JSON-RPC 消息体里，不需要额外告知；Streamable HTTP 要在
+    握手之后把 ``MCP-Protocol-Version`` 放进**每个请求头**，因此它实现这个方法。
+    做成可选能力而不是协议必填项，是为了让自定义传输不必写一个空方法。
+    """
+
+    def set_protocol_version(self, version: str) -> None: ...
+
+
 class TransportEvents:
     """监听器簿记的公共基类。子类在合适的时机调用 ``emit_*``。"""
 
@@ -112,6 +124,7 @@ __all__ = [
     "ErrorListener",
     "McpTransport",
     "MessageListener",
+    "ProtocolVersionAware",
     "SendOptions",
     "TransportEvents",
     "TransportMessage",

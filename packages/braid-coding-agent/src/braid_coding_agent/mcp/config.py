@@ -1,4 +1,4 @@
-"""MCP 服务器配置：读 ``mcp.json``，产出本地 stdio 服务器的连接参数。
+"""MCP 服务器配置：读 ``mcp.json``，产出 stdio 或 Streamable HTTP 的连接参数。
 
 文件形状沿用其它 MCP 客户端的 ``mcpServers`` 对象，已经有配置的人可以直接复制过来：
 
@@ -10,9 +10,17 @@
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]
     },
     "local-db": {
+      "type": "stdio",
       "command": "uvx",
       "args": ["mcp-server-sqlite"],
       "env": { "DB": "${DB_PATH}" }
+    },
+    "issue-tracker": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "headers": { "X-Tenant": "${TENANT_ID}" },
+      "oauth": { "scopes": ["issues.read"] },
+      "timeout": 30
     }
   }
 }
@@ -22,18 +30,25 @@
 项目配置里同名条目**整体替换**全局条目：项目内改一个命令参数，不该出现"全局的
 args 拼上项目的 args"这种谁也说不清的合并结果。
 
-## 只用本地 stdio
+## 两种传输的字段是互斥的
 
-不支持 ``url``（Streamable HTTP 与 OAuth）条目：``braid_mcp`` 只有 stdio 传输，
-写一个"能读进配置、连不上"的远程分支只会把故障推迟到握手超时。所以 ``url`` 条目
-在读配置阶段就报错，错误信息里写明只支持 ``command``。
+``command`` 与 ``url`` 恰好给一个。混用（例如远程地址配 ``env``）在读配置阶段就
+报错：这些字段在另一种传输里没有含义，静默忽略只会让人以为设置生效了。
+
+``type`` 可以不写，按字段推断；写了就必须与字段一致。
+
+## 远程地址的安全默认值
+
+``https`` 之外只接受回环地址上的 ``http``：Bearer 令牌与工具参数在明文连接上等于
+公开的。想连局域网里的明文服务，请自己架一层 TLS 代理——"我知道我在做什么"这句
+话不该由一份被复制来的配置文件替你写。
 
 ## ``${NAME}`` 展开
 
-``env`` 与 ``args`` 里的 ``${NAME}`` 从进程环境取值，取不到就把该条目记为错误。
-凭证写进 ``mcp.json`` 会在仓库里留痕，展开是让"配置进版本库、密钥进环境"成立的
-唯一方式。不做 ``!command`` 形式的命令替换：从配置文件里执行任意
-命令，等于让一份被复制来的配置直接获得代码执行权。
+``env``、``args``、``headers`` 与 ``oauth`` 的字符串字段里的 ``${NAME}`` 从进程环境
+取值，取不到就把该条目记为错误。凭证写进 ``mcp.json`` 会在仓库里留痕，展开是让
+"配置进版本库、密钥进环境"成立的唯一方式。不做 ``!command`` 形式的命令替换：从
+配置文件里执行任意命令，等于让一份被复制来的配置直接获得代码执行权。
 """
 
 from __future__ import annotations
@@ -43,8 +58,11 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
 
 from braid_ai.types import JsonValue
+from braid_coding_agent.netsafe import is_loopback
 
 #: 全局配置文件（相对 ``~/.braid/agent``）。
 GLOBAL_CONFIG_NAME = "mcp.json"
@@ -53,22 +71,48 @@ PROJECT_CONFIG_DIR = ".braid"
 #: 单条请求的默认超时（秒）。
 DEFAULT_TIMEOUT_SECONDS = 60.0
 
+type McpTransportKind = Literal["stdio", "http"]
+
+#: 支持的传输类型。
+TRANSPORT_NAMES: tuple[McpTransportKind, ...] = ("stdio", "http")
+
 _ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_OAUTH_KEYS = frozenset({"client_id", "client_secret", "scopes", "authorization_server"})
+
+
+@dataclass(slots=True)
+class McpOAuthConfig:
+    """远程服务器的 OAuth 设置。全为空表示「自动发现 + 动态注册」。"""
+
+    #: 服务器已经分配过客户端时写它，跳过动态注册。
+    client_id: str | None = None
+    #: 公开客户端通常没有 secret；有就一起带上。
+    client_secret: str | None = None
+    #: 请求的 scope。留空用授权服务器元数据里的建议值。
+    scopes: tuple[str, ...] = ()
+    #: 授权服务器地址。留空按受保护资源元数据发现。
+    authorization_server: str | None = None
 
 
 @dataclass(slots=True)
 class McpServerConfig:
-    """一个本地 MCP 服务器的连接参数。
+    """一个 MCP 服务器的连接参数。
 
     ``timeout_s`` 是**单条请求**的超时，不是连接超时：握手、``tools/list``、
     ``tools/call`` 各自计时，服务端发进度通知会重新计时（见 ``McpClient._arm_timeout``）。
     """
 
     name: str
-    command: str
+    transport: McpTransportKind = "stdio"
+    #: stdio：要启动的命令。
+    command: str | None = None
     args: tuple[str, ...] = ()
     cwd: str | None = None
     env: dict[str, str] = field(default_factory=dict[str, str])
+    #: HTTP：服务端地址。
+    url: str | None = None
+    headers: dict[str, str] = field(default_factory=dict[str, str])
+    oauth: McpOAuthConfig | None = None
     description: str | None = None
     timeout_s: float = DEFAULT_TIMEOUT_SECONDS
     #: 配置里显式写了 ``"trusted": true``。没有它就要走一次风险确认（见 ``mcp/trust.py``）。
@@ -78,6 +122,13 @@ class McpServerConfig:
     def timeout_ms(self) -> float:
         """``braid_mcp`` 用毫秒表达超时。"""
         return self.timeout_s * 1000
+
+    @property
+    def endpoint(self) -> str:
+        """给人看的一行：stdio 是命令行，HTTP 是地址。"""
+        if self.transport == "http":
+            return self.url or ""
+        return " ".join((self.command or "", *self.args)).strip()
 
 
 @dataclass(slots=True)
@@ -156,14 +207,35 @@ def _parse_server(
     if entry.get("enabled") is False:
         # 显式关闭不是错误，也不连接：同一份配置可以在某个项目里关掉一个服务器。
         return None, None
-    if "url" in entry:
-        return None, f"{where}: 只支持本地 stdio 服务器（command），不支持 url"
-    server_type = entry.get("type")
-    if server_type is not None and server_type != "stdio":
-        return None, f'{where}: type 只支持 "stdio"，收到 {server_type!r}'
+
+    raw_url = entry.get("url")
+    raw_command = entry.get("command")
+    if raw_url is not None and raw_command is not None:
+        return None, f"{where}: command（stdio）与 url（http）只能给一个"
+    if raw_url is None and raw_command is None:
+        return None, f"{where}: 缺少 command 或 url"
+
+    declared_type = entry.get("type")
+    if declared_type is not None and declared_type not in TRANSPORT_NAMES:
+        return None, f'{where}: type 只支持 "stdio" 或 "http"，收到 {declared_type!r}'
+    transport: McpTransportKind = "http" if raw_url is not None else "stdio"
+    if declared_type is not None and declared_type != transport:
+        return None, f"{where}: type 与字段不一致（type={declared_type!r}，实际是 {transport}）"
+
+    if transport == "http":
+        return _parse_http_server(name, entry, where=where, source=source)
+    return _parse_stdio_server(name, entry, where=where, source=source)
+
+
+def _parse_stdio_server(
+    name: str, entry: dict[str, JsonValue], *, where: str, source: Path
+) -> tuple[McpServerConfig | None, str | None]:
     command = entry.get("command")
     if not isinstance(command, str) or not command.strip():
         return None, f"{where}: 缺少 command"
+    for key in ("headers", "oauth"):
+        if key in entry:
+            return None, f"{where}: {key} 只用于 url 形式的远程服务器"
 
     raw_args = entry.get("args", [])
     if not isinstance(raw_args, list):
@@ -193,6 +265,85 @@ def _parse_server(
     if raw_cwd is not None and not isinstance(raw_cwd, str):
         return None, f"{where}: cwd 必须是字符串"
 
+    common, error = _parse_common(entry, where=where)
+    if error is not None:
+        return None, error
+    assert common is not None
+    return (
+        McpServerConfig(
+            name=name,
+            transport="stdio",
+            command=command,
+            args=tuple(args),
+            cwd=raw_cwd,
+            env=env,
+            description=common.description,
+            timeout_s=common.timeout_s,
+            trusted=common.trusted,
+        ),
+        None,
+    )
+
+
+def _parse_http_server(
+    name: str, entry: dict[str, JsonValue], *, where: str, source: Path
+) -> tuple[McpServerConfig | None, str | None]:
+    raw_url = entry.get("url")
+    assert isinstance(raw_url, str)
+    expanded_url, error = _expand(raw_url, server=name, where="url", source=source)
+    if error is not None:
+        return None, error
+    url_error = _validate_url(expanded_url)
+    if url_error is not None:
+        return None, f"{where}: {url_error}"
+
+    for key in ("args", "env", "cwd"):
+        if key in entry:
+            return None, f"{where}: {key} 只用于 stdio 服务器"
+
+    raw_headers = entry.get("headers", {})
+    if not isinstance(raw_headers, dict):
+        return None, f"{where}: headers 必须是对象"
+    headers: dict[str, str] = {}
+    for key, value in raw_headers.items():
+        if not isinstance(value, str):
+            return None, f"{where}: headers.{key} 必须是字符串"
+        expanded, error = _expand(value, server=name, where=f"headers.{key}", source=source)
+        if error is not None:
+            return None, error
+        headers[str(key)] = expanded
+
+    oauth, error = _parse_oauth(entry.get("oauth"), server=name, where=where, source=source)
+    if error is not None:
+        return None, error
+
+    common, error = _parse_common(entry, where=where)
+    if error is not None:
+        return None, error
+    assert common is not None
+    return (
+        McpServerConfig(
+            name=name,
+            transport="http",
+            url=expanded_url,
+            headers=headers,
+            oauth=oauth,
+            description=common.description,
+            timeout_s=common.timeout_s,
+            trusted=common.trusted,
+        ),
+        None,
+    )
+
+
+@dataclass(slots=True)
+class _Common:
+    description: str | None
+    timeout_s: float
+    trusted: bool
+
+
+def _parse_common(entry: dict[str, JsonValue], *, where: str) -> tuple[_Common | None, str | None]:
     raw_description = entry.get("description")
     if raw_description is not None and not isinstance(raw_description, str):
         return None, f"{where}: description 必须是字符串"
@@ -208,18 +359,100 @@ def _parse_server(
         return None, f"{where}: timeout 必须是正数（秒）"
 
     return (
-        McpServerConfig(
-            name=name,
-            command=command,
-            args=tuple(args),
-            cwd=raw_cwd,
-            env=env,
+        _Common(
             description=raw_description,
             timeout_s=float(raw_timeout),
             trusted=raw_trusted,
         ),
         None,
     )
+
+
+def _parse_oauth(
+    value: JsonValue | None, *, server: str, where: str, source: Path
+) -> tuple[McpOAuthConfig | None, str | None]:
+    """``oauth`` 接受 ``true`` 或对象。``false`` 与缺省都表示不使用 OAuth。"""
+    if value is None or value is False:
+        return None, None
+    if value is True:
+        return McpOAuthConfig(), None
+    if not isinstance(value, dict):
+        return None, f"{where}: oauth 必须是 true 或对象"
+    unknown = set(value) - _OAUTH_KEYS
+    if unknown:
+        return None, f"{where}: oauth 里有未知字段 {sorted(unknown)}"
+
+    raw_client_id = value.get("client_id")
+    if raw_client_id is not None and not isinstance(raw_client_id, str):
+        return None, f"{where}: oauth.client_id 必须是字符串"
+    raw_secret = value.get("client_secret")
+    if raw_secret is not None and not isinstance(raw_secret, str):
+        return None, f"{where}: oauth.client_secret 必须是字符串"
+    raw_server = value.get("authorization_server")
+    if raw_server is not None and not isinstance(raw_server, str):
+        return None, f"{where}: oauth.authorization_server 必须是字符串"
+
+    raw_scopes = value.get("scopes", [])
+    if not isinstance(raw_scopes, list) or any(not isinstance(item, str) for item in raw_scopes):
+        return None, f"{where}: oauth.scopes 必须是字符串数组"
+
+    client_id, error = _optional_expand(
+        raw_client_id, server=server, where="oauth.client_id", source=source
+    )
+    if error is not None:
+        return None, error
+    secret, error = _optional_expand(
+        raw_secret, server=server, where="oauth.client_secret", source=source
+    )
+    if error is not None:
+        return None, error
+    authorization_server, error = _optional_expand(
+        raw_server, server=server, where="oauth.authorization_server", source=source
+    )
+    if error is not None:
+        return None, error
+
+    scopes: list[str] = []
+    for index, item in enumerate(raw_scopes):
+        assert isinstance(item, str)
+        expanded, error = _expand(
+            item, server=server, where=f"oauth.scopes[{index}]", source=source
+        )
+        if error is not None:
+            return None, error
+        scopes.append(expanded)
+
+    return (
+        McpOAuthConfig(
+            client_id=client_id,
+            client_secret=secret,
+            scopes=tuple(scopes),
+            authorization_server=authorization_server,
+        ),
+        None,
+    )
+
+
+def _validate_url(url: str) -> str | None:
+    """远程地址的形状与安全默认值。"""
+    parsed = urlsplit(url.strip())
+    if parsed.scheme not in ("http", "https"):
+        return f"url 只支持 http/https，收到 {parsed.scheme or '空'} 协议"
+    if not parsed.hostname:
+        return "url 缺少主机名"
+    if parsed.username is not None or parsed.password is not None:
+        return "url 不能内嵌用户名与密码，凭证请写在 headers 或 oauth 里"
+    if parsed.scheme == "http" and not is_loopback(parsed.hostname):
+        return "非回环地址必须使用 https（明文 http 会暴露 Authorization 头）"
+    return None
+
+
+def _optional_expand(
+    value: str | None, *, server: str, where: str, source: Path
+) -> tuple[str | None, str | None]:
+    if value is None:
+        return None, None
+    return _expand(value, server=server, where=where, source=source)
 
 
 def _expand(value: str, *, server: str, where: str, source: Path) -> tuple[str, str | None]:
@@ -244,8 +477,11 @@ __all__ = [
     "DEFAULT_TIMEOUT_SECONDS",
     "GLOBAL_CONFIG_NAME",
     "PROJECT_CONFIG_DIR",
+    "TRANSPORT_NAMES",
     "LoadedMcpConfig",
+    "McpOAuthConfig",
     "McpServerConfig",
+    "McpTransportKind",
     "load_mcp_config",
     "parse_mcp_document",
 ]

@@ -1,0 +1,13 @@
+{
+  "description": "S41 远程 MCP 脚本：模型调用 HTTP 服务器上的 add 工具（mcp__remote__add）",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        { "id": "call_remote_1", "name": "mcp__remote__add", "arguments": { "a": 3, "b": 4 } }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "3 加 4 等于 7。", "stop_reason": "stop" }
+  ]
+}

@@ -1,11 +1,11 @@
-"""``braid models`` 与 ``braid auth`` 两个子命令的公共部分。
+"""``braid models``、``braid auth`` 与 ``braid mcp`` 三个子命令的公共部分。
 
 子命令在 ``run_cli`` 解析参数之前分流：``braid models`` 是"看目录"，``braid auth``
-是"管钥匙串"，两者都不发起模型请求，也不建会话。把它们做成子命令而不是 ``--models``
-这样的开关，是因为它们与"这次跑哪个提示"没有关系——``braid models`` 后面跟的东西
-永远不是提示文本。
+是"管钥匙串"，``braid mcp`` 是"管 MCP 服务器与它的令牌"。三者都不发提示、不建会话。
+把它们做成子命令而不是 ``--models`` 这样的开关，是因为它们与"这次跑哪个提示"没有
+关系——``braid models`` 后面跟的东西永远不是提示文本。
 
-两个子命令共用同一套配置读取（:func:`load_base_config`）与错误类型
+三个子命令共用同一套配置读取（:func:`load_base_config`）与错误类型
 （:class:`CommandError`）；``run_cli`` 把后者翻成 :class:`~braid_coding_agent.cli.CliError`，
 退出码与 stderr 的约定因此只有一份。
 """

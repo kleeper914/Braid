@@ -32,6 +32,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+from braid_coding_agent.netsafe import normalize_host
+
 type SandboxMode = Literal["off", "network-only", "workspace-write", "read-only"]
 type NetworkMode = Literal["deny", "proxy", "allow"]
 type ReadScope = Literal["all", "workspace"]
@@ -138,18 +140,6 @@ class NetworkPolicy:
 
     def to_json(self) -> dict[str, object]:
         return {"mode": self.mode, "allow": list(self.allow), "deny": list(self.deny)}
-
-
-def normalize_host(host: str) -> str:
-    """域名归一：去空白、转小写、去尾点、去 IPv6 方括号。
-
-    大小写与尾点是纯书写差异（``Example.COM.`` 与 ``example.com`` 是同一台主机），
-    不归一就会让一条规则在第一行命中、在第二行跳过。
-    """
-    value = host.strip().lower()
-    if value.startswith("[") and "]" in value:
-        return value[1 : value.index("]")]
-    return value.rstrip(".")
 
 
 def split_host_port(authority: str, *, default_port: int) -> tuple[str, int]:

@@ -50,28 +50,109 @@ class TestParseDocument:
             {
                 "mcpServers": {
                     "good": {"command": "python"},
-                    "broken": {"url": "https://example.com/mcp"},
+                    "broken": {"url": "ftp://example.com/mcp"},
                 }
             }
         )
         assert list(servers) == ["good"]
         assert len(errors) == 1
-        assert "stdio" in errors[0]
+        assert "http" in errors[0]
 
-    def test_http_entry_is_rejected_explicitly(self) -> None:
-        _, errors = parse({"mcpServers": {"docs": {"url": "https://example.com/mcp"}}})
+    def test_http_entry_is_parsed_with_url_and_headers(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("TENANT", "acme")
+        servers, errors = parse(
+            {
+                "mcpServers": {
+                    "docs": {
+                        "type": "http",
+                        "url": "https://example.com/mcp",
+                        "headers": {"X-Tenant": "${TENANT}"},
+                    }
+                }
+            }
+        )
+        assert errors == []
+        config = servers["docs"]
+        assert config.transport == "http"
+        assert config.url == "https://example.com/mcp"
+        assert config.headers == {"X-Tenant": "acme"}
+        assert config.command is None
+        assert config.endpoint == "https://example.com/mcp"
+
+    def test_plain_http_is_only_allowed_on_loopback(self) -> None:
+        _, errors = parse({"mcpServers": {"s": {"url": "http://mcp.example.com/mcp"}}})
         assert len(errors) == 1
-        assert "url" in errors[0]
+        assert "https" in errors[0]
+
+        servers, errors = parse({"mcpServers": {"local": {"url": "http://127.0.0.1:8080/mcp"}}})
+        assert errors == []
+        assert servers["local"].transport == "http"
+
+    def test_url_must_not_embed_credentials(self) -> None:
+        _, errors = parse({"mcpServers": {"s": {"url": "https://user:pw@example.com/mcp"}}})
+        assert len(errors) == 1
+        assert "headers" in errors[0]
+
+    def test_command_and_url_are_mutually_exclusive(self) -> None:
+        _, errors = parse(
+            {"mcpServers": {"s": {"command": "python", "url": "https://example.com/mcp"}}}
+        )
+        assert len(errors) == 1
+        assert "只能给一个" in errors[0]
+
+    def test_stdio_only_fields_are_rejected_on_http(self) -> None:
+        for key, value in (("env", {"A": "1"}), ("args", []), ("cwd", "/tmp")):
+            _, errors = parse({"mcpServers": {"s": {"url": "https://example.com/mcp", key: value}}})
+            assert len(errors) == 1, key
+            assert key in errors[0]
+
+    def test_http_only_fields_are_rejected_on_stdio(self) -> None:
+        for key, value in (("headers", {"A": "1"}), ("oauth", True)):
+            _, errors = parse({"mcpServers": {"s": {"command": "python", key: value}}})
+            assert len(errors) == 1, key
+            assert key in errors[0]
+
+    def test_oauth_accepts_true_and_object(self) -> None:
+        servers, errors = parse(
+            {
+                "mcpServers": {
+                    "auto": {"url": "https://example.com/mcp", "oauth": True},
+                    "manual": {
+                        "url": "https://example.com/mcp",
+                        "oauth": {
+                            "client_id": "abc",
+                            "scopes": ["mcp.read"],
+                            "authorization_server": "https://as.example.com",
+                        },
+                    },
+                }
+            }
+        )
+        assert errors == []
+        assert servers["auto"].oauth is not None
+        assert servers["auto"].oauth.client_id is None
+        assert servers["manual"].oauth is not None
+        assert servers["manual"].oauth.client_id == "abc"
+        assert servers["manual"].oauth.scopes == ("mcp.read",)
+
+    def test_oauth_unknown_field_is_reported(self) -> None:
+        _, errors = parse(
+            {"mcpServers": {"s": {"url": "https://example.com/mcp", "oauth": {"token": "x"}}}}
+        )
+        assert len(errors) == 1
+        assert "token" in errors[0]
 
     def test_enabled_false_skips_without_error(self) -> None:
         servers, errors = parse({"mcpServers": {"off": {"command": "python", "enabled": False}}})
         assert servers == {}
         assert errors == []
 
-    def test_type_must_be_stdio(self) -> None:
+    def test_type_must_match_the_fields(self) -> None:
         _, errors = parse({"mcpServers": {"s": {"command": "python", "type": "http"}}})
         assert len(errors) == 1
-        assert "stdio" in errors[0]
+        assert "不一致" in errors[0]
 
     def test_timeout_must_be_positive(self) -> None:
         for value in (0, -1, "30"):

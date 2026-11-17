@@ -29,6 +29,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Final, Protocol
 
 from braid_ai.cancel import CancelToken
+from braid_coding_agent.cancellation import OperationAborted, ensure_not_cancelled
 
 #: 等待子进程退出时的轮询间隔（秒）。
 #:
@@ -141,27 +142,12 @@ def _check_access(path: str, mode: int) -> None:
         raise PermissionError(f"{path} 不可{kind}")
 
 
-class OperationAborted(RuntimeError):
-    """操作因取消而终止。
-
-    工具的取消出口只有这一个：Agent 循环会在执行阶段捕获异常并翻成 ``is_error``
-    结果（取消时抛取消错误，由 Agent 转成错误结果）。工具自己吞掉
-    取消会让循环以为"做完了"，于是带着一份不完整的结果继续下一回合。
-    """
-
-
 class CommandTimedOut(RuntimeError):
     """命令超时。携带超时秒数，供工具拼出 ``Command timed out after N seconds``。"""
 
     def __init__(self, seconds: float) -> None:
         super().__init__(f"timeout:{seconds:g}")
         self.seconds = seconds
-
-
-def ensure_not_cancelled(signal: CancelToken | None) -> None:
-    """在 I/O 前后检查取消标志。工具不必在每个 ``await`` 上都检查，但每个阶段之间必须。"""
-    if signal is not None and signal.cancelled:
-        raise OperationAborted("Operation aborted")
 
 
 class ShellOperations(Protocol):

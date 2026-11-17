@@ -54,6 +54,17 @@ max_depth = 1               # 1 或 2
 max_background = 2
 timeout_seconds = 300
 
+[web]
+enabled = true
+search_provider = "bing"    # bing | tavily | brave
+search_max_results = 5
+search_endpoint = ""        # 覆盖默认地址（自建代理或镜像）
+fetch_max_chars = 20000
+cache_ttl_seconds = 300
+cache_max_entries = 32
+timeout_seconds = 20
+allow_private_hosts = false
+
 [providers.deepseek]
 base_url = "https://api.deepseek.com/v1"
 env_key = "DEEPSEEK_API_KEY"
@@ -148,6 +159,12 @@ from braid_ai.types import JsonValue, ModelInput, ModelThinkingLevel
 from braid_ai.utils.clock import Clock
 from braid_coding_agent.checkpoint import CheckpointSettings
 from braid_coding_agent.compaction.prepare import CompactionSettings
+from braid_coding_agent.network.settings import (
+    MAX_FETCH_CHARS,
+    MAX_SEARCH_RESULTS,
+    SEARCH_PROVIDERS,
+    WebSettings,
+)
 from braid_coding_agent.permissions.engine import (
     PERMISSION_ACTIONS,
     PERMISSION_MODES,
@@ -250,6 +267,7 @@ _TOP_LEVEL_KEYS = frozenset(
         "sandbox",
         "checkpoint",
         "agents",
+        "web",
     }
 )
 _PROVIDER_KEYS = frozenset(
@@ -278,10 +296,24 @@ _RETRY_KEYS = frozenset({"enabled", "max_retries", "base_delay_ms", "max_agent_d
 _COMPACTION_KEYS = frozenset({"enabled", "reserve_tokens", "keep_recent_tokens"})
 _CHECKPOINT_KEYS = frozenset({"enabled", "max_file_bytes", "exclude"})
 _AGENTS_KEYS = frozenset({"max_depth", "max_background", "timeout_seconds"})
-_PERMISSION_KEYS = frozenset(
-    {"default", "mode", "approval_timeout_seconds", "tools", "bash", "paths"}
+_WEB_KEYS = frozenset(
+    {
+        "enabled",
+        "search_provider",
+        "search_max_results",
+        "search_endpoint",
+        "fetch_max_chars",
+        "cache_ttl_seconds",
+        "cache_max_entries",
+        "timeout_seconds",
+        "allow_private_hosts",
+        "user_agent",
+    }
 )
-_PERMISSION_RULE_TABLES: tuple[str, ...] = ("tools", "bash", "paths")
+_PERMISSION_KEYS = frozenset(
+    {"default", "mode", "approval_timeout_seconds", "tools", "bash", "paths", "domains"}
+)
+_PERMISSION_RULE_TABLES: tuple[str, ...] = ("tools", "bash", "paths", "domains")
 #: ``[sandbox]`` 的字段。数组字段整体替换，标量逐字段覆盖。
 _SANDBOX_KEYS = frozenset(
     {
@@ -386,6 +418,8 @@ class AgentConfig:
     checkpoint: CheckpointSettings = field(default_factory=CheckpointSettings)
     #: 子代理的嵌套深度、后台并发与单任务超时。
     subagents: SubagentSettings = field(default_factory=SubagentSettings)
+    #: 网络工具：搜索来源、抓取上限、缓存与私网开关。
+    web: WebSettings = field(default_factory=WebSettings)
 
     def provider_ids(self) -> list[str]:
         return [entry.id for entry in self.providers]
@@ -485,6 +519,7 @@ def load_config(
     sandbox = SandboxSettings()
     checkpoint = CheckpointSettings()
     subagents = SubagentSettings()
+    web = WebSettings()
     instructions: list[str] = []
     sources: list[str] = []
 
@@ -497,7 +532,7 @@ def load_config(
         document = _read_document(path, required=str(path) in explicit)
         if document is None:
             continue
-        retry, compaction, permission, sandbox, checkpoint, subagents = _merge_document(
+        retry, compaction, permission, sandbox, checkpoint, subagents, web = _merge_document(
             document,
             where=str(path),
             providers=providers,
@@ -509,6 +544,7 @@ def load_config(
             sandbox=sandbox,
             checkpoint=checkpoint,
             subagents=subagents,
+            web=web,
             instructions=instructions,
         )
         sources.append(str(path))
@@ -532,6 +568,7 @@ def load_config(
         sandbox=sandbox,
         checkpoint=checkpoint,
         subagents=subagents,
+        web=web,
     )
 
 
@@ -719,6 +756,7 @@ def _merge_document(
     sandbox: SandboxSettings,
     checkpoint: CheckpointSettings,
     subagents: SubagentSettings,
+    web: WebSettings,
     instructions: list[str],
 ) -> tuple[
     RetrySettings,
@@ -727,6 +765,7 @@ def _merge_document(
     SandboxSettings,
     CheckpointSettings,
     SubagentSettings,
+    WebSettings,
 ]:
     """把一份文件并进草稿，返回它带来的各项设置。"""
     unknown = sorted(set(document) - _TOP_LEVEL_KEYS)
@@ -781,6 +820,7 @@ def _merge_document(
         _merge_sandbox(document, where=where, sandbox=sandbox),
         _merge_checkpoint(document, where=where, checkpoint=checkpoint),
         _merge_subagents(document, where=where, subagents=subagents),
+        _merge_web(document, where=where, web=web),
     )
 
 
@@ -822,6 +862,76 @@ def _merge_subagents(
         max_depth=max_depth,
         max_background=max_background,
         timeout_seconds=timeout_seconds,
+    )
+
+
+def _merge_web(document: Mapping[str, JsonValue], *, where: str, web: WebSettings) -> WebSettings:
+    """``[web]``：搜索来源、抓取上限、缓存与私网开关。逐字段覆盖。"""
+    raw = document.get("web", {})
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: web 必须是一个表")
+    unknown = sorted(set(raw) - _WEB_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"{where}: web 里的未知字段 {', '.join(unknown)}"
+            f"（可用: {', '.join(sorted(_WEB_KEYS))}）"
+        )
+    spot = f"{where}: web"
+    enabled = web.enabled
+    provider = web.search_provider
+    max_results = web.search_max_results
+    endpoint = web.search_endpoint
+    fetch_max_chars = web.fetch_max_chars
+    ttl = web.cache_ttl_seconds
+    max_entries = web.cache_max_entries
+    timeout = web.timeout_seconds
+    allow_private = web.allow_private_hosts
+    user_agent = web.user_agent
+
+    if "enabled" in raw:
+        enabled = _as_bool(raw["enabled"], where=f"{spot}.enabled")
+    if "search_provider" in raw:
+        value = raw["search_provider"]
+        if not isinstance(value, str) or value not in SEARCH_PROVIDERS:
+            raise ConfigError(
+                f"{spot}.search_provider: 只支持 {', '.join(SEARCH_PROVIDERS)}，收到 {value!r}"
+            )
+        provider = value
+    if "search_max_results" in raw:
+        max_results = _positive_int(raw["search_max_results"], where=f"{spot}.search_max_results")
+        if max_results > MAX_SEARCH_RESULTS:
+            raise ConfigError(f"{spot}.search_max_results: 上限是 {MAX_SEARCH_RESULTS}")
+    if "search_endpoint" in raw:
+        value = raw["search_endpoint"]
+        if not isinstance(value, str):
+            raise ConfigError(f"{spot}.search_endpoint: 必须是字符串")
+        endpoint = _non_empty_text(value, where=f"{spot}.search_endpoint")
+    if "fetch_max_chars" in raw:
+        fetch_max_chars = _positive_int(raw["fetch_max_chars"], where=f"{spot}.fetch_max_chars")
+        if fetch_max_chars > MAX_FETCH_CHARS:
+            raise ConfigError(f"{spot}.fetch_max_chars: 上限是 {MAX_FETCH_CHARS}")
+    if "cache_ttl_seconds" in raw:
+        ttl = _as_positive_float(raw["cache_ttl_seconds"], where=f"{spot}.cache_ttl_seconds")
+    if "cache_max_entries" in raw:
+        max_entries = _positive_int(raw["cache_max_entries"], where=f"{spot}.cache_max_entries")
+    if "timeout_seconds" in raw:
+        timeout = _as_positive_float(raw["timeout_seconds"], where=f"{spot}.timeout_seconds")
+    if "allow_private_hosts" in raw:
+        allow_private = _as_bool(raw["allow_private_hosts"], where=f"{spot}.allow_private_hosts")
+    if "user_agent" in raw:
+        user_agent = _non_empty_text(raw["user_agent"], where=f"{spot}.user_agent")
+
+    return WebSettings(
+        enabled=enabled,
+        search_provider=provider,
+        search_max_results=max_results,
+        search_endpoint=endpoint,
+        fetch_max_chars=fetch_max_chars,
+        cache_ttl_seconds=ttl,
+        cache_max_entries=max_entries,
+        timeout_seconds=timeout,
+        allow_private_hosts=allow_private,
+        user_agent=user_agent,
     )
 
 
@@ -946,6 +1056,7 @@ def _merge_permission(
         "tools": dict(permission.tools),
         "bash": dict(permission.bash),
         "paths": dict(permission.paths),
+        "domains": dict(permission.domains),
     }
     for table in _PERMISSION_RULE_TABLES:
         value = raw.get(table)
@@ -964,6 +1075,7 @@ def _merge_permission(
         tools=MappingProxyType(tables["tools"]),
         bash=MappingProxyType(tables["bash"]),
         paths=MappingProxyType(tables["paths"]),
+        domains=MappingProxyType(tables["domains"]),
     )
 
 
@@ -1280,6 +1392,7 @@ def replace_permission(
         tools=settings.tools,
         bash=settings.bash,
         paths=settings.paths,
+        domains=settings.domains,
     )
 
 
@@ -1508,6 +1621,7 @@ def _build_config(
     sandbox: SandboxSettings,
     checkpoint: CheckpointSettings,
     subagents: SubagentSettings,
+    web: WebSettings,
 ) -> AgentConfig:
     for (provider_id, model_id), draft in models.items():
         if provider_id not in providers:
@@ -1565,6 +1679,7 @@ def _build_config(
         sandbox=sandbox,
         checkpoint=checkpoint,
         subagents=subagents,
+        web=web,
     )
     _check_default_model(config)
     return config

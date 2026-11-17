@@ -21,7 +21,8 @@
 | 完成证据 | 改了文件却没跑验证命令时追问模型一次；最终回答随 `completion_evidence` 事件标记「未验证」 |
 | 命令行四通道 | 无参数默认交互（slash 命令）/ `-p` 非交互单发 / `--mode json` 事件流 / `--mode rpc` 长驻协议；`SIGTERM` / `SIGHUP` 会取消在跑的 run、写完会话再退出（143 / 129）；管道读端关闭时安静退出（141） |
 | 扩展机制 | 7 类钩子（提示词补丁、工具拦截、上下文注入等）与 Python 扩展文件装载 |
-| MCP 客户端 | JSON-RPC 2.0、initialize 握手、tools/list 与 tools/call、超时 / 取消 / 进程组清理；配置驱动的命令行接入（`mcp__<服务器>__<工具>`、`/mcp`、`mcp_status`） |
+| MCP 客户端 | JSON-RPC 2.0、initialize 握手、tools/list 与 tools/call、超时 / 取消 / 进程组清理；两种传输（本地 stdio 与远程 Streamable HTTP + OAuth）、`tools/list_changed` 动态刷新、配置驱动的命令行接入（`mcp__<服务器>__<工具>`、`/mcp`、`mcp_status`、`braid mcp login`） |
+| 网络工具 | `webfetch` 抓取 URL 并转成文本（每跳重定向重新校验主机、拒绝回环与链路本地地址、TTL + LRU 缓存）；`websearch` 按配置选来源（`bing` 免密钥，`tavily` / `brave` 走各自的 Key）；两者受 `[permission.domains]` 约束，结果包在 `<untrusted-content>` 里 |
 | 终端差分渲染 | 最小 TUI 库：行 diff、宽字符测量、光标定位、CSI 2026 同步输出、resize 重排 |
 
 ## 快速开始
@@ -168,19 +169,33 @@ read = "allow"
 | `accept-edits` | `write` / `edit` 自动允许，`bash` 仍按规则询问 |
 | `full` | 按规则执行，不发起交互批准 |
 
-三张规则表按键合并，判定按规则的具体程度排序；最具体的一组里 `deny` 优先于 `ask`、`ask` 优先于 `allow`。凭证文件（`.env`、`*.pem`、`~/.ssh/**` 等）与 `rm -rf *` 有内置拒绝规则。返回 `ask` 时，REPL 在终端询问"一次 / 本会话 / 拒绝"，RPC 写出 `permission_request` 记录并等待 `permission_response` 命令；print 模式与客户端离线时按拒绝处理。`/permissions` 列出当前模式、规则条数与最近判定，`/permissions reset` 清空本会话批准记录。
+三张规则表（`tools` / `bash` / `paths`）与网络域名表（`domains`）按键合并，判定按规则的具体程度排序；最具体的一组里 `deny` 优先于 `ask`、`ask` 优先于 `allow`。凭证文件（`.env`、`*.pem`、`~/.ssh/**` 等）与 `rm -rf *` 有内置拒绝规则。返回 `ask` 时，REPL 在终端询问"一次 / 本会话 / 拒绝"，RPC 写出 `permission_request` 记录并等待 `permission_response` 命令；print 模式与客户端离线时按拒绝处理。`/permissions` 列出当前模式、规则条数与最近判定，`/permissions reset` 清空本会话批准记录。
 
-`BRAID_AGENT_DIR` 可以把整个全局目录搬走。MCP 服务器写在 `~/.braid/agent/mcp.json`（全局）与 `<cwd>/.braid/mcp.json`（项目），形状是其它 MCP 客户端共用的 `mcpServers` 对象：
+`BRAID_AGENT_DIR` 可以把整个全局目录搬走。MCP 服务器写在 `~/.braid/agent/mcp.json`（全局）与 `<cwd>/.braid/mcp.json`（项目），形状是其它 MCP 客户端共用的 `mcpServers` 对象。本地服务器用 `command`，远程服务器用 `url`：
 
 ```json
 {
   "mcpServers": {
-    "fake": { "command": "python", "args": ["fixtures/mcp/fake_server.py"], "timeout": 60 }
+    "fake": { "command": "python", "args": ["fixtures/mcp/fake_server.py"], "timeout": 60 },
+    "issue-tracker": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "headers": { "X-Tenant": "${TENANT_ID}" },
+      "oauth": { "scopes": ["issues.read"] }
+    }
   }
 }
 ```
 
-服务器声明的工具以 `mcp__<服务器>__<工具>` 出现在模型面前，进程退出（`session_shutdown`）时子进程一起关掉。远程（`url`）传输尚未支持，写进去会在读配置阶段报错。
+服务器声明的工具以 `mcp__<服务器>__<工具>` 出现在模型面前，进程退出（`session_shutdown`）时子进程一起关掉，远程会话则发 `DELETE` 结束。服务端发 `notifications/tools/list_changed` 时工具表跟着刷新，下一回合的声明差异会告诉模型哪个工具没了。非回环地址必须用 `https`：Bearer 令牌在明文连接上等于公开的。
+
+远程服务器的 OAuth 走标准发现链（受保护资源元数据 → 授权服务器元数据 → 动态注册 → 授权码 + PKCE），令牌存在 `~/.braid/agent/mcp_oauth.json`（权限 0600），过期前 60 秒自动刷新：
+
+```bash
+braid mcp status              # 传输、信任与令牌状态
+braid mcp login issue-tracker # 浏览器授权一次（--no-browser 只打印地址）
+braid mcp logout issue-tracker
+```
 
 ## 命令行
 
@@ -191,6 +206,7 @@ braid -p                 非交互式启动，任务从 stdin 读取
 braid -p "任务"          非交互式执行任务，输出后退出
 braid models             列出模型目录、价格与凭证来源（--refresh 顺带刷端点清单）
 braid auth status        查看凭证来源（login / logout 见 braid auth --help）
+braid mcp status         查看 MCP 服务器的传输、信任与令牌状态（login / logout 见 braid mcp --help）
 braid [options] [--] [@files...] [message...]
 
   -p, --print            非交互式单发：处理完提示就退出；不给提示时读 stdin
@@ -206,7 +222,7 @@ braid [options] [--] [@files...] [message...]
   --config PATH          额外配置文件（可重复，按给出顺序后者覆盖前者）
   --session PATH         恢复指定会话文件（默认目录 ~/.braid/agent/sessions/）
   --no-session           不落盘
-  --tools LIST           工具白名单（默认全部九个内建工具；可写 mcp__<服务器>__<工具>）
+  --tools LIST           工具白名单（默认全部十二个内建工具；可写 mcp__<服务器>__<工具>）
   --extension PATH       加载 Python 扩展文件（可重复）
   --mcp NAME             只启用指定的 MCP 服务器（配置文件里定义，可重复）
   --no-mcp               不连接任何 MCP 服务器
@@ -344,8 +360,8 @@ flowchart LR
 |---|---|---|
 | `braid-ai` | 模型边界：消息协议与 wire 映射、事件流、faux / OpenAI 兼容 Provider、模型注册与凭证解析链、重试与溢出分类、工具参数校验 | 无内部依赖 |
 | `braid-agent` | Agent 内核：回合状态机、工具闭环（预检 / 并发 / 钩子）、有状态 Agent（订阅、steer / follow_up / abort / wait_for_idle） | braid-ai |
-| `braid-coding-agent` | 产品组装：JSONL 会话树、七个编码工具、系统提示词分节、AgentSession、命令行四模式、上下文压缩、扩展运行时、MCP 接入 | braid-ai, braid-agent, braid-mcp |
-| `braid-mcp` | MCP 客户端：JSON-RPC 2.0、握手、工具发现与调用、stdio 传输、结果到 LLM 内容块的映射 | braid-ai |
+| `braid-coding-agent` | 产品组装：JSONL 会话树、七个编码工具与两个网络工具、系统提示词分节、AgentSession、命令行四模式、上下文压缩、扩展运行时、MCP 接入 | braid-ai, braid-agent, braid-mcp |
+| `braid-mcp` | MCP 客户端：JSON-RPC 2.0、握手、工具发现与调用、stdio 与 Streamable HTTP 传输、OAuth 令牌链、结果到 LLM 内容块的映射 | braid-ai |
 | `braid-tui` | 差分渲染终端 UI：宽度 / 换行 / 截断（ANSI 感知）、行 diff 渲染器、Text / Input / Loader / ScrollView / Container | 无（纯标准库） |
 
 ## 开发计划
@@ -356,8 +372,8 @@ flowchart LR
 |---|---|
 | S34 / S35（已完成） | 配置层级、模型目录、项目规则与 `/init` |
 | S36 / S37 / S38（已完成） | 权限引擎与运行模式、操作系统沙箱与网络边界、检查点与撤销 |
-| S39（已完成）/ S40 | 计划与任务清单、澄清工具；子代理与工作树 |
-| S41 / S42 / S43 | MCP 与网络工具完整接入、Skills 发现与加载、LSP 与验证闭环 |
+| S39（已完成）/ S40（已完成） | 计划与任务清单、澄清工具；子代理与工作树 |
+| S41（已完成）/ S42 / S43 | MCP 与网络工具完整接入；Skills 发现与加载、LSP 与验证闭环 |
 | S44 / S45 | TUI 产品化、HTTP 服务与 Python SDK |
 | S46 / S47 / S48 | 可观测性与审计、行为评测集、安装入口与发布 |
 

@@ -625,7 +625,9 @@ class Repl:
         """
         del signal
         request = prompt.request
-        target = ", ".join(request.paths) or request.command or "（无路径）"
+        target = ", ".join(request.paths) or request.command or request.host or "（无目标）"
+        if request.host is not None and not request.paths:
+            target = f"{request.host}（批准后本会话内该主机的其余页面不再询问）"
         self._renderer.section("权限请求")
         self._renderer.notice(f"工具 {request.tool_name}：{prompt.reason}")
         self._renderer.notice(f"命中规则 {prompt.rule}；目标 {target}")
@@ -1066,7 +1068,10 @@ class Repl:
             return
         self._renderer.section("MCP 服务器：")
         for status in self._mcp.statuses():
-            line = f"  {status.name:<16} {status.state:<10} {status.tool_count} 个工具"
+            line = (
+                f"  {status.name:<16} {status.transport:<5} {status.state:<10} "
+                f"{status.tool_count} 个工具"
+            )
             if status.error:
                 line += f"  最近错误：{' '.join(status.error.split())}"
             self._renderer.notice(line)

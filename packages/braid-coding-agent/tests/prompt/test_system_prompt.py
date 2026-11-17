@@ -303,3 +303,15 @@ def test_patching_an_existing_section_keeps_the_section_order() -> None:
     assert system_message_text(replay) == system_message_text(
         SystemMessage(timestamp=0, content="", sections=dict(current))
     )
+
+
+def test_builtin_rules_mention_untrusted_content() -> None:
+    """有外部工具时，规则节必须写明 ``<untrusted-content>`` 是数据。"""
+    with_external = sections_of(selected_tools=[*ENCODING_TOOL_NAMES, "webfetch"])
+    assert "<untrusted-content>" in with_external["rules"]
+
+    mcp_only = sections_of(selected_tools=[*ENCODING_TOOL_NAMES, "mcp__remote__add"])
+    assert "<untrusted-content>" in mcp_only["rules"]
+
+    without = sections_of()
+    assert "<untrusted-content>" not in without["rules"]

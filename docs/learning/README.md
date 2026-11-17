@@ -56,6 +56,7 @@
 | 048 | [命令行安装包：把 workspace 变成可分发的本地产物](./048-app-packaging.md) | S48 分发 | 完成 |
 | 049 | [一键安装：把六种手动步骤收成一条命令](./049-one-command-install.md) | S48 安装 | 完成 |
 | 050 | [/plan 带目标：一次只读规划请求的临时模式切换](./050-plan-command-with-goal.md) | /plan 修复 | 完成 |
+| 051 | [MCP 远程传输与网络工具：把外部能力接成可审计的工具](./051-mcp-http-and-network-tools.md) | S41 | 完成 |
 
 相关文档：
 
@@ -262,6 +263,11 @@
   失败关闭的理由；§4.3 记了 DeepSeek 真实端点的 5 次请求、只读约束拦下一次 `bash`，
   以及第一次因目标措辞太泛、预算花在探索上而没出计划的调整过程。改 `/plan` 的分发、
   `PermissionEngine.set_mode` 或 `AgentSession.prompt_plan` 之前先读 §2。
+- `051` 的 §4.1 解释**HTTP 传输的 `send` 为什么只等到响应头**（SSE 流可能在响应之后
+  继续开着）；§4.2 是收到 404 时会话失效与重新握手的处置；§4.4 讲 PKCE 为什么是
+  MCP 客户端的硬要求；§4.8 是 `webfetch` 的重定向逐跳校验与链路本地地址为什么不受
+  `allow_private_hosts` 影响。改 `StreamableHttpTransport`、`braid_mcp/oauth.py`、
+  `network/urls.py` 或 `[permission.domains]` 的判定之前先读 §4 与 §6。
 
 ## 阅读顺序
 

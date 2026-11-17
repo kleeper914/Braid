@@ -135,7 +135,7 @@ def test_repl_status_line_and_plan_command() -> None:
         # /plan 的完整视图
         assert "第 1 版 · 0/2 完成" in out
         # /status 的计划一节
-        assert "工具：10 个" in out
+        assert "工具：12 个" in out
 
 
 def test_plan_survives_resume_and_compaction_marker() -> None:

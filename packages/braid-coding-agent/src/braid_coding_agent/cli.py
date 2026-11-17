@@ -6,6 +6,7 @@ braid "任务"                     开启交互会话，启动时先执行任务
 braid -p ["任务"]                非交互式单发（不给任务时从 stdin 读取）
 braid models [--refresh]         列出模型目录、价格与凭证来源
 braid auth status|login|logout   管理系统钥匙串里的 API Key
+braid mcp status|login|logout    管理 MCP 服务器与远程服务器的 OAuth 令牌
 braid [options] [--] [@files...] [message...]
   -p, --print                  非交互式单发：处理完提示就退出
   --repl                       交互模式（显式指定；不给模式时默认就是交互）
@@ -20,7 +21,7 @@ braid [options] [--] [@files...] [message...]
   --session PATH               恢复指定会话文件
   --no-session                 不落盘（内存会话）
   --session-dir DIR            会话目录（默认 ~/.braid/agent/sessions/--cwd编码--）
-  --tools LIST                 逗号分隔的工具白名单（默认全部七个）
+  --tools LIST                 逗号分隔的工具白名单（默认全部内建工具）
   --permission-mode MODE       运行模式：read-only/plan/accept-edits/full（默认取配置）
   --sandbox MODE               沙箱：off/network-only/workspace-write/read-only（默认取配置）
   --sandbox-allow-domain HOST  额外放行的出站域名（可重复；模型 API 域名自动放行）
@@ -133,14 +134,27 @@ max_agent_delay_ms=60000)``。库层的
 
 ## MCP 服务器
 
-配置写在 ``~/.braid/agent/mcp.json``（全局）与 ``<cwd>/.braid/mcp.json``（项目），形状是
-其它 MCP 客户端共用的 ``mcpServers`` 对象（见 :mod:`braid_coding_agent.mcp.config`）。
+配置写在 ``~/.braid/agent/mcp.json`` 与 ``<cwd>/.braid/mcp.json``，形状是其它 MCP
+客户端共用的 ``mcpServers`` 对象（见 :mod:`braid_coding_agent.mcp.config`）。两种
+传输：``command`` 起一个本地子进程，``url`` 连一个远程 Streamable HTTP 服务端。
 默认连接全部条目；``--mcp NAME`` 只启用指定的几个，``--no-mcp`` 一个都不连。
 
 连接发生在装配之前：``--tools`` 白名单要能校验 ``mcp__<server>__<tool>`` 这样的名字，
 就必须先知道服务端声明了哪些工具。连不上的服务器只在 stderr 留一行原因并跳过——
 一个暂时起不来的外部进程不该让整个 CLI 退不出去。会话释放（``session_shutdown``）
 时关闭全部连接；REPL 的 ``/clear`` 之后下一次工具调用会重连。
+
+远程服务器的 OAuth 令牌由 ``braid mcp login <服务器名>`` 取得，存在
+``~/.braid/agent/mcp_oauth.json``（0600）。令牌过期时传输层在 401 上刷新一次；
+刷新失败就把「运行 braid mcp login」写进 ``/mcp`` 的最近错误与工具结果。``braid mcp
+status`` 看每个服务器的传输、信任与令牌状态，``logout`` 删掉本地令牌。
+
+## 网络工具
+
+``webfetch`` 抓一个 URL 并转成文本，``websearch`` 用 ``[web] search_provider`` 指定的
+来源搜索。两者都受 ``[permission.domains]`` 约束，结果按 ``<untrusted-content>`` 包裹；
+``webfetch`` 默认拒绝回环与私有网段（``[web] allow_private_hosts`` 可以打开）。
+``[web] enabled = false`` 把两个工具一起关掉。
 
 ## 模型目录
 
@@ -213,6 +227,7 @@ from braid_ai.utils.clock import Clock
 from braid_coding_agent.checkpoint import CheckpointStore
 from braid_coding_agent.commands import CommandError
 from braid_coding_agent.commands.auth import run as run_auth_command
+from braid_coding_agent.commands.mcp import run as run_mcp_command
 from braid_coding_agent.commands.models import run as run_models_command
 from braid_coding_agent.config import (
     AgentConfig,
@@ -287,11 +302,13 @@ from braid_coding_agent.subagents.settings import SubagentSpec, clamp_permission
 from braid_coding_agent.tools import (
     BUILTIN_TOOL_NAMES,
     ENCODING_TOOL_NAMES,
+    NETWORK_TOOL_NAMES,
     PROMPT_GUIDELINES,
     PROMPT_SNIPPETS,
     TASK_TOOL_NAMES,
     ToolOutputStore,
     create_encoding_tools,
+    create_network_tools,
     create_question_tool,
     create_update_plan_tool,
 )
@@ -307,6 +324,7 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
   braid -p "任务"          非交互式执行任务，输出后退出
   braid models             列出模型目录、价格与凭证来源
   braid auth status        查看每个 provider 的凭证来源（login / logout 见 braid auth -h）
+  braid mcp status         查看 MCP 服务器的传输、信任与令牌（login / logout 见 braid mcp -h）
 
 用法:
   braid [options] [--] [@files...] [message...]
@@ -327,7 +345,7 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
   --session PATH           恢复指定会话文件并继续
   --no-session             不写会话文件
   --session-dir DIR        会话存储目录
-  --tools LIST             逗号分隔的工具白名单（默认 read,write,edit,bash,grep,find,ls）
+  --tools LIST             逗号分隔的工具白名单（也可写 mcp__<服务器>__<工具>）
   --permission-mode MODE   运行模式: read-only, plan, accept-edits, full（默认取配置）
   --sandbox MODE           沙箱: off, network-only, workspace-write, read-only（默认取配置）
   --sandbox-allow-domain H 额外放行的出站域名（可重复；模型 API 域名自动放行）
@@ -954,7 +972,7 @@ class SessionBuilder(Protocol):
 
 #: 子命令名。出现在第一个位置时不由主解析器处理——``braid models`` 后面的东西
 #: 永远不是提示文本。
-SUBCOMMANDS = frozenset({"models", "auth"})
+SUBCOMMANDS = frozenset({"models", "auth", "mcp"})
 
 
 async def _run_subcommand(argv: Sequence[str]) -> int:
@@ -965,6 +983,8 @@ async def _run_subcommand(argv: Sequence[str]) -> int:
     try:
         if name == "models":
             return await run_models_command(rest, agent_dir=_agent_dir(), cwd=cwd)
+        if name == "mcp":
+            return await run_mcp_command(rest, agent_dir=_agent_dir(), cwd=cwd)
         return run_auth_command(rest, agent_dir=_agent_dir(), cwd=cwd)
     except CommandError as exc:
         raise CliError(str(exc)) from exc
@@ -1112,7 +1132,7 @@ async def _connect_mcp(args: CliArgs, cwd: str) -> McpRuntime | None:
     approved = _mcp_trust_gate(selected, trust_all=args.trust_mcp)
     if not approved:
         return None
-    runtime = McpRuntime(approved, cwd=cwd)
+    runtime = McpRuntime(approved, cwd=cwd, agent_dir=_agent_dir())
     await runtime.connect()
     for status in runtime.statuses():
         if status.error is not None:
@@ -1202,7 +1222,7 @@ async def run_cli(argv: Sequence[str]) -> int:
         agent_definitions = load_definitions(
             agent_dir=_agent_dir(),
             cwd=cwd,
-            known_tools=(*ENCODING_TOOL_NAMES, *TASK_TOOL_NAMES),
+            known_tools=(*ENCODING_TOOL_NAMES, *NETWORK_TOOL_NAMES, *TASK_TOOL_NAMES),
         )
     except DefinitionError as exc:
         raise CliError(str(exc)) from exc
@@ -1436,6 +1456,11 @@ async def run_cli(argv: Sequence[str]) -> int:
                 )
                 if tool.name in allowed
             ]
+            if config.web.enabled:
+                # 网络工具不碰工作区，父子会话用同一份配置与同一套域名规则。
+                tools.extend(
+                    tool for tool in create_network_tools(config.web) if tool.name in allowed
+                )
             # 计划与提问工具只属于主会话：子代理的工具集由定义里的白名单决定。
             plan_store = (
                 PlanStore(session=target) if spec is None and "update_plan" in allowed else None

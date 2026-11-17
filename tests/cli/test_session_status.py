@@ -158,7 +158,7 @@ def test_status_matches_the_usage_written_into_the_session_file() -> None:
     assert "占用：" in out and "tokens（usage " in out
     assert "自动压缩：开 · 预留 16384 · 触发线 111616 tokens" in out
     # S40 起 task 也进默认工具集：内建十件套。
-    assert "工具：10 个" in out
+    assert "工具：12 个" in out
 
 
 # ------------------------------------------------------------------ 验收 2

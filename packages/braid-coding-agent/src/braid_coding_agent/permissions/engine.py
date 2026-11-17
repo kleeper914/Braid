@@ -16,6 +16,10 @@
 ``read-only`` / ``plan`` 的模式级拒绝不可被规则覆盖；``accept-edits`` 把
 ``write`` / ``edit`` 的询问取消，但 deny 规则照样拦下 ``.env``；``full``
 不发起任何交互询问，ask 直接按 allow 处理。
+
+网络工具（``webfetch`` / ``websearch``）不碰工作区，因此在 ``read-only`` 与
+``plan`` 里也放行；它们要不要问由 ``[permission.domains]`` 与 ``default`` 决定，
+批准记忆按主机分组——批准一次 ``example.com`` 就覆盖它的所有页面。
 """
 
 from __future__ import annotations
@@ -27,9 +31,11 @@ from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from types import MappingProxyType
 from typing import Literal
+from urllib.parse import urlsplit
 
 from braid_ai.cancel import CancelToken
 from braid_ai.types import JsonValue
+from braid_coding_agent.sandbox.policy import host_matches
 from braid_coding_agent.tools.path_utils import relative_posix, resolve_to_cwd, to_posix
 
 type PermissionAction = Literal["allow", "ask", "deny"]
@@ -52,6 +58,9 @@ WRITE_TOOLS = frozenset({"write", "edit"})
 SHELL_TOOLS = frozenset({"bash"})
 #: 不改动工作区的计划工具，plan 模式放行（S39 注册）。
 PLAN_TOOLS = frozenset({"update_plan", "question"})
+#: 网络工具：不碰工作区，但会把数据送出去。默认走 ``default``（ask），
+#: 域名规则可以按主机收紧或放宽。
+NETWORK_TOOLS = frozenset({"webfetch", "websearch"})
 #: plan 模式允许写入的计划文件。
 PLAN_FILE_NAMES = frozenset({"plan.md", "PLAN.md"})
 
@@ -98,7 +107,7 @@ BUILTIN_PATH_RULES: Mapping[str, PermissionAction] = MappingProxyType(
 
 @dataclass(slots=True, frozen=True)
 class PermissionSettings:
-    """一份合并完成的权限配置。三张规则表按具体度参与判定，不按书写顺序。"""
+    """一份合并完成的权限配置。四张规则表按具体度参与判定，不按书写顺序。"""
 
     default: PermissionAction = "ask"
     mode: PermissionMode = "full"
@@ -106,6 +115,8 @@ class PermissionSettings:
     tools: Mapping[str, PermissionAction] = field(default_factory=dict[str, PermissionAction])
     bash: Mapping[str, PermissionAction] = field(default_factory=dict[str, PermissionAction])
     paths: Mapping[str, PermissionAction] = field(default_factory=dict[str, PermissionAction])
+    #: 网络工具的目标域名规则（``*.example.com`` / ``example.com``）。
+    domains: Mapping[str, PermissionAction] = field(default_factory=dict[str, PermissionAction])
 
 
 @dataclass(slots=True, frozen=True)
@@ -120,6 +131,8 @@ class PermissionRequest:
     command: str | None
     external: bool
     fingerprint: str
+    #: 网络工具的目标主机；其余工具为 ``None``。
+    host: str | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -164,7 +177,7 @@ def build_request(
     args: Mapping[str, JsonValue],
     cwd: str,
 ) -> PermissionRequest:
-    """从已校验的工具参数里取出路径与命令，算出外部目录标记和会话记忆键。"""
+    """从已校验的工具参数里取出路径、命令与目标主机，算出外部目录标记和会话记忆键。"""
     root = to_posix(resolve_to_cwd(".", cwd))
     paths: list[str] = []
     raw_path = args.get("path")
@@ -172,6 +185,7 @@ def build_request(
         paths.append(to_posix(resolve_to_cwd(raw_path, cwd)))
     raw_command = args.get("command") if tool_name in SHELL_TOOLS else None
     command = raw_command.strip() if isinstance(raw_command, str) and raw_command.strip() else None
+    host = _target_host(tool_name, args)
     external = any(path != root and not path.startswith(root + "/") for path in paths)
     return PermissionRequest(
         tool_name=tool_name,
@@ -181,15 +195,31 @@ def build_request(
         paths=tuple(paths),
         command=command,
         external=external,
-        fingerprint=_fingerprint(tool_name, command, tuple(paths)),
+        host=host,
+        fingerprint=_fingerprint(tool_name, command, tuple(paths), host),
     )
 
 
-def _fingerprint(tool_name: str, command: str | None, paths: tuple[str, ...]) -> str:
-    """同类操作的键：命令按前两个词分组，文件工具按工具名加目标路径分组。"""
+def _target_host(tool_name: str, args: Mapping[str, JsonValue]) -> str | None:
+    """网络工具的目标主机。``websearch`` 没有 URL，主机留空、按工具名记指纹。"""
+    if tool_name not in NETWORK_TOOLS:
+        return None
+    raw_url = args.get("url")
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return None
+    return urlsplit(raw_url.strip()).hostname
+
+
+def _fingerprint(
+    tool_name: str, command: str | None, paths: tuple[str, ...], host: str | None
+) -> str:
+    """同类操作的键：命令按前两个词分组，文件工具按目标路径，网络工具按主机。"""
     if command is not None:
         tokens = command.split()
         return f"bash:{' '.join(tokens[:2])}"
+    if host is not None:
+        # 按主机而不是按完整 URL：批准一次 example.com 就该覆盖它的所有页面。
+        return f"{tool_name}:{host}"
     if paths:
         return f"{tool_name}:{paths[0]}"
     return tool_name
@@ -230,19 +260,24 @@ def _collect_hits(settings: PermissionSettings, request: PermissionRequest) -> l
         for pattern, action in (*BUILTIN_PATH_RULES.items(), *settings.paths.items()):
             if _path_matches(pattern, path, request.cwd):
                 hits.append(_RuleHit(action, _specificity(pattern), "paths", pattern))
+    if request.host is not None:
+        for pattern, action in settings.domains.items():
+            if host_matches(pattern, request.host):
+                hits.append(_RuleHit(action, _specificity(pattern), "domains", pattern))
     if request.external:
         hits.append(_RuleHit("ask", 0, "external_directory", "工作目录之外的路径"))
-    # read-only 与 plan 已经在模式层挡住全部写操作，剩下的工具由模式兜底放行；
-    # 规则表里的 deny 与具体 ask 仍然优先于这条兜底。
-    fallback: PermissionAction = (
-        "allow" if settings.mode in ("read-only", "plan") else settings.default
-    )
+    # read-only 与 plan 已经在模式层挡住了超出范围的动作；模式放行的工具在这里兜底
+    # 放行，唯独网络工具仍按 ``default`` 判定——它们不写工作区，但会把数据发出去。
+    if settings.mode in ("read-only", "plan") and request.tool_name not in NETWORK_TOOLS:
+        fallback: PermissionAction = "allow"
+    else:
+        fallback = settings.default
     hits.append(_RuleHit(fallback, -1, "default", "*"))
     return hits
 
 
 def _mode_allows_tool(mode: PermissionMode, request: PermissionRequest) -> bool:
-    if request.tool_name in READ_ONLY_TOOLS:
+    if request.tool_name in READ_ONLY_TOOLS or request.tool_name in NETWORK_TOOLS:
         return True
     if mode == "plan" and request.tool_name in PLAN_TOOLS:
         return True
@@ -344,6 +379,7 @@ class PermissionEngine:
             + len(self._settings.tools)
             + len(self._settings.bash)
             + len(self._settings.paths)
+            + len(self._settings.domains)
         )
 
     def set_approval_handler(self, handler: ApprovalHandler | None) -> None:

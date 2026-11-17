@@ -1,5 +1,6 @@
 """编码工具集：``read`` / ``write`` / ``edit`` / ``bash`` / ``grep`` / ``find`` / ``ls``，
-外加三个会话级工具 ``update_plan`` / ``question`` / ``task``。
+外加网络工具 ``webfetch`` / ``websearch`` 与三个会话级工具 ``update_plan`` /
+``question`` / ``task``。
 
 **工具是工厂函数，不是一个全局单例**。理由有三条：
 
@@ -24,6 +25,7 @@
 | :mod:`.plan` | ``update_plan``：多步骤任务的步骤表 |
 | :mod:`.question` | ``question``：向用户发起结构化提问 |
 | :mod:`~braid_coding_agent.subagents` | ``task``：派生独立会话（工厂在 ``subagents/runtime.py``） |
+| :mod:`~braid_coding_agent.network` | ``webfetch`` / ``websearch``：抓网页与搜索 |
 
 ## ``tool_declarations``
 
@@ -45,6 +47,17 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from braid_agent.tools import AgentTool, tool_declaration, tool_declarations
+from braid_coding_agent.network import fetch as _webfetch
+from braid_coding_agent.network import search as _websearch
+from braid_coding_agent.network.fetch import (
+    WEBFETCH_PARAMETERS,
+    create_webfetch_tool,
+)
+from braid_coding_agent.network.search import (
+    WEBSEARCH_PARAMETERS,
+    create_websearch_tool,
+)
+from braid_coding_agent.network.settings import WebSettings
 from braid_coding_agent.questions import QuestionHandler
 from braid_coding_agent.session.plan import PlanStore
 from braid_coding_agent.subagents.contract import (
@@ -89,12 +102,17 @@ ENCODING_TOOL_NAMES: tuple[str, ...] = ("read", "write", "edit", "bash", "grep",
 #: 提示词规则都以"是否选中"为准，而不是与编码工具绑在一起。
 PLAN_TOOL_NAMES: tuple[str, ...] = ("update_plan", "question")
 
+#: 网络工具。它们会访问外部服务，权限判定走 ``[permission.domains]``，
+#: 结果一律按不可信内容包裹。
+NETWORK_TOOL_NAMES: tuple[str, ...] = ("webfetch", "websearch")
+
 #: 派生子代理的工具。它本身不碰文件系统，但会装配独立会话，单独成组。
 TASK_TOOL_NAMES: tuple[str, ...] = (TASK_TOOL_NAME,)
 
 #: 全部内建工具。``--tools`` 校验与默认选择都用它。
 BUILTIN_TOOL_NAMES: tuple[str, ...] = (
     *ENCODING_TOOL_NAMES,
+    *NETWORK_TOOL_NAMES,
     *PLAN_TOOL_NAMES,
     *TASK_TOOL_NAMES,
 )
@@ -108,6 +126,8 @@ PROMPT_SNIPPETS: dict[str, str] = {
     "grep": _grep.PROMPT_SNIPPET,
     "find": _find.PROMPT_SNIPPET,
     "ls": _ls.PROMPT_SNIPPET,
+    "webfetch": _webfetch.PROMPT_SNIPPET,
+    "websearch": _websearch.PROMPT_SNIPPET,
     "update_plan": _plan_tool.PROMPT_SNIPPET,
     "question": _question_tool.PROMPT_SNIPPET,
     TASK_TOOL_NAME: TASK_PROMPT_SNIPPET,
@@ -122,6 +142,8 @@ PROMPT_GUIDELINES: dict[str, tuple[str, ...]] = {
     "grep": _grep.PROMPT_GUIDELINES,
     "find": _find.PROMPT_GUIDELINES,
     "ls": _ls.PROMPT_GUIDELINES,
+    "webfetch": _webfetch.PROMPT_GUIDELINES,
+    "websearch": _websearch.PROMPT_GUIDELINES,
     "update_plan": _plan_tool.PROMPT_GUIDELINES,
     "question": _question_tool.PROMPT_GUIDELINES,
     TASK_TOOL_NAME: TASK_PROMPT_GUIDELINES,
@@ -152,6 +174,14 @@ def create_encoding_tools(
     ]
 
 
+def create_network_tools(settings: WebSettings) -> list[AgentTool]:
+    """构造两个网络工具，顺序与 :data:`NETWORK_TOOL_NAMES` 一致。
+
+    两个工具共享同一份配置；缓存按工具实例存在，也就是按会话存在。
+    """
+    return [create_webfetch_tool(settings), create_websearch_tool(settings)]
+
+
 def create_session_tools(
     *,
     plan: PlanStore,
@@ -174,6 +204,7 @@ __all__ = [
     "FIND_PARAMETERS",
     "GREP_PARAMETERS",
     "LS_PARAMETERS",
+    "NETWORK_TOOL_NAMES",
     "PLAN_TOOL_NAMES",
     "PROMPT_GUIDELINES",
     "PROMPT_SNIPPETS",
@@ -181,6 +212,8 @@ __all__ = [
     "READ_PARAMETERS",
     "TASK_TOOL_NAMES",
     "UPDATE_PLAN_PARAMETERS",
+    "WEBFETCH_PARAMETERS",
+    "WEBSEARCH_PARAMETERS",
     "WRITE_PARAMETERS",
     "ToolOutputStore",
     "create_bash_tool",
@@ -189,10 +222,13 @@ __all__ = [
     "create_find_tool",
     "create_grep_tool",
     "create_ls_tool",
+    "create_network_tools",
     "create_question_tool",
     "create_read_tool",
     "create_session_tools",
     "create_update_plan_tool",
+    "create_webfetch_tool",
+    "create_websearch_tool",
     "create_write_tool",
     "tool_declaration",
     "tool_declarations",

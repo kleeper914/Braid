@@ -1,15 +1,19 @@
-"""MCP 服务器的信任记录：外部进程不受沙箱保护，首次连接要人点头。
+"""MCP 服务器的信任记录：外部进程或远程服务，首次连接要人点头。
 
-沙箱保护的是 ``bash`` 启动的命令。MCP 服务器不走那条路：它由
+沙箱保护的是 ``bash`` 启动的命令。MCP 服务器不走那条路：stdio 服务器由
 :class:`~braid_coding_agent.mcp.runtime.McpRuntime` 直接 ``create_subprocess_exec``，
 既不在 Seatbelt/bwrap 里，也不受权限引擎管辖（权限判定发生在**工具调用**上，
-而服务器进程从启动那一刻起就在跑）。所以「它能不能被启动」必须在连接之前问一次。
+而服务器进程从启动那一刻起就在跑）。远程服务器则是另一类风险：它拿到了
+``Authorization`` 头，并能决定把哪些工具声明交给模型。所以「它能不能被连上」
+必须在连接之前问一次。
 
 ## 记录什么
 
-记的是 ``command`` 与 ``args`` 的指纹，不是服务器名。改一个参数就等于换了一个程序
-——``npx foo`` 与 ``npx foo --allow-write-everything`` 不是同一件事，名字相同也不该
-沿用上次的信任。
+stdio 记 ``command`` 与 ``args`` 的指纹；HTTP 记 ``url`` 与全部请求头。改一个参数
+就等于换了一个程序——``npx foo`` 与 ``npx foo --allow-write-everything`` 不是同一
+件事，名字相同也不该沿用上次的信任。请求头里可能有租户标识，换租户等于换了服务。
+
+stdio 的指纹构成保持不变：升级不该让用户已有的信任记录全部失效。
 
 ```json
 {"servers": {"filesystem": {"fingerprint": "…", "trusted_at": "2026-11-14T12:00:00+08:00"}}}
@@ -52,8 +56,13 @@ class TrustRecord:
 
 
 def server_fingerprint(server: McpServerConfig) -> str:
-    """命令与参数的指纹。加入 ``cwd``：同一个命令在另一个目录下是另一个程序。"""
-    payload = "\0".join((server.command, *server.args, server.cwd or ""))
+    """连接目标的指纹：stdio 看命令与参数，HTTP 看地址与请求头。"""
+    if server.transport == "http":
+        headers = "\0".join(f"{key}:{value}" for key, value in sorted(server.headers.items()))
+        payload = "\0".join(("http", server.url or "", headers))
+    else:
+        # 这一段的构成不要改动：改了会让升级前写下的信任记录全部失效。
+        payload = "\0".join((server.command or "", *server.args, server.cwd or ""))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -116,10 +125,14 @@ def remember(records: dict[str, TrustRecord], server: McpServerConfig) -> TrustR
 
 
 def risk_notice(server: McpServerConfig) -> str:
-    """连接前的风险说明。写清「不受沙箱保护」与将要执行的确切命令。"""
-    argv = " ".join((server.command, *server.args))
+    """连接前的风险说明。写清来源与它拿到了什么。"""
+    if server.transport == "http":
+        return (
+            f"MCP 服务器 {server.name} 是一个远程服务（{server.url}），"
+            "它会收到本机的请求头（含 OAuth 令牌），并决定把哪些工具声明交给模型。"
+        )
     return (
-        f"MCP 服务器 {server.name} 是一个外部进程（{argv}），"
+        f"MCP 服务器 {server.name} 是一个外部进程（{server.endpoint}），"
         "它不经过操作系统沙箱，也不受本会话的权限规则约束。"
     )
 

@@ -442,8 +442,8 @@ def test_rpc_get_agents_reports_definitions_settings_and_tasks(
             assert rpc.close() == 0
 
 
-def test_default_tool_set_has_ten_tools_including_task() -> None:
+def test_default_tool_set_has_twelve_tools_including_task() -> None:
     from braid_coding_agent.tools import BUILTIN_TOOL_NAMES
 
     assert BUILTIN_TOOL_NAMES[-1] == "task"
-    assert len(BUILTIN_TOOL_NAMES) == 10
+    assert len(BUILTIN_TOOL_NAMES) == 12

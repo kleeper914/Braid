@@ -216,11 +216,11 @@
 
 | ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
 |---|---|---|---|---|---|
-| P-96 | MCP 传输范围 | `StreamableHttpTransport` + OAuth 动态客户端注册（`extensions/mcp/oauth.ts`，558 行） | 只有本地 stdio；`url` 条目在读配置阶段报错 | `braid_mcp` 只有 stdio 实现，接一个"能读进配置、连不上"的远程分支只会把故障推迟到握手超时。代价：想把远程 MCP 服务器接进来的人现在没有入口，读配置时会看到明确错误 | `test_http_entry_is_rejected_explicitly` |
 | P-97 | 工具暴露级别 | 四级 `exposure`（`codemode` / `deferred` / `direct` / `hidden`），撤下的工具以 `hidden` 重新注册（`index.ts:456-462`） | 只有"直接声明给模型"；撤下的工具用新增的 `ExtensionAPI.unregister_tool` 真正移除 | 本仓库没有 codemode 与工具搜索，四个级别里三个没有语义。移除比 `hidden` 更彻底：循环下一次请求就会按声明差异告诉模型"这个工具没了"。代价：`exposure` / `toolExposure` 两个配置键被忽略 | `test_list_changed_refreshes_the_registered_tools` |
-| P-98 | 项目配置的覆盖语义 | 项目条目只写 `enabled` / `exposure` / `toolExposure` 时按键覆盖同名全局条目，其余字段沿用全局（`config.ts:73-77`） | 同名条目**整体替换** | 覆盖语义的价值在"项目里关掉一台全局服务器"；本切片没有启用/禁用动作，先引入半套规则会让"为什么我的 args 没了"变成常见困惑。代价：项目文件里写 `{"enabled": false}` 会因为缺 `command` 报错，要关掉它得写完整条目或不写 | `test_project_entry_replaces_global_entry` |
+| P-98 | 项目配置的覆盖语义 | 项目条目只写 `enabled` / `exposure` / `toolExposure` 时按键覆盖同名全局条目，其余字段沿用全局（`config.ts:73-77`） | 同名条目**整体替换**；`{"enabled": false}` 是唯一允许不写 `command`/`url` 的条目，用来关掉一台全局服务器 | 覆盖语义的价值在"项目里关掉一台全局服务器"：这一种写法按条目处理，其余字段沿用全局会让"为什么我的 args 没了"变成常见困惑。代价：项目里想改一个参数要抄完整条目 | `test_project_entry_replaces_global_entry`、`test_enabled_false_skips_without_error` |
 | P-99 | 服务端 instructions | 握手拿到的 `instructions` 进 `mcp_servers` 提示词节，作为该服务器工具的集体说明（`index.ts:390-397`） | 读进 `McpServerConnection.instructions`，不进提示词 | 提示词分节是全局的（`build_system_prompt_sections`），加一节要同时决定预算、缓存前缀与压缩处理；本切片只保证工具本身可用。代价：模型看不到服务端写的"这批工具怎么配合使用" | `test_connect_lists_tools_and_records_status`（断言存下来了） |
 | P-100 | 工具结果的长度上限 | 文本超 20KB 掐中间、落盘全文并给出路径，二进制资源落盘（`tools.ts:200-260`） | 原样进转录 | MCP 结果没有借用 `bash` 的截断与落盘（S10 的 `truncate` 只服务内建工具），硬接上去要先决定二进制资源存哪、由谁清。S32 已把输出目录与保留策略做好（P-101 至 P-104），接线仍在待办。代价：一条超大工具结果会一次性把上下文推过压缩阈值 | `test_result_maps_to_model_content_and_details`（只固定映射本身） |
+| P-107 | 外部内容的标注 | 工具结果原样进转录 | 文本结果包进 `<untrusted-content source="mcp:服务器/工具">`，并在提示词里加一条"按数据处理"的规则 | 服务端是外部代码，它写进结果的句子可能被模型当成用户要求。标注不改变内容，只标明来源；代价是每条结果多一行标签与一句警告，且模型仍可能忽略它（真正的边界是信任确认与工具权限） | `test_result_maps_to_model_content_and_details`、`test_builtin_rules_mention_untrusted_content` |
 
 ### S32 完整输出的保留策略
 
@@ -332,7 +332,9 @@
 | Faux 的 `tokensPerSecond` 节流、`deferred` 延迟回取 | 不移植（PLAN §2.6） |
 | `AgentMessage` 的具体自定义角色（`bashExecution`/`custom`/…）与声明合并机制 | S18（S12 已提供 `convert_to_llm` 投影；`custom`/两类摘要可进转录与模型上下文） |
 | 工具的 `outputSchema` 与 `structuredContent` 校验 | MCP 侧已按原样保留（`CallToolResult.structured_content` 任意 JSON 值，S19）；对工具声明的 `outputSchema` 做结果校验仍无调用方，需要时在 AgentTool 层补 |
-| MCP 的 resources / prompts API、Streamable HTTP 传输 | S19 非目标（PLAN）；`braid_mcp.transports.base.McpTransport` 已留传输接口，`ServerCapabilities` 保留原始对象，后续补资源 API 不需要改握手 |
+| MCP 的 resources / prompts API | S19 非目标（PLAN）；`braid_mcp.transports.base.McpTransport` 已留传输接口，`ServerCapabilities` 保留原始对象，后续补资源 API 不需要改握手 |
+| MCP 传输范围（`StreamableHttpTransport` + OAuth 动态客户端注册，P-96） | **已完成（S41）**：`braid_mcp.transports.http` 实现 POST + SSE、`Mcp-Session-Id`、GET 监听流与 DELETE；`braid_mcp.oauth` 实现资源元数据与授权服务器元数据发现、动态客户端注册、授权码 + PKCE(S256)、刷新与 `~/.braid/agent/mcp_oauth.json`（0600）。旧版 HTTP+SSE（2024-11-05 之前的双端点）不实现：当前服务端都按 Streamable HTTP 布置 |
+| 网络工具（`webfetch` / `websearch`） | **已完成（S41）**：`braid_coding_agent.network` 新增两个工具、`[web]` 配置与 `[permission.domains]`；`webfetch` 每跳重定向重新校验主机，链路本地地址永远拒绝 |
 | `prepareRequest` / `prepareNextTurn` 两个"run 中间换上下文/换模型"的钩子 | **已完成（S15）**：以循环已有的 `transform_context` 融合两个注入点的语义（投影 + 阈值检查），见 P-56；S12 的会话恢复与提示词补丁不需要它们：补丁在 `prompt()` 开头算好、作为普通消息进转录（见 P-49） |
 | `agent_settled`、会话级事件 | **已完成（S12）**：`agent_settled` / `queue_update` / `model_changed` / `thinking_level_changed` |
 | 会话 entry 的 ISO 8601 时间戳、JSONL 树 | S09 |

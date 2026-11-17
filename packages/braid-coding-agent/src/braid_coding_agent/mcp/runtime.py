@@ -30,6 +30,12 @@ idle ──connect()──► connecting ──成功──► connected
 ``mcp__<server>__<tool>``，非 ``[A-Za-z0-9_]`` 的字符替换成 ``_``，超过 64 字符
 （各家 Provider 的硬上限）时截断并加 8 位哈希后缀。名字一旦定下就不再变化：
 模型可能在下一回合按旧名字调用，改名等于让那条调用凭空失败。
+
+## 结果不可信
+
+MCP 服务端是外部代码，它返回的正文用 ``<untrusted-content>`` 包起来（见
+:mod:`braid_coding_agent.untrusted`）。标注不改变内容，只标明来源；真正的边界是
+连接前的信任确认与工具调用时没有额外的放行规则。
 """
 
 from __future__ import annotations
@@ -49,16 +55,23 @@ from braid_ai.cancel import CancelToken
 from braid_ai.types import ImageContent, JsonValue, TextContent
 from braid_coding_agent.extensions import ExtensionAPI
 from braid_coding_agent.mcp.config import McpServerConfig
+from braid_coding_agent.untrusted import wrap_untrusted
 from braid_mcp import (
     CallToolResult,
     McpClient,
     McpClientOptions,
     McpRequestOptions,
+    McpSessionExpiredError,
     McpTool,
+    McpTransport,
+    OAuthTokenProvider,
     Root,
     StdioTransport,
     StdioTransportOptions,
+    StreamableHttpTransport,
+    StreamableHttpTransportOptions,
     to_llm_content,
+    token_store,
 )
 
 logger = logging.getLogger(__name__)
@@ -70,8 +83,8 @@ TOOL_NAME_PREFIX = "mcp__"
 #: Provider 侧工具名长度上限（OpenAI 兼容端点与 Anthropic 都是 64）。
 MAX_TOOL_NAME_LENGTH = 64
 #: 工具描述的长度上限。外部服务器可以用一段十万字的描述占满上下文，
-#: 而描述对模型的价值在前一千字之内。
-MAX_TOOL_DESCRIPTION_CHARS = 1_024
+#: 而描述对模型的价值在前两千字之内。
+MAX_TOOL_DESCRIPTION_CHARS = 2_048
 #: 服务端工具列表变化时发的通知方法名。
 TOOLS_LIST_CHANGED = "notifications/tools/list_changed"
 
@@ -86,6 +99,8 @@ class McpServerStatus:
 
     name: str
     state: McpServerState
+    #: ``stdio`` 或 ``http``，用于在 ``/mcp`` 里说清这条连接是什么形状。
+    transport: str = "stdio"
     tool_count: int = 0
     tools: list[str] = field(default_factory=list[str])
     #: 最近一次错误（连接失败、传输错误、调用失败）。成功连接与成功调用会清掉它。
@@ -119,9 +134,10 @@ class McpServerConnection:
     能显示它，下一次调用会重试：一个暂时起不来的服务器不该让 CLI 退不出去。
     """
 
-    def __init__(self, config: McpServerConfig, *, cwd: str) -> None:
+    def __init__(self, config: McpServerConfig, *, cwd: str, agent_dir: Path) -> None:
         self.config = config
         self._cwd = cwd
+        self._agent_dir = agent_dir
         self._client: McpClient | None = None
         self._state: McpServerState = "idle"
         self._error: str | None = None
@@ -183,7 +199,8 @@ class McpServerConnection:
             except Exception as exc:
                 # 握手失败时连接已经被客户端自己关掉；stderr 里是"为什么不理我"。
                 self._state = "failed"
-                self._error = _with_stderr(_describe(exc), transport.stderr.strip())
+                stderr = transport.stderr.strip() if isinstance(transport, StdioTransport) else ""
+                self._error = _with_stderr(_describe(exc), stderr)
                 return
             client.on_close(lambda: self._on_transport_closed(client))
             client.on_notification(TOOLS_LIST_CHANGED, self._on_tools_list_changed)
@@ -209,10 +226,19 @@ class McpServerConnection:
         """调用一个工具。取消令牌直接交给 MCP 客户端——它按 20ms 轮询。
 
         连接不在了就先重连：会话刚被 ``/clear`` 换掉、服务端重启过，这两种情况
-        都会让工具仍然注册着但连接已经关闭。
+        都会让工具仍然注册着但连接已经关闭。服务端不认会话（HTTP 404 + 会话头）时
+        按规范重新握手并重试一次——远端回收会话是正常运维动作，不该变成一次工具失败。
         """
         client = await self._require_client()
         try:
+            return await client.call_tool(
+                tool,
+                arguments,
+                McpRequestOptions(timeout_ms=self.config.timeout_ms, cancel=signal),
+            )
+        except McpSessionExpiredError:
+            await self.close()
+            client = await self._require_client()
             return await client.call_tool(
                 tool,
                 arguments,
@@ -247,10 +273,27 @@ class McpServerConnection:
 
     # --------------------------------------------------------------- 内部
 
-    def _create_transport(self) -> StdioTransport:
+    def _create_transport(self) -> McpTransport:
+        """按配置造一条传输。HTTP 的 OAuth 令牌来源每次请求前重新求值。"""
+        if self.config.transport == "http":
+            url = self.config.url
+            assert url is not None
+            auth = (
+                OAuthTokenProvider(token_store(self._agent_dir), self.config.name)
+                if self.config.oauth is not None
+                else None
+            )
+            return StreamableHttpTransport(
+                StreamableHttpTransportOptions(
+                    url=url,
+                    headers=dict(self.config.headers),
+                    timeout_ms=self.config.timeout_ms,
+                    auth=auth,
+                )
+            )
         return StdioTransport(
             StdioTransportOptions(
-                command=os.path.expanduser(self.config.command),
+                command=os.path.expanduser(self.config.command or ""),
                 args=[os.path.expanduser(arg) for arg in self.config.args],
                 cwd=self._resolve_cwd(),
                 env=dict(self.config.env),
@@ -313,8 +356,10 @@ class McpRuntime:
     #: 满足 :class:`~braid_coding_agent.extensions.api.Extension` 协议。
     name: str = MCP_EXTENSION_NAME
 
-    def __init__(self, configs: Sequence[McpServerConfig], *, cwd: str) -> None:
-        self._connections = [McpServerConnection(config, cwd=cwd) for config in configs]
+    def __init__(self, configs: Sequence[McpServerConfig], *, cwd: str, agent_dir: Path) -> None:
+        self._connections = [
+            McpServerConnection(config, cwd=cwd, agent_dir=agent_dir) for config in configs
+        ]
         self._api: ExtensionAPI | None = None
         #: 工具名 → 拥有者键（``server\0tool``）。名字一旦分配就不再变。
         self._owners: dict[str, str] = {}
@@ -335,6 +380,7 @@ class McpRuntime:
             McpServerStatus(
                 name=connection.name,
                 state=connection.state,
+                transport=connection.config.transport,
                 tool_count=len(connection.tools),
                 tools=[self.name_for(connection.name, tool.name) for tool in connection.tools],
                 error=connection.error,
@@ -434,7 +480,12 @@ def _build_agent_tool(connection: McpServerConnection, tool: McpTool, name: str)
     ) -> AgentToolResult:
         del tool_call_id, on_update
         result = await connection.call_tool(tool.name, dict(args), signal)
-        content: list[TextContent | ImageContent] = list(to_llm_content(result))
+        content: list[TextContent | ImageContent] = [
+            TextContent(text=wrap_untrusted(f"mcp:{connection.name}/{tool.name}", block.text))
+            if isinstance(block, TextContent)
+            else block
+            for block in to_llm_content(result)
+        ]
         if result.is_error and not content:
             content = [TextContent(text=f"MCP 工具 {connection.name}/{tool.name} 返回了错误")]
         return AgentToolResult(

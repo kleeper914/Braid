@@ -222,6 +222,7 @@ def _mcp_status_to_wire(status: McpServerStatus) -> JsonRecord:
     """
     record: JsonRecord = {
         "name": status.name,
+        "transport": status.transport,
         "state": status.state,
         "toolCount": status.tool_count,
         "tools": list(status.tools),
