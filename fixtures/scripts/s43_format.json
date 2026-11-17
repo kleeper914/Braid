@@ -1,0 +1,13 @@
+{
+  "description": "S43 格式化：模型对 notes.txt 调用 format，再回答",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        { "id": "call_format_1", "name": "format", "arguments": { "path": "notes.txt" } }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "格式化完成。", "stop_reason": "stop" }
+  ]
+}

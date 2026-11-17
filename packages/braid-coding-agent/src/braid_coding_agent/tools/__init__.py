@@ -1,6 +1,6 @@
 """编码工具集：``read`` / ``write`` / ``edit`` / ``bash`` / ``grep`` / ``find`` / ``ls``，
-外加网络工具 ``webfetch`` / ``websearch`` 与三个会话级工具 ``update_plan`` /
-``question`` / ``task``。
+外加网络工具 ``webfetch`` / ``websearch``、三个会话级工具 ``update_plan`` /
+``question`` / ``task``，以及三个工程能力工具 ``lsp`` / ``verify`` / ``format``。
 
 **工具是工厂函数，不是一个全局单例**。理由有三条：
 
@@ -26,6 +26,9 @@
 | :mod:`.question` | ``question``：向用户发起结构化提问 |
 | :mod:`~braid_coding_agent.subagents` | ``task``：派生独立会话（工厂在 ``subagents/runtime.py``） |
 | :mod:`~braid_coding_agent.network` | ``webfetch`` / ``websearch``：抓网页与搜索 |
+| :mod:`~braid_coding_agent.lsp` | ``lsp``：诊断、定义、引用与符号 |
+| :mod:`~braid_coding_agent.verify` | ``verify``：按配置顺序跑项目检查 |
+| :mod:`~braid_coding_agent.formatting` | ``format``：按扩展名跑项目格式化命令 |
 
 ## ``tool_declarations``
 
@@ -84,6 +87,14 @@ from braid_coding_agent.tools.plan import (
     UPDATE_PLAN_PARAMETERS,
     create_update_plan_tool,
 )
+from braid_coding_agent.tools.prompt_notes import (
+    FORMAT_GUIDELINES,
+    FORMAT_SNIPPET,
+    LSP_GUIDELINES,
+    LSP_SNIPPET,
+    VERIFY_GUIDELINES,
+    VERIFY_SNIPPET,
+)
 from braid_coding_agent.tools.question import (
     QUESTION_PARAMETERS,
     create_question_tool,
@@ -112,6 +123,15 @@ TASK_TOOL_NAMES: tuple[str, ...] = (TASK_TOOL_NAME,)
 #: 按需加载技能正文的工具。与 ``read`` 分工：``skill`` 按名字查清单并做权限预检。
 SKILL_TOOL_NAMES: tuple[str, ...] = ("skill",)
 
+#: 语言服务器。只读（不写工作区、不改文件），权限上按只读工具处理。
+LSP_TOOL_NAMES: tuple[str, ...] = ("lsp",)
+
+#: 验证命令。会执行外部程序，权限上按命令执行工具处理。
+VERIFY_TOOL_NAMES: tuple[str, ...] = ("verify",)
+
+#: 格式化命令。会改写文件，权限上按写工具处理。
+FORMAT_TOOL_NAMES: tuple[str, ...] = ("format",)
+
 #: 全部内建工具。``--tools`` 校验与默认选择都用它。``skill`` 排在 ``task`` 之前，
 #: 保持 "最后一个内建工具是 task" 这一既有断言成立。
 BUILTIN_TOOL_NAMES: tuple[str, ...] = (
@@ -119,6 +139,9 @@ BUILTIN_TOOL_NAMES: tuple[str, ...] = (
     *NETWORK_TOOL_NAMES,
     *PLAN_TOOL_NAMES,
     *SKILL_TOOL_NAMES,
+    *LSP_TOOL_NAMES,
+    *VERIFY_TOOL_NAMES,
+    *FORMAT_TOOL_NAMES,
     *TASK_TOOL_NAMES,
 )
 
@@ -136,6 +159,9 @@ PROMPT_SNIPPETS: dict[str, str] = {
     "update_plan": _plan_tool.PROMPT_SNIPPET,
     "question": _question_tool.PROMPT_SNIPPET,
     "skill": "Load a named skill's full instructions into context on demand",
+    "lsp": LSP_SNIPPET,
+    "verify": VERIFY_SNIPPET,
+    "format": FORMAT_SNIPPET,
     TASK_TOOL_NAME: TASK_PROMPT_SNIPPET,
 }
 
@@ -156,6 +182,9 @@ PROMPT_GUIDELINES: dict[str, tuple[str, ...]] = {
         "When a skill's description matches the task, load its full instructions with the "
         "skill tool before proceeding; use /skills to see the list",
     ),
+    "lsp": LSP_GUIDELINES,
+    "verify": VERIFY_GUIDELINES,
+    "format": FORMAT_GUIDELINES,
     TASK_TOOL_NAME: TASK_PROMPT_GUIDELINES,
 }
 
@@ -212,7 +241,9 @@ __all__ = [
     "EDIT_PARAMETERS",
     "ENCODING_TOOL_NAMES",
     "FIND_PARAMETERS",
+    "FORMAT_TOOL_NAMES",
     "GREP_PARAMETERS",
+    "LSP_TOOL_NAMES",
     "LS_PARAMETERS",
     "NETWORK_TOOL_NAMES",
     "PLAN_TOOL_NAMES",
@@ -223,6 +254,7 @@ __all__ = [
     "SKILL_TOOL_NAMES",
     "TASK_TOOL_NAMES",
     "UPDATE_PLAN_PARAMETERS",
+    "VERIFY_TOOL_NAMES",
     "WEBFETCH_PARAMETERS",
     "WEBSEARCH_PARAMETERS",
     "WRITE_PARAMETERS",

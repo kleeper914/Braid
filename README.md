@@ -360,7 +360,7 @@ flowchart LR
 |---|---|---|
 | `braid-ai` | 模型边界：消息协议与 wire 映射、事件流、faux / OpenAI 兼容 Provider、模型注册与凭证解析链、重试与溢出分类、工具参数校验 | 无内部依赖 |
 | `braid-agent` | Agent 内核：回合状态机、工具闭环（预检 / 并发 / 钩子）、有状态 Agent（订阅、steer / follow_up / abort / wait_for_idle） | braid-ai |
-| `braid-coding-agent` | 产品组装：JSONL 会话树、七个编码工具与两个网络工具、系统提示词分节、AgentSession、命令行四模式、上下文压缩、扩展运行时、MCP 接入 | braid-ai, braid-agent, braid-mcp |
+| `braid-coding-agent` | 产品组装：JSONL 会话树、七个编码工具、两个网络工具、`lsp` / `verify` / `format`、系统提示词分节、AgentSession、命令行四模式、上下文压缩、扩展运行时、MCP 接入 | braid-ai, braid-agent, braid-mcp |
 | `braid-mcp` | MCP 客户端：JSON-RPC 2.0、握手、工具发现与调用、stdio 与 Streamable HTTP 传输、OAuth 令牌链、结果到 LLM 内容块的映射 | braid-ai |
 | `braid-tui` | 差分渲染终端 UI：宽度 / 换行 / 截断（ANSI 感知）、行 diff 渲染器、Text / Input / Loader / ScrollView / Container | 无（纯标准库） |
 
@@ -373,7 +373,7 @@ flowchart LR
 | S34 / S35（已完成） | 配置层级、模型目录、项目规则与 `/init` |
 | S36 / S37 / S38（已完成） | 权限引擎与运行模式、操作系统沙箱与网络边界、检查点与撤销 |
 | S39（已完成）/ S40（已完成） | 计划与任务清单、澄清工具；子代理与工作树 |
-| S41（已完成）/ S42 / S43 | MCP 与网络工具完整接入；Skills 发现与加载、LSP 与验证闭环 |
+| S41（已完成）/ S42（已完成）/ S43（已完成） | MCP 与网络工具完整接入；Skills 发现与加载；LSP、格式化与验证闭环 |
 | S44 / S45 | TUI 产品化、HTTP 服务与 Python SDK |
 | S46 / S47 / S48 | 可观测性与审计、行为评测集、安装入口与发布 |
 
@@ -396,6 +396,8 @@ uv run --env-file .env python examples/s20_tui.py --model deepseek/deepseek-chat
 `bash` 等工具执行前先经过 S36 权限引擎的规则与运行模式判定，再由 S37 沙箱决定「放行之后最多能做到什么」：`--sandbox workspace-write` 用 macOS Seatbelt / Linux bubblewrap 把写权限限制在工作区与临时目录，`--sandbox network-only` 只用本地出口代理按域名过滤。默认 `off`，沙箱要求后端可用，探测失败时进程拒绝启动而不是静默降级。设计与取舍见 [操作系统沙箱与网络边界](./docs/user_docs/os-sandbox.md)。
 
 文件改动由 S38 的检查点兜住：每个会话在 `<会话目录>/<会话 id>/snapshots` 下有一个影子 git 仓库（`GIT_DIR` 指它、`GIT_WORK_TREE` 指工作目录，用户的 `.git` 完全不动），每个用户回合记录前后两棵内容树，`write` / `edit` 之前另外记一份文件前像——`.gitignore` 里的文件靠它才能还原。`/undo` 恢复上一回合的改动，`/redo` 重新应用被撤销的回合，`/diff` 看本次会话改了什么，`/commit`、`/worktree`、`/git branch` 操作的是用户自己的仓库。快照按内容寻址去重，符号链接、硬链接与 2MB 以上的文件跳过并在 `/status` 里列出。设计与取舍见 [检查点、撤销与 Git 集成](./docs/user_docs/checkpoints-and-undo.md)。
+
+S43 把"改完怎么知道对不对"接成闭环：`lsp` 工具按扩展名路由到配置里的语言服务器（诊断、定义、引用、符号四个动作，行列 1 基），`verify` 按 `[[verify.commands]]` 的顺序跑 lint / 类型 / 测试并汇总退出码与输出尾部，连续三次失败后第四次调用直接拒绝并结束本次 run，`format` 按扩展名跑项目自己的格式化命令。三者都是**配置驱动**：没有 `[lsp.*]` / `[[verify.commands]]` / `[format.commands]` 就不创建对应工具，模型看不到一个没有实现可用途的入口。设计与取舍见 [LSP、格式化与验证闭环](./docs/user_docs/braid-lsp-and-verification.md)。
 
 ## 仓库结构
 

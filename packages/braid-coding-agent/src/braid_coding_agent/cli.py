@@ -241,6 +241,8 @@ from braid_coding_agent.config import (
 from braid_coding_agent.credentials import Credentials
 from braid_coding_agent.discovery import merge_cached, refresh_catalog
 from braid_coding_agent.extensions import ExtensionError, ExtensionLoadError, ExtensionRunner
+from braid_coding_agent.formatting import create_format_tool
+from braid_coding_agent.lsp import LspManager, create_lsp_tool
 from braid_coding_agent.mcp import McpRuntime, load_mcp_config
 from braid_coding_agent.mcp.config import McpServerConfig
 from braid_coding_agent.mcp.trust import (
@@ -303,16 +305,21 @@ from braid_coding_agent.subagents.settings import SubagentSpec, clamp_permission
 from braid_coding_agent.tools import (
     BUILTIN_TOOL_NAMES,
     ENCODING_TOOL_NAMES,
+    FORMAT_TOOL_NAMES,
+    LSP_TOOL_NAMES,
     NETWORK_TOOL_NAMES,
     PROMPT_GUIDELINES,
     PROMPT_SNIPPETS,
     TASK_TOOL_NAMES,
+    VERIFY_TOOL_NAMES,
     ToolOutputStore,
     create_encoding_tools,
     create_network_tools,
     create_question_tool,
     create_update_plan_tool,
 )
+from braid_coding_agent.tools.operations import LocalShellOperations, ShellOperations
+from braid_coding_agent.verify import VerifyRunner, create_verify_tool
 
 APP_NAME = "braid"
 USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
@@ -1223,7 +1230,14 @@ async def run_cli(argv: Sequence[str]) -> int:
         agent_definitions = load_definitions(
             agent_dir=_agent_dir(),
             cwd=cwd,
-            known_tools=(*ENCODING_TOOL_NAMES, *NETWORK_TOOL_NAMES, *TASK_TOOL_NAMES),
+            known_tools=(
+                *ENCODING_TOOL_NAMES,
+                *NETWORK_TOOL_NAMES,
+                *LSP_TOOL_NAMES,
+                *VERIFY_TOOL_NAMES,
+                *FORMAT_TOOL_NAMES,
+                *TASK_TOOL_NAMES,
+            ),
         )
     except DefinitionError as exc:
         raise CliError(str(exc)) from exc
@@ -1313,6 +1327,10 @@ async def run_cli(argv: Sequence[str]) -> int:
             file=sys.stderr,
         )
         checkpointing = False
+
+    # ---- 语言服务器：进程内共享一份，按扩展名路由、按根复用、第一次用到才启动。
+    # 没有配置 ``[lsp.*]`` 时它什么也不做，``lsp`` 工具也不会出现。
+    lsp_manager = LspManager(config.lsp, cwd=cwd)
 
     # ---- 恢复的会话要先打开：它记录的模型是"这次该用哪个"的最后一条依据。
     # 顺序是 --model → 会话记录 → 配置默认 → faux：命令行最优先，会话记录压过配置默认，
@@ -1500,6 +1518,23 @@ async def run_cli(argv: Sequence[str]) -> int:
             # 技能工具只属于主会话：清单在提示词里，正文由模型按名字按需加载。
             if spec is None and "skill" in allowed and skills_loader.documents:
                 tools.append(create_skill_tool(skills_loader, permission_engine, cwd=session_cwd))
+            # 工程能力三件套：语言服务器、验证与格式化。三者都只在配置齐备时出现——
+            # 一个没有服务器可用的 ``lsp`` 工具只会让模型反复尝试同一件做不成的事。
+            # 命令类工具与 ``bash`` 走同一条执行路径：沙箱开启时同样受边界约束。
+            shell: ShellOperations = (
+                sandbox_operations if sandbox_operations is not None else LocalShellOperations()
+            )
+            if "lsp" in allowed and config.lsp.has_servers:
+                tools.append(create_lsp_tool(lsp_manager, cwd=session_cwd))
+            if "format" in allowed and config.format.has_commands:
+                tools.append(create_format_tool(config.format, cwd=session_cwd, shell=shell))
+            verify_runner = (
+                VerifyRunner(config.verify, cwd=session_cwd, shell=shell)
+                if "verify" in allowed and config.verify.has_commands
+                else None
+            )
+            if verify_runner is not None:
+                tools.append(create_verify_tool(verify_runner))
             # 主会话遵守 --tools 白名单；子会话由嵌套深度决定是否还能派生。
             # 到达上限的会话连工具声明都没有，模型不会白试一次。
             if depth < config.subagents.max_depth and (spec is not None or "task" in allowed):
@@ -1518,14 +1553,17 @@ async def run_cli(argv: Sequence[str]) -> int:
                 if spec is None and checkpointing and target.is_persisted()
                 else None
             )
+            # 提示词只列真的创建出来的工具。``--tools`` 白名单里的名字决定了顺序，
+            # 但"配置了 lsp 却没有服务器"这类情况不该在提示词里留下一个空工具。
+            created = [name for name in allowed if any(tool.name == name for tool in tools)]
             builder = PromptBuilder(
                 cwd=session_cwd,
                 tools=tools,
                 tool_snippets={
-                    name: PROMPT_SNIPPETS[name] for name in allowed if name in PROMPT_SNIPPETS
+                    name: PROMPT_SNIPPETS[name] for name in created if name in PROMPT_SNIPPETS
                 },
                 tool_guidelines={
-                    name: PROMPT_GUIDELINES[name] for name in allowed if name in PROMPT_GUIDELINES
+                    name: PROMPT_GUIDELINES[name] for name in created if name in PROMPT_GUIDELINES
                 },
                 context_files=context_files,
                 skills=skills_loader.prompt_skills() if spec is None else (),
@@ -1574,6 +1612,7 @@ async def run_cli(argv: Sequence[str]) -> int:
                 sandbox=sandbox_operations,
                 checkpoints=checkpoints,
                 plan=plan_store,
+                verify=None if verify_runner is None else verify_runner.budget,
             )
             owner.session = session
             runtime.bind(owner)
@@ -1732,6 +1771,8 @@ async def run_cli(argv: Sequence[str]) -> int:
             # 后台子代理要写自己的会话文件与工作树；进程退出前等齐它们，
             # 顺序排在关沙箱与关 MCP 之前，否则它们手里的资源会先被收走。
             await subagent_runtime.wait_background()
+        # 语言服务器是子进程：先关它，再关沙箱代理与 MCP 服务端。
+        await lsp_manager.close()
         if mcp_runtime is not None:
             await mcp_runtime.close()
         if sandbox_operations is not None:

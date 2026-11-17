@@ -251,6 +251,27 @@ def truncate_tail(
     )
 
 
+def clip_tail(
+    content: str,
+    *,
+    max_lines: int = DEFAULT_MAX_LINES,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+) -> str:
+    """把一段命令输出收成尾部若干行，并在开头注明丢了多少。
+
+    ``verify`` 与 ``format`` 都需要"给模型看一小段命令输出"。截断本身由
+    :func:`truncate_tail` 做，这里只负责补那句"你看到的是最后 N 行"——
+    两个工具各写一遍，注明的措辞迟早会不一致。
+    """
+    result = truncate_tail(content, max_lines=max_lines, max_bytes=max_bytes)
+    if not result.truncated:
+        return result.content
+    return (
+        f"[... showing the last {result.output_lines} lines of {result.total_lines} ...]\n"
+        f"{result.content}"
+    )
+
+
 def truncate_string_to_bytes_from_end(text: str, max_bytes: int) -> str:
     """从尾部截到不超过 ``max_bytes`` 个 UTF-8 字节，且不切开字符。"""
     if byte_length(text) <= max_bytes:
@@ -284,6 +305,7 @@ __all__ = [
     "TruncatedBy",
     "TruncationResult",
     "byte_length",
+    "clip_tail",
     "format_size",
     "split_lines_for_counting",
     "truncate_head",

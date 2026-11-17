@@ -124,7 +124,7 @@ max_turns = 12
 |---|---|---|
 | `name` | 是 | 小写字母、数字、下划线、连字符；`task` 工具按它查表 |
 | `description` | 是 | 一句话用途，出现在 `/agents` 与工具描述里 |
-| `tools` | 是 | 工具白名单，取值限于七个编码工具加 `task` |
+| `tools` | 是 | 工具白名单，取值限于内建工具名（七个编码工具、两个网络工具、`lsp`、`verify`、`format`、`skill`、`task`） |
 | `permission_mode` | 是 | `read-only` / `plan` / `accept-edits` / `full` |
 | `model` | 否 | `provider/模型 id`；省略时继承父会话模型 |
 | `max_turns` | 否 | 子代理的回合上限，缺省 20 |
@@ -140,7 +140,7 @@ max_turns = 12
 | `explore` | `read`、`grep`、`find`、`ls` | `read-only` | 16 |
 | `general` | 七个编码工具 | `full` | 24 |
 
-这与 Claude Code 的 Explore（"read-only tools; Write and Edit are denied"）和 general-purpose（"every tool available to subagents"）、OpenCode 的 Explore 与 General 是同一组分工。OpenCode 还写明 General "cannot launch more subagents"，对应本仓库的深度闸门。
+这与 Claude Code 的 Explore（"read-only tools; Write and Edit are denied"）和 general-purpose（"every tool available to subagents"）、OpenCode 的 Explore 与 General 是同一组分工。OpenCode 还写明 General "cannot launch more subagents"，对应本仓库的深度闸门。内置定义只列编码工具；`lsp`、`verify`、`format` 也可以在自定义定义里写进 `tools`，但前提是本次运行的配置真的启用了它们（没配置时工具不会被创建，子代理拿到的是"工具不存在"）。
 
 ---
 

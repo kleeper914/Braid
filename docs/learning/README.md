@@ -58,6 +58,7 @@
 | 050 | [/plan 带目标：一次只读规划请求的临时模式切换](./050-plan-command-with-goal.md) | /plan 修复 | 完成 |
 | 051 | [MCP 远程传输与网络工具：把外部能力接成可审计的工具](./051-mcp-http-and-network-tools.md) | S41 | 完成 |
 | 052 | [Skills 发现与加载：让重复工作流变成模型按需读取的说明](./052-skills-discovery-and-loading.md) | S42 | 完成 |
+| 053 | [LSP、格式化与验证闭环：让模型拿到编译器的判定](./053-lsp-format-and-verification-loop.md) | S43 | 完成 |
 
 相关文档：
 

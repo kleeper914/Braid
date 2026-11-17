@@ -125,6 +125,7 @@ from braid_coding_agent.session.status import (
 )
 from braid_coding_agent.skills.loader import SkillDocument, SkillsLoader, check_skill_access
 from braid_coding_agent.tools.output_store import ToolOutputStore
+from braid_coding_agent.verify.runner import VerifyBudget
 
 if TYPE_CHECKING:
     # 配置层在导入期会反向拉进本包（config → compaction.prepare → session 包），
@@ -662,6 +663,8 @@ class AgentSession:
     :param checkpoints: 文件检查点。给了就启用三件事：``write`` / ``edit`` 执行前
         记下目标文件内容，``bash`` 前后记工作区状态，每次 run 的边界开合一个回合。
         它排在权限判定之后、扩展之前：被拒绝的调用不该产生任何快照。
+    :param verify: ``verify`` 工具的连续失败预算。每次用户回合开始时清零——
+        "连续三次验证失败就停"是同一个任务的约束，换个新任务不该带着旧账。
     """
 
     def __init__(
@@ -686,6 +689,7 @@ class AgentSession:
         sandbox: SandboxOperations | None = None,
         checkpoints: CheckpointStore | None = None,
         plan: PlanStore | None = None,
+        verify: VerifyBudget | None = None,
     ) -> None:
         self._agent = agent
         self._session = session
@@ -711,6 +715,8 @@ class AgentSession:
         self._checkpoints = checkpoints
         #: 计划状态。``None`` 表示这次运行没有 ``update_plan`` 工具，也就没有事件。
         self._plan = plan
+        #: 验证工具的连续失败预算。``None`` 表示本次运行没有 ``verify`` 工具。
+        self._verify = verify
         #: 已经通知过界面的计划版本。构造时取当前版本：``/resume`` 恢复出的旧计划
         #: 不该再发一次"新计划"事件。
         self._plan_notified_revision = plan.state.revision if plan is not None else 0
@@ -807,6 +813,14 @@ class AgentSession:
     def plan(self) -> PlanStore | None:
         """当前会话的计划。``None`` 表示这次运行没有装配 ``update_plan``。"""
         return self._plan
+
+    @property
+    def verify_budget(self) -> VerifyBudget | None:
+        """``verify`` 工具的连续失败预算。``None`` 表示本次运行没有 ``verify``。
+
+        ``/status`` 与测试按它读"这一轮已经连续失败几次"。
+        """
+        return self._verify
 
     @property
     def model(self) -> Model:
@@ -1000,6 +1014,11 @@ class AgentSession:
             last_assistant = self._find_last_assistant_message()
             if last_assistant is not None:
                 await self._check_compaction(last_assistant, skip_aborted_check=False)
+
+        # 新的一次用户回合：验证失败预算重新给满。放在这里而不是 run 收尾，
+        # 是因为一次 run 内部的自动重试与压缩续跑都属于同一个任务。
+        if self._verify is not None:
+            self._verify.begin_turn()
 
         await self._run(await self._prepare_prompts(text, images))
 

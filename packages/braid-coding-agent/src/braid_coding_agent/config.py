@@ -65,6 +65,40 @@ cache_max_entries = 32
 timeout_seconds = 20
 allow_private_hosts = false
 
+[lsp.python]                       # 段名即服务器名，同时也是路由优先级
+command = ["pyright-langserver", "--stdio"]
+extensions = [".py", ".pyi"]
+language_id = "python"
+root_markers = ["pyproject.toml", "setup.cfg", ".git"]
+timeout_seconds = 15
+env = { PYTHONPATH = "src" }
+initialization_options = {}
+
+[verify]
+enabled = true
+timeout_seconds = 600
+fail_fast = false                  # true 时第一条失败就停
+max_consecutive_failures = 3
+
+[[verify.commands]]
+name = "lint"
+command = "uv run ruff check ."
+
+[[verify.commands]]
+name = "types"
+command = "uv run pyright"
+
+[[verify.commands]]
+name = "tests"
+command = "uv run pytest -q"
+
+[format]
+enabled = true
+timeout_seconds = 30
+
+[format.commands]
+".py" = ["ruff", "format", "{path}"]
+
 [providers.deepseek]
 base_url = "https://api.deepseek.com/v1"
 env_key = "DEEPSEEK_API_KEY"
@@ -104,6 +138,17 @@ cost_cache_read = 0.003
 Linux 的 ``bwrap``），"开箱就起不来"不该是默认体验。显式开启后，后端探测失败会让
 进程退出码 1：静默退回无沙箱执行会让用户以为自己在笼子里。字段语义见
 :mod:`braid_coding_agent.sandbox.policy`。
+
+``[lsp.<name>]`` / ``[verify]`` / ``[format]`` 是三个**可选**的工程能力，各自缺省为空：
+
+- 没有任何 ``[lsp.*]`` 就不装 ``lsp`` 工具，模型看不到一个没有服务器可用的工具；
+- 没有 ``[[verify.commands]]`` 就不装 ``verify`` 工具；
+- 没有 ``[format.commands]`` 就不装 ``format`` 工具。
+
+这样"没配置"与"配置了但不启动"是两种可见状态，而不是让模型对着空工具反复尝试。
+三段配置的形状分别在 :mod:`braid_coding_agent.lsp.settings`、
+:mod:`braid_coding_agent.verify.settings` 与 :mod:`braid_coding_agent.formatting.settings`
+里，本模块只负责读取与合并。
 
 ## 优先级
 
@@ -159,6 +204,18 @@ from braid_ai.types import JsonValue, ModelInput, ModelThinkingLevel
 from braid_ai.utils.clock import Clock
 from braid_coding_agent.checkpoint import CheckpointSettings
 from braid_coding_agent.compaction.prepare import CompactionSettings
+from braid_coding_agent.formatting.settings import (
+    DEFAULT_FORMAT_TIMEOUT_SECONDS,
+    PATH_PLACEHOLDER,
+    FormatSettings,
+)
+from braid_coding_agent.lsp.settings import (
+    DEFAULT_LSP_TIMEOUT_SECONDS,
+    LspServerSettings,
+    LspSettings,
+    merge_extensions,
+    normalize_extension,
+)
 from braid_coding_agent.network.settings import (
     MAX_FETCH_CHARS,
     MAX_SEARCH_RESULTS,
@@ -185,6 +242,12 @@ from braid_coding_agent.sandbox.policy import (
     dedupe_domains,
 )
 from braid_coding_agent.subagents.settings import MAX_ALLOWED_DEPTH, SubagentSettings
+from braid_coding_agent.verify.settings import (
+    DEFAULT_MAX_CONSECUTIVE_FAILURES,
+    DEFAULT_VERIFY_TIMEOUT_SECONDS,
+    VerifyCommand,
+    VerifySettings,
+)
 
 #: 全局配置文件（相对 ``~/.braid/agent``）。
 CONFIG_FILE_NAME = "config.toml"
@@ -268,6 +331,9 @@ _TOP_LEVEL_KEYS = frozenset(
         "checkpoint",
         "agents",
         "web",
+        "lsp",
+        "verify",
+        "format",
     }
 )
 _PROVIDER_KEYS = frozenset(
@@ -314,6 +380,24 @@ _PERMISSION_KEYS = frozenset(
     {"default", "mode", "approval_timeout_seconds", "tools", "bash", "paths", "domains"}
 )
 _PERMISSION_RULE_TABLES: tuple[str, ...] = ("tools", "bash", "paths", "domains")
+#: ``[lsp.<name>]`` 的字段。``command`` 与 ``extensions`` 是数组，整体替换。
+_LSP_KEYS = frozenset(
+    {
+        "command",
+        "extensions",
+        "language_id",
+        "root_markers",
+        "initialization_options",
+        "env",
+        "timeout_seconds",
+        "enabled",
+    }
+)
+_VERIFY_KEYS = frozenset(
+    {"enabled", "timeout_seconds", "fail_fast", "max_consecutive_failures", "commands"}
+)
+_VERIFY_COMMAND_KEYS = frozenset({"name", "command", "timeout_seconds"})
+_FORMAT_KEYS = frozenset({"enabled", "timeout_seconds", "commands"})
 #: ``[sandbox]`` 的字段。数组字段整体替换，标量逐字段覆盖。
 _SANDBOX_KEYS = frozenset(
     {
@@ -420,6 +504,12 @@ class AgentConfig:
     subagents: SubagentSettings = field(default_factory=SubagentSettings)
     #: 网络工具：搜索来源、抓取上限、缓存与私网开关。
     web: WebSettings = field(default_factory=WebSettings)
+    #: 语言服务器：按扩展名路由，懒启动。没有启用的服务器时不装配 ``lsp`` 工具。
+    lsp: LspSettings = field(default_factory=LspSettings)
+    #: 验证命令：顺序执行、汇总退出码。没有命令时不装配 ``verify`` 工具。
+    verify: VerifySettings = field(default_factory=VerifySettings)
+    #: 格式化命令：按扩展名分派。没有命令时不装配 ``format`` 工具。
+    format: FormatSettings = field(default_factory=FormatSettings)
 
     def provider_ids(self) -> list[str]:
         return [entry.id for entry in self.providers]
@@ -491,6 +581,42 @@ class _Defaults:
     thinking_source: str = BUILTIN_SOURCE
 
 
+@dataclass(slots=True)
+class _LspDraft:
+    """合并过程中的一台语言服务器。``None`` 表示"这份文件没写这个字段"。"""
+
+    name: str
+    source: str
+    command: tuple[str, ...] | None = None
+    extensions: tuple[str, ...] | None = None
+    language_id: str | None = None
+    root_markers: tuple[str, ...] | None = None
+    initialization_options: dict[str, JsonValue] | None = None
+    env: dict[str, str] | None = None
+    timeout_seconds: float | None = None
+    enabled: bool | None = None
+
+
+@dataclass(slots=True)
+class _VerifyDraft:
+    """``[verify]`` 的合并草稿。``commands`` 整体替换，不做逐条合并。"""
+
+    enabled: bool = True
+    timeout_seconds: float = DEFAULT_VERIFY_TIMEOUT_SECONDS
+    fail_fast: bool = False
+    max_consecutive_failures: int = DEFAULT_MAX_CONSECUTIVE_FAILURES
+    commands: tuple[VerifyCommand, ...] = ()
+
+
+@dataclass(slots=True)
+class _FormatDraft:
+    """``[format]`` 的合并草稿。``commands`` 按扩展名逐键合并。"""
+
+    enabled: bool = True
+    timeout_seconds: float = DEFAULT_FORMAT_TIMEOUT_SECONDS
+    commands: dict[str, tuple[str, ...]] = field(default_factory=dict[str, tuple[str, ...]])
+
+
 # ------------------------------------------------------------- 读取与合并
 
 
@@ -520,6 +646,9 @@ def load_config(
     checkpoint = CheckpointSettings()
     subagents = SubagentSettings()
     web = WebSettings()
+    lsp: dict[str, _LspDraft] = {}
+    verify = _VerifyDraft()
+    formatting = _FormatDraft()
     instructions: list[str] = []
     sources: list[str] = []
 
@@ -545,6 +674,9 @@ def load_config(
             checkpoint=checkpoint,
             subagents=subagents,
             web=web,
+            lsp=lsp,
+            verify=verify,
+            formatting=formatting,
             instructions=instructions,
         )
         sources.append(str(path))
@@ -569,6 +701,9 @@ def load_config(
         checkpoint=checkpoint,
         subagents=subagents,
         web=web,
+        lsp=lsp,
+        verify=verify,
+        formatting=formatting,
     )
 
 
@@ -757,6 +892,9 @@ def _merge_document(
     checkpoint: CheckpointSettings,
     subagents: SubagentSettings,
     web: WebSettings,
+    lsp: dict[str, _LspDraft],
+    verify: _VerifyDraft,
+    formatting: _FormatDraft,
     instructions: list[str],
 ) -> tuple[
     RetrySettings,
@@ -812,6 +950,10 @@ def _merge_document(
         # 数组整体替换：拼两层清单会让"删掉一条规则"写不出来。
         instructions.clear()
         instructions.extend(parsed)
+
+    _merge_lsp(document, where=where, lsp=lsp)
+    _merge_verify(document, where=where, verify=verify)
+    _merge_format(document, where=where, formatting=formatting)
 
     return (
         _merge_retry(document, where=where, retry=retry),
@@ -933,6 +1075,167 @@ def _merge_web(document: Mapping[str, JsonValue], *, where: str, web: WebSetting
         allow_private_hosts=allow_private,
         user_agent=user_agent,
     )
+
+
+def _merge_lsp(document: Mapping[str, JsonValue], *, where: str, lsp: dict[str, _LspDraft]) -> None:
+    """``[lsp.<name>]``：一台语言服务器一段。同名的后写覆盖前写的字段。
+
+    数组字段（``command`` / ``extensions`` / ``root_markers``）整体替换；两张表
+    （``env`` 与 ``initialization_options``）按键合并，这样加一个环境变量不必重抄全部。
+    顺序即路由优先级，所以草稿用插入有序的 dict 存。
+    """
+    raw = document.get("lsp", {})
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: lsp 必须是一个表，键是服务器名（[lsp.python]）")
+    for name, value in raw.items():
+        spot = f"{where}: lsp.{name}"
+        if not name.strip():
+            raise ConfigError(f"{where}: lsp 下的服务器名不能为空")
+        if not isinstance(value, dict):
+            raise ConfigError(f"{spot}: 必须是一个表")
+        unknown = sorted(set(value) - _LSP_KEYS)
+        if unknown:
+            raise ConfigError(
+                f"{spot}: 未知字段 {', '.join(unknown)}（可用: {', '.join(sorted(_LSP_KEYS))}）"
+            )
+        draft = lsp.get(name)
+        if draft is None:
+            draft = _LspDraft(name=name, source=where)
+            lsp[name] = draft
+        else:
+            draft.source = where
+        if "command" in value:
+            draft.command = _as_argv(value["command"], where=f"{spot}.command")
+        if "extensions" in value:
+            draft.extensions = merge_extensions(
+                _as_string_list(value["extensions"], where=f"{spot}.extensions")
+            )
+        if "language_id" in value:
+            draft.language_id = _non_empty_text(value["language_id"], where=f"{spot}.language_id")
+        if "root_markers" in value:
+            draft.root_markers = _as_string_list(
+                value["root_markers"], where=f"{spot}.root_markers"
+            )
+        if "initialization_options" in value:
+            options = _as_mapping(
+                value["initialization_options"], where=f"{spot}.initialization_options"
+            )
+            draft.initialization_options = {**(draft.initialization_options or {}), **options}
+        if "env" in value:
+            env = _as_string_mapping(value["env"], where=f"{spot}.env")
+            draft.env = {**(draft.env or {}), **env}
+        if "timeout_seconds" in value:
+            draft.timeout_seconds = _as_positive_float(
+                value["timeout_seconds"], where=f"{spot}.timeout_seconds"
+            )
+        if "enabled" in value:
+            draft.enabled = _as_bool(value["enabled"], where=f"{spot}.enabled")
+
+
+def _merge_verify(document: Mapping[str, JsonValue], *, where: str, verify: _VerifyDraft) -> None:
+    """``[verify]`` 与 ``[[verify.commands]]``。命令数组整体替换。"""
+    raw = document.get("verify", {})
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: verify 必须是一个表")
+    unknown = sorted(set(raw) - _VERIFY_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"{where}: verify 里的未知字段 {', '.join(unknown)}"
+            f"（可用: {', '.join(sorted(_VERIFY_KEYS))}）"
+        )
+    spot = f"{where}: verify"
+    if "enabled" in raw:
+        verify.enabled = _as_bool(raw["enabled"], where=f"{spot}.enabled")
+    if "timeout_seconds" in raw:
+        verify.timeout_seconds = _as_positive_float(
+            raw["timeout_seconds"], where=f"{spot}.timeout_seconds"
+        )
+    if "fail_fast" in raw:
+        verify.fail_fast = _as_bool(raw["fail_fast"], where=f"{spot}.fail_fast")
+    if "max_consecutive_failures" in raw:
+        verify.max_consecutive_failures = _positive_int(
+            raw["max_consecutive_failures"], where=f"{spot}.max_consecutive_failures"
+        )
+    if "commands" in raw:
+        items = raw["commands"]
+        if not isinstance(items, list):
+            raise ConfigError(
+                f"{spot}.commands: 必须是数组，每条写成 [[verify.commands]]"
+                "（字段 name / command / timeout_seconds）"
+            )
+        commands: list[VerifyCommand] = []
+        for index, item in enumerate(items, start=1):
+            commands.append(
+                _verify_command(item, where=f"{spot}.commands[{index - 1}]", position=index)
+            )
+        names = [command.name for command in commands]
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        if duplicates:
+            raise ConfigError(f"{spot}.commands: 命令名重复 {', '.join(duplicates)}")
+        verify.commands = tuple(commands)
+
+
+def _verify_command(value: JsonValue, *, where: str, position: int) -> VerifyCommand:
+    if not isinstance(value, dict):
+        raise ConfigError(f"{where}: 必须是表（[[verify.commands]]）")
+    unknown = sorted(set(value) - _VERIFY_COMMAND_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"{where}: 未知字段 {', '.join(unknown)}"
+            f"（可用: {', '.join(sorted(_VERIFY_COMMAND_KEYS))}）"
+        )
+    command = _non_empty_text(value.get("command"), where=f"{where}.command")
+    raw_name = value.get("name")
+    # 没写名字时用序号：``step-2`` 比 "第二条命令" 更适合出现在一行摘要里。
+    name = (
+        f"step-{position}" if raw_name is None else _non_empty_text(raw_name, where=f"{where}.name")
+    )
+    timeout = (
+        None
+        if value.get("timeout_seconds") is None
+        else _as_positive_float(value["timeout_seconds"], where=f"{where}.timeout_seconds")
+    )
+    return VerifyCommand(name=name, command=command, timeout_seconds=timeout)
+
+
+def _merge_format(
+    document: Mapping[str, JsonValue], *, where: str, formatting: _FormatDraft
+) -> None:
+    """``[format]`` 与 ``[format.commands]``。命令表按扩展名逐键合并。"""
+    raw = document.get("format", {})
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: format 必须是一个表")
+    unknown = sorted(set(raw) - _FORMAT_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"{where}: format 里的未知字段 {', '.join(unknown)}"
+            f"（可用: {', '.join(sorted(_FORMAT_KEYS))}）"
+        )
+    spot = f"{where}: format"
+    if "enabled" in raw:
+        formatting.enabled = _as_bool(raw["enabled"], where=f"{spot}.enabled")
+    if "timeout_seconds" in raw:
+        formatting.timeout_seconds = _as_positive_float(
+            raw["timeout_seconds"], where=f"{spot}.timeout_seconds"
+        )
+    commands = raw.get("commands")
+    if commands is None:
+        return
+    if not isinstance(commands, dict):
+        raise ConfigError(
+            f'{spot}.commands: 必须是一个表，键是扩展名（[format.commands] 里写 ".py" = [...]）'
+        )
+    for extension, value in commands.items():
+        key = normalize_extension(extension)
+        if not key:
+            raise ConfigError(f"{spot}.commands: 扩展名不能为空")
+        argv = _as_argv(value, where=f'{spot}.commands."{extension}"')
+        if not any(PATH_PLACEHOLDER in token for token in argv):
+            raise ConfigError(
+                f'{spot}.commands."{extension}": 命令必须包含 {PATH_PLACEHOLDER} 占位符'
+                '（例如 ["ruff", "format", "{path}"]）'
+            )
+        formatting.commands[key] = argv
 
 
 def _merge_checkpoint(
@@ -1598,6 +1901,37 @@ def _as_positive_float(value: JsonValue, *, where: str) -> float:
     return float(value)
 
 
+def _as_argv(value: JsonValue, *, where: str) -> tuple[str, ...]:
+    """argv 数组：非空、每项非空字符串。空字符串会被当成"少传了一个参数"。"""
+    if not isinstance(value, list) or not value:
+        raise ConfigError(
+            f'{where}: 必须是非空字符串数组（例如 ["pyright-langserver", "--stdio"]）'
+        )
+    argv: list[str] = []
+    for index, item in enumerate(value):
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError(f"{where}[{index}]: 必须是非空字符串")
+        argv.append(item)
+    return tuple(argv)
+
+
+def _as_mapping(value: JsonValue, *, where: str) -> dict[str, JsonValue]:
+    if not isinstance(value, dict):
+        raise ConfigError(f"{where}: 必须是一个表")
+    return dict(value)
+
+
+def _as_string_mapping(value: JsonValue, *, where: str) -> dict[str, str]:
+    if not isinstance(value, dict):
+        raise ConfigError(f"{where}: 必须是一个表，值都是字符串")
+    mapping: dict[str, str] = {}
+    for key, item in value.items():
+        if not isinstance(item, str):
+            raise ConfigError(f"{where}.{key}: 必须是字符串，收到 {item!r}")
+        mapping[key] = item
+    return mapping
+
+
 def _toml_error_line(message: str, text: str) -> int:
     """从 tomllib 的错误消息里取行号；"at end of document" 时算到文件末行。"""
     match = _TOML_LINE.search(message)
@@ -1622,6 +1956,9 @@ def _build_config(
     checkpoint: CheckpointSettings,
     subagents: SubagentSettings,
     web: WebSettings,
+    lsp: Mapping[str, _LspDraft],
+    verify: _VerifyDraft,
+    formatting: _FormatDraft,
 ) -> AgentConfig:
     for (provider_id, model_id), draft in models.items():
         if provider_id not in providers:
@@ -1680,9 +2017,57 @@ def _build_config(
         checkpoint=checkpoint,
         subagents=subagents,
         web=web,
+        lsp=_build_lsp(lsp),
+        verify=VerifySettings(
+            enabled=verify.enabled,
+            timeout_seconds=verify.timeout_seconds,
+            fail_fast=verify.fail_fast,
+            max_consecutive_failures=verify.max_consecutive_failures,
+            commands=verify.commands,
+        ),
+        format=FormatSettings(
+            enabled=formatting.enabled,
+            timeout_seconds=formatting.timeout_seconds,
+            commands=dict(formatting.commands),
+        ),
     )
     _check_default_model(config)
     return config
+
+
+def _build_lsp(lsp: Mapping[str, _LspDraft]) -> LspSettings:
+    """把草稿折成设置。启用的服务器必须能启动，否则启动阶段就失败。"""
+    servers: list[LspServerSettings] = []
+    for draft in lsp.values():
+        where = f"{draft.source}: lsp.{draft.name}"
+        enabled = True if draft.enabled is None else draft.enabled
+        if enabled:
+            if draft.command is None:
+                raise ConfigError(
+                    f'{where}.command: 必填（argv 数组，例如 ["pyright-langserver", "--stdio"]）'
+                )
+            if not draft.extensions:
+                raise ConfigError(f"{where}.extensions: 必填（这台服务器处理哪些扩展名）")
+            if draft.language_id is None:
+                raise ConfigError(f'{where}.language_id: 必填（例如 "python"）')
+        servers.append(
+            LspServerSettings(
+                name=draft.name,
+                command=draft.command or (),
+                extensions=draft.extensions or (),
+                language_id=draft.language_id or "",
+                root_markers=draft.root_markers or (),
+                initialization_options=MappingProxyType(dict(draft.initialization_options or {})),
+                env=MappingProxyType(dict(draft.env or {})),
+                timeout_seconds=(
+                    DEFAULT_LSP_TIMEOUT_SECONDS
+                    if draft.timeout_seconds is None
+                    else draft.timeout_seconds
+                ),
+                enabled=enabled,
+            )
+        )
+    return LspSettings(servers=tuple(servers))
 
 
 def _build_model(provider_id: str, draft: _ModelDraft) -> Model:

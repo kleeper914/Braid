@@ -24,6 +24,9 @@
 命令行按 ``&&``、``||``、``;``、``|`` 与换行切成段，任一段命中即算验证。这条规则的
 代价是：自定义脚本（``./scripts/check.sh``）不会被识别，模型会收到一次提醒，然后在
 提醒里说明它跑的是什么。
+
+``verify`` 工具是另一条路：它在配置里声明了"哪些命令算验证"，只要被调用过就算跑过
+检查，与那条命令自己的退出码无关——报告失败同样是一次验证，模型已经拿到了结论。
 """
 
 from __future__ import annotations
@@ -265,6 +268,12 @@ class RunEvidence:
         """一次调用结束。失败的不算改动、也不算验证——它什么都没做成。"""
         recorded = self.pending.pop(tool_call_id, None)
         args = recorded[1] if recorded is not None and recorded[0] == tool_name else {}
+        if tool_name == "verify":
+            # 验证工具本身就是一次检查：它报告失败也说明"检查跑过了、结论是红的"。
+            # 与 bash 的规则不同——一条失败的 bash 命令可能只是普通命令出错，
+            # 而 verify 的输出永远是检查结果。
+            self.verification_commands.append("verify")
+            return
         if is_error:
             return
         if tool_name in ("write", "edit"):

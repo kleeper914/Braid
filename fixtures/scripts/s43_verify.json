@@ -1,0 +1,11 @@
+{
+  "description": "S43 验证闭环：模型调用 verify，配置里那条命令会失败，然后把结果说给用户",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [{ "id": "call_verify_1", "name": "verify", "arguments": {} }],
+      "stop_reason": "toolUse"
+    },
+    { "text": "验证跑完了，检查命令报告失败。", "stop_reason": "stop" }
+  ]
+}

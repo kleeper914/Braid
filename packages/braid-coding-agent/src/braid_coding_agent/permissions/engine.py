@@ -50,12 +50,15 @@ _ACTION_STRENGTH: Mapping[PermissionAction, int] = MappingProxyType(
     {"deny": 2, "ask": 1, "allow": 0}
 )
 
-#: 只读工具：read-only 与 plan 模式只放行这四类。
-READ_ONLY_TOOLS = frozenset({"read", "grep", "find", "ls"})
-#: 文件写入工具：accept-edits 自动放行，read-only 与 plan 拒绝。
-WRITE_TOOLS = frozenset({"write", "edit"})
-#: 命令执行工具：所有模式都按 bash 规则判定。
-SHELL_TOOLS = frozenset({"bash"})
+#: 只读工具：read-only 与 plan 模式只放行这几类。``lsp`` 归在这里——它启动语言服务器
+#: 进程、读文件、算诊断，但不写工作区，规划模式正需要它来判断"这么改会不会错"。
+READ_ONLY_TOOLS = frozenset({"read", "grep", "find", "ls", "lsp"})
+#: 文件写入工具：accept-edits 自动放行，read-only 与 plan 拒绝。``format`` 会重写文件，
+#: 按写工具处理；路径规则（``**/.env`` 之类）因此对它同样生效。
+WRITE_TOOLS = frozenset({"write", "edit", "format"})
+#: 命令执行工具：所有模式都按命令规则判定。``verify`` 跑的是项目配置的检查命令，
+#: 与 ``bash`` 同一类：它会执行外部程序、可能写缓存目录，plan 模式不该跑它。
+SHELL_TOOLS = frozenset({"bash", "verify"})
 #: 不改动工作区的计划工具，plan 模式放行（S39 注册）。
 PLAN_TOOLS = frozenset({"update_plan", "question"})
 #: 网络工具：不碰工作区，但会把数据送出去。默认走 ``default``（ask），
