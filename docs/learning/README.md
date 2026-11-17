@@ -57,6 +57,7 @@
 | 049 | [一键安装：把六种手动步骤收成一条命令](./049-one-command-install.md) | S48 安装 | 完成 |
 | 050 | [/plan 带目标：一次只读规划请求的临时模式切换](./050-plan-command-with-goal.md) | /plan 修复 | 完成 |
 | 051 | [MCP 远程传输与网络工具：把外部能力接成可审计的工具](./051-mcp-http-and-network-tools.md) | S41 | 完成 |
+| 052 | [Skills 发现与加载：让重复工作流变成模型按需读取的说明](./052-skills-discovery-and-loading.md) | S42 | 完成 |
 
 相关文档：
 
@@ -268,6 +269,10 @@
   MCP 客户端的硬要求；§4.8 是 `webfetch` 的重定向逐跳校验与链路本地地址为什么不受
   `allow_private_hosts` 影响。改 `StreamableHttpTransport`、`braid_mcp/oauth.py`、
   `network/urls.py` 或 `[permission.domains]` 的判定之前先读 §4 与 §6。
+- `052` 的 §4.1 记录**冲突顺序为何与上游相反**（项目优先、覆盖全局）；§4.4 说明加载前
+  的权限预检为何用纯规则判定而不弹批准；§4.5 是把刷新接进既有分节差分的方式。
+  §6 的两次真实端点请求证明清单进提示词、模型按名字加载正文、正文影响回答。
+  改 `skills/loader.py` 的目录顺序、`check_skill_access` 或 `/skill` 的注入路径之前先读 §4。
 
 ## 阅读顺序
 

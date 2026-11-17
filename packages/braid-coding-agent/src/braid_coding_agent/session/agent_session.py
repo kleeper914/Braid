@@ -101,6 +101,7 @@ from braid_coding_agent.permissions.engine import PermissionEngine
 from braid_coding_agent.prompt.context_files import ContextFile
 from braid_coding_agent.prompt.project_context import ProjectContext
 from braid_coding_agent.prompt.system_prompt import (
+    Skill,
     build_system_prompt_sections,
     diff_system_prompt_sections,
 )
@@ -122,6 +123,7 @@ from braid_coding_agent.session.status import (
     ContextStatus,
     SessionTotals,
 )
+from braid_coding_agent.skills.loader import SkillDocument, SkillsLoader, check_skill_access
 from braid_coding_agent.tools.output_store import ToolOutputStore
 
 if TYPE_CHECKING:
@@ -257,6 +259,7 @@ class PromptBuilder:
     tool_snippets: Mapping[str, str]
     tool_guidelines: Mapping[str, Sequence[str]]
     context_files: Sequence[ContextFile] = ()
+    skills: Sequence[Skill] = ()
     custom_prompt: str | None = None
     append_system_prompt: str = ""
     clock: Clock = field(default_factory=SystemClock)
@@ -273,6 +276,7 @@ class PromptBuilder:
             tool_snippets=self.snippets(),
             tool_guidelines=self.tool_guidelines,
             context_files=self.context_files,
+            skills=self.skills,
             custom_prompt=self.custom_prompt,
             append_system_prompt=self.append_system_prompt,
         )
@@ -677,6 +681,7 @@ class AgentSession:
         config: AgentConfig | None = None,
         credentials: Credentials | None = None,
         project_context: ProjectContext | None = None,
+        skills_loader: SkillsLoader | None = None,
         permission_engine: PermissionEngine | None = None,
         sandbox: SandboxOperations | None = None,
         checkpoints: CheckpointStore | None = None,
@@ -691,6 +696,8 @@ class AgentSession:
         self._credentials = credentials
         #: 可刷新的规则文件来源。每次 prompt 之前重读磁盘，变化时更新两份 builder。
         self._project_context = project_context
+        #: 可刷新的技能来源。与规则文件同样按哈希比较，变化时更新 skills 分节。
+        self._skills_loader = skills_loader
         #: 调用方给的提示词来源。``_prompt`` 是"算上扩展工具之后"的那份：
         #: 工具集与上下文文件都会随会话变化，其余分节文本不动。
         self._base_prompt = prompt_builder
@@ -827,6 +834,11 @@ class AgentSession:
         ``None`` 表示库调用方自己拼的会话，没有配置层与规则文件发现。
         """
         return self._project_context
+
+    @property
+    def skills_loader(self) -> SkillsLoader | None:
+        """可刷新的技能来源。``/skills`` 用它列清单，``/skill`` 用它按名字加载正文。"""
+        return self._skills_loader
 
     @property
     def thinking_level(self) -> ModelThinkingLevel:
@@ -1030,6 +1042,36 @@ class AgentSession:
         self._steering_texts.append(text)
         await self._emit_queue_update()
         return "queued"
+
+    def load_skill(self, name: str) -> SkillDocument:
+        """把一份技能的正文作为 custom 消息注入转录与会话，供下一回合的模型读取。
+
+        与 ``skill`` 工具的区别在触发方：工具由模型主动调用，这里由用户用 ``/skill``
+        显式加载——因此 ``disable-model-invocation`` 的技能也能进来。权限检查与工具
+        共用 :func:`check_skill_access`，用户显式加载同样不能越过权限规则。
+        """
+        loader = self._skills_loader
+        if loader is None:
+            raise RuntimeError("本次运行没有装配 Skills，无法加载技能")
+        doc = loader.find(name)
+        if doc is None:
+            raise ValueError(f"没有名为 {name!r} 的技能（用 /skills 查看可用技能）")
+        access = check_skill_access(doc, self._permission_engine, cwd=str(self._prompt.cwd))
+        if not access.allowed:
+            raise PermissionError(access.reason)
+        message = CustomMessage(
+            custom_type="skill",
+            timestamp=self._clock.now_ms(),
+            content=(f'<skill name="{doc.name}">\n{doc.body}\n</skill>'),
+            display=True,
+            details={"path": doc.file_path},
+        )
+        # CustomMessage.role 是 ClassVar，结构上不满足 AgentMessage 的可变属性要求；
+        # 循环只读 role，convert_to_llm 按类型分派，收窄是安全的（见 extensions/runner.py）。
+        agent_message = cast("AgentMessage", message)
+        self._agent.state.messages.append(agent_message)
+        self._recorder.record(agent_message)
+        return doc
 
     async def follow_up(
         self, text: str, images: Sequence[ImageContent] | None = None
@@ -2060,6 +2102,19 @@ class AgentSession:
         self._base_prompt = replace(self._base_prompt, context_files=files)
         self._prompt = replace(self._prompt, context_files=files)
 
+    def _refresh_skills(self) -> None:
+        """技能文件变了就刷新清单，让分节差分写出 ``skills`` 补丁。
+
+        正文不进提示词：这里只把 ``disable_model_invocation`` 之外的清单项交给
+        ``PromptBuilder``，模型要读正文得另走 ``skill`` 工具。
+        """
+        loader = self._skills_loader
+        if loader is None or not loader.refresh():
+            return
+        skills = loader.prompt_skills()
+        self._base_prompt = replace(self._base_prompt, skills=skills)
+        self._prompt = replace(self._prompt, skills=skills)
+
     async def _prepare_prompts(
         self, text: str, images: Sequence[ImageContent] | None
     ) -> list[AgentMessage]:
@@ -2070,6 +2125,7 @@ class AgentSession:
         """
         self._refresh_tools()
         self._refresh_project_context()
+        self._refresh_skills()
         sections: Mapping[str, str] | None = None
         extra: Sequence[AgentMessage] = ()
         if self._extensions is not None and self._extensions.has_handlers("before_agent_start"):

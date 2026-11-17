@@ -446,4 +446,4 @@ def test_default_tool_set_has_twelve_tools_including_task() -> None:
     from braid_coding_agent.tools import BUILTIN_TOOL_NAMES
 
     assert BUILTIN_TOOL_NAMES[-1] == "task"
-    assert len(BUILTIN_TOOL_NAMES) == 12
+    assert len(BUILTIN_TOOL_NAMES) == 13

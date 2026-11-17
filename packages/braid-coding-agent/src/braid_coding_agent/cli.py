@@ -296,6 +296,7 @@ from braid_coding_agent.session import (
     SessionLockedError,
     SessionManager,
 )
+from braid_coding_agent.skills.loader import SkillsLoader, create_skill_tool
 from braid_coding_agent.subagents.definitions import DefinitionError, load_definitions
 from braid_coding_agent.subagents.runtime import SpawnRequest, SubagentRuntime
 from braid_coding_agent.subagents.settings import SubagentSpec, clamp_permission_mode
@@ -1404,6 +1405,20 @@ async def run_cli(argv: Sequence[str]) -> int:
         appended = [_prompt_input(value) for value in args.append_system_prompt]
         append_prompt = "\n\n".join(text for text in appended if text.strip())
 
+        # ---- Skills：三类目录的清单进提示词，正文按需加载。
+        # 扫描参数做成一个可刷新对象，与 ProjectContext 同样在每次 prompt 前按哈希比对；
+        # 同名冲突与坏 frontmatter 的诊断经 stderr 报出，用户能看出某个技能为何没生效。
+        skills_loader = SkillsLoader(
+            cwd=cwd,
+            agent_dir=_agent_dir(),
+            known_tools=list(BUILTIN_TOOL_NAMES) + list(mcp_names),
+        )
+        for diagnostic in skills_loader.diagnostics:
+            print(
+                f"[skills] {diagnostic.kind}: {diagnostic.message} ({diagnostic.path})",
+                file=sys.stderr,
+            )
+
         # ---- 扩展：装载期失败直接退出（配置错了就该停下），运行期失败由会话隔离。
         # MCP 运行时也是一个扩展（见 mcp/runtime.py），排在文件扩展之前：它的工具名带
         # mcp__ 前缀，重名的机会只来自另一个 MCP 服务器。
@@ -1469,6 +1484,22 @@ async def run_cli(argv: Sequence[str]) -> int:
                 tools.append(create_update_plan_tool(plan_store))
             if spec is None and "question" in allowed:
                 tools.append(create_question_tool(dispatch_question))
+
+            # 子代理的权限模式不能比派生它的会话更宽，否则只读主会话能借子代理写文件。
+            child_mode = (
+                clamp_permission_mode(permission_settings.mode, spec.permission_mode)
+                if spec is not None
+                else permission_settings.mode
+            )
+            permission_engine = PermissionEngine(
+                settings=replace(permission_settings, mode=child_mode),
+                cwd=session_cwd,
+                # 子代理没有交互批准通道：ask 一律按拒绝处理（失败关闭）。
+                approval=dispatch_approval if spec is None else None,
+            )
+            # 技能工具只属于主会话：清单在提示词里，正文由模型按名字按需加载。
+            if spec is None and "skill" in allowed and skills_loader.documents:
+                tools.append(create_skill_tool(skills_loader, permission_engine, cwd=session_cwd))
             # 主会话遵守 --tools 白名单；子会话由嵌套深度决定是否还能派生。
             # 到达上限的会话连工具声明都没有，模型不会白试一次。
             if depth < config.subagents.max_depth and (spec is not None or "task" in allowed):
@@ -1497,6 +1528,7 @@ async def run_cli(argv: Sequence[str]) -> int:
                     name: PROMPT_GUIDELINES[name] for name in allowed if name in PROMPT_GUIDELINES
                 },
                 context_files=context_files,
+                skills=skills_loader.prompt_skills() if spec is None else (),
                 custom_prompt=spec.system_prompt if spec is not None else None,
                 append_system_prompt=append_prompt,
                 clock=clock,
@@ -1522,12 +1554,6 @@ async def run_cli(argv: Sequence[str]) -> int:
                     else (args.max_turns if args.max_turns is not None else DEFAULT_MAX_TURNS)
                 ),
             )
-            # 子代理的权限模式不能比派生它的会话更宽，否则只读主会话能借子代理写文件。
-            child_mode = (
-                clamp_permission_mode(permission_settings.mode, spec.permission_mode)
-                if spec is not None
-                else permission_settings.mode
-            )
             session = AgentSession(
                 agent=agent,
                 session=target,
@@ -1543,12 +1569,8 @@ async def run_cli(argv: Sequence[str]) -> int:
                 config=config,
                 credentials=credentials,
                 project_context=project_context if spec is None else None,
-                permission_engine=PermissionEngine(
-                    settings=replace(permission_settings, mode=child_mode),
-                    cwd=session_cwd,
-                    # 子代理没有交互批准通道：ask 一律按拒绝处理（失败关闭）。
-                    approval=dispatch_approval if spec is None else None,
-                ),
+                skills_loader=skills_loader if spec is None else None,
+                permission_engine=permission_engine,
                 sandbox=sandbox_operations,
                 checkpoints=checkpoints,
                 plan=plan_store,

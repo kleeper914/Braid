@@ -744,6 +744,10 @@ class Repl:
                 await self._cmd_agents(command.args)
             case "tasks":
                 self._cmd_tasks()
+            case "skills":
+                self._cmd_skills(command.args)
+            case "skill":
+                await self._cmd_skill(command.args)
             case "permissions":
                 self._cmd_permissions(command.args)
             case "sandbox":
@@ -885,6 +889,47 @@ class Repl:
             self._renderer.error(f"无法打开会话 {raw}：{exc}")
             return
         await self._switch_session(manager)
+
+    def _cmd_skills(self, args: str = "") -> None:
+        """列出已发现的技能：名字、来源、说明与是否只能显式加载。"""
+        sub = args.strip()
+        if sub and sub != "list":
+            self._renderer.error(f"/skills 只接受 list，收到：{sub}")
+            return
+        loader = self._session.skills_loader
+        self._renderer.section("技能")
+        if loader is None:
+            self._renderer.notice("本次运行没有装配 Skills")
+            return
+        docs = loader.documents
+        if not docs:
+            self._renderer.notice("没有发现技能：在 .braid/skills/<名字>/SKILL.md 放一份即可")
+        for doc in docs:
+            visible = "仅显式" if doc.disable_model_invocation else "模型可调用"
+            requirement = ""
+            if doc.allowed_tools or doc.permission:
+                tools = ", ".join(doc.allowed_tools) or "无"
+                mode = doc.permission or "未声明"
+                requirement = f" · 需工具 [{tools}] · 需模式 {mode}"
+            self._renderer.write_line(f"{doc.name} [{doc.source}] {visible}{requirement}", "info")
+            self._renderer.write_line(f"  {doc.description}", "dim")
+            self._renderer.write_line(f"  {doc.file_path}", "dim")
+        for warning in loader.diagnostics:
+            role = "err" if warning.kind == "collision" else "warn"
+            self._renderer.write_line(f"{warning.kind}: {warning.message}", role)
+
+    async def _cmd_skill(self, args: str) -> None:
+        """显式加载一个技能的正文到上下文；``disable-model-invocation`` 的技能只能这样加载。"""
+        name = args.strip()
+        if not name:
+            self._renderer.error("用法：/skill <name>（用 /skills 查看名字）")
+            return
+        try:
+            doc = self._session.load_skill(name)
+        except (RuntimeError, ValueError, PermissionError) as exc:
+            self._renderer.error(str(exc))
+            return
+        self._renderer.notice(f"已加载技能 {doc.name}（{doc.file_path}），下一回合模型可见")
 
     def _cmd_permissions(self, args: str) -> None:
         """展示当前权限模式与最近判定；``reset`` 清空本会话批准记忆。"""

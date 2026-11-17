@@ -109,11 +109,16 @@ NETWORK_TOOL_NAMES: tuple[str, ...] = ("webfetch", "websearch")
 #: 派生子代理的工具。它本身不碰文件系统，但会装配独立会话，单独成组。
 TASK_TOOL_NAMES: tuple[str, ...] = (TASK_TOOL_NAME,)
 
-#: 全部内建工具。``--tools`` 校验与默认选择都用它。
+#: 按需加载技能正文的工具。与 ``read`` 分工：``skill`` 按名字查清单并做权限预检。
+SKILL_TOOL_NAMES: tuple[str, ...] = ("skill",)
+
+#: 全部内建工具。``--tools`` 校验与默认选择都用它。``skill`` 排在 ``task`` 之前，
+#: 保持 "最后一个内建工具是 task" 这一既有断言成立。
 BUILTIN_TOOL_NAMES: tuple[str, ...] = (
     *ENCODING_TOOL_NAMES,
     *NETWORK_TOOL_NAMES,
     *PLAN_TOOL_NAMES,
+    *SKILL_TOOL_NAMES,
     *TASK_TOOL_NAMES,
 )
 
@@ -130,6 +135,7 @@ PROMPT_SNIPPETS: dict[str, str] = {
     "websearch": _websearch.PROMPT_SNIPPET,
     "update_plan": _plan_tool.PROMPT_SNIPPET,
     "question": _question_tool.PROMPT_SNIPPET,
+    "skill": "Load a named skill's full instructions into context on demand",
     TASK_TOOL_NAME: TASK_PROMPT_SNIPPET,
 }
 
@@ -146,6 +152,10 @@ PROMPT_GUIDELINES: dict[str, tuple[str, ...]] = {
     "websearch": _websearch.PROMPT_GUIDELINES,
     "update_plan": _plan_tool.PROMPT_GUIDELINES,
     "question": _question_tool.PROMPT_GUIDELINES,
+    "skill": (
+        "When a skill's description matches the task, load its full instructions with the "
+        "skill tool before proceeding; use /skills to see the list",
+    ),
     TASK_TOOL_NAME: TASK_PROMPT_GUIDELINES,
 }
 
@@ -210,6 +220,7 @@ __all__ = [
     "PROMPT_SNIPPETS",
     "QUESTION_PARAMETERS",
     "READ_PARAMETERS",
+    "SKILL_TOOL_NAMES",
     "TASK_TOOL_NAMES",
     "UPDATE_PLAN_PARAMETERS",
     "WEBFETCH_PARAMETERS",

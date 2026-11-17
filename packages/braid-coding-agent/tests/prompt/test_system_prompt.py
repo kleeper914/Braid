@@ -201,6 +201,14 @@ def test_skills_hint_names_bash_when_read_is_missing() -> None:
     assert "Use bash" in sections["skills"]
 
 
+def test_skills_hint_names_skill_tool_when_only_skill_reader_exists() -> None:
+    sections = sections_of(
+        selected_tools=["skill"],
+        skills=[Skill(name="pdf", description="d", file_path="/p/SKILL.md")],
+    )
+    assert "Use the skill tool" in sections["skills"]
+
+
 def test_skills_section_is_dropped_without_a_reader() -> None:
     """没有能读文件的工具时列出技能路径，只会诱使模型调用不存在的工具。"""
     sections = sections_of(

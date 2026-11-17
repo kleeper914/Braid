@@ -124,6 +124,7 @@ def test_specs_cover_every_command_the_repl_dispatches() -> None:
         "agents",
         "tasks",
         "skills",
+        "skill",
         "plugin",
         "hooks",
         "permissions",
@@ -178,7 +179,6 @@ def test_reserved_commands_declare_their_dependency() -> None:
         "memory",
         "btw",
         "review",
-        "skills",
         "plugin",
     }
     for spec in SPECS:

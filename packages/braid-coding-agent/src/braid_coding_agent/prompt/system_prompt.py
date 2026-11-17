@@ -233,6 +233,11 @@ def format_skills_for_prompt(
         hint = "Use the read tool to load a skill's file when the task matches its description."
     elif file_read_tool == "bash":
         hint = "Use bash to load a skill's file when the task matches its description."
+    elif file_read_tool == "skill":
+        hint = (
+            "Use the skill tool with a skill's name to load its full instructions when the "
+            "task matches its description."
+        )
     else:
         hint = "Load a skill's file when the task matches its description."
     lines = [
@@ -262,11 +267,14 @@ def format_skills_for_prompt(
 def _skill_read_tool(tools: Sequence[str]) -> str | None:
     """技能文件用哪个工具打开。
 
-    优先 ``read``（干净、只读），没有就退到 ``bash``。两个都没有时整节不渲染：
-    列出一堆模型打不开的路径只会让它反复尝试调用不存在的工具。
+    优先 ``read``（干净、只读），没有就退到 ``skill``（按名字加载正文），再退到
+    ``bash``。三者都没有时整节不渲染：列出一堆模型打不开的路径只会让它反复尝试
+    调用不存在的工具。
     """
     if "read" in tools:
         return "read"
+    if "skill" in tools:
+        return "skill"
     if "bash" in tools:
         return "bash"
     return None

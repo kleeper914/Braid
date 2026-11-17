@@ -40,7 +40,6 @@ RESERVED_NAMES = (
     "memory",
     "btw",
     "review",
-    "skills",
     "plugin",
 )
 

@@ -147,14 +147,8 @@ SPECS: tuple[CommandSpec, ...] = (
         "查看后台子代理任务状态",
         False,
     ),
-    CommandSpec(
-        "skills",
-        "/skills [子命令]",
-        "管理 Skills",
-        True,
-        "reserved",
-        "Skills 发现与加载尚未实现（S42）",
-    ),
+    CommandSpec("skills", "/skills [list]", "列出已发现的技能、来源与加载方式", True),
+    CommandSpec("skill", "/skill <name>", "显式加载一个技能的正文到上下文", True),
     CommandSpec(
         "plugin",
         "/plugin [子命令]",
