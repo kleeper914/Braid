@@ -77,7 +77,7 @@ def _stub_read_tool() -> AgentTool:
 
 
 def _build(
-    workspace: Path, responses: list[str], lines: list[str] | None = None
+    workspace: Path, responses: list[str], lines: list[str] | None = None, *, color: bool = False
 ) -> tuple[Repl, io.StringIO, SkillsLoader]:
     clock = FakeClock(now=T0, monotonic=0)
     faux = FauxProvider(chunk_size=(4, 4), clock=clock, models=(_model(),))
@@ -111,7 +111,7 @@ def _build(
         skills_loader=loader,
     )
     out = io.StringIO()
-    renderer = StreamRenderer(out, style=RenderStyle(width=100, color=False), live=False)
+    renderer = StreamRenderer(out, style=RenderStyle(width=100, color=color), live=False)
     repl = Repl(
         session=session,
         build_session=lambda target: session,
@@ -183,6 +183,24 @@ async def test_slash_skills_lists_project_skill(workspace: Path) -> None:
     assert "deploy" in text
     assert "仅显式" in text
     assert "部署到生产" in text
+
+
+async def test_slash_skills_renders_with_color_enabled(workspace: Path) -> None:
+    """真实 TTY 下 color=True 会走 _paint 的角色查表；角色名必须都在调色板里。
+
+    纯文本测试（color=False）会让 _paint 提前返回，掩盖未知的 write_line 角色。
+    """
+    write_skill(
+        workspace / ".braid" / "skills",
+        "deploy",
+        description="部署到生产",
+        extra="allowed-tools: [read]\n",
+    )
+    repl, out, _ = _build(workspace, [], lines=["/skills", "/quit"], color=True)
+    assert await repl.run() == 0
+    text = out.getvalue()
+    assert "deploy" in text
+    assert "\x1b[" in text  # 确认真走了上色路径
 
 
 async def test_slash_skill_loads_body_into_context(workspace: Path) -> None:

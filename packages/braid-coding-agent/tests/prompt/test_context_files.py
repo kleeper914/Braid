@@ -92,15 +92,29 @@ def test_ancestors_are_ordered_from_root_to_cwd(workspace: Path) -> None:
 
 
 def test_agent_dir_file_comes_first(workspace: Path) -> None:
-    """全局配置目录里的那份最先渲染，代表用户级偏好。"""
-    agent_dir = workspace / "agent"
+    """全局 AGENTS.md 放在配置根（agent_dir 的父目录），最先渲染，代表用户级偏好。"""
+    braid_home = workspace / "home" / ".braid"
+    agent_dir = braid_home / "agent"
     project = workspace / "repo"
-    write(agent_dir / "AGENTS.md", "全局")
+    write(braid_home / "AGENTS.md", "全局")
     write(project / "AGENTS.md", "项目")
 
     files = load_project_context_files(project, agent_dir=agent_dir)
 
     assert [item.content for item in files] == ["全局", "项目"]
+
+
+def test_agents_md_inside_agent_dir_is_not_the_global_file(workspace: Path) -> None:
+    """全局文件在 ~/.braid，不再从 ~/.braid/agent 读；老位置不应被当成全局偏好。"""
+    braid_home = workspace / "home" / ".braid"
+    agent_dir = braid_home / "agent"
+    project = workspace / "repo"
+    write(agent_dir / "AGENTS.md", "旧位置")
+    write(project / "AGENTS.md", "项目")
+
+    files = load_project_context_files(project, agent_dir=agent_dir)
+
+    assert [item.content for item in files] == ["项目"]
 
 
 def test_no_agent_dir_means_no_global_file(workspace: Path) -> None:

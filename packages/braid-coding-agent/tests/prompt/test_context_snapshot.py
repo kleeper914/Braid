@@ -42,10 +42,11 @@ def context(
 
 
 def test_order_is_global_then_outer_then_inner_then_instructions(tmp_path: Path) -> None:
-    agent_dir = tmp_path / "agent"
+    braid_home = tmp_path / "home" / ".braid"
+    agent_dir = braid_home / "agent"
     repo = tmp_path / "repo"
     package = repo / "packages" / "app"
-    write(agent_dir / "AGENTS.md", "全局")
+    write(braid_home / "AGENTS.md", "全局")
     write(repo / "AGENTS.md", "仓库")
     write(package / "AGENTS.md", "包")
     write(package / "CONTRIBUTING.md", "贡献")

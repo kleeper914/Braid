@@ -10,11 +10,20 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
+import pytest
 from _rpc_process import HELLO, ROOT, RpcProcess
 
 TWO_PROMPTS = ROOT / "fixtures" / "scripts" / "two_prompts.json"
+
+
+@pytest.fixture(autouse=True)
+def _isolated_agent_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """隔离全局配置根：开发机上的用户技能会注册 skill 工具，工具数不再是固定值。"""
+    monkeypatch.setenv("BRAID_AGENT_DIR", str(tmp_path / "agent"))
+
 
 LEGACY_KEYS = {
     "model",

@@ -911,7 +911,7 @@ class Repl:
                 tools = ", ".join(doc.allowed_tools) or "无"
                 mode = doc.permission or "未声明"
                 requirement = f" · 需工具 [{tools}] · 需模式 {mode}"
-            self._renderer.write_line(f"{doc.name} [{doc.source}] {visible}{requirement}", "info")
+            self._renderer.write_line(f"{doc.name} [{doc.source}] {visible}{requirement}", "user")
             self._renderer.write_line(f"  {doc.description}", "dim")
             self._renderer.write_line(f"  {doc.file_path}", "dim")
         for warning in loader.diagnostics:

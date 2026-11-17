@@ -8,7 +8,7 @@
   这一节——说明差异计算把它当成一次真实变化，而不是重发整份提示词；
 - **REPL**：同一条装配路径，落盘内容与 print 模式一致。
 
-所有用例把 ``HOME`` 指到临时目录：``~/.braid/agent/AGENTS.md`` 属于用户个人偏好，
+所有用例把 ``HOME`` 指到临时目录：``~/.braid/AGENTS.md`` 属于用户个人偏好，
 让它参与断言会让测试依赖跑测试那个人的 dotfiles。
 """
 
@@ -143,7 +143,7 @@ def test_order_is_global_then_outer_then_inner() -> None:
         home = root / "home"
         project = root / "repo"
         package = project / "pkg"
-        global_file = write(home / ".braid" / "agent" / "AGENTS.md", "全局规则\n")
+        global_file = write(home / ".braid" / "AGENTS.md", "全局规则\n")
         outer = write(project / "AGENTS.md", "仓库规则\n")
         inner = write(package / "AGENTS.md", "包规则\n")
 

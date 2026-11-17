@@ -73,7 +73,7 @@ braid [options] [--] [@files...] [message...]
 ``project_context`` 节交给模型。加载顺序见 :mod:`braid_coding_agent.prompt.context_files`：
 
 ```text
-~/.braid/agent/AGENTS.md   → /repo/AGENTS.md   → /repo/packages/app/AGENTS.md
+~/.braid/AGENTS.md       → /repo/AGENTS.md   → /repo/packages/app/AGENTS.md
 用户级偏好                 仓库级              包级（最具体，最后渲染）
 ```
 

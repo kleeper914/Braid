@@ -18,6 +18,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from braid_ai import FakeClock, Usage
 from braid_ai.types import AssistantMessage, TextContent, UserMessage
 from braid_coding_agent.session import SessionManager
@@ -26,6 +28,12 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "fixtures" / "scripts" / "hello.json"
 TWO_PROMPTS_SCRIPT = ROOT / "fixtures" / "scripts" / "two_prompts.json"
 T0 = 1_760_000_000_000
+
+
+@pytest.fixture(autouse=True)
+def _isolated_agent_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """隔离全局配置根：开发机上的用户技能会注册 skill 工具，工具数不再是固定值。"""
+    monkeypatch.setenv("BRAID_AGENT_DIR", str(tmp_path / "agent"))
 
 
 def run_repl(

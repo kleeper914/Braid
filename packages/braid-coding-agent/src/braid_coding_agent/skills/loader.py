@@ -2,9 +2,15 @@
 
 目录按优先级从低到高扫描，后加载的同名技能整体覆盖先加载的：
 
-1. 全局 ``<agent_dir>/skills/<name>/SKILL.md``
-2. Claude 兼容 ``<cwd>/.claude/skills/<name>/SKILL.md``
-3. 项目 ``<cwd>/.braid/skills/<name>/SKILL.md``
+1. 全局 ``<agent_dir>/../skills/<name>/SKILL.md``（默认 ``~/.braid/skills``）
+2. 全局 ``<agent_dir>/skills/<name>/SKILL.md``（默认 ``~/.braid/agent/skills``）
+3. Claude 兼容 ``<cwd>/.claude/skills/<name>/SKILL.md``
+4. 项目 ``<cwd>/.braid/skills/<name>/SKILL.md``
+
+两个全局用户级目录都扫：路线图写的是 ``~/.braid/agent/skills``，项目约定又把
+用户配置根放在 ``~/.braid``，用户自然会 mirror 项目的 ``.braid/skills`` 而在
+``~/.braid/skills`` 放技能。只扫其中一个会让另一处的技能悄悄消失。两者同为
+``user`` 来源，扫描顺序让路线图指定的 ``<agent_dir>/skills`` 在同名冲突时胜出。
 
 「项目技能优先」与上游把 user 放在最前、采用先发现者胜的顺序相反。这里选项目优先，
 因为项目技能随仓库分发、可评审，全局技能只影响个人；同名时个人配置不该盖掉团队约定。
@@ -242,7 +248,11 @@ class SkillsLoader:
         self._digest = raw[2]
 
     def _load(self) -> tuple[tuple[SkillDocument, ...], tuple[SkillDiagnostic, ...], str]:
+        # 两个用户级目录都扫：agent_dir 的父目录下那份对应 ~/.braid/skills，
+        # agent_dir 下那份对应路线图写的 ~/.braid/agent/skills。先扫前者，让规范
+        # 里指定的后者在同名冲突时胜出。两份都是 user 来源，平等参与后续裁决。
         ordered: tuple[tuple[Path, SkillSource], ...] = (
+            (self._agent_dir.parent / USER_SKILLS_DIRNAME, "user"),
             (self._agent_dir / USER_SKILLS_DIRNAME, "user"),
             (self._cwd / CLAUDE_SKILLS_DIRNAME, "claude"),
             (self._cwd / PROJECT_SKILLS_DIRNAME, "project"),
