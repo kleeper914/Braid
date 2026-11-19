@@ -1,6 +1,6 @@
 # Braid 使用指南
 
-这份文档讲安装之后怎么配置凭证、怎么选模型、四种运行模式各自怎么用，以及常见问题。安装步骤见[安装指南](./installation.md)：一条 `make install` 就能装好，装完在新终端里直接敲 `braid`。手动装进虚拟环境的用户，把文中的 `braid` 换成 `.venv/bin/braid` 这样的完整路径即可。
+这份文档讲安装之后怎么配置凭证、怎么选模型、五种运行模式各自怎么用，以及常见问题。安装步骤见[安装指南](./installation.md)：一条 `make install` 就能装好，装完在新终端里直接敲 `braid`。手动装进虚拟环境的用户，把文中的 `braid` 换成 `.venv/bin/braid` 这样的完整路径即可。
 
 ## 配置凭证
 
@@ -59,7 +59,7 @@ braid models
 
 全局配置在 `~/.braid/agent/config.toml`，项目配置在当前工作目录的 `.braid/config.toml`。`--config PATH` 可以重复，按给出顺序后者覆盖前者。设置 `BRAID_AGENT_DIR` 可以把整个全局目录搬到别处。
 
-## 四种运行模式
+## 五种运行模式
 
 ### 交互会话
 
@@ -119,6 +119,35 @@ printf '%s\n' \
 ```
 
 `get_state` 返回模型、上下文占用、用量、费用、工具列表与计划状态。权限请求在这个模式下写成 `permission_request` 记录，客户端回一条 `permission_response` 继续。
+
+### HTTP 服务
+
+`braid serve` 启动一个长驻的 HTTP 服务，给编辑器、Web 前端与脚本用。默认监听
+`127.0.0.1:4096`，接口定义在 `GET /openapi.json`。
+
+```bash
+braid serve --port 4096 --token local-dev --model deepseek/deepseek-flash
+```
+
+启动时 stdout 打一行 JSON，说明实际监听地址：
+
+```json
+{"type":"listening","url":"http://127.0.0.1:4096","host":"127.0.0.1","port":4096,"auth":"token"}
+```
+
+另开一个终端，用 SDK 发一句话：
+
+```python
+from braid_coding_agent.sdk import BraidClient
+
+with BraidClient("http://127.0.0.1:4096", token="local-dev") as client:
+    session = client.create_session(name="试试")
+    print(client.run(session.id, "用一句话介绍这个仓库").text)
+```
+
+`GET /sessions/{id}/events` 是 SSE 事件流，与 `--mode json` 的事件同形，带序号，
+断线可用 `Last-Event-ID` 补发。监听非本机地址时必须配置令牌，否则拒绝启动。完整
+说明见 [HTTP 服务与 SDK](./braid-http-service-and-sdk.md)。
 
 ### 离线自检
 

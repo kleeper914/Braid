@@ -54,20 +54,22 @@ from dataclasses import dataclass
 from typing import Any, Final, cast
 
 from braid_ai.cancel import CancelToken
-from braid_ai.types import ImageContent, JsonValue, Model, ModelThinkingLevel
-from braid_coding_agent.checkpoint import (
-    CheckpointError,
-    CheckpointStore,
-    SessionDiff,
-    UndoResult,
-)
+from braid_ai.types import ImageContent, JsonValue, ModelThinkingLevel
+from braid_coding_agent.checkpoint import CheckpointError, CheckpointStore
 from braid_coding_agent.checkpoint.git import GitError
 from braid_coding_agent.compaction.summarize import SummarizationError
 from braid_coding_agent.mcp import McpRuntime, McpServerStatus
 from braid_coding_agent.modes.json_mode import (
     compaction_result_to_wire,
+    model_to_wire,
     session_event_to_wire,
     transcript_message_to_wire,
+)
+from braid_coding_agent.modes.wire import (
+    checkpoint_wire,
+    diff_wire,
+    mcp_status_wire,
+    undo_wire,
 )
 from braid_coding_agent.permissions.engine import (
     APPROVAL_SCOPES,
@@ -190,93 +192,6 @@ def _error(request_id: str | None, command: str, message: str) -> JsonRecord:
     if request_id is not None:
         record["id"] = request_id
     return record
-
-
-def _model_to_wire(model: Model) -> JsonRecord:
-    """模型目录项 → wire。字段名与模型对象的 JSON 序列化结果一致。"""
-    return {
-        "id": model.id,
-        "name": model.name,
-        "api": model.api,
-        "provider": model.provider,
-        "baseUrl": model.base_url,
-        "reasoning": model.reasoning,
-        "input": list(model.input),
-        "cost": {
-            "input": model.cost.input,
-            "output": model.cost.output,
-            "cacheRead": model.cost.cache_read,
-            "cacheWrite": model.cost.cache_write,
-        },
-        "contextWindow": model.context_window,
-        "maxTokens": model.max_tokens,
-        "thinkingLevels": list(model.thinking_levels),
-    }
-
-
-def _mcp_status_to_wire(status: McpServerStatus) -> JsonRecord:
-    """一个 MCP 服务器的状态 → wire。
-
-    ``tools`` 是注册名（``mcp__<server>__<tool>``），与模型看到的声明一致；
-    ``error`` 只在有错时出现，客户端不必区分 ``null`` 与缺字段。
-    """
-    record: JsonRecord = {
-        "name": status.name,
-        "transport": status.transport,
-        "state": status.state,
-        "toolCount": status.tool_count,
-        "tools": list(status.tools),
-    }
-    if status.error is not None:
-        record["error"] = status.error
-    return record
-
-
-def _undo_to_wire(result: UndoResult) -> JsonRecord:
-    """撤销/重做的结果 → wire。
-
-    ``applied=false`` 是正常结果（栈空、回合没有结束状态），不是错误：客户端据
-    ``message`` 决定提示什么，协议层不需要再造一个错误码。
-    """
-    record: JsonRecord = {
-        "applied": result.applied,
-        "message": result.message,
-        "files": [{"path": change.path, "status": change.status} for change in result.changes],
-        "undoDepth": result.undo_depth,
-        "redoDepth": result.redo_depth,
-    }
-    if result.turn is not None:
-        record["turn"] = {"id": result.turn.id, "sequence": result.turn.sequence}
-    return record
-
-
-def _diff_to_wire(diff: SessionDiff) -> JsonRecord:
-    """会话 diff → wire。``files`` 给列表视图，``patch`` 给完整文本。"""
-    return {
-        "patch": diff.patch,
-        "truncated": diff.truncated,
-        "baseline": diff.baseline_tree,
-        "files": [
-            {
-                "path": change.path,
-                "status": change.status,
-                "before": change.before,
-                "after": change.after,
-            }
-            for change in diff.changes
-        ],
-    }
-
-
-def _checkpoint_to_wire(store: CheckpointStore) -> JsonRecord:
-    snapshot = store.status()
-    return {
-        "enabled": snapshot.enabled,
-        "turns": snapshot.turns,
-        "undoable": snapshot.undoable,
-        "redoable": snapshot.redoable,
-        "broken": snapshot.broken,
-    }
 
 
 def _require_str(command: Mapping[str, JsonValue], key: str, kind: str) -> str:
@@ -541,7 +456,7 @@ class RpcServer:
                 return _success(
                     request_id,
                     kind,
-                    {"servers": [_mcp_status_to_wire(status) for status in self._mcp_statuses()]},
+                    {"servers": [mcp_status_wire(status) for status in self._mcp_statuses()]},
                 )
             case "get_agents":
                 return _success(request_id, kind, self._agents_state())
@@ -614,7 +529,7 @@ class RpcServer:
             await self._session.set_model(provider, model_id)
         except ValueError:
             return _error(request_id, kind, f"Model not found: {provider}/{model_id}")
-        return _success(request_id, kind, _model_to_wire(self._session.model))
+        return _success(request_id, kind, model_to_wire(self._session.model))
 
     async def _set_thinking_level(
         self, request_id: str | None, command: Mapping[str, JsonValue]
@@ -663,7 +578,7 @@ class RpcServer:
             result = await self._require_checkpoints().undo()
         except (CheckpointError, GitError) as exc:
             return _error(request_id, kind, str(exc))
-        return _success(request_id, kind, _undo_to_wire(result))
+        return _success(request_id, kind, undo_wire(result))
 
     async def _redo(self, request_id: str | None, kind: str) -> JsonRecord:
         self._require_idle()
@@ -671,14 +586,14 @@ class RpcServer:
             result = await self._require_checkpoints().redo()
         except (CheckpointError, GitError) as exc:
             return _error(request_id, kind, str(exc))
-        return _success(request_id, kind, _undo_to_wire(result))
+        return _success(request_id, kind, undo_wire(result))
 
     async def _get_diff(self, request_id: str | None, kind: str) -> JsonRecord:
         try:
             diff = await self._require_checkpoints().diff()
         except (CheckpointError, GitError) as exc:
             return _error(request_id, kind, str(exc))
-        return _success(request_id, kind, _diff_to_wire(diff))
+        return _success(request_id, kind, diff_wire(diff))
 
     async def _new_session(
         self, request_id: str | None, command: Mapping[str, JsonValue]
@@ -715,7 +630,7 @@ class RpcServer:
         manager = session.session
         settings = session.compaction_settings
         state: JsonRecord = {
-            "model": _model_to_wire(session.model),
+            "model": model_to_wire(session.model),
             "thinkingLevel": session.thinking_level,
             "isStreaming": session.is_streaming,
             "isCompacting": session.is_compacting,
@@ -732,7 +647,7 @@ class RpcServer:
         if plan is not None:
             state["plan"] = plan
         if session.checkpoints is not None:
-            state["checkpoint"] = _checkpoint_to_wire(session.checkpoints)
+            state["checkpoint"] = checkpoint_wire(session.checkpoints)
         session_file = manager.get_session_file()
         if session_file is not None:
             state["sessionFile"] = session_file

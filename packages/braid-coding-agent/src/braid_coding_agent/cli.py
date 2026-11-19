@@ -1,9 +1,10 @@
-"""braid 命令行入口：交互会话、print、JSON 与 RPC 四种通道。
+"""braid 命令行入口：交互会话、print、JSON、RPC 与 HTTP 服务。
 
 ```text
 braid                            开启交互会话
 braid "任务"                     开启交互会话，启动时先执行任务
 braid -p ["任务"]                非交互式单发（不给任务时从 stdin 读取）
+braid serve [options]            启动 HTTP 服务（默认 127.0.0.1:4096）
 braid models [--refresh]         列出模型目录、价格与凭证来源
 braid auth status|login|logout   管理系统钥匙串里的 API Key
 braid mcp status|login|logout    管理 MCP 服务器与远程服务器的 OAuth 令牌
@@ -48,7 +49,7 @@ braid [options] [--] [@files...] [message...]
 - ``--`` 之后全部按位置参数处理，支持以 ``-`` 开头的提示文本；
 - ``@`` 前缀收集文件参数，其余按提示。
 
-## 四种通道的关系
+## 五种通道的关系
 
 没有给出 ``-p``、``--repl``、``--mode`` 时默认进入交互 REPL：``braid`` 打开会话界面，
 ``braid "任务"`` 打开会话界面并先把任务作为第一轮提示发出去，之后继续接受输入。
@@ -58,15 +59,21 @@ braid [options] [--] [@files...] [message...]
 （或几条）提示，stdout 是协议通道。``--repl`` 走 :mod:`braid_coding_agent.modes.repl`：
 进程常驻，stdout 是给人看的画面，因此两者互斥（同时给会直接报错）。
 ``--mode rpc`` 走 :mod:`braid_coding_agent.modes.rpc`：同样常驻，但 stdout 换回协议通道，
-由 stdin 上的 JSON 命令驱动。四种通道两两互斥。显式 ``--mode text`` 仍是单发通道，
-"没有提供提示"的用法错误只发生在显式单发通道上。
+由 stdin 上的 JSON 命令驱动。``braid serve`` 走 :mod:`braid_coding_agent.server`：
+HTTP + SSE，给编辑器、Web 前端与其他程序用。五种通道两两互斥。显式 ``--mode text``
+仍是单发通道，"没有提供提示"的用法错误只发生在显式单发通道上。
+
+``serve`` 复用主命令的全部装配参数（``--model``、``--tools``、``--permission-mode``、
+``--mcp`` 等），只多出 ``--host`` / ``--port`` / ``--token`` / ``--cors-origin``
+四个只属于它的选项。监听非本机地址时必须给令牌，否则拒绝启动。
 
 ## 进程契约
 
 - stdout 是协议通道：text 模式只有最终文本，json 模式是头 + 事件 JSONL，
-  rpc 模式只有命令响应与事件；
+  rpc 模式只有命令响应与事件；serve 模式是一行启动信息（JSON），之后不再写；
 - 一切诊断（解析错误、请求失败、工具异常）走 stderr，退出码 1；
 - SIGINT：取消当前 run、输出已产生的事件后退出，退出码 130；再按一次强退；
+- SIGTERM / SIGHUP：取消运行中的回合、写回会话、退出码 143 / 129；
 - 管道 stdin：内容前置到第一条提示；``@file`` 读文本文件（图片后置）。
 
 ## 项目上下文文件
@@ -104,7 +111,7 @@ braid [options] [--] [@files...] [message...]
 ```
 
 合并由 :func:`braid_coding_agent.config.load_config` 一次完成，产物
-:class:`~braid_coding_agent.config.AgentConfig` 在启动时构造一次，之后四种模式都读
+:class:`~braid_coding_agent.config.AgentConfig` 在启动时构造一次，之后五种模式都读
 同一个对象（``AgentSession.config``）。运行中不重读文件：中途改过的配置会让两个
 回合的压缩阈值与重试次数互相矛盾，而用户看到的只是"回答突然变了"。
 
@@ -194,13 +201,11 @@ import signal
 import sys
 import threading
 from collections.abc import AsyncIterator, Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol, TextIO, cast
+from typing import Any, TextIO, cast
 from urllib.parse import urlsplit
 
-from braid_agent import Agent
-from braid_agent.types import DEFAULT_MAX_TURNS
 from braid_ai import (
     FakeClock,
     FauxProvider,
@@ -209,12 +214,10 @@ from braid_ai import (
     Model,
     Models,
     RetryPolicy,
-    SimpleStreamOptions,
     SystemClock,
     faux_message,
     faux_tool_call,
 )
-from braid_ai.cancel import CancelToken
 from braid_ai.types import (
     AssistantMessage,
     ImageContent,
@@ -226,7 +229,7 @@ from braid_ai.types import (
     TranscriptContext,
 )
 from braid_ai.utils.clock import Clock
-from braid_coding_agent.checkpoint import CheckpointStore
+from braid_coding_agent.assembly import AssemblyOptions, Channels, SessionAssembler
 from braid_coding_agent.commands import CommandError
 from braid_coding_agent.commands.auth import run as run_auth_command
 from braid_coding_agent.commands.mcp import run as run_mcp_command
@@ -243,8 +246,7 @@ from braid_coding_agent.config import (
 from braid_coding_agent.credentials import Credentials
 from braid_coding_agent.discovery import merge_cached, refresh_catalog
 from braid_coding_agent.extensions import ExtensionError, ExtensionLoadError, ExtensionRunner
-from braid_coding_agent.formatting import create_format_tool
-from braid_coding_agent.lsp import LspManager, create_lsp_tool
+from braid_coding_agent.lsp import LspManager
 from braid_coding_agent.mcp import McpRuntime, load_mcp_config
 from braid_coding_agent.mcp.config import McpServerConfig
 from braid_coding_agent.mcp.trust import (
@@ -254,7 +256,6 @@ from braid_coding_agent.mcp.trust import (
     risk_notice,
     save_trust,
 )
-from braid_coding_agent.messages import convert_to_llm
 from braid_coding_agent.modes import (
     NewSessionFn,
     PrintModeOptions,
@@ -277,14 +278,11 @@ from braid_coding_agent.modes.repl import (
 from braid_coding_agent.modes.repl_commands import SPECS
 from braid_coding_agent.permissions.engine import (
     PERMISSION_MODES,
-    ApprovalAnswer,
     ApprovalHandler,
-    PermissionEngine,
     PermissionMode,
-    PermissionPrompt,
 )
 from braid_coding_agent.prompt import InstructionFileError, ProjectContext, strip_bom
-from braid_coding_agent.questions import QuestionAnswer, QuestionHandler, QuestionRequest
+from braid_coding_agent.questions import QuestionHandler
 from braid_coding_agent.render.stream import RenderStyle, StreamRenderer
 from braid_coding_agent.render.theme import resolve_theme
 from braid_coding_agent.sandbox import (
@@ -293,35 +291,21 @@ from braid_coding_agent.sandbox import (
     SandboxUnavailableError,
     build_sandbox_operations,
 )
-from braid_coding_agent.session import (
-    AgentSession,
-    PlanStore,
-    PromptBuilder,
-    SessionLockedError,
-    SessionManager,
-)
-from braid_coding_agent.skills.loader import SkillsLoader, create_skill_tool
+from braid_coding_agent.server import ServerConfigError, ServerOptions, serve
+from braid_coding_agent.session import AgentSession, SessionLockedError, SessionManager
+from braid_coding_agent.session.manager import default_session_dir
+from braid_coding_agent.skills.loader import SkillsLoader
 from braid_coding_agent.subagents.definitions import DefinitionError, load_definitions
-from braid_coding_agent.subagents.runtime import SpawnRequest, SubagentRuntime
-from braid_coding_agent.subagents.settings import SubagentSpec, clamp_permission_mode
+from braid_coding_agent.subagents.runtime import SubagentRuntime
 from braid_coding_agent.tools import (
     BUILTIN_TOOL_NAMES,
     ENCODING_TOOL_NAMES,
     FORMAT_TOOL_NAMES,
     LSP_TOOL_NAMES,
     NETWORK_TOOL_NAMES,
-    PROMPT_GUIDELINES,
-    PROMPT_SNIPPETS,
     TASK_TOOL_NAMES,
     VERIFY_TOOL_NAMES,
-    ToolOutputStore,
-    create_encoding_tools,
-    create_network_tools,
-    create_question_tool,
-    create_update_plan_tool,
 )
-from braid_coding_agent.tools.operations import LocalShellOperations, ShellOperations
-from braid_coding_agent.verify import VerifyRunner, create_verify_tool
 
 APP_NAME = "braid"
 USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
@@ -333,6 +317,7 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
   braid -p                 非交互式启动，任务从 stdin 读取
   braid -p "任务"          非交互式执行任务，输出后退出
   braid models             列出模型目录、价格与凭证来源
+  braid serve              启动 HTTP 服务（默认 127.0.0.1:4096，OpenAPI 见 /openapi.json）
   braid auth status        查看每个 provider 的凭证来源（login / logout 见 braid auth -h）
   braid mcp status         查看 MCP 服务器的传输、信任与令牌（login / logout 见 braid mcp -h）
 
@@ -374,6 +359,10 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
   --append-system-prompt T 追加一段系统提示词；T 是已存在的文件时读它的正文，可重复
   --script PATH            testing-only: faux 响应脚本，只对 faux/* 模型有效
   --theme light|dark       界面主题（默认 light；NO_COLOR 或非 TTY 输出纯文本）
+  --host ADDR               serve 监听地址（默认 127.0.0.1）
+  --port N                 serve 监听端口（默认 4096，0 由系统分配）
+  --token TOKEN            serve 的 Bearer Token（也可用 BRAID_SERVER_TOKEN）
+  --cors-origin ORIGIN     允许的浏览器来源（可重复；* 表示任意来源）
   --help, -h               显示本帮助
   --version, -v            显示版本
 
@@ -425,6 +414,10 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
   printf '%s\\n' '{{"id":"1","type":"get_state"}}' | \\
       python -m braid_coding_agent.cli --mode rpc --model faux/faux-1 \\
       --script fixtures/scripts/hello.json --no-session
+
+  # HTTP 服务（另开一个终端用 curl 或 SDK 访问；/openapi.json 是接口文档）
+  python -m braid_coding_agent.cli serve --port 4096 --token local-dev \\
+      --model deepseek/deepseek-flash
 """
 
 THINKING_LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -449,6 +442,12 @@ class CliArgs:
     repl: bool = False
     tui: bool = False
     simple: bool = False
+    serve: bool = False
+    host: str = "127.0.0.1"
+    port: int = 4096
+    token: str | None = None
+    cors_origins: list[str] = field(default_factory=list[str])
+    serve_option_used: bool = False
     mode: str = "text"
     mode_explicit: bool = False
     model: str | None = None
@@ -536,6 +535,37 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
                 args.error(f'Invalid mode "{mode}". Valid values: text, json, rpc')
             else:
                 args.mode = mode
+                i += 1
+        elif arg == "--host":
+            if i + 1 >= len(values):
+                args.error("--host requires an address")
+            else:
+                args.host = values[i + 1]
+                args.serve_option_used = True
+                i += 1
+        elif arg == "--port":
+            raw = values[i + 1] if i + 1 < len(values) else None
+            if raw is None:
+                args.error("--port requires a value")
+            elif not raw.isdigit() or int(raw) > 65535:
+                args.error(f'--port requires an integer between 0 and 65535 (got "{raw}")')
+            else:
+                args.port = int(raw)
+                args.serve_option_used = True
+                i += 1
+        elif arg == "--token":
+            if i + 1 >= len(values):
+                args.error("--token requires a value")
+            else:
+                args.token = values[i + 1]
+                args.serve_option_used = True
+                i += 1
+        elif arg == "--cors-origin":
+            if i + 1 >= len(values):
+                args.error("--cors-origin requires an origin")
+            else:
+                args.cors_origins.append(values[i + 1])
+                args.serve_option_used = True
                 i += 1
         elif arg == "--model":
             if i + 1 >= len(values):
@@ -980,18 +1010,8 @@ def _history_path() -> Path | None:
 # ---------------------------------------------------------------------- 运行
 
 
-class SessionBuilder(Protocol):
-    """用给定会话树造一个 ``AgentSession``。
-
-    REPL 的 ``/clear`` 与 RPC 的 ``new_session`` 都要"换一个树、其余照旧"，
-    所以装配写成这个形状传下去，而不是让两个模式各自复制一份 provider/工具装配。
-    """
-
-    def __call__(self, target: SessionManager, *, compaction: bool = False) -> AgentSession: ...
-
-
 #: 子命令名。出现在第一个位置时不由主解析器处理——``braid models`` 后面的东西
-#: 永远不是提示文本。
+#: 永远不是提示文本。``serve`` 不在这里：它要走完整的装配流程。
 SUBCOMMANDS = frozenset({"models", "auth", "mcp"})
 
 
@@ -1052,18 +1072,46 @@ async def _stdin_chunks() -> AsyncIterator[bytes]:
         closed.set()
 
 
-def _rpc_new_session(
-    build_session: SessionBuilder, current: AgentSession, parent: str | None, clock: Clock
-) -> AgentSession:
-    """为 RPC 的 ``new_session`` 造一个空会话：同 cwd、同落盘策略、头记住父会话。"""
-    manager = current.session
-    if manager.is_persisted():
-        target = SessionManager.create(
-            manager.get_cwd(), manager.get_session_dir(), parent_session=parent, clock=clock
+async def _run_serve(
+    *,
+    assembler: SessionAssembler,
+    models: Models,
+    mcp: McpRuntime | None,
+    cwd: str,
+    clock: Clock,
+    args: CliArgs,
+) -> int:
+    """启动 HTTP 服务。参数从主命令解析结果里来，装配复用同一个 assembler。
+
+    ``--no-session`` 时服务只保留内存会话：请求之间共享，进程退出即消失。默认落盘
+    到 ``--session-dir`` 或按 cwd 编码的目录，重启后仍能从列表里找到。
+    """
+    from braid_coding_agent import __version__
+
+    session_dir = (
+        None
+        if args.no_session
+        else (args.session_dir or default_session_dir(cwd, str(_agent_dir())))
+    )
+    options = ServerOptions(
+        host=args.host,
+        port=args.port,
+        token=args.token,
+        cors_origins=tuple(args.cors_origins),
+    )
+    try:
+        return await serve(
+            assembler=assembler,
+            models=models,
+            mcp=mcp,
+            cwd=cwd,
+            session_dir=session_dir,
+            clock=clock,
+            version=__version__,
+            options=options,
         )
-    else:
-        target = SessionManager.in_memory(manager.get_cwd(), clock=clock)
-    return build_session(target, compaction=True)
+    except ServerConfigError as exc:
+        raise CliError(str(exc)) from exc
 
 
 def _record_writer(stream: TextIO) -> Stdout:
@@ -1152,7 +1200,13 @@ async def _connect_mcp(args: CliArgs, cwd: str) -> McpRuntime | None:
     approved = _mcp_trust_gate(selected, trust_all=args.trust_mcp)
     if not approved:
         return None
-    runtime = McpRuntime(approved, cwd=cwd, agent_dir=_agent_dir())
+    runtime = McpRuntime(
+        approved,
+        cwd=cwd,
+        agent_dir=_agent_dir(),
+        # 服务端一个进程多个会话共用这份运行时：一个会话结束不该关掉别人的工具。
+        close_on_session_shutdown=not args.serve,
+    )
     await runtime.connect()
     for status in runtime.statuses():
         if status.error is not None:
@@ -1205,10 +1259,18 @@ def _ask_yes_no(prompt: str) -> bool:
 
 async def run_cli(argv: Sequence[str]) -> int:
     """解析 → 装配 → 按模式跑。返回进程退出码。"""
-    # 子命令先分流：``braid models`` 后面的东西永远不是提示文本。
-    if argv and argv[0] in SUBCOMMANDS:
+    # ``braid serve`` 是独立通道：选项与主命令共用同一套解析器，只有"监听在哪里"
+    # 是它独有的。放在子命令分流之前，因为服务端需要全部装配参数（模型、工具、
+    # 权限、MCP），不应该另写一份。
+    if argv and argv[0] == "serve":
+        args = parse_args(argv[1:])
+        args.serve = True
+        args.mode_explicit = True
+    elif argv and argv[0] in SUBCOMMANDS:
+        # 子命令分流：``braid models`` 后面的东西永远不是提示文本。
         return await _run_subcommand(argv)
-    args = parse_args(argv)
+    else:
+        args = parse_args(argv)
     if args.help:
         print(USAGE)
         return 0
@@ -1228,6 +1290,20 @@ async def run_cli(argv: Sequence[str]) -> int:
         raise CliError(f"交互模式不支持 --mode {args.mode}：交互画面不是协议流")
     if sum(1 for flag in interactive_flags if flag) > 1:
         raise CliError("--repl、--tui、--simple 三者互斥")
+    # serve 是长驻服务：交互画面、单发与 RPC 都与它互斥；它自己的选项也不能
+    # 被无声明地忽略。这一段排在 --tui 的终端检查之前，"serve 不接受 --tui"
+    # 比"管道里不能用 --tui"更贴近用户真正问的问题。
+    if args.serve:
+        if any(interactive_flags) or args.print_mode:
+            raise CliError("serve 不接受 -p/--repl/--tui/--simple：它是长驻服务")
+        if args.mode != "text":
+            raise CliError("serve 不接受 --mode：HTTP 是它自己的通道")
+        if args.session is not None:
+            raise CliError("serve 不接受 --session：会话在服务运行期间按需打开")
+        if args.messages or args.file_args:
+            raise CliError("serve 不接受位置参数与 @file：请求从 HTTP 进来")
+    elif args.serve_option_used:
+        raise CliError("--host/--port/--token/--cors-origin 只用于 braid serve")
     if args.tui and not sys.stdin.isatty():
         raise CliError("--tui 需要真实终端：管道 stdin 请用行式 REPL（--simple）")
     # 没有显式给出 -p / --repl / --tui / --simple / --mode 时默认开启交互会话。
@@ -1289,35 +1365,15 @@ async def run_cli(argv: Sequence[str]) -> int:
             print(line, file=sys.stderr)
 
     # ---- 自动重试：默认开启，配置与命令行参数在这里一次定稿。
-    # build_session 是四种模式共用的闭包，/clear 与 new_session 也会复用这个策略。
+    # 装配器把同一个策略对象发给每个会话，/clear 与 new_session 也复用它。
     retry_policy = _resolve_retry_policy(args, config.retry)
 
     # ---- 权限：规则来自配置，运行模式可由命令行覆盖。批准通道在模式对象构造
-    # 之后绑定，所以这里留一个分派闭包：build_session 每次造的引擎都读它，
+    # 之后绑定，所以这里留一个分派点：装配器每次造的引擎都读它，
     # /clear 与 new_session 换会话时不会把通道一起换掉。print / json 没有交互
     # 通道，ask 在这两种模式下按拒绝处理。
     permission_settings = replace_permission(config.permission, mode=args.permission_mode)
-    approval_handler: ApprovalHandler | None = None
-
-    async def dispatch_approval(
-        prompt: PermissionPrompt, signal: CancelToken | None
-    ) -> ApprovalAnswer:
-        handler = approval_handler
-        if handler is None:
-            return ApprovalAnswer(scope="deny", note="当前运行模式没有批准通道")
-        return await handler(prompt, signal)
-
-    # ---- 提问通道与权限通道同一套路：REPL / RPC 构造完成后再绑定真实现。
-    # print / json 没有交互方，question 工具的每次提问都按取消收尾。
-    question_handler: QuestionHandler | None = None
-
-    async def dispatch_question(
-        request: QuestionRequest, signal: CancelToken | None
-    ) -> QuestionAnswer:
-        handler = question_handler
-        if handler is None:
-            return QuestionAnswer(cancelled=True)
-        return await handler(request, signal)
+    channels = Channels()
 
     # ---- 沙箱：权限回答「要不要问用户」，沙箱回答「放行之后最多能做到什么」。
     # 请求了内核沙箱而后端不可用时直接失败：静默退回无沙箱执行会让用户以为自己在
@@ -1480,192 +1536,50 @@ async def run_cli(argv: Sequence[str]) -> int:
                 unsubscribe_load_errors()
             extension_runner = runner
 
-        def build_session(
-            target: SessionManager,
-            *,
-            compaction: bool = False,
-            spec: SubagentSpec | None = None,
-            child_cwd: str | None = None,
-            depth: int = 0,
-        ) -> AgentSession:
-            """按当前装配参数为新会话造一个 Agent。
-
-            父会话与子会话共用这一处装配：``spec`` 为空时按命令行参数装主会话，
-            给了定义就按定义装一个独立上下文的子会话。写在同一处是因为工具集、
-            权限、提示词与时钟只要错开一次，子代理的行为就会悄悄和主会话不一致。
-
-            ``/resume`` 与 ``/clear`` 会换掉 ``SessionManager``，但 Provider、
-            提示词、时钟都是同一套——所以装配写成一个闭包。REPL 只拿到
-            "给一个 manager，还我一个 session" 的契约（见 ``modes/repl.py``）。
-            """
-            runtime = subagent_runtime
-            if runtime is None:
-                raise RuntimeError("子代理运行时还没有装配完成")
-            session_cwd = child_cwd if child_cwd is not None else cwd
-            owner = runtime.new_owner(depth=depth)
-            allowed = selected if spec is None else tuple(spec.tools)
-
-            store = ToolOutputStore.for_session(target, keep=args.keep_tool_output)
-            tools = [
-                tool
-                for tool in create_encoding_tools(
-                    session_cwd, output_store=store, sandbox=sandbox_operations
-                )
-                if tool.name in allowed
-            ]
-            if config.web.enabled:
-                # 网络工具不碰工作区，父子会话用同一份配置与同一套域名规则。
-                tools.extend(
-                    tool for tool in create_network_tools(config.web) if tool.name in allowed
-                )
-            # 计划与提问工具只属于主会话：子代理的工具集由定义里的白名单决定。
-            plan_store = (
-                PlanStore(session=target) if spec is None and "update_plan" in allowed else None
-            )
-            if plan_store is not None:
-                tools.append(create_update_plan_tool(plan_store))
-            if spec is None and "question" in allowed:
-                tools.append(create_question_tool(dispatch_question))
-
-            # 子代理的权限模式不能比派生它的会话更宽，否则只读主会话能借子代理写文件。
-            child_mode = (
-                clamp_permission_mode(permission_settings.mode, spec.permission_mode)
-                if spec is not None
-                else permission_settings.mode
-            )
-            permission_engine = PermissionEngine(
-                settings=replace(permission_settings, mode=child_mode),
-                cwd=session_cwd,
-                # 子代理没有交互批准通道：ask 一律按拒绝处理（失败关闭）。
-                approval=dispatch_approval if spec is None else None,
-            )
-            # 技能工具只属于主会话：清单在提示词里，正文由模型按名字按需加载。
-            if spec is None and "skill" in allowed and skills_loader.documents:
-                tools.append(create_skill_tool(skills_loader, permission_engine, cwd=session_cwd))
-            # 工程能力三件套：语言服务器、验证与格式化。三者都只在配置齐备时出现——
-            # 一个没有服务器可用的 ``lsp`` 工具只会让模型反复尝试同一件做不成的事。
-            # 命令类工具与 ``bash`` 走同一条执行路径：沙箱开启时同样受边界约束。
-            shell: ShellOperations = (
-                sandbox_operations if sandbox_operations is not None else LocalShellOperations()
-            )
-            if "lsp" in allowed and config.lsp.has_servers:
-                tools.append(create_lsp_tool(lsp_manager, cwd=session_cwd))
-            if "format" in allowed and config.format.has_commands:
-                tools.append(create_format_tool(config.format, cwd=session_cwd, shell=shell))
-            verify_runner = (
-                VerifyRunner(config.verify, cwd=session_cwd, shell=shell)
-                if "verify" in allowed and config.verify.has_commands
-                else None
-            )
-            if verify_runner is not None:
-                tools.append(create_verify_tool(verify_runner))
-            # 主会话遵守 --tools 白名单；子会话由嵌套深度决定是否还能派生。
-            # 到达上限的会话连工具声明都没有，模型不会白试一次。
-            if depth < config.subagents.max_depth and (spec is not None or "task" in allowed):
-                tools.append(runtime.make_task_tool(owner))
-
-            # 子代理不装检查点：它的文件改动由独立会话与工作树隔离，撤销是父会话
-            # 的能力，diff 是后台任务的交付物；再开一个影子仓库没有收益。
-            checkpoints = (
-                CheckpointStore(
-                    cwd=session_cwd,
-                    session_dir=target.get_session_dir(),
-                    session_id=target.get_session_id(),
-                    clock=clock,
-                    settings=config.checkpoint,
-                )
-                if spec is None and checkpointing and target.is_persisted()
-                else None
-            )
-            # 提示词只列真的创建出来的工具。``--tools`` 白名单里的名字决定了顺序，
-            # 但"配置了 lsp 却没有服务器"这类情况不该在提示词里留下一个空工具。
-            created = [name for name in allowed if any(tool.name == name for tool in tools)]
-            builder = PromptBuilder(
-                cwd=session_cwd,
-                tools=tools,
-                tool_snippets={
-                    name: PROMPT_SNIPPETS[name] for name in created if name in PROMPT_SNIPPETS
-                },
-                tool_guidelines={
-                    name: PROMPT_GUIDELINES[name] for name in created if name in PROMPT_GUIDELINES
-                },
-                context_files=context_files,
-                skills=skills_loader.prompt_skills() if spec is None else (),
-                custom_prompt=spec.system_prompt if spec is not None else None,
-                append_system_prompt=append_prompt,
-                clock=clock,
-            )
-            child_model = agent_model
-            if spec is not None and spec.model is not None:
-                provider_id, _, model_id = spec.model.partition("/")
-                found = models.get_model(provider_id, model_id)
-                if found is None:
-                    raise ValueError(f"子代理 {spec.name} 指定的模型 {spec.model} 不在模型目录里")
-                child_model = found
-            agent = Agent(
-                stream_fn=models.stream,
-                model=child_model,
-                thinking_level=thinking,
-                clock=clock,
-                convert_to_llm=convert_to_llm,
-                # None 表示不设上限：Provider 用模型目录的 max_tokens 填请求体。
-                stream_options=SimpleStreamOptions(max_tokens=args.max_tokens),
-                max_turns=(
-                    spec.max_turns
-                    if spec is not None
-                    else (args.max_turns if args.max_turns is not None else DEFAULT_MAX_TURNS)
-                ),
-            )
-            session = AgentSession(
-                agent=agent,
-                session=target,
-                models=models,
-                prompt_builder=builder,
-                clock=clock,
-                # 子代理是有界的一次性任务，靠 max_turns 与 timeout 收口，不压缩。
-                compaction_settings=config.compaction if compaction and spec is None else None,
-                # 扩展与 MCP 工具不继承：子代理的工具白名单是唯一的边界。
-                extensions=extension_runner if spec is None else None,
-                tool_outputs=store,
-                retry_policy=retry_policy,
+        # ---- 装配：终端里的四种通道与 HTTP 服务共用同一个装配器。
+        # SessionAssembler 拥有工具、权限、提示词与子代理运行时；这里只把"这一次
+        # 进程用哪些参数"交给它，之后 /clear、new_session 与子代理派生都复用它。
+        assembler = SessionAssembler(
+            AssemblyOptions(
+                cwd=cwd,
+                agent_dir=str(_agent_dir()),
                 config=config,
-                credentials=credentials,
-                project_context=project_context if spec is None else None,
-                skills_loader=skills_loader if spec is None else None,
-                permission_engine=permission_engine,
-                sandbox=sandbox_operations,
-                checkpoints=checkpoints,
-                plan=plan_store,
-                verify=None if verify_runner is None else verify_runner.budget,
-            )
-            owner.session = session
-            runtime.bind(owner)
-            return session
-
-        def spawn_child(request: SpawnRequest) -> AgentSession:
-            """子代理运行时的装配入口：一份独立会话文件 + 一次同样的 build_session。"""
-            manager = SessionManager.create(
-                request.cwd,
-                request.session_dir,
-                parent_session=request.parent_session_file,
+                models=models,
+                model=agent_model,
+                thinking=thinking,
                 clock=clock,
+                retry_policy=retry_policy,
+                permission=permission_settings,
+                sandbox=sandbox_operations,
+                checkpointing=checkpointing,
+                project_context=project_context,
+                context_files=context_files,
+                skills=skills_loader,
+                extensions=extension_runner,
+                lsp=lsp_manager,
+                tools=selected,
+                keep_tool_output=args.keep_tool_output,
+                max_tokens=args.max_tokens,
+                max_turns=args.max_turns,
+                append_prompt=append_prompt,
+                credentials=credentials,
+                subagents=agent_definitions,
+                channels=channels,
             )
-            return build_session(
-                manager,
-                spec=request.spec,
-                child_cwd=request.cwd,
-                depth=request.depth,
-            )
-
-        subagent_runtime = SubagentRuntime(
-            settings=config.subagents,
-            specs=agent_definitions,
-            spawn=spawn_child,
-            session_root=str(_agent_dir() / "subagents"),
-            worktree_root=str(_agent_dir() / "worktrees"),
-            parent_cwd=cwd,
-            clock=clock,
         )
+        build_session = assembler.build
+        subagent_runtime = assembler.subagents
+
+        # ---- HTTP 服务：会话按需创建，不在启动时先建一个。
+        if args.serve:
+            return await _run_serve(
+                assembler=assembler,
+                models=models,
+                mcp=mcp_runtime,
+                cwd=cwd,
+                clock=clock,
+                args=args,
+            )
 
         # ---- 会话：--session 恢复（上面已经打开）；--no-session 内存；默认按 cwd
         # 编码目录新建。clock 与 Agent 同源：faux 模式下 header 时间戳也可复现。
@@ -1690,15 +1604,13 @@ async def run_cli(argv: Sequence[str]) -> int:
         if args.mode == "rpc":
 
             async def new_session(current: AgentSession, parent: str | None) -> AgentSession:
-                return _rpc_new_session(build_session, current, parent, clock)
+                return assembler.new_session(current, parent)
 
             def bind_approval(handler: ApprovalHandler) -> None:
-                nonlocal approval_handler
-                approval_handler = handler
+                channels.approval = handler
 
             def bind_question(handler: QuestionHandler) -> None:
-                nonlocal question_handler
-                question_handler = handler
+                channels.question = handler
 
             return await _run_rpc(
                 session=session,
@@ -1759,8 +1671,8 @@ async def run_cli(argv: Sequence[str]) -> int:
                 mcp=mcp_runtime,
                 subagents=subagent_runtime,
             )
-            approval_handler = repl.request_approval
-            question_handler = repl.request_question
+            channels.approval = repl.request_approval
+            channels.question = repl.request_question
             file_text, _ = _load_file_args(args.file_args, cwd)
             parts = [part for part in (file_text, *args.messages) if part]
             return await repl.run("\n\n".join(parts) if parts else None)

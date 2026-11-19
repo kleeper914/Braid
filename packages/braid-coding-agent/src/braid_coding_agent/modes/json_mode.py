@@ -46,6 +46,7 @@ from braid_ai.types import (
     AssistantMessage,
     DoneEvent,
     ErrorEvent,
+    Model,
     StartEvent,
     SystemMessage,
     TextDeltaEvent,
@@ -89,10 +90,37 @@ from braid_coding_agent.session.status import usage_wire
 
 __all__ = [
     "compaction_result_to_wire",
+    "model_to_wire",
     "session_event_to_wire",
     "session_header_to_wire",
     "transcript_message_to_wire",
 ]
+
+
+def model_to_wire(model: Model) -> dict[str, Any]:
+    """模型目录项 → wire。字段名与模型对象的 JSON 序列化结果一致。
+
+    RPC 的 ``get_state``、``set_model`` 与 HTTP 的 ``/models``、``/state`` 共用
+    这一个形状：客户端只需要认识一种模型描述。
+    """
+    return {
+        "id": model.id,
+        "name": model.name,
+        "api": model.api,
+        "provider": model.provider,
+        "baseUrl": model.base_url,
+        "reasoning": model.reasoning,
+        "input": list(model.input),
+        "cost": {
+            "input": model.cost.input,
+            "output": model.cost.output,
+            "cacheRead": model.cost.cache_read,
+            "cacheWrite": model.cost.cache_write,
+        },
+        "contextWindow": model.context_window,
+        "maxTokens": model.max_tokens,
+        "thinkingLevels": list(model.thinking_levels),
+    }
 
 
 def session_header_to_wire(manager: SessionManager) -> dict[str, Any] | None:

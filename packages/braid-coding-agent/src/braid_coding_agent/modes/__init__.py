@@ -11,6 +11,7 @@ RPC 没有这层顾虑：它只用标准库与 ``braid_ai``/本包的会话类�
 
 from braid_coding_agent.modes.json_mode import (
     compaction_result_to_wire,
+    model_to_wire,
     session_event_to_wire,
     session_header_to_wire,
     transcript_message_to_wire,
@@ -25,6 +26,7 @@ __all__ = [
     "Stdout",
     "compaction_result_to_wire",
     "iter_json_lines",
+    "model_to_wire",
     "run_print_mode",
     "session_event_to_wire",
     "session_header_to_wire",

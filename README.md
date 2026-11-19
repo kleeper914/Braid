@@ -399,6 +399,8 @@ uv run --env-file .env python examples/s20_tui.py --model deepseek/deepseek-chat
 
 S43 把"改完怎么知道对不对"接成闭环：`lsp` 工具按扩展名路由到配置里的语言服务器（诊断、定义、引用、符号四个动作，行列 1 基），`verify` 按 `[[verify.commands]]` 的顺序跑 lint / 类型 / 测试并汇总退出码与输出尾部，连续三次失败后第四次调用直接拒绝并结束本次 run，`format` 按扩展名跑项目自己的格式化命令。三者都是**配置驱动**：没有 `[lsp.*]` / `[[verify.commands]]` / `[format.commands]` 就不创建对应工具，模型看不到一个没有实现可用途的入口。设计与取舍见 [LSP、格式化与验证闭环](./docs/user_docs/braid-lsp-and-verification.md)。
 
+`braid serve` 把会话暴露成 HTTP 资源，给编辑器、Web 前端与脚本用：默认监听 `127.0.0.1:4096`，`/openapi.json` 是接口文档，`/sessions/{id}/events` 是带序号、可断线补发的 SSE 事件流。批准与提问在同一条流里请求、用普通 POST 回答。Python SDK（同步与异步）封装了请求、事件与最终消息，`client.run(session_id, "任务")` 一行拿到结果。设计、面试考点与实测记录见 [HTTP 服务与 SDK](./docs/user_docs/braid-http-service-and-sdk.md)。
+
 ## 仓库结构
 
 ```text

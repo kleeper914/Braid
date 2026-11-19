@@ -262,12 +262,18 @@ class McpServerConnection:
             self.on_tools_changed(self)
 
     async def close(self) -> None:
-        """断开连接。幂等；之后仍可再次 ``connect``。"""
+        """断开连接。幂等；之后仍可再次 ``connect``。
+
+        工具表与说明一并清空：断开之后这个服务器什么也提供不了，留着旧工具会让
+        ``disable`` 把它们重新注册一遍（运行时按"当前工具表"决定注册与撤下）。
+        """
         if self._refresh_task is not None:
             self._refresh_task.cancel()
             self._refresh_task = None
         client, self._client = self._client, None
         self._state = "idle"
+        self._tools = []
+        self._instructions = None
         if client is not None:
             await client.close()
 
@@ -356,11 +362,24 @@ class McpRuntime:
     #: 满足 :class:`~braid_coding_agent.extensions.api.Extension` 协议。
     name: str = MCP_EXTENSION_NAME
 
-    def __init__(self, configs: Sequence[McpServerConfig], *, cwd: str, agent_dir: Path) -> None:
+    def __init__(
+        self,
+        configs: Sequence[McpServerConfig],
+        *,
+        cwd: str,
+        agent_dir: Path,
+        close_on_session_shutdown: bool = True,
+    ) -> None:
+        """
+        :param close_on_session_shutdown: 会话释放时是否关闭全部连接。CLI 一个进程
+            一个主会话，关掉是对的；HTTP 服务一个进程多个会话共用这份运行时，
+            要设成 ``False``，由进程收尾统一关闭。
+        """
         self._connections = [
             McpServerConnection(config, cwd=cwd, agent_dir=agent_dir) for config in configs
         ]
         self._api: ExtensionAPI | None = None
+        self._close_on_session_shutdown = close_on_session_shutdown
         #: 工具名 → 拥有者键（``server\0tool``）。名字一旦分配就不再变。
         self._owners: dict[str, str] = {}
         self._names: dict[str, str] = {}
@@ -431,6 +450,37 @@ class McpRuntime:
         self._register_all()
         api.on("session_shutdown", self._on_session_shutdown)
 
+    async def enable(self, name: str) -> McpServerStatus:
+        """连接一个服务器并把它的工具注册给模型。
+
+        连接失败不抛异常：状态里带 ``state="failed"`` 与 ``error``，调用方按状态
+        显示原因。与启动时的连接行为一致。
+        """
+        connection = self._connection(name)
+        await connection.connect()
+        self._register_server(connection)
+        return self._status_of(name)
+
+    async def disable(self, name: str) -> McpServerStatus:
+        """断开一个服务器并撤下它的工具。下一次 ``prompt`` 起模型就看不到它们。"""
+        connection = self._connection(name)
+        await connection.close()
+        self._register_server(connection)
+        return self._status_of(name)
+
+    def _connection(self, name: str) -> McpServerConnection:
+        for connection in self._connections:
+            if connection.name == name:
+                return connection
+        known = ", ".join(connection.name for connection in self._connections) or "（没有服务器）"
+        raise KeyError(f"未知 MCP 服务器: {name}（可用: {known}）")
+
+    def _status_of(self, name: str) -> McpServerStatus:
+        for status in self.statuses():
+            if status.name == name:
+                return status
+        raise KeyError(f"未知 MCP 服务器: {name}")
+
     async def close(self) -> None:
         """关闭全部连接。幂等；会话释放与进程退出都会走到这里。"""
         await asyncio.gather(
@@ -440,8 +490,14 @@ class McpRuntime:
     # --------------------------------------------------------------- 内部
 
     async def _on_session_shutdown(self, event: object) -> None:
-        """会话释放：子进程与管道在这里收掉。"""
+        """会话释放：子进程与管道在这里收掉。
+
+        多会话的服务端把这个行为关掉：一个会话结束不该让其他会话的工具消失，
+        进程收尾时由调用方显式 ``close()``。
+        """
         del event
+        if not self._close_on_session_shutdown:
+            return
         await self.close()
 
     def _register_all(self) -> None:

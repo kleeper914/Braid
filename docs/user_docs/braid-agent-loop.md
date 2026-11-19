@@ -12,8 +12,8 @@ ppi 是一个 uv workspace，五个包自底向上分层，依赖严格单向：
 
 ```mermaid
 flowchart TB
-    subgraph L5["接口层（braid-coding-agent.modes）"]
-        A["CLI 四种模式<br/>print / json / repl / rpc"]
+    subgraph L5["接口层（braid-coding-agent.modes / server）"]
+        A["CLI 与 HTTP 入口<br/>print / json / repl / rpc / serve"]
     end
     subgraph L4["会话编排层（braid-coding-agent.session）"]
         B["AgentSession<br/>预处理、落盘、重试、压缩、扩展"]

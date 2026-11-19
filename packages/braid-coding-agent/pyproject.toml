@@ -10,6 +10,9 @@ dependencies = [
     "braid-agent>=0.1.0,<0.2",
     "braid-mcp>=0.1.0,<0.2",
     "braid-tui>=0.1.0,<0.2",
+    # HTTP 服务的 SDK 客户端：同步/异步请求与 SSE 流式读取。
+    # 服务端本身只用标准库 http.server。
+    "httpx>=0.28",
     "keyring>=25.0",
     "pathspec>=0.12",
     "prompt-toolkit>=3.0",

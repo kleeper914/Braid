@@ -12,7 +12,9 @@
 5. **重连**：``close()`` 之后下一次调用重新连上（REPL 的 ``/clear`` 会走到这里）；
 6. **工具表变化**：``notifications/tools/list_changed`` 之后重新注册，被撤下的工具
    从可执行集合里消失；
-7. **生命周期**：``AgentSession.dispose()`` 触发的 ``session_shutdown`` 把子进程收掉。
+7. **生命周期**：``AgentSession.dispose()`` 触发的 ``session_shutdown`` 把子进程收掉；
+8. **动态启停**：``enable`` / ``disable`` 增删注册的工具，多会话共用的运行时在
+   一个会话释放后保持不变（HTTP 服务走这条路径）。
 """
 
 from __future__ import annotations
@@ -416,3 +418,55 @@ class TestStatusShape:
         assert status.transport == "stdio"
         assert status.tools == []
         await runtime.close()
+
+
+class TestDynamicEnableDisable:
+    async def test_enable_and_disable_swap_the_registered_tools(self, workdir: Path) -> None:
+        """HTTP 的 ``/mcp/{name}/enable`` 与 ``disable`` 走的就是这两个方法。
+
+        刚启动时一个服务器都没连，``runner.tools()`` 为空；enable 之后工具出现，
+        disable 之后又全部撤下。下一次 ``prompt`` 起模型看到的声明因此跟着变。
+        """
+        runtime = McpRuntime((server_config(workdir),), cwd=str(workdir), agent_dir=workdir)
+        runner = ExtensionRunner()
+        await runner.load(runtime)
+        try:
+            assert runner.tools() == []
+
+            enabled = await runtime.enable("fake")
+            assert enabled.state == "connected"
+            names = [tool.name for tool in runner.tools()]
+            assert "mcp__fake__add" in names
+
+            disabled = await runtime.disable("fake")
+            assert disabled.state == "idle"
+            assert runner.tools() == []
+        finally:
+            await runtime.close()
+
+    async def test_unknown_server_is_a_key_error(self, workdir: Path) -> None:
+        runtime = McpRuntime((server_config(workdir),), cwd=str(workdir), agent_dir=workdir)
+        try:
+            with pytest.raises(KeyError):
+                await runtime.enable("nope")
+        finally:
+            await runtime.close()
+
+    async def test_shared_runtime_survives_one_session_shutdown(self, workdir: Path) -> None:
+        """服务端一个进程多个会话：一个会话结束不能关掉别人的 MCP 连接。"""
+        runtime = McpRuntime(
+            (server_config(workdir),),
+            cwd=str(workdir),
+            agent_dir=workdir,
+            close_on_session_shutdown=False,
+        )
+        await runtime.connect()
+        runner = ExtensionRunner()
+        await runner.load(runtime)
+        session, _faux = build_session(workdir, runner)
+        try:
+            await session.dispose()
+            assert runtime.statuses()[0].state == "connected"
+            assert [tool.name for tool in runner.tools()]
+        finally:
+            await runtime.close()
