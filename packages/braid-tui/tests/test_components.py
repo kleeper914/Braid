@@ -93,6 +93,45 @@ def test_input_typing_insertion_and_submission() -> None:
     assert submitted == ["hello"]
 
 
+def test_input_set_value_with_explicit_cursor() -> None:
+    inp = Input()
+    inp.set_value("abcdef", cursor=3)
+    assert inp.value == "abcdef"
+    assert inp.cursor == 3
+    # 越界钳制
+    inp.set_value("xy", cursor=99)
+    assert inp.cursor == 2
+    inp.set_value("xy", cursor=-5)
+    assert inp.cursor == 0
+    # 不给 cursor 时保持旧语义：钳到新长度，不主动移到末尾
+    inp.set_value("abcd", cursor=3)
+    inp.set_value("x")
+    assert inp.cursor == 1
+
+
+def test_input_replace_before_cursor_moves_cursor_to_insert_end() -> None:
+    """补全语义：先删光标前 n 个字符再插入，光标落在插入文本末尾。"""
+    inp = Input(focused=True)
+    inp.set_value("/mod", cursor=4)
+    inp.replace_before_cursor(3, "model")
+    assert inp.value == "/model"
+    assert inp.cursor == 6  # 末尾，而不是旧的 4
+
+    line = inp.render(20)[0]
+    # marker 紧跟在 "/model" 之后（去掉 padding 后应以它收尾）
+    from braid_tui import strip_ansi
+
+    assert strip_ansi(line).rstrip().endswith("/model")
+
+
+def test_input_replace_before_cursor_clamps_count() -> None:
+    inp = Input()
+    inp.set_value("/m", cursor=2)
+    inp.replace_before_cursor(99, "models")  # 只删光标前的 2 个字符
+    assert inp.value == "models"
+    assert inp.cursor == 6
+
+
 def test_input_backspace_and_delete() -> None:
     inp = Input()
     inp.set_value("abc")

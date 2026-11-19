@@ -1,0 +1,602 @@
+"""S44 全屏 TUI 的视图模型：会话事件归约成一组只读快照。
+
+这一层是纯 Python（只依赖 braid_ai/braid_coding_agent 的类型与主题），不碰终端，
+因此可以脱离真实 TTY 直接喂事件测试。它负责四件与界面直接相关的事：
+
+1. 历史：用户消息、助手文本、折叠后的思考、工具摘要、通知；
+2. 活动卡片：小思考卡（滚动保留末尾几行）与每个工具一张独立卡片；
+3. 计划面板：``PlanUpdateEvent`` 一到就更新步骤与完成状态；
+4. 状态栏：模型、上下文占用、费用、工具数、计划进度、权限模式、后台任务。
+
+事件到动作的映射沿用 :mod:`braid_coding_agent.render.stream` 的语义：思考只渲染
+滚动的小片段，工具生命周期由 ``tool_execution_*`` 播报，工具调用内容块本身不重复打印。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+from braid_agent.tools import AgentToolResult
+from braid_agent.types import (
+    AgentEndEvent,
+    MessageEndEvent,
+    MessageStartEvent,
+    MessageUpdateEvent,
+    ToolExecutionEndEvent,
+    ToolExecutionStartEvent,
+)
+from braid_ai.types import (
+    AssistantMessage,
+    ContentBlock,
+    JsonValue,
+    Model,
+    TextContent,
+    TextDeltaEvent,
+    TextEndEvent,
+    TextStartEvent,
+    ThinkingDeltaEvent,
+    ThinkingEndEvent,
+    ThinkingStartEvent,
+    UserMessage,
+)
+from braid_coding_agent.render.theme import LIGHT_THEME, Theme, paint
+from braid_coding_agent.session.agent_session import (
+    AgentEndWithRetryEvent,
+    AgentSettledEvent,
+    AutoRetryEndEvent,
+    AutoRetryStartEvent,
+    CompactionEndEvent,
+    CompactionStartEvent,
+    CompletionEvidenceEvent,
+    ContextWarningEvent,
+    ExtensionErrorEvent,
+    ModelChangedEvent,
+    PlanUpdateEvent,
+    QueueUpdateEvent,
+    SessionEvent,
+)
+from braid_coding_agent.session.plan import PlanState
+
+__all__ = [
+    "ActivityEntry",
+    "CompletionItem",
+    "PlanView",
+    "ToolCardView",
+    "TuiCommand",
+    "TuiKeyMap",
+    "TuiModel",
+    "TuiSnapshot",
+    "command_completions",
+    "parse_tui_command",
+]
+
+
+# ------------------------------------------------------------------ 配置
+
+
+@dataclass(slots=True, frozen=True)
+class TuiKeyMap:
+    """快捷键。默认值与行式 REPL 的常见绑定一致，允许逐项覆盖。"""
+
+    cancel: str = "\x03"  # Ctrl+C
+    exit: str = "\x04"  # Ctrl+D
+    submit: str = "\r"
+    scroll_up: str = "\x1b[A"
+    scroll_down: str = "\x1b[B"
+    page_up: str = "\x1b[5~"
+    page_down: str = "\x1b[6~"
+    # Ctrl+E：可打印字母一律留给输入框，避免 "e" 被快捷键吞掉。
+    expand_tool: str = "\x05"
+    focus_input: str = "\x1b"  # Esc
+    accept_completion: str = "\t"  # Tab
+
+
+@dataclass(slots=True, frozen=True)
+class TuiCommand:
+    """解析后的 TUI 斜杠命令。"""
+
+    name: str
+    args: str = ""
+
+
+_TUI_COMMAND_NAMES = (
+    "help",
+    "model",
+    "models",
+    "sessions",
+    "diff",
+    "plan",
+    "status",
+    "context",
+    "clear",
+    "resume",
+    "compact",
+    "quit",
+)
+
+
+def parse_tui_command(text: str) -> TuiCommand | None:
+    """行首 ``/`` 才当命令；命令名大小写不敏感，参数取第一个空格后的原文。"""
+    if not text.startswith("/"):
+        return None
+    body = text[1:].strip()
+    if not body:
+        return TuiCommand(name="help")
+    name, _, args = body.partition(" ")
+    name = name.lower()
+    if name not in _TUI_COMMAND_NAMES:
+        return TuiCommand(name=name, args=args.strip())
+    return TuiCommand(name=name, args=args.strip())
+
+
+# ------------------------------------------------------------------ 补全
+
+
+@dataclass(slots=True, frozen=True)
+class CompletionItem:
+    """一条命令候选项：命令名、用法提示与一句话说明。"""
+
+    name: str
+    usage: str
+    summary: str
+
+
+#: 补全候选。顺序即弹出列表顺序，与 :data:`_TUI_COMMAND_NAMES` 对齐。
+_COMPLETION_ITEMS: tuple[CompletionItem, ...] = (
+    CompletionItem("help", "/help", "列出可用命令"),
+    CompletionItem("model", "/model [provider/id]", "查看或切换模型"),
+    CompletionItem("models", "/models", "查看模型目录与当前选中项"),
+    CompletionItem("sessions", "/sessions", "查看会话列表"),
+    CompletionItem("diff", "/diff", "查看本次会话的文件改动"),
+    CompletionItem("plan", "/plan", "查看当前任务计划"),
+    CompletionItem("status", "/status", "查看会话状态与用量"),
+    CompletionItem("context", "/context", "查看上下文占用与压缩阈值"),
+    CompletionItem("clear", "/clear", "开始一个新会话"),
+    CompletionItem("resume", "/resume [会话文件]", "切换到另一个会话"),
+    CompletionItem("compact", "/compact [要求]", "压缩当前上下文"),
+    CompletionItem("quit", "/quit", "退出会话"),
+)
+
+
+def command_completions(value: str) -> tuple[CompletionItem, ...]:
+    """当前输入行对应的命令候选。
+
+    只在输入以 ``/`` 开头、且命令名还没带空格参数时给出候选；普通文本与
+    已经在写参数的命令行（`"/model faux/..."`）都不弹补全，免得挡住输入。
+    命令名大小写不敏感，匹配按补全表顺序。
+    """
+    if not value.startswith("/"):
+        return ()
+    token = value[1:]
+    if " " in token or "\t" in token:
+        return ()
+    prefix = token.lower()
+    return tuple(item for item in _COMPLETION_ITEMS if item.name.startswith(prefix))
+
+
+# ------------------------------------------------------------------ 视图值
+
+
+@dataclass(slots=True, frozen=True)
+class ActivityEntry:
+    """思考活动卡片：标题 + 滚动中的若干行。"""
+
+    title: str
+    lines: tuple[str, ...]
+    max_lines: int
+
+
+@dataclass(slots=True, frozen=True)
+class ToolCardView:
+    """工具卡片：调用 id 是稳定键，并发工具各占一张卡。"""
+
+    call_id: str
+    label: str
+    status: Literal["running", "done", "error"]
+    duration_ms: int | None = None
+    detail: str = ""
+    expanded: bool = False
+
+    @property
+    def marker(self) -> str:
+        return {"running": "⠋", "done": "✓", "error": "✗"}[self.status]
+
+
+@dataclass(slots=True, frozen=True)
+class PlanView:
+    """计划面板的只读投影。"""
+
+    revision: int
+    total: int
+    completed: int
+    lines: tuple[str, ...]
+
+    @classmethod
+    def from_state(cls, state: PlanState) -> PlanView:
+        return cls(
+            revision=state.revision,
+            total=state.total,
+            completed=state.completed,
+            lines=tuple(state.lines()),
+        )
+
+
+@dataclass(slots=True, frozen=True)
+class TuiSnapshot:
+    """一次渲染所需的全部只读状态。"""
+
+    history_lines: tuple[str, ...] = ()
+    thinking: ActivityEntry | None = None
+    thinking_max_lines: int = 4
+    tool_cards: tuple[ToolCardView, ...] = ()
+    plan: PlanView | None = None
+    status: str = ""
+
+
+@dataclass(slots=True)
+class _ToolState:
+    call_id: str
+    name: str
+    args_text: str
+    status: Literal["running", "done", "error"] = "running"
+    duration_ms: int | None = None
+    size: str = ""
+    output_path: str | None = None
+    expanded: bool = False
+
+
+# ------------------------------------------------------------------ 视图模型
+
+
+class TuiModel:
+    """把会话事件归约为 :class:`TuiSnapshot`。所有 ``on_*`` 都是幂等语义。"""
+
+    THINKING_TAIL_LINES = 4
+    HISTORY_MAX_LINES = 400
+
+    def __init__(
+        self,
+        *,
+        model: Model,
+        theme: Theme = LIGHT_THEME,
+        color: bool = False,
+        permission_mode: str = "full",
+    ) -> None:
+        self._model = model
+        self._theme = theme
+        self._color = color
+        self._permission_mode = permission_mode
+        self._history: list[str] = []
+        self._thinking_buffer: list[str] = []
+        self._thinking_active = False
+        self._tools: dict[str, _ToolState] = {}
+        self._tool_order: list[str] = []
+        self._plan: PlanView | None = None
+        self._context_percent = 0.0
+        self._cost = 0.0
+        self._tool_count = 0
+        self._background = 0
+        self._answer: list[str] = []
+        self._answer_open = False
+
+    # ------------------------------------------------------------ 工具方法
+
+    def _paint(self, text: str, role: str, *, bold: bool = False) -> str:
+        return paint(text, role, self._theme, bold=bold) if self._color else text
+
+    def _history_append(self, text: str) -> None:
+        for line in text.splitlines() or [""]:
+            self._history.append(line)
+        if len(self._history) > self.HISTORY_MAX_LINES:
+            del self._history[: len(self._history) - self.HISTORY_MAX_LINES]
+
+    # ------------------------------------------------------------ 语义入口
+
+    def on_user(self, text: str) -> None:
+        first, *rest = (text.splitlines() or [""])[:50]
+        self._history_append(self._paint("▌ 用户 " + first, "user"))
+        for line in rest:
+            self._history_append(self._paint("    " + line, "user"))
+
+    def on_thinking(self, delta: str) -> None:
+        """追加一段思考增量；只留末尾若干行，避免长思考顶满屏幕。"""
+        self._thinking_active = True
+        for line in delta.splitlines() or [delta]:
+            if line:
+                self._thinking_buffer.append(line)
+        if len(self._thinking_buffer) > self.THINKING_TAIL_LINES * 2:
+            del self._thinking_buffer[: len(self._thinking_buffer) - self.THINKING_TAIL_LINES]
+
+    def on_thinking_end(self) -> None:
+        if not self._thinking_buffer:
+            self._thinking_active = False
+            return
+        chars = sum(len(line) for line in self._thinking_buffer)
+        self._history_append(self._paint(f"◌ 思考 {chars} 字（已折叠）", "muted"))
+        # 保留末尾片段作为折叠后的思考卡，下一次助手消息开始时再清空。
+        self._thinking_active = False
+
+    def on_text(self, delta: str) -> None:
+        self._answer_open = True
+        self._answer.append(delta)
+
+    def on_text_end(self) -> None:
+        if not self._answer:
+            return
+        text = "".join(self._answer)
+        if text.strip():
+            self._history_append(self._paint(text.rstrip(), "fg"))
+        self._answer = []
+        self._answer_open = False
+
+    def on_tool_start(self, call_id: str, name: str, args: JsonValue) -> None:
+        args_text = _summarize_args(args)
+        self._tools[call_id] = _ToolState(call_id=call_id, name=name, args_text=args_text)
+        if call_id not in self._tool_order:
+            self._tool_order.append(call_id)
+
+    def on_tool_end(
+        self,
+        call_id: str,
+        *,
+        duration_ms: int | None = None,
+        size: str = "",
+        output_path: str | None = None,
+        is_error: bool = False,
+    ) -> None:
+        state = self._tools.get(call_id)
+        if state is None:
+            return
+        state.status = "error" if is_error else "done"
+        state.duration_ms = duration_ms
+        state.size = size
+        state.output_path = output_path
+        metrics = [
+            part for part in (f"{duration_ms}ms" if duration_ms is not None else "", size) if part
+        ]
+        label = f"{state.name} {state.args_text}".strip()
+        mark = "✗" if is_error else "✓"
+        line = f"{mark} {label}" + (f" · {' · '.join(metrics)}" if metrics else "")
+        self._history_append(self._paint(line, "err" if is_error else "ok"))
+
+    def toggle_tool(self, call_id: str) -> None:
+        state = self._tools.get(call_id)
+        if state is not None:
+            state.expanded = not state.expanded
+
+    def on_plan(self, state: PlanState) -> None:
+        self._plan = None if state.is_empty else PlanView.from_state(state)
+
+    def on_model_changed(self, model: Model) -> None:
+        self._model = model
+
+    def on_context(
+        self, *, percent: float, cost: float, tool_count: int, background: int = 0
+    ) -> None:
+        self._context_percent = percent
+        self._cost = cost
+        self._tool_count = tool_count
+        self._background = background
+
+    def on_notice(self, text: str, *, role: str = "muted") -> None:
+        self._history_append(self._paint(f"· {text}", role))
+
+    def on_clear_history(self) -> None:
+        self._history = []
+        self._thinking_buffer = []
+        self._thinking_active = False
+        self._tools = {}
+        self._tool_order = []
+        self._plan = None
+        self._answer = []
+        self._answer_open = False
+
+    # ------------------------------------------------------------ 事件入口
+
+    def handle_event(self, event: SessionEvent) -> None:
+        """作为 ``session.subscribe`` 的监听器：把真实事件翻成语义入口。"""
+        if isinstance(event, MessageStartEvent):
+            if isinstance(event.message, AssistantMessage):
+                self._answer = []
+                self._answer_open = True
+                self._thinking_buffer = []
+            elif isinstance(event.message, UserMessage):
+                self.on_user(_message_text(event.message))
+            return
+        if isinstance(event, MessageUpdateEvent):
+            inner = event.assistant_message_event
+            if isinstance(inner, ThinkingStartEvent):
+                self._thinking_active = True
+            elif isinstance(inner, ThinkingDeltaEvent):
+                self.on_thinking(inner.delta)
+            elif isinstance(inner, ThinkingEndEvent):
+                self.on_thinking_end()
+            elif isinstance(inner, TextStartEvent):
+                self._answer = []
+            elif isinstance(inner, TextDeltaEvent):
+                self.on_text(inner.delta)
+            elif isinstance(inner, TextEndEvent):
+                self.on_text_end()
+            return
+        if isinstance(event, MessageEndEvent):
+            if isinstance(event.message, AssistantMessage) and self._answer_open:
+                self.on_text_end()
+            return
+        if isinstance(event, ToolExecutionStartEvent):
+            self.on_tool_start(event.tool_call_id, event.tool_name, event.args)
+            return
+        if isinstance(event, ToolExecutionEndEvent):
+            size = _result_size(event.result)
+            path = _output_path(event.result)
+            self.on_tool_end(
+                event.tool_call_id,
+                duration_ms=event.duration_ms,
+                size=size,
+                output_path=path,
+                is_error=event.is_error,
+            )
+            return
+        if isinstance(event, PlanUpdateEvent):
+            self.on_plan(event.state)
+            return
+        if isinstance(event, ModelChangedEvent):
+            self.on_model_changed(event.model)
+            self.on_notice(f"模型切换为 {event.model.provider}/{event.model.id}")
+            return
+        if isinstance(event, AgentSettledEvent):
+            self._thinking_active = False
+            return
+        if isinstance(event, AgentEndWithRetryEvent) and event.will_retry:
+            self.on_notice("请求失败，准备自动重试…", role="warn")
+            return
+        if isinstance(event, AgentEndEvent):
+            return
+        if isinstance(event, AutoRetryStartEvent):
+            self.on_notice(
+                f"自动重试 {event.attempt}/{event.max_attempts}（{event.delay_ms}ms 后）",
+                role="warn",
+            )
+            return
+        if isinstance(event, AutoRetryEndEvent):
+            self.on_notice(
+                f"重试成功（第 {event.attempt} 次）" if event.success else "重试放弃",
+                role="ok" if event.success else "err",
+            )
+            return
+        if isinstance(event, CompactionStartEvent):
+            self.on_notice("压缩中…", role="warn")
+            return
+        if isinstance(event, CompactionEndEvent):
+            if event.aborted:
+                self.on_notice("压缩已取消", role="err")
+            elif event.error_message:
+                self.on_notice(event.error_message, role="err")
+            else:
+                self.on_notice("压缩完成")
+            return
+        if isinstance(event, CompletionEvidenceEvent):
+            if event.unverified:
+                self.on_notice("改了文件但没有运行验证命令", role="warn")
+            return
+        if isinstance(event, ContextWarningEvent):
+            self.on_notice(
+                f"上下文接近上限：已用 {event.tokens}/{event.context_window} tokens",
+                role="warn",
+            )
+            return
+        if isinstance(event, ExtensionErrorEvent):
+            self.on_notice(f"扩展 {event.extension} 失败：{event.error}", role="err")
+            return
+        if isinstance(event, QueueUpdateEvent):
+            for text in (*event.steering, *event.follow_up):
+                self.on_notice(f"已排队：{text[:60]}")
+            return
+
+    # ---------------------------------------------------------------- 快照
+
+    def snapshot(self) -> TuiSnapshot:
+        thinking: ActivityEntry | None = None
+        if self._thinking_buffer:
+            tail = self._thinking_buffer[-self.THINKING_TAIL_LINES :]
+            thinking = ActivityEntry(
+                title="思考",
+                lines=tuple(self._paint(line, "muted") for line in tail),
+                max_lines=self.THINKING_TAIL_LINES,
+            )
+        cards = tuple(
+            ToolCardView(
+                call_id=state.call_id,
+                label=f"{state.name} {state.args_text}".strip(),
+                status=state.status,
+                duration_ms=state.duration_ms,
+                detail=self._tool_detail(state),
+                expanded=state.expanded,
+            )
+            for call_id in self._tool_order
+            if (state := self._tools.get(call_id)) is not None
+        )
+        return TuiSnapshot(
+            history_lines=tuple(self._history),
+            thinking=thinking,
+            thinking_max_lines=self.THINKING_TAIL_LINES,
+            tool_cards=cards,
+            plan=self._plan,
+            status=self._status_text(),
+        )
+
+    def _tool_detail(self, state: _ToolState) -> str:
+        if not state.expanded:
+            return ""
+        metrics = [
+            part
+            for part in (
+                f"{state.duration_ms}ms" if state.duration_ms is not None else "",
+                state.size,
+            )
+            if part
+        ]
+        parts = [f"参数 {state.args_text}" if state.args_text else "参数（无）"]
+        if metrics:
+            parts.append(" · ".join(metrics))
+        if state.output_path:
+            parts.append(f"输出 {state.output_path}")
+        return " | ".join(parts)
+
+    def _status_text(self) -> str:
+        model = f"{self._model.provider}/{self._model.id}"
+        parts = [
+            model,
+            f"上下文 {self._context_percent:.1f}%",
+            f"${self._cost:.4f}",
+            f"工具 {self._tool_count}",
+            f"权限 {self._permission_mode}",
+        ]
+        if self._plan is not None:
+            parts.append(f"计划 {self._plan.completed}/{self._plan.total}")
+        if self._background:
+            parts.append(f"后台 {self._background}")
+        return " · ".join(parts)
+
+
+# ---------------------------------------------------------------- 工具函数
+
+
+_ARG_KEYS = ("path", "command", "pattern", "file_path", "query", "url")
+
+
+def _summarize_args(args: JsonValue) -> str:
+    if isinstance(args, dict):
+        for key in _ARG_KEYS:
+            value = args.get(key)
+            if isinstance(value, str) and value.strip():
+                text = " ".join(value.split())
+                return text[:40] + ("…" if len(text) > 40 else "")
+    return ""
+
+
+def _result_size(result: AgentToolResult) -> str:
+    chars = sum(len(block.text) for block in result.content if isinstance(block, TextContent))
+    if chars <= 0:
+        return ""
+    if chars < 1024:
+        return f"{chars}B"
+    return f"{chars / 1024:.1f}KB"
+
+
+def _output_path(result: AgentToolResult) -> str | None:
+    details = result.details
+    if isinstance(details, dict):
+        for key in ("outputFile", "path", "file"):
+            value = details.get(key)
+            if isinstance(value, str) and value:
+                return value
+    return None
+
+
+def _message_text(message: UserMessage | AssistantMessage) -> str:
+    content: Sequence[ContentBlock] | str = message.content
+    if isinstance(content, str):
+        return content
+    return "".join(block.text for block in content if isinstance(block, TextContent))

@@ -9,7 +9,9 @@ braid auth status|login|logout   管理系统钥匙串里的 API Key
 braid mcp status|login|logout    管理 MCP 服务器与远程服务器的 OAuth 令牌
 braid [options] [--] [@files...] [message...]
   -p, --print                  非交互式单发：处理完提示就退出
-  --repl                       交互模式（显式指定；不给模式时默认就是交互）
+  --repl                       行式交互 REPL（显式指定）
+  --tui                        全屏 TUI：历史区 + 思考/工具卡 + 底部输入框
+  --simple                     强制行式 REPL（即使有真实终端）
   --mode text|json|rpc         输出模式（text 默认；json 输出事件流；rpc 长驻协议）
   --model provider/model       模型（"provider/id" 或裸 id）
   --provider NAME              提供商（与 --model 裸 id 搭配）
@@ -339,7 +341,9 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
 
 选项:
   -p, --print              非交互式单发：处理完提示后退出；不给提示时读 stdin
-  --repl                   交互模式：连续对话 + slash 命令（/help 查看）
+  --repl                   行式交互 REPL：连续对话 + slash 命令（/help 查看）
+  --tui                    全屏 TUI：历史区 + 思考/工具卡 + 底部输入框（需真实终端）
+  --simple                 强制行式 REPL（即使有真实终端）
   --mode text|json|rpc     显式输出模式：text 单发最终回答；json 输出事件流；
                            rpc 长驻，用 stdin/stdout 的 JSONL 协议驱动
   --model provider/model   模型；裸 id 在整份目录里查找，也可搭配 --provider
@@ -443,6 +447,8 @@ class CliArgs:
 
     print_mode: bool = False
     repl: bool = False
+    tui: bool = False
+    simple: bool = False
     mode: str = "text"
     mode_explicit: bool = False
     model: str | None = None
@@ -514,6 +520,12 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
                 i += 1
         elif arg == "--repl":
             args.repl = True
+            args.mode_explicit = True
+        elif arg == "--tui":
+            args.tui = True
+            args.mode_explicit = True
+        elif arg == "--simple":
+            args.simple = True
             args.mode_explicit = True
         elif arg == "--mode":
             args.mode_explicit = True
@@ -1208,15 +1220,27 @@ async def run_cli(argv: Sequence[str]) -> int:
     for _, message in args.diagnostics:
         print(message, file=sys.stderr)
         return 1
-    # 没有显式给出 -p / --repl / --mode 时默认开启交互会话。带位置参数就是"启动时
-    # 先执行一个任务"：Repl.run(initial) 在 banner 之后把它作为第一轮提示发出去。
-    if not args.mode_explicit:
-        args.repl = True
     # 模式互斥在装配之前判定：这几种组合都不该先建出一个会话文件再报错。
-    if args.repl and args.print_mode:
-        raise CliError("--repl 与 -p/--print 互斥：交互模式不做「发完即退」")
-    if args.repl and args.mode != "text":
-        raise CliError(f"--repl 不支持 --mode {args.mode}：交互画面不是协议流")
+    interactive_flags = (args.repl, args.tui, args.simple)
+    if any(interactive_flags) and args.print_mode:
+        raise CliError("交互模式（--repl/--tui/--simple）与 -p/--print 互斥")
+    if any(interactive_flags) and args.mode != "text":
+        raise CliError(f"交互模式不支持 --mode {args.mode}：交互画面不是协议流")
+    if sum(1 for flag in interactive_flags if flag) > 1:
+        raise CliError("--repl、--tui、--simple 三者互斥")
+    if args.tui and not sys.stdin.isatty():
+        raise CliError("--tui 需要真实终端：管道 stdin 请用行式 REPL（--simple）")
+    # 没有显式给出 -p / --repl / --tui / --simple / --mode 时默认开启交互会话。
+    # 有真实终端用全屏 TUI；stdin 是管道（测试、低带宽终端）时用行式 REPL。
+    # ``--simple`` 强制行式，``--tui`` 强制全屏。带位置参数就是"启动时先跑一个任务"。
+    if not args.mode_explicit:
+        if sys.stdin.isatty() and not args.simple:
+            args.tui = True
+        else:
+            args.repl = True
+    elif args.simple:
+        # --simple 显式要求行式 REPL，映射到同一个交互分支。
+        args.repl = True
     if args.mode == "rpc":
         if args.print_mode:
             raise CliError("--mode rpc 与 -p/--print 互斥：RPC 是长驻进程，不由命令行给提示")
@@ -1685,7 +1709,28 @@ async def run_cli(argv: Sequence[str]) -> int:
                 subagents=subagent_runtime,
             )
 
-        # ---- 交互式 REPL：与 -p / --repl 之外的模式互斥，且这里不能碰 stdin 的
+        # ---- 全屏 TUI：历史区 + 思考/工具小卡 + 状态栏 + 底部输入框。
+        # 需要真实终端（管道已在参数校验处拒绝）。与行式 REPL 共用同一个会话装配。
+        if args.tui:
+            from braid_coding_agent.modes.tui import TerminalKeys, Tui, TuiOptions
+
+            color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+            theme = resolve_theme(args.theme)
+            keys = TerminalKeys(sys.stdin)
+            options = TuiOptions(theme=theme, color=color)
+            tui = Tui(
+                session=session,
+                build_session=lambda target: build_session(target, compaction=True),
+                models=models,
+                keys=keys,
+                options=options,
+                clock=clock,
+            )
+            file_text, _ = _load_file_args(args.file_args, cwd)
+            parts = [part for part in (file_text, *args.messages) if part]
+            return await tui.run("\n\n".join(parts) if parts else None)
+
+        # ---- 行式 REPL：与 -p / --repl 之外的模式互斥，且这里不能碰 stdin 的
         # "管道内容前置"逻辑——stdin 是 REPL 的输入源，读走一行就少一行。
         if args.repl:
             color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")

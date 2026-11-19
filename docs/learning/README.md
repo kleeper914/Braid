@@ -59,6 +59,7 @@
 | 051 | [MCP 远程传输与网络工具：把外部能力接成可审计的工具](./051-mcp-http-and-network-tools.md) | S41 | 完成 |
 | 052 | [Skills 发现与加载：让重复工作流变成模型按需读取的说明](./052-skills-discovery-and-loading.md) | S42 | 完成 |
 | 053 | [LSP、格式化与验证闭环：让模型拿到编译器的判定](./053-lsp-format-and-verification-loop.md) | S43 | 完成 |
+| 054 | [全屏 TUI 产品化与状态呈现：底部输入框、思考小卡与实时计划面板](./054-tui-productization-and-state-rendering.md) | S44 | 完成 |
 
 相关文档：
 

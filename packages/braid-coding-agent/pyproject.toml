@@ -9,6 +9,7 @@ dependencies = [
     "braid-ai>=0.1.0,<0.2",
     "braid-agent>=0.1.0,<0.2",
     "braid-mcp>=0.1.0,<0.2",
+    "braid-tui>=0.1.0,<0.2",
     "keyring>=25.0",
     "pathspec>=0.12",
     "prompt-toolkit>=3.0",
@@ -23,6 +24,7 @@ braid = "braid_coding_agent.cli:main"
 braid-ai = { workspace = true }
 braid-agent = { workspace = true }
 braid-mcp = { workspace = true }
+braid-tui = { workspace = true }
 
 [build-system]
 requires = ["uv_build>=0.11,<0.12"]

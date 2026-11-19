@@ -52,9 +52,32 @@ class Input:
     def cursor(self) -> int:
         return self._cursor
 
-    def set_value(self, value: str) -> None:
+    def set_value(self, value: str, *, cursor: int | None = None) -> None:
+        """整体赋值。
+
+        ``cursor=None``（默认）沿用旧语义：把旧光标钳到新长度，不主动移动；
+        显式给 ``cursor`` 时按给定 codepoint 索引落位并钳制到 ``[0, len]``。
+        补全这类"文本与光标必须一起变"的场景应传 ``cursor``，或直接用
+        :meth:`replace_before_cursor`。
+        """
         self._value = value
-        self._cursor = min(self._cursor, len(value))
+        if cursor is None:
+            self._cursor = min(self._cursor, len(value))
+        else:
+            self._cursor = max(0, min(cursor, len(value)))
+
+    def replace_before_cursor(self, count: int, text: str) -> None:
+        """替换光标前 ``count`` 个字符为 ``text``，光标落在插入文本末尾。
+
+        语义取自 prompt_toolkit 的 ``Completion(start_position=-count)``：
+        "先删后插"让光标位置由替换结果推导，而不是调用方手算。``count``
+        超过实际可用字符时按可用数钳制，不会对光标之前的行首内容越界删除。
+        """
+        count = max(0, min(count, self._cursor))
+        before = self._value[: self._cursor - count]
+        after = self._value[self._cursor :]
+        self._value = before + text + after
+        self._cursor = len(before) + len(text)
 
     def clear(self) -> None:
         self._value = ""
