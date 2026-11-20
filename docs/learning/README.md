@@ -61,6 +61,7 @@
 | 053 | [LSP、格式化与验证闭环：让模型拿到编译器的判定](./053-lsp-format-and-verification-loop.md) | S43 | 完成 |
 | 054 | [全屏 TUI 产品化与状态呈现：底部输入框、思考小卡与实时计划面板](./054-tui-productization-and-state-rendering.md) | S44 | 完成 |
 | 055 | [HTTP 服务与 SDK：让会话被编辑器、Web 前端与其他程序驱动](./055-http-service-and-sdk.md) | S45 | 完成 |
+| 056 | [可观测性与审计：让每次运行回答看到了什么、调用了什么、谁批准了什么、花了多少](./056-observability-and-audit.md) | S46 | 完成 |
 
 相关文档：
 

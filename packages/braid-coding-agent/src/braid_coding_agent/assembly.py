@@ -33,7 +33,7 @@ HTTP 服务端）总是晚于装配出现。:class:`Channels` 是这个环的断
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from braid_agent import Agent
@@ -47,6 +47,10 @@ from braid_coding_agent.extensions import ExtensionRunner
 from braid_coding_agent.formatting import create_format_tool
 from braid_coding_agent.lsp import LspManager, create_lsp_tool
 from braid_coding_agent.messages import convert_to_llm
+from braid_coding_agent.observability.collector import ObservabilityCollector
+from braid_coding_agent.observability.exporter import SpanExporter
+from braid_coding_agent.observability.redaction import Redactor
+from braid_coding_agent.observability.settings import ObservabilitySettings
 from braid_coding_agent.permissions.engine import (
     ApprovalAnswer,
     ApprovalHandler,
@@ -147,6 +151,10 @@ class AssemblyOptions:
     credentials: Credentials
     subagents: Sequence[SubagentSpec]
     channels: Channels
+    #: 进程级可观测性设置。每个会话在 build() 里用它造一份独立收集器。
+    observability: ObservabilitySettings = field(default_factory=ObservabilitySettings)
+    span_exporter: SpanExporter | None = None
+    secret_values: tuple[str, ...] = ()
 
 
 class SessionAssembler:
@@ -300,6 +308,19 @@ class SessionAssembler:
                 else (options.max_turns if options.max_turns is not None else DEFAULT_MAX_TURNS)
             ),
         )
+        # 观测：进程级配置 + 会话级收集器。子代理也有自己的 trace，但共享导出器。
+        exporter = options.span_exporter
+        observability = (
+            ObservabilityCollector(
+                settings=options.observability,
+                clock=options.clock,
+                redactor=Redactor(options.secret_values),
+                exporter=exporter,
+                session=target,
+            )
+            if options.observability.enabled
+            else None
+        )
         session = AgentSession(
             agent=agent,
             session=target,
@@ -321,6 +342,7 @@ class SessionAssembler:
             checkpoints=checkpoints,
             plan=plan_store,
             verify=None if verify_runner is None else verify_runner.budget,
+            observability=observability,
         )
         owner.session = session
         self.subagents.bind(owner)

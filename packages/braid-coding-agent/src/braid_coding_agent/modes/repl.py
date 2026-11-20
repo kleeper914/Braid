@@ -1545,6 +1545,7 @@ class Repl:
                     ("工具", f"{status.tool_count} 个（{names}）"),
                 ]
             )
+            self._show_observability()
             await self._show_workspace()
             return
         self._renderer.notice(
@@ -1564,7 +1565,27 @@ class Repl:
         self._renderer.notice(f"累计费用：${totals.cost_total:.4f}")
         names = "、".join(status.tool_names) or "无"
         self._renderer.notice(f"工具：{status.tool_count} 个（{names}）")
+        self._show_observability()
         await self._show_workspace()
+
+    def _show_observability(self) -> None:
+        """可观测性状态：trace id 与最近权限拒绝。未启用时给一行说明。"""
+        observer = self._session.observability
+        if observer is None:
+            self._renderer.notice("观测：本次会话未启用")
+            return
+        state = observer.status()
+        if state.trace_id is None:
+            self._renderer.notice("观测：已启用，还没有运行记录")
+            return
+        self._renderer.notice(
+            f"观测：trace {state.trace_id} · run {state.run_id} · "
+            f"span {state.span_count} · 最近拒绝 {state.recent_error_count}"
+        )
+        for record in observer.audit.recent_errors(limit=3):
+            self._renderer.notice(
+                f"  拒绝 {record.tool_name}：{record.rule} · {', '.join(record.paths) or '无路径'}"
+            )
 
     def _cmd_context(self) -> None:
         """显示上下文占用、自动压缩状态与规则文件的加载明细。"""

@@ -35,6 +35,8 @@ braid [options] [--] [@files...] [message...]
   --trust-mcp                  信任全部 MCP 服务器，跳过首次连接的风险确认
   --refresh-models             拉取 discover 端点的最新模型清单并写入缓存
   --theme light|dark           界面主题（默认 light；NO_COLOR 或非 TTY 输出纯文本）
+  --log-format text|json       结构化日志格式（默认 text；日志走 stderr）
+  --log-level LEVEL            日志级别 DEBUG/INFO/WARNING/ERROR/CRITICAL（默认 WARNING）
   --cwd PATH                   工作目录（工具与 @file 的基准）
   --no-context-files           不加载 AGENTS.md / CLAUDE.md
   --append-system-prompt TEXT  追加系统提示词（存在的文件读正文），可重复
@@ -276,6 +278,16 @@ from braid_coding_agent.modes.repl import (
     StdinInput,
 )
 from braid_coding_agent.modes.repl_commands import SPECS
+from braid_coding_agent.observability.exporter import (
+    JsonFileSpanExporter,
+    NoopSpanExporter,
+    SpanExporter,
+)
+from braid_coding_agent.observability.settings import (
+    LOG_FORMATS,
+    LOG_LEVELS,
+    ObservabilitySettings,
+)
 from braid_coding_agent.permissions.engine import (
     PERMISSION_MODES,
     ApprovalHandler,
@@ -478,6 +490,8 @@ class CliArgs:
     append_system_prompt: list[str] = field(default_factory=list[str])
     script: str | None = None
     theme: str = "light"
+    log_format: str | None = None
+    log_level: str | None = None
     help: bool = False
     version: bool = False
     messages: list[str] = field(default_factory=list[str])
@@ -718,6 +732,20 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
                 i += 1
             else:
                 args.error(f'Invalid theme "{name}". Valid values: {", ".join(THEME_NAMES)}')
+        elif arg == "--log-format":
+            name = values[i + 1] if i + 1 < len(values) else ""
+            if name in LOG_FORMATS:
+                args.log_format = name
+                i += 1
+            else:
+                args.error(f'Invalid --log-format "{name}". Valid values: {", ".join(LOG_FORMATS)}')
+        elif arg == "--log-level":
+            name = values[i + 1] if i + 1 < len(values) else ""
+            if name.upper() in LOG_LEVELS:
+                args.log_level = name.upper()
+                i += 1
+            else:
+                args.error(f'Invalid --log-level "{name}". Valid values: {", ".join(LOG_LEVELS)}')
         elif arg.startswith("@"):
             args.file_args.append(arg[1:])
         elif arg.startswith("-"):
@@ -929,6 +957,46 @@ def _prompt_input(value: str) -> str:
         return strip_bom(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError) as exc:
         raise CliError(f"无法读取 --append-system-prompt 文件 {value}: {exc}") from exc
+
+
+def _observability_settings(
+    settings: ObservabilitySettings, args: CliArgs
+) -> ObservabilitySettings:
+    """CLI 的 --log-format / --log-level 覆盖配置文件。"""
+    from dataclasses import replace
+
+    result = settings
+    if args.log_format is not None:
+        result = replace(result, log_format=args.log_format)  # type: ignore[arg-type]
+    if args.log_level is not None:
+        result = replace(result, log_level=args.log_level)
+    return result
+
+
+def _collect_secret_values(config: AgentConfig) -> tuple[str, ...]:
+    """装配时收集已知秘密值，交给日志过滤器。只读环境变量名，不记录整表。"""
+    secrets: list[str] = []
+    for entry in config.providers:
+        env_name = entry.env_key
+        if env_name and env_name in os.environ and os.environ[env_name]:
+            secrets.append(os.environ[env_name])
+        if entry.api_key:
+            secrets.append(entry.api_key)
+    return tuple(dict.fromkeys(secrets))
+
+
+def _build_span_exporter(
+    settings: ObservabilitySettings, *, agent_dir: Path
+) -> SpanExporter | None:
+    """按配置选择导出器。OTel 关闭且不落 JSONL 时返回 None（收集器用 noop）。"""
+    if not settings.enabled:
+        return None
+    if settings.export_jsonl:
+        return JsonFileSpanExporter(Path(settings.export_jsonl).expanduser())
+    if settings.otel_enabled:
+        # 没有注入外部 OTel exporter 时保持 noop：观测不得悄悄外发数据。
+        return NoopSpanExporter()
+    return None
 
 
 def _resolve_retry_policy(args: CliArgs, settings: RetrySettings) -> RetryPolicy:
@@ -1354,6 +1422,11 @@ async def run_cli(argv: Sequence[str]) -> int:
         raise CliError(str(exc)) from exc
     credentials = Credentials(config)
 
+    # ---- 可观测性：配置 + CLI 覆盖，一次定稿。日志走 stderr，不动协议通道。
+    observability_settings = _observability_settings(config.observability, args)
+    secret_values = _collect_secret_values(config)
+    span_exporter = _build_span_exporter(observability_settings, agent_dir=_agent_dir())
+
     # ---- 端点刷新：缓存是离线数据，启动时先并进来；--refresh-models 才联网。
     # 摘要写 stderr：stdout 是协议通道（JSON / RPC 模式）。
     config = merge_cached(config, agent_dir=_agent_dir())
@@ -1565,6 +1638,9 @@ async def run_cli(argv: Sequence[str]) -> int:
                 credentials=credentials,
                 subagents=agent_definitions,
                 channels=channels,
+                observability=observability_settings,
+                span_exporter=span_exporter,
+                secret_values=secret_values,
             )
         )
         build_session = assembler.build

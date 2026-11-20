@@ -194,7 +194,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from braid_ai import Model, ModelCost, Models, OpenAICompatConfig, OpenAICompatProvider
@@ -221,6 +221,12 @@ from braid_coding_agent.network.settings import (
     MAX_SEARCH_RESULTS,
     SEARCH_PROVIDERS,
     WebSettings,
+)
+from braid_coding_agent.observability.settings import (
+    LOG_FORMATS,
+    LOG_LEVELS,
+    LogFormat,
+    ObservabilitySettings,
 )
 from braid_coding_agent.permissions.engine import (
     PERMISSION_ACTIONS,
@@ -334,6 +340,7 @@ _TOP_LEVEL_KEYS = frozenset(
         "lsp",
         "verify",
         "format",
+        "observability",
     }
 )
 _PROVIDER_KEYS = frozenset(
@@ -398,6 +405,9 @@ _VERIFY_KEYS = frozenset(
 )
 _VERIFY_COMMAND_KEYS = frozenset({"name", "command", "timeout_seconds"})
 _FORMAT_KEYS = frozenset({"enabled", "timeout_seconds", "commands"})
+_OBSERVABILITY_KEYS = frozenset(
+    {"enabled", "log_level", "log_format", "otel_enabled", "export_jsonl"}
+)
 #: ``[sandbox]`` 的字段。数组字段整体替换，标量逐字段覆盖。
 _SANDBOX_KEYS = frozenset(
     {
@@ -510,6 +520,8 @@ class AgentConfig:
     verify: VerifySettings = field(default_factory=VerifySettings)
     #: 格式化命令：按扩展名分派。没有命令时不装配 ``format`` 工具。
     format: FormatSettings = field(default_factory=FormatSettings)
+    #: 可观测性：结构化日志、span、权限审计。OTel 导出默认关闭。
+    observability: ObservabilitySettings = field(default_factory=ObservabilitySettings)
 
     def provider_ids(self) -> list[str]:
         return [entry.id for entry in self.providers]
@@ -649,6 +661,7 @@ def load_config(
     lsp: dict[str, _LspDraft] = {}
     verify = _VerifyDraft()
     formatting = _FormatDraft()
+    observability = ObservabilitySettings()
     instructions: list[str] = []
     sources: list[str] = []
 
@@ -661,7 +674,16 @@ def load_config(
         document = _read_document(path, required=str(path) in explicit)
         if document is None:
             continue
-        retry, compaction, permission, sandbox, checkpoint, subagents, web = _merge_document(
+        (
+            retry,
+            compaction,
+            permission,
+            sandbox,
+            checkpoint,
+            subagents,
+            web,
+            observability,
+        ) = _merge_document(
             document,
             where=str(path),
             providers=providers,
@@ -678,6 +700,7 @@ def load_config(
             verify=verify,
             formatting=formatting,
             instructions=instructions,
+            observability=observability,
         )
         sources.append(str(path))
 
@@ -704,6 +727,7 @@ def load_config(
         lsp=lsp,
         verify=verify,
         formatting=formatting,
+        observability=observability,
     )
 
 
@@ -896,6 +920,7 @@ def _merge_document(
     verify: _VerifyDraft,
     formatting: _FormatDraft,
     instructions: list[str],
+    observability: ObservabilitySettings,
 ) -> tuple[
     RetrySettings,
     CompactionSettings,
@@ -904,6 +929,7 @@ def _merge_document(
     CheckpointSettings,
     SubagentSettings,
     WebSettings,
+    ObservabilitySettings,
 ]:
     """把一份文件并进草稿，返回它带来的各项设置。"""
     unknown = sorted(set(document) - _TOP_LEVEL_KEYS)
@@ -963,6 +989,7 @@ def _merge_document(
         _merge_checkpoint(document, where=where, checkpoint=checkpoint),
         _merge_subagents(document, where=where, subagents=subagents),
         _merge_web(document, where=where, web=web),
+        _merge_observability(document, where=where, settings=observability),
     )
 
 
@@ -1236,6 +1263,54 @@ def _merge_format(
                 '（例如 ["ruff", "format", "{path}"]）'
             )
         formatting.commands[key] = argv
+
+
+def _merge_observability(
+    document: Mapping[str, JsonValue], *, where: str, settings: ObservabilitySettings
+) -> ObservabilitySettings:
+    """``[observability]``：开关、日志级别与格式、OTel 导出开关。逐字段覆盖。"""
+    raw = document.get("observability", {})
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: observability 必须是一个表")
+    unknown = sorted(set(raw) - _OBSERVABILITY_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"{where}: observability 里的未知字段 {', '.join(unknown)}"
+            f"（可用: {', '.join(sorted(_OBSERVABILITY_KEYS))}）"
+        )
+    spot = f"{where}: observability"
+    enabled = settings.enabled
+    log_level = settings.log_level
+    log_format = settings.log_format
+    otel_enabled = settings.otel_enabled
+    export_jsonl = settings.export_jsonl
+    if "enabled" in raw:
+        enabled = _as_bool(raw["enabled"], where=f"{spot}.enabled")
+    if "log_level" in raw:
+        level = _non_empty_text(raw["log_level"], where=f"{spot}.log_level").upper()
+        if level not in LOG_LEVELS:
+            raise ConfigError(
+                f"{spot}.log_level: 未知级别 {level}（可用: {', '.join(LOG_LEVELS)}）"
+            )
+        log_level = level
+    if "log_format" in raw:
+        fmt = _non_empty_text(raw["log_format"], where=f"{spot}.log_format").lower()
+        if fmt not in LOG_FORMATS:
+            raise ConfigError(
+                f"{spot}.log_format: 未知格式 {fmt}（可用: {', '.join(LOG_FORMATS)}）"
+            )
+        log_format = cast("LogFormat", fmt)
+    if "otel_enabled" in raw:
+        otel_enabled = _as_bool(raw["otel_enabled"], where=f"{spot}.otel_enabled")
+    if "export_jsonl" in raw:
+        export_jsonl = _non_empty_text(raw["export_jsonl"], where=f"{spot}.export_jsonl")
+    return ObservabilitySettings(
+        enabled=enabled,
+        log_level=log_level,
+        log_format=log_format,
+        otel_enabled=otel_enabled,
+        export_jsonl=export_jsonl,
+    )
 
 
 def _merge_checkpoint(
@@ -1959,6 +2034,7 @@ def _build_config(
     lsp: Mapping[str, _LspDraft],
     verify: _VerifyDraft,
     formatting: _FormatDraft,
+    observability: ObservabilitySettings,
 ) -> AgentConfig:
     for (provider_id, model_id), draft in models.items():
         if provider_id not in providers:
@@ -2030,6 +2106,7 @@ def _build_config(
             timeout_seconds=formatting.timeout_seconds,
             commands=dict(formatting.commands),
         ),
+        observability=observability,
     )
     _check_default_model(config)
     return config

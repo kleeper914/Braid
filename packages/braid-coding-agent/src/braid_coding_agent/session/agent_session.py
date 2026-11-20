@@ -97,7 +97,9 @@ from braid_coding_agent.extensions import (
     SessionShutdownEvent,
     render_prompt_sections,
 )
+from braid_coding_agent.observability.collector import ObservabilityCollector
 from braid_coding_agent.permissions.engine import PermissionEngine
+from braid_coding_agent.permissions.engine import build_request as build_permission_request
 from braid_coding_agent.prompt.context_files import ContextFile
 from braid_coding_agent.prompt.project_context import ProjectContext
 from braid_coding_agent.prompt.system_prompt import (
@@ -665,6 +667,8 @@ class AgentSession:
         它排在权限判定之后、扩展之前：被拒绝的调用不该产生任何快照。
     :param verify: ``verify`` 工具的连续失败预算。每次用户回合开始时清零——
         "连续三次验证失败就停"是同一个任务的约束，换个新任务不该带着旧账。
+    :param observability: 观测收集器。``None`` 表示本会话不采集 span、审计与用量汇总。
+        收集器订阅会话事件，并在工具钩子之后接收权限判定；它不参与任何决策。
     """
 
     def __init__(
@@ -690,6 +694,7 @@ class AgentSession:
         checkpoints: CheckpointStore | None = None,
         plan: PlanStore | None = None,
         verify: VerifyBudget | None = None,
+        observability: ObservabilityCollector | None = None,
     ) -> None:
         self._agent = agent
         self._session = session
@@ -717,6 +722,8 @@ class AgentSession:
         self._plan = plan
         #: 验证工具的连续失败预算。``None`` 表示本次运行没有 ``verify`` 工具。
         self._verify = verify
+        #: 观测收集器。``None`` 表示本会话不采集任何可观测性数据。
+        self._observability = observability
         #: 已经通知过界面的计划版本。构造时取当前版本：``/resume`` 恢复出的旧计划
         #: 不该再发一次"新计划"事件。
         self._plan_notified_revision = plan.state.revision if plan is not None else 0
@@ -821,6 +828,11 @@ class AgentSession:
         ``/status`` 与测试按它读"这一轮已经连续失败几次"。
         """
         return self._verify
+
+    @property
+    def observability(self) -> ObservabilityCollector | None:
+        """本次运行的观测收集器。``None`` 表示未启用。``/status`` 从这里读 trace id。"""
+        return self._observability
 
     @property
     def model(self) -> Model:
@@ -1020,6 +1032,14 @@ class AgentSession:
         if self._verify is not None:
             self._verify.begin_turn()
 
+        # 观测边界：一次用户输入 = 一条 trace。放在准备消息之后、进入循环之前，
+        # 这样 span 树里第一个事件就是 agent_start。
+        if self._observability is not None:
+            current = self.model
+            self._observability.begin_run(
+                session_id=self._session.get_session_id(),
+                model=f"{current.provider}/{current.id}",
+            )
         await self._run(await self._prepare_prompts(text, images))
 
     async def prompt_plan(self, text: str, images: Sequence[ImageContent] | None = None) -> None:
@@ -1359,6 +1379,8 @@ class AgentSession:
             await self._dispatch(
                 AgentSettledEvent(aborted=self._abort_requested, usage=status.totals)
             )
+            if self._observability is not None:
+                self._observability.finish_run(totals=status.totals, session=self._session)
             self._run_task = None
 
     async def _on_agent_event(self, event: AgentEvent, signal: CancelToken | None) -> None:
@@ -1448,6 +1470,10 @@ class AgentSession:
         await self._dispatch(PlanUpdateEvent(state=state))
 
     async def _dispatch(self, event: SessionEvent) -> None:
+        # 观测先记：它是只读的，排在 UI 之前不会让界面看到"记了日志"这件事，
+        # 同时保证订阅者抛错时事件已经进了 span 树与用量账本。
+        if self._observability is not None:
+            self._observability.on_event(event)
         for listener in list(self._listeners):
             result = listener(event)
             if inspect.isawaitable(result):
@@ -2054,6 +2080,14 @@ class AgentSession:
                     context.args,
                     signal,
                 )
+                if self._observability is not None:
+                    request = build_permission_request(
+                        context.tool_call.name,
+                        context.tool_call.id,
+                        context.args,
+                        str(self._prompt.cwd),
+                    )
+                    self._observability.record_permission(decision, request)
                 if decision.action == "deny":
                     return BeforeToolCallResult(block=True, reason=decision.reason)
             if checkpoints is not None:
