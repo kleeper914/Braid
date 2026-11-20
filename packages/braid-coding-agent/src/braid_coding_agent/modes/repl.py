@@ -1108,7 +1108,7 @@ class Repl:
         )
         if self._mcp is None:
             self._renderer.notice(
-                "没有配置 MCP 服务器（~/.braid/agent/mcp.json 或 <工作目录>/.braid/mcp.json）"
+                "没有配置 MCP 服务器（~/.braid/mcp.json 或 <工作目录>/.braid/mcp.json）"
             )
             return
         self._renderer.section("MCP 服务器：")

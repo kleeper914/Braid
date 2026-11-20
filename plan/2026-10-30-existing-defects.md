@@ -139,7 +139,7 @@ CLI 装配 `PromptBuilder` 时没有传 `context_files`：
 
 ### 修复方案
 
-1. 在 `run_cli()` 解析 `cwd` 后调用 `load_project_context_files(cwd, agent_dir=~/.braid/agent)`。
+1. 在 `run_cli()` 解析 `cwd` 后调用 `load_project_context_files(cwd, agent_dir=~/.braid)`。
 2. 把结果传入 `PromptBuilder(context_files=...)`，空会话基线自动带上 `project_context` 节。
 3. 增加 `--no-project-context`，用于调试与最小上下文场景。
 4. 增加 `--append-system-prompt`，复用 `PromptBuilder.append_system_prompt`。
@@ -155,7 +155,7 @@ CLI 装配 `PromptBuilder` 时没有传 `context_files`：
 
 ### 修复记录（2026-10-30 完成）
 
-1. `run_cli()` 解析 `cwd` 后调用 `load_project_context_files(cwd, agent_dir=~/.braid/agent)`，
+1. `run_cli()` 解析 `cwd` 后调用 `load_project_context_files(cwd, agent_dir=~/.braid)`，
    结果传入 `PromptBuilder(context_files=...)`。空会话的 `baseline()` 自动带上
    `project_context` 节，恢复会话时由 `patch_for` 补发只含该节的系统消息。
 2. 新增 `--no-context-files`（别名 `-nc`、`--no-project-context`）。上游名为主，
@@ -163,7 +163,7 @@ CLI 装配 `PromptBuilder` 时没有传 `context_files`：
 3. 新增可重复的 `--append-system-prompt`：取值是已存在的文件时读正文（去 BOM），
    否则当字面文本；多次给出按 `\n\n` 拼进 `addendum` 节，排在 `project_context` 之前。
    读文件失败直接报错退出（上游是警告后退回原字符串，差异记 PARITY P-86）。
-4. `_agent_dir()` 抽出 `~/.braid/agent`，`_history_path()` 复用它；全局目录暂不可配置
+4. `_agent_dir()` 抽出 `~/.braid`，`_history_path()` 复用它；全局目录暂不可配置
    （PARITY P-84），运行中不重读文件（P-85），`--system-prompt` 未实现（P-87）。
 5. 新增 `tests/cli/test_project_context.py`（12 条进程级用例，其中第一条把落盘分节用
    `system_message_text` 渲染回请求文本，覆盖验收第 5 条）与
@@ -427,7 +427,7 @@ uv run python examples/s19_mcp.py
 
 ### 修复记录（2026-11-01 完成）
 
-1. 新增 `mcp/config.py`：读 `~/.braid/agent/mcp.json` 与 `<cwd>/.braid/mcp.json`，形状是
+1. 新增 `mcp/config.py`：读 `~/.braid/mcp.json` 与 `<cwd>/.braid/mcp.json`，形状是
    `mcpServers`；项目同名条目整体替换全局条目。条目级校验失败只丢那一条并进
    `errors`，由 CLI 写 stderr。支持 `command` / `args` / `env` / `cwd` / `timeout` /
    `description` / `enabled`，`env` 与 `args` 里的 `${NAME}` 从进程环境展开；
@@ -495,7 +495,7 @@ README 声称支持 DeepSeek、OpenAI、Qwen 等多家厂商，但 `/models` 实
 
 ### 修复方案
 
-1. 新增 `braid_coding_agent/config.py`，支持 `~/.braid/agent/config.toml` 与 `<cwd>/.braid/config.toml`。
+1. 新增 `braid_coding_agent/config.py`，支持 `~/.braid/config.toml` 与 `<cwd>/.braid/config.toml`。
 2. 配置结构包含：
    - provider：`id`、`base_url`、`env_key`、`max_tokens_field`
    - model：`id`、`name`、`context_window`、`max_tokens`、`input`、`cost`、`reasoning`
@@ -516,7 +516,7 @@ README 声称支持 DeepSeek、OpenAI、Qwen 等多家厂商，但 `/models` 实
 ### 修复记录（2026-11-07 完成）
 
 1. 新增 `config.py`：内置 DeepSeek 与 OpenAI 的条目（出处写进注释），叠加
-   `~/.braid/agent/config.toml` 与 `<cwd>/.braid/config.toml`，后者**按字段**覆盖前者与内置条目
+   `~/.braid/config.toml` 与 `<cwd>/.braid/config.toml`，后者**按字段**覆盖前者与内置条目
    （模型按 `id` 对齐）。provider 名是表键，没有单独的 `id` 字段：计划里的 `provider.id`
    因此没有对应的配置项。内置条目的具体模型在 S34 换成了端点当前列出的那一批。
 2. `context_window` 与 `max_tokens` 改为必填。上游给 128000 / 16384 默认值
@@ -806,7 +806,7 @@ CLI 端到端测试证明第三次请求成功时用户收到完整回答，进�
 ### 修复记录（2026-11-08 完成）
 
 1. `config.py` 新增 `RetrySettings` 与四个默认值常量，数值逐项取自上游
-   `SETTINGS_DEFAULTS.retry`；`[retry]` 与模型目录共用 `~/.braid/agent/config.toml` 和
+   `SETTINGS_DEFAULTS.retry`；`[retry]` 与模型目录共用 `~/.braid/config.toml` 和
    `<cwd>/.braid/config.toml`，全局 → 项目按字段覆盖。类型、取值、未知字段都在读配置
    阶段报错。`ModelCatalog.retry` 由 `merge_cached` / `refresh_catalog` 的
    `dataclasses.replace` 保留。

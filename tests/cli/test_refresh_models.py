@@ -98,7 +98,7 @@ def run_cli(
         env={
             **os.environ,
             "HOME": str(home),
-            "BRAID_AGENT_DIR": str(home / ".braid" / "agent"),
+            "BRAID_AGENT_DIR": str(home / ".braid"),
             # 内置 deepseek 开着 discover：把这个 Key 抹成空串，测试才不会去碰真端点
             # （空串在 discovery 里等价于"没有设置"）。
             "DEEPSEEK_API_KEY": "",
@@ -130,7 +130,7 @@ def test_refresh_adds_endpoint_models_and_marks_their_origin(tmp_path: Path) -> 
     assert "local/discovered-one · Local Discovered · 上下文 65536 · 输出 8192" in result.stdout
     assert "端点刷新" in result.stdout
 
-    cache = home / ".braid" / "agent" / "models-cache.json"
+    cache = home / ".braid" / "models-cache.json"
     assert cache.is_file()
     cached = json.loads(cache.read_text(encoding="utf-8"))
     assert cached["providers"]["local"]["models"][0]["id"] == "discovered-one"
@@ -207,7 +207,7 @@ def test_thinking_levels_reach_the_state_view(tmp_path: Path) -> None:
             env={
                 **os.environ,
                 "HOME": str(home),
-                "BRAID_AGENT_DIR": str(home / ".braid" / "agent"),
+                "BRAID_AGENT_DIR": str(home / ".braid"),
             },
             timeout=60.0,
         )

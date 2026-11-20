@@ -28,7 +28,7 @@ const candidates = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md",
 `loadProjectContextFiles`（`resource-loader.ts:259-301`）把三处结果拼成一个数组：
 
 ```text
-~/.braid/agent/AGENTS.md       ← 全局，用户级偏好
+~/.braid/AGENTS.md       ← 全局，用户级偏好
 /repo/AGENTS.md             ← 仓库级
 /repo/packages/app/AGENTS.md ← 包级
 ```
@@ -109,7 +109,7 @@ CLI 从来没有读过它。
 | `cli.py:242-243` | `CliArgs` 增加 `no_context_files` 与 `append_system_prompt: list[str]` |
 | `cli.py:347-354` | 解析 `--no-context-files` / `-nc` / `--no-project-context` 与可重复的 `--append-system-prompt` |
 | `cli.py:468-482` | `_prompt_input()`：存在的文件读正文（去 BOM），否则当字面文本 |
-| `cli.py:519-525` | `_agent_dir()`：`~/.braid/agent`；`_history_path()` 改用它，去掉重复的路径字面量 |
+| `cli.py:519-525` | `_agent_dir()`：`~/.braid`；`_history_path()` 改用它，去掉重复的路径字面量 |
 | `cli.py:706-716` | 解析 `cwd` 之后加载上下文，拼接追加文本 |
 | `cli.py:717-727` | 两处结果传给 `PromptBuilder(context_files=..., append_system_prompt=...)` |
 | `prompt/__init__.py` | 导出 `strip_bom`（CLI 读追加文件时要用） |
@@ -121,7 +121,7 @@ flowchart TD
     A["run_cli()"] --> B["cwd 解析（--cwd 或进程工作目录）"]
     B --> C{"--no-context-files?"}
     C -->|是| D["context_files = []"]
-    C -->|否| E["load_project_context_files(cwd, agent_dir=~/.braid/agent)"]
+    C -->|否| E["load_project_context_files(cwd, agent_dir=~/.braid)"]
     E --> F["全局 → 外层 → … → cwd，超预算时截断最外层"]
     D --> G["PromptBuilder"]
     F --> G
@@ -244,7 +244,7 @@ $ uv run pytest tests/cli/test_project_context.py -q
 | `test_repl_session_records_project_context` | REPL 走同一条装配，落盘内容一致 |
 | `test_help_lists_the_new_flags` | 帮助文本列全三个别名与追加参数 |
 
-全部用例把 `HOME` 指到临时目录：`~/.braid/agent/AGENTS.md` 是用户个人偏好，让它参与
+全部用例把 `HOME` 指到临时目录：`~/.braid/AGENTS.md` 是用户个人偏好，让它参与
 断言会让测试依赖跑测试那个人的 home 目录。
 
 ### 4.2 反向实验：把装配改回空列表
@@ -311,7 +311,7 @@ uv run pytest -q                1017 passed, 20 deselected in 33.20s
 ### 4.5 尚未覆盖
 
 - **全局目录不可配置**：上游 `getAgentDir()` 认 `BRAID_AGENT_DIR`，ppi 固定
-  `~/.braid/agent`（PARITY P-84）。配置模型是 S26 的范围。
+  `~/.braid`（PARITY P-84）。配置模型是 S26 的范围。
 - **运行中重载**：改 `AGENTS.md` 后要重启进程（PARITY P-85）。
 - **符号链接去重**：去重只按路径比较，两份路径指向同一文件会各出现一次；
   上游对 git worktree 有额外的 shadow 判定（`resource-loader.ts:241-257`），

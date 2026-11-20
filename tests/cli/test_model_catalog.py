@@ -9,7 +9,7 @@
 - 会话记录的模型是否在恢复时被用上，显式 ``--model`` 是否写进会话文件。
 
 所有用例把 ``HOME`` 与 ``BRAID_AGENT_DIR`` 都指到临时目录：开发机上的
-``~/.braid/agent/config.toml`` 会改变目录内容，让它参与断言等于让测试依赖个人的 dotfiles。
+``~/.braid/config.toml`` 会改变目录内容，让它参与断言等于让测试依赖个人的 dotfiles。
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ def run_cli(
         **os.environ,
         "HOME": str(home),
         # 全局配置目录显式指到临时位置：开发机上设过同名变量时测试也要自洽。
-        "BRAID_AGENT_DIR": str(agent_dir if agent_dir is not None else home / ".braid" / "agent"),
+        "BRAID_AGENT_DIR": str(agent_dir if agent_dir is not None else home / ".braid"),
         # 环境变量那一层保持为空：用例靠配置文件声明 provider，不靠开发机上的导出。
         "BRAID_MODEL": "",
         "BRAID_THINKING": "",
@@ -164,7 +164,7 @@ def test_models_command_lists_the_same_catalog(tmp_path: Path) -> None:
 
 def test_project_config_overrides_a_global_entry(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    agent_dir = home / ".braid" / "agent"
+    agent_dir = home / ".braid"
     write_config(
         agent_dir / "config.toml",
         """

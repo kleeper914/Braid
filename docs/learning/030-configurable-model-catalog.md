@@ -100,7 +100,7 @@ provider 并把凭证解析好（见 [006](./006-models-auth-facade.md)）。
 ```mermaid
 flowchart TD
   B[内置条目<br>deepseek / openai] --> D[drafts: dict provider → 草稿]
-  G["~/.braid/agent/config.toml"] -->|先读| M1[合并]
+  G["~/.braid/config.toml"] -->|先读| M1[合并]
   J["<cwd>/.braid/config.toml"] -->|后读，按字段覆盖| M1
   D --> M1
   M1 --> V{校验}
@@ -169,8 +169,8 @@ sequenceDiagram
   deepseek/deepseek-flash · DeepSeek V4.1 Flash · 上下文 1048576 · 输出 393216 · 输入 text+image · 思考 off/low/high/max · 价格 0.15/0.6
   openai/gpt-6.1-sol · GPT-6.1 Sol · 上下文 1050000 · 输出 128000 · 输入 text+image · 思考 off/low/medium/high/xhigh/max · 价格 2/10
 * faux/faux-1 · Faux Model · 上下文 128000 · 输出 16384 · 输入 text+image · 不可用
-默认模型：deepseek/deepseek-flash（来自 ~/.braid/agent/config.toml）
-配置文件：/Users/roy/.braid/agent/config.toml
+默认模型：deepseek/deepseek-flash（来自 ~/.braid/config.toml）
+配置文件：/Users/roy/.braid/config.toml
 凭证：deepseek ← 环境变量 DEEPSEEK_API_KEY；openai ← 未配置：环境变量 OPENAI_API_KEY 为空…
 ```
 

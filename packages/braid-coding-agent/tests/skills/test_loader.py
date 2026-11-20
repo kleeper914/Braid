@@ -104,29 +104,18 @@ def test_user_skill_is_discovered(workspace: Path) -> None:
     assert "user-skill" in names
 
 
-def test_sibling_braid_skills_directory_is_discovered(workspace: Path) -> None:
-    """默认 agent_dir 是 ~/.braid/agent，用户常把技能放在同级的 ~/.braid/skills。"""
+def test_only_config_root_user_skills_are_scanned(workspace: Path) -> None:
+    """全局技能只从配置根 ~/.braid/skills 读，父目录不再是第二个用户级来源。"""
     project = workspace / "project"
     project.mkdir()
     braid_home = workspace / "home" / ".braid"
-    agent_dir = braid_home / "agent"
-    write_skill(braid_home / USER_SKILLS_DIRNAME, "superpowers", description="工程方法论")
-    loader = SkillsLoader(cwd=project, agent_dir=agent_dir)
-    found = loader.find("superpowers")
-    assert found is not None
-    assert found.source == "user"
-
-
-def test_both_user_skill_directories_are_scanned(workspace: Path) -> None:
-    project = workspace / "project"
-    project.mkdir()
-    braid_home = workspace / "home" / ".braid"
-    agent_dir = braid_home / "agent"
-    write_skill(braid_home / USER_SKILLS_DIRNAME, "from-braid-home", description="home 目录")
-    write_skill(agent_dir / USER_SKILLS_DIRNAME, "from-agent-dir", description="agent 目录")
-    loader = SkillsLoader(cwd=project, agent_dir=agent_dir)
+    write_skill(workspace / "home" / USER_SKILLS_DIRNAME, "from-parent", description="父目录")
+    write_skill(braid_home / USER_SKILLS_DIRNAME, "from-config-root", description="配置根")
+    loader = SkillsLoader(cwd=project, agent_dir=braid_home)
     names = {doc.name for doc in loader.documents}
-    assert {"from-braid-home", "from-agent-dir"} <= names
+
+    assert "from-config-root" in names
+    assert "from-parent" not in names
 
 
 def test_project_skill_wins_collision_with_warning(workspace: Path) -> None:

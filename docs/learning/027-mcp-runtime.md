@@ -50,7 +50,7 @@ flowchart LR
 
 ### 1.2 配置：两个文件，按名字覆盖
 
-`loadMcpConfig()`（`config.ts:146-166`）读 `~/.braid/agent/mcp.json` 与
+`loadMcpConfig()`（`config.ts:146-166`）读 `~/.braid/mcp.json` 与
 `<cwd>/.braid/mcp.json`，形状是其它 MCP 客户端共用的 `mcpServers` 对象。项目条目
 **整体替换**同名全局条目；只有 `enabled` / `exposure` / `toolExposure` 三个键可以
 单独覆盖（`isOverride`，`config.ts:78-81`）。
@@ -128,7 +128,7 @@ sequenceDiagram
   participant Runtime as McpRuntime
   participant Runner as ExtensionRunner
   participant Session as AgentSession
-  CLI->>Config: load_mcp_config(~/.braid/agent, cwd)
+  CLI->>Config: load_mcp_config(~/.braid, cwd)
   Config-->>CLI: servers + errors（错误写 stderr）
   CLI->>Runtime: McpRuntime(selected, cwd)
   CLI->>Runtime: await connect()（并发，逐台记账）

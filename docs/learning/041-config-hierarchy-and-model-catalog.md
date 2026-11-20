@@ -23,7 +23,7 @@
 
 S26 与 S28 已经把模型目录与自动重试搬进 TOML，但那次只解决了"能不能配"：
 
-- 配置分两份文件（`~/.braid/agent/config.toml`、`<cwd>/.braid/config.toml`），没有第三个入口；
+- 配置分两份文件（`~/.braid/config.toml`、`<cwd>/.braid/config.toml`），没有第三个入口；
 - `[defaults] model` 决定默认模型，`[[providers.X.models]]` 把模型嵌在 provider 下面；
 - `[retry]` 已经进了产品装配，压缩阈值仍是代码里的 `DEFAULT_COMPACTION_SETTINGS`；
 - 凭证只有环境变量一条路，`EnvAuthResolver` 之外没有任何存储；
@@ -74,7 +74,7 @@ S26 与 S28 已经把模型目录与自动重试搬进 TOML，但那次只解决
 ```mermaid
 flowchart TD
     B["内置默认值<br>deepseek / openai 两组条目"] --> M[合并草稿]
-    G["~/.braid/agent/config.toml"] -->|按字段覆盖| M
+    G["~/.braid/config.toml"] -->|按字段覆盖| M
     P["&lt;cwd&gt;/.braid/config.toml"] -->|按字段覆盖| M
     C["--config PATH（可重复）"] -->|按给出顺序覆盖| M
     E["环境变量<br>BRAID_MODEL / BRAID_THINKING / BRAID_RETRY_* / BRAID_COMPACTION_*"] -->|覆盖| M
@@ -198,7 +198,7 @@ flowchart LR
   deepseek/deepseek-flash · DeepSeek V4.1 Flash · 上下文 1048576 · 输出 393216 · 输入 text+image · 思考 off/low/high/max · 价格 0.15/0.6
 * ds-alt/deepseek-flash · 上下文 1048576 · 输出 512 · 输入 text · 不可用
 默认模型：ds-alt/deepseek-flash（来自 /tmp/extra.toml）
-配置文件：/Users/roy/.braid/agent/config.toml → /repo/.braid/config.toml → /tmp/extra.toml
+配置文件：/Users/roy/.braid/config.toml → /repo/.braid/config.toml → /tmp/extra.toml
 环境变量覆盖：BRAID_MODEL
 凭证：deepseek ← 环境变量 DEEPSEEK_API_KEY；openai ← 未配置：环境变量 OPENAI_API_KEY 为空…
 ```

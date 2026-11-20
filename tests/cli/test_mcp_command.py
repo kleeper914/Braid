@@ -63,7 +63,7 @@ class Workspace:
         self.project.mkdir()
         self.home = root / "home"
         self.home.mkdir()
-        self.agent_dir = self.home / ".braid" / "agent"
+        self.agent_dir = self.home / ".braid"
 
     def config(self, servers: dict[str, object]) -> Path:
         path = self.project / ".braid" / "mcp.json"

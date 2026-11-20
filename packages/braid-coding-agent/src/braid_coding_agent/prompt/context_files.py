@@ -103,8 +103,8 @@ def load_project_context_files(
     """收集自动发现的项目说明文件。
 
     :param cwd: 工作目录。从它开始沿父目录链一直找到文件系统根。
-    :param agent_dir: 全局配置目录（``~/.braid/agent``）。全局 ``AGENTS.md`` 放在它的
-        父目录（``~/.braid/AGENTS.md``），与项目配置根 ``.braid`` 对称。为 ``None``
+    :param agent_dir: 全局配置目录（``~/.braid``）。全局 ``AGENTS.md`` 直接放在它下面
+        （``~/.braid/AGENTS.md``），与项目配置根 ``.braid`` 对称。为 ``None``
         表示不读全局文件。
     :param max_total_chars: 合计字符上限；``0`` 表示不限制。
     :return: 按渲染顺序排列：全局 → 最外层 → … → ``cwd``。
@@ -117,10 +117,8 @@ def load_project_context_files(
     seen: set[str] = set()
 
     if agent_dir is not None:
-        # 全局 AGENTS.md 放在配置根的父目录 ~/.braid，与项目级 <project>/.braid 对称。
-        # agent_dir 本身（~/.braid/agent）留给会话、凭证与子代理定义。
-        global_dir = Path(agent_dir).expanduser().resolve().parent
-        global_file = load_context_file_from_dir(global_dir)
+        # 全局 AGENTS.md 就在配置根 ~/.braid 下，与项目级 <project>/.braid 对称。
+        global_file = load_context_file_from_dir(Path(agent_dir).expanduser().resolve())
         if global_file is not None:
             marked = replace(global_file, kind="global")
             files.append(marked)

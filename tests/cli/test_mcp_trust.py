@@ -1,7 +1,7 @@
 """MCP 首次连接的风险确认：外部进程不受沙箱保护。
 
 三种确认方式各测一条：配置里写 ``"trusted": true``、命令行 ``--trust-mcp``、以及
-``~/.braid/agent/mcp_trust.json`` 里已有的指纹记录。没确认的服务器必须**不连接**
+``~/.braid/mcp_trust.json`` 里已有的指纹记录。没确认的服务器必须**不连接**
 （失败关闭），并在 stderr 说明怎么确认。
 """
 
@@ -43,7 +43,7 @@ class Workspace:
         return path
 
     def trust_store(self, entries: dict[str, str]) -> Path:
-        path = self.home / ".braid" / "agent" / "mcp_trust.json"
+        path = self.home / ".braid" / "mcp_trust.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
             json.dumps(
@@ -140,7 +140,7 @@ def test_trusted_flag_connects(workspace: Workspace) -> None:
     assert "已跳过" not in result.stderr
     assert tool_error(result.stdout, "mcp__fake__add") is False
     # 命令行批准不落盘：下一次运行仍然要重新表达意图。
-    assert not (workspace.home / ".braid" / "agent" / "mcp_trust.json").exists()
+    assert not (workspace.home / ".braid" / "mcp_trust.json").exists()
 
 
 def test_trusted_key_in_config_connects(workspace: Workspace) -> None:
@@ -186,9 +186,7 @@ def test_interactive_answer_yes_persists_the_decision(
     approved = _mcp_trust_gate([server], trust_all=False)
 
     assert [item.name for item in approved] == ["fake"]
-    stored = json.loads(
-        (workspace.home / ".braid" / "agent" / "mcp_trust.json").read_text(encoding="utf-8")
-    )
+    stored = json.loads((workspace.home / ".braid" / "mcp_trust.json").read_text(encoding="utf-8"))
     assert stored["servers"]["fake"]["fingerprint"] == fingerprint_of(server)
 
 
@@ -199,4 +197,4 @@ def test_interactive_answer_no_skips(monkeypatch: pytest.MonkeyPatch, workspace:
     monkeypatch.setenv("HOME", str(workspace.home))
 
     assert _mcp_trust_gate([server], trust_all=False) == []
-    assert not (workspace.home / ".braid" / "agent" / "mcp_trust.json").exists()
+    assert not (workspace.home / ".braid" / "mcp_trust.json").exists()

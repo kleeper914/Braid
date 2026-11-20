@@ -107,7 +107,7 @@ def default_session_dir(cwd: str, agent_dir: str | None = None) -> str:
     目录不存在时顺带创建。
     """
     resolved_cwd = os.path.abspath(cwd)
-    base = agent_dir if agent_dir is not None else str(Path.home() / ".braid" / "agent")
+    base = agent_dir if agent_dir is not None else str(Path.home() / ".braid")
     safe_path = "--" + re.sub(r"[/\\:]", "-", resolved_cwd.lstrip("/\\")) + "--"
     session_dir = os.path.join(os.path.abspath(base), "sessions", safe_path)
     os.makedirs(session_dir, exist_ok=True)

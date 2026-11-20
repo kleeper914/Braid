@@ -63,9 +63,9 @@ permission: accept-edits
 
 ```mermaid
 flowchart TB
-    subgraph Disk["磁盘：用户级两处 + 项目级两处"]
+    subgraph Disk["磁盘：用户级一处 + 项目级两处"]
         A1["项目 .braid/skills/*/SKILL.md"]
-        A2["全局 ~/.braid/skills/*/SKILL.md<br/>全局 ~/.braid/agent/skills/*/SKILL.md"]
+        A2["全局 ~/.braid/skills/*/SKILL.md"]
         A3["兼容 .claude/skills/*/SKILL.md"]
     end
     subgraph Load["装载层（skills/loader.py）"]
@@ -111,16 +111,15 @@ flowchart TB
 
 ## 4. 发现：从哪几个目录找，同名谁赢
 
-`SkillsLoader.__init__()` 扫描四处目录，顺序从低到高：
+`SkillsLoader.__init__()` 扫描三处目录，顺序从低到高：
 
 ```text
-1. 全局   <agent_dir>/../skills/<name>/SKILL.md       默认 ~/.braid/skills
-2. 全局   <agent_dir>/skills/<name>/SKILL.md          默认 ~/.braid/agent/skills
-3. 兼容   <cwd>/.claude/skills/<name>/SKILL.md
-4. 项目   <cwd>/.braid/skills/<name>/SKILL.md
+1. 全局   <agent_dir>/skills/<name>/SKILL.md          默认 ~/.braid/skills
+2. 兼容   <cwd>/.claude/skills/<name>/SKILL.md
+3. 项目   <cwd>/.braid/skills/<name>/SKILL.md
 ```
 
-用户级有两处全局目录。路线图写的是 `~/.braid/agent/skills`，项目的配置约定又把用户配置根放在 `~/.braid`，于是用户会照着项目的 `.braid/skills` 在 `~/.braid/skills` 放技能。两处都扫，技能才不会因为放错一层而悄悄消失。两者同属 `user` 来源，扫描顺序让路线图指定的 `<agent_dir>/skills` 在同名冲突时胜出。
+全局用户级技能只在配置根这一处，与全局 `AGENTS.md`、`settings.json` 同级；它和项目的 `.braid/skills` 形状相同，只是作用域不同。
 
 后加载的同名技能整体覆盖先加载的，并写一条 `collision` 诊断（含赢家路径）。**项目技能优先**是路线图明确的验收要求：项目技能随仓库分发、可评审，全局技能只影响个人；让个人配置盖掉团队约定，会让同一个仓库在不同机器上行为不同。
 
@@ -294,7 +293,7 @@ release-note-writer [project] 仅显式
 2. **`/skills`**：列出的清单就是模型实际看到的那份，少了哪一个一目了然；
 3. **工具结果**：`skill` 工具找不到名字、技能被权限拒绝、技能被标为仅显式，都返回带原因的 `is_error` 结果，界面上显示成错误卡片。
 
-技能放在用户目录却没出现时，按第 4 节的四处路径核对位置：用户级接受 `~/.braid/skills` 与 `~/.braid/agent/skills`，两种都能被发现。目录里要有 `<名字>/SKILL.md` 这一层，直接把 `SKILL.md` 丢在 `skills/` 根下不会被识别。
+技能放在用户目录却没出现时，按第 4 节的三处路径核对位置：用户级只接受 `~/.braid/skills`。目录里要有 `<名字>/SKILL.md` 这一层，直接把 `SKILL.md` 丢在 `skills/` 根下不会被识别。
 
 ### 8.5 非交互场景
 

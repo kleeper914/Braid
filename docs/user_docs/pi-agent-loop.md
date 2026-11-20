@@ -115,7 +115,7 @@ flowchart TB
 装配的顺序是：
 
 1. **解析参数与配置**：读命令行 flag、全局设置、项目信任状态。
-2. **创建会话管理器**：`createSessionManager()`，默认目录是 `~/.braid/agent/sessions/<编码后的cwd>/`，文件名形如 `2026-11-04T15-30-00_<会话ID>.jsonl`（时间戳加会话 ID）。如果带了 `--resume` 则载入既有文件。
+2. **创建会话管理器**：`createSessionManager()`，默认目录是 `~/.braid/sessions/<编码后的cwd>/`，文件名形如 `2026-11-04T15-30-00_<会话ID>.jsonl`（时间戳加会话 ID）。如果带了 `--resume` 则载入既有文件。
 3. **创建模型运行时**：`ModelRuntime`（`core/model-runtime.ts`）持有全部模型目录与凭证解析逻辑。凭证来源按优先级排列：本次请求显式传入的 Key、运行时 Key（`--api-key`）、OAuth 登录态、`auth.json` 里存储的 Key、环境变量里的 Key。
 4. **创建 Agent**：`core/sdk.ts` 第 403 行附近，`new Agent({...})` 时传入几样关键的东西：
    - `initialState`：模型、思考级别、空工具表、从会话文件恢复的历史消息（`Agent` 构造时若消息数组开头没有 system 消息，会根据 `systemPrompt` 与工具表自动生成一条初始 system 消息插在最前）；

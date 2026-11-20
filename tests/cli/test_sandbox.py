@@ -48,7 +48,7 @@ class Workspace:
         self.sessions = root / "sessions"
 
     def config(self, body: str, *, project: bool = False) -> Path:
-        base = self.project / ".braid" if project else self.home / ".braid" / "agent"
+        base = self.project / ".braid" if project else self.home / ".braid"
         base.mkdir(parents=True, exist_ok=True)
         path = base / "config.toml"
         path.write_text(body, encoding="utf-8")

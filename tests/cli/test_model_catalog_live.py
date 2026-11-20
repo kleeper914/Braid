@@ -64,9 +64,7 @@ def run_cli(
         env={
             **os.environ,
             "HOME": str(home),
-            "BRAID_AGENT_DIR": str(
-                agent_dir if agent_dir is not None else home / ".braid" / "agent"
-            ),
+            "BRAID_AGENT_DIR": str(agent_dir if agent_dir is not None else home / ".braid"),
         },
         timeout=300.0,
     )

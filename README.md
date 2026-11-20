@@ -87,7 +87,7 @@ uv run --env-file .env braid -p \
 uv run --env-file .env braid --repl --refresh-models
 ```
 
-内置目录只有 DeepSeek 与 OpenAI 两组核对过官方文档的条目。接别的端点（Qwen、Moonshot、本地 vLLM 等）在 `~/.braid/agent/config.toml`、`<仓库>/.braid/config.toml` 或 `--config PATH` 指的文件里声明，不用改代码：
+内置目录只有 DeepSeek 与 OpenAI 两组核对过官方文档的条目。接别的端点（Qwen、Moonshot、本地 vLLM 等）在 `~/.braid/config.toml`、`<仓库>/.braid/config.toml` 或 `--config PATH` 指的文件里声明，不用改代码：
 
 ```toml
 default_model = "local/qwen2.5-coder-32b"   # 顶层；没写就按命令行与会话记录决定
@@ -112,7 +112,7 @@ cost_output = 0.6
 
 优先级从低到高：内置默认值 → 全局配置 → 项目配置 → `--config`（可重复）→ 环境变量（`BRAID_MODEL`、`BRAID_THINKING`、`BRAID_RETRY_*`、`BRAID_COMPACTION_*`）→ 命令行参数。未知键、非法数字与缺失的必填项都在启动时报错，消息带文件路径与键名。
 
-`braid models` 是目录的非交互入口，`braid models --refresh` 顺带刷端点清单；`/models` 在 REPL 里打同一份视图（上下文窗口、输出上限、输入能力、思考档位、价格、当前选中项与不可用原因）。`--model` 可以写 `provider/id`，也可以只写裸 id（在整份目录里找，命中多家就报错）。`--refresh-models` 拉到的条目在目录里带「端点刷新」，缓存落在 `~/.braid/agent/models-cache.json`，下次启动离线复用。
+`braid models` 是目录的非交互入口，`braid models --refresh` 顺带刷端点清单；`/models` 在 REPL 里打同一份视图（上下文窗口、输出上限、输入能力、思考档位、价格、当前选中项与不可用原因）。`--model` 可以写 `provider/id`，也可以只写裸 id（在整份目录里找，命中多家就报错）。`--refresh-models` 拉到的条目在目录里带「端点刷新」，缓存落在 `~/.braid/models-cache.json`，下次启动离线复用。
 
 密钥有三层来源：环境变量（`uv run --env-file .env`）、系统钥匙串、配置里的静态 `api_key`（只允许本机端点）。写钥匙串不用改配置文件：
 
@@ -171,7 +171,7 @@ read = "allow"
 
 三张规则表（`tools` / `bash` / `paths`）与网络域名表（`domains`）按键合并，判定按规则的具体程度排序；最具体的一组里 `deny` 优先于 `ask`、`ask` 优先于 `allow`。凭证文件（`.env`、`*.pem`、`~/.ssh/**` 等）与 `rm -rf *` 有内置拒绝规则。返回 `ask` 时，REPL 在终端询问"一次 / 本会话 / 拒绝"，RPC 写出 `permission_request` 记录并等待 `permission_response` 命令；print 模式与客户端离线时按拒绝处理。`/permissions` 列出当前模式、规则条数与最近判定，`/permissions reset` 清空本会话批准记录。
 
-`BRAID_AGENT_DIR` 可以把整个全局目录搬走。MCP 服务器写在 `~/.braid/agent/mcp.json`（全局）与 `<cwd>/.braid/mcp.json`（项目），形状是其它 MCP 客户端共用的 `mcpServers` 对象。本地服务器用 `command`，远程服务器用 `url`：
+`BRAID_AGENT_DIR` 可以把整个全局目录搬走。MCP 服务器写在 `~/.braid/mcp.json`（全局）与 `<cwd>/.braid/mcp.json`（项目），形状是其它 MCP 客户端共用的 `mcpServers` 对象。本地服务器用 `command`，远程服务器用 `url`：
 
 ```json
 {
@@ -189,7 +189,7 @@ read = "allow"
 
 服务器声明的工具以 `mcp__<服务器>__<工具>` 出现在模型面前，进程退出（`session_shutdown`）时子进程一起关掉，远程会话则发 `DELETE` 结束。服务端发 `notifications/tools/list_changed` 时工具表跟着刷新，下一回合的声明差异会告诉模型哪个工具没了。非回环地址必须用 `https`：Bearer 令牌在明文连接上等于公开的。
 
-远程服务器的 OAuth 走标准发现链（受保护资源元数据 → 授权服务器元数据 → 动态注册 → 授权码 + PKCE），令牌存在 `~/.braid/agent/mcp_oauth.json`（权限 0600），过期前 60 秒自动刷新：
+远程服务器的 OAuth 走标准发现链（受保护资源元数据 → 授权服务器元数据 → 动态注册 → 授权码 + PKCE），令牌存在 `~/.braid/mcp_oauth.json`（权限 0600），过期前 60 秒自动刷新：
 
 ```bash
 braid mcp status              # 传输、信任与令牌状态
@@ -212,7 +212,7 @@ braid [options] [--] [@files...] [message...]
   -p, --print            非交互式单发：处理完提示就退出；不给提示时读 stdin
   --repl                 交互模式（显式指定；与 -p / --mode 互斥）
   --mode text|json|rpc   显式输出模式（text=单发最终回答；json=事件 JSONL；rpc=长驻协议）
-  --model provider/id    模型（provider/id 或裸 id；目录见 ~/.braid/agent/config.toml）
+  --model provider/id    模型（provider/id 或裸 id；目录见 ~/.braid/config.toml）
   --provider NAME        提供商名（配合裸模型 id）
   --thinking LEVEL       off/minimal/low/medium/high/xhigh/max
   --max-tokens N         单次回答的输出 token 上限（默认取模型目录值）
@@ -220,7 +220,7 @@ braid [options] [--] [@files...] [message...]
   --no-retry             关闭自动重试（默认开启，最多 3 次）
   --max-retries N        自动重试次数上限（默认 3，0 等于关闭）
   --config PATH          额外配置文件（可重复，按给出顺序后者覆盖前者）
-  --session PATH         恢复指定会话文件（默认目录 ~/.braid/agent/sessions/）
+  --session PATH         恢复指定会话文件（默认目录 ~/.braid/sessions/）
   --no-session           不落盘
   --tools LIST           工具白名单（默认全部十二个内建工具；可写 mcp__<服务器>__<工具>）
   --extension PATH       加载 Python 扩展文件（可重复）

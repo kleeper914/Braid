@@ -150,7 +150,7 @@ sequenceDiagram
     A->>C: 302 到 127.0.0.1 的回调，带 code 与 state
     C->>A: POST 令牌端点（code + verifier + resource）
     A-->>C: access_token、refresh_token、expires_in
-    C->>C: 写 ~/.braid/agent/mcp_oauth.json（0600）
+    C->>C: 写 ~/.braid/mcp_oauth.json（0600）
 ```
 
 三个安全要点，代码里都落实了：

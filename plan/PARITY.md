@@ -189,7 +189,7 @@
 | ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
 |---|---|---|---|---|---|
 | P-83 | 禁用上下文文件的参数名 | `--no-context-files`、`-nc` | 同名，并额外接受 `--no-project-context` | 缺陷计划用的是后一个名字，参数面以上游为准。三个写法指向同一个布尔值，帮助文本写在同一行，读者不会以为有第二层语义。代价：别名多一个要维护的词 | `test_disable_flags_remove_the_section`（三个参数各跑一次） |
-| P-84 | 全局配置目录 | `getAgentDir()`：认 `BRAID_AGENT_DIR`（`config.ts:604-611`），否则 `~/.braid/agent` | 同名环境变量，缺省 `~/.braid/agent`（S26 补上） | 会话、REPL 历史、`AGENTS.md`、`mcp.json` 与 `config.toml` 都以这个目录为根，认环境变量才能把整套全局状态搬进容器或临时目录，而改 `HOME` 会连带影响别的工具。代价：家里设过这个变量的开发者，CI 与本地看到的是两份不同的全局配置 | `tests/cli/test_model_catalog.py::test_global_config_dir_env_var_moves_the_catalog`、`tests/cli/test_project_context.py`（把 `HOME` 指到临时目录） |
+| P-84 | 全局配置目录 | `getAgentDir()`：认 `BRAID_AGENT_DIR`（`config.ts:604-611`），否则 `~/.braid` | 同名环境变量，缺省 `~/.braid`（S26 补上） | 会话、REPL 历史、`AGENTS.md`、`mcp.json` 与 `config.toml` 都以这个目录为根，认环境变量才能把整套全局状态搬进容器或临时目录，而改 `HOME` 会连带影响别的工具。代价：家里设过这个变量的开发者，CI 与本地看到的是两份不同的全局配置 | `tests/cli/test_model_catalog.py::test_global_config_dir_env_var_moves_the_catalog`、`tests/cli/test_project_context.py`（把 `HOME` 指到临时目录） |
 | P-85 | 上下文文件的读取时机 | `AgentSession.reload()` 重建资源加载器，运行中可重读 `AGENTS.md`（`agent-session.ts:3720-3759`） | 装配时读一次，`/clear` 与 `new_session` 复用同一份 | 本仓库没有设置管理器与扩展资源面，reload 只能重建一半（提示词变了、工具与扩展不会）。代价：改完 `AGENTS.md` 要重启进程 | `test_resume_patches_project_context_in`（说明补丁只在"上一版没有这一节"时产生） |
 | P-86 | 追加提示词读文件失败 | 打一条黄色警告，退回原字符串（`resource-loader.ts:194-209`） | `CliError`，退出码 1 | 提示词被静默换成一段文件名，用户看到的是模型行为莫名变化，没有任何入口能查到。fast-fail 的代价是一个写错路径的选项会让进程起不来 | `test_unreadable_append_prompt_file_is_a_cli_error` |
 | P-87 | 整段替换提示词的参数 | `--system-prompt`：文本或文件，整块替换 | 未提供，只有 `--append-system-prompt` | 上游这条会连工具清单一并丢掉，本仓库的 `custom_prompt` 只替换 `preamble`（P-43），把 CLI 参数接上去会让"参数名相同、效果不同"更难解释。代价：想整段接管提示词的用户只能用追加 | `test_help_lists_the_new_flags`（参数面就是这两个） |
@@ -235,7 +235,7 @@
 
 | ID | 层面 | Pi 1.4.0 | ppi | 理由与代价 | 证据 |
 |---|---|---|---|---|---|
-| P-105 | 目录文件的形状 | `~/.braid/agent/models.json`：JSON，`{"providers": {<id>: {...}}}`，读入前用 `stripJsonComments` 去掉注释（`core/model-config.ts:168-206`） | `~/.braid/agent/config.toml` 与 `<cwd>/.braid/config.toml`：TOML，`[providers.<id>]` 配 `[[providers.<id>.models]]` | 标准库有 `tomllib`，JSON 要自己处理注释与尾逗号；TOML 的表数组正好表达"一家端点挂一批模型"，不需要额外的层级约定。代价：与上游的 `models.json` 不通用，从 pi 迁过来要转格式 | `test_project_file_adds_a_provider_and_model` |
+| P-105 | 目录文件的形状 | `~/.braid/models.json`：JSON，`{"providers": {<id>: {...}}}`，读入前用 `stripJsonComments` 去掉注释（`core/model-config.ts:168-206`） | `~/.braid/config.toml` 与 `<cwd>/.braid/config.toml`：TOML，`[providers.<id>]` 配 `[[providers.<id>.models]]` | 标准库有 `tomllib`，JSON 要自己处理注释与尾逗号；TOML 的表数组正好表达"一家端点挂一批模型"，不需要额外的层级约定。代价：与上游的 `models.json` 不通用，从 pi 迁过来要转格式 | `test_project_file_adds_a_provider_and_model` |
 | P-106 | 同名条目的覆盖粒度 | `models` 条目整条替换，字段级覆盖只由 `modelOverrides` 提供（`model-config.ts:71-87`） | provider 与模型都按字段覆盖，模型按 `id` 对齐 | 一个模型条目有七个字段，整条替换意味着"只想把 `max_tokens` 改小"要把它不记得的五个字段一并抄对，抄错的那个恰好是压缩阈值。代价：想删掉某个内置字段（例如把 `input` 收窄）只能显式重写，没有"置空"语法 | `test_model_entry_overrides_only_the_fields_it_writes`、`test_project_provider_block_overrides_the_global_block` |
 | P-107 | 上下文与输出上限的默认值 | `contextWindow` 默认 128000、`maxTokens` 默认 16384（`model-config.ts:59-64`） | 两项都必填，缺了在读配置阶段报错 | 上游有图形界面引导填这两项，本仓库的文件是手写的；默认值会让一个 8K 输出的模型按 16K 发请求、压缩阈值按 128K 算账。一个花用户的钱，一个毁用户的上下文。代价：写一条新模型至少要写四行 | `test_context_window_is_required`、`test_max_tokens_is_required` |
 | P-108 | 恢复会话时的模型 | 会话记录里的模型不在目录时用当前模型继续（`agent-session` 的 `restore`） | 会话记录的模型优先于配置默认值；记录里的模型不在目录时直接报错并列出可用项 | 一次静默换模型既换额度也换行为，而用户看到的是"同一个会话，回答风格变了"。fast-fail 的代价：配置删掉某个模型后，旧会话要显式给 `--model` 才能打开 | `test_explicit_model_on_resume_is_recorded_and_reused`、`test_unknown_model_names_the_available_ones` |
@@ -333,7 +333,7 @@
 | `AgentMessage` 的具体自定义角色（`bashExecution`/`custom`/…）与声明合并机制 | S18（S12 已提供 `convert_to_llm` 投影；`custom`/两类摘要可进转录与模型上下文） |
 | 工具的 `outputSchema` 与 `structuredContent` 校验 | MCP 侧已按原样保留（`CallToolResult.structured_content` 任意 JSON 值，S19）；对工具声明的 `outputSchema` 做结果校验仍无调用方，需要时在 AgentTool 层补 |
 | MCP 的 resources / prompts API | S19 非目标（PLAN）；`braid_mcp.transports.base.McpTransport` 已留传输接口，`ServerCapabilities` 保留原始对象，后续补资源 API 不需要改握手 |
-| MCP 传输范围（`StreamableHttpTransport` + OAuth 动态客户端注册，P-96） | **已完成（S41）**：`braid_mcp.transports.http` 实现 POST + SSE、`Mcp-Session-Id`、GET 监听流与 DELETE；`braid_mcp.oauth` 实现资源元数据与授权服务器元数据发现、动态客户端注册、授权码 + PKCE(S256)、刷新与 `~/.braid/agent/mcp_oauth.json`（0600）。旧版 HTTP+SSE（2024-11-05 之前的双端点）不实现：当前服务端都按 Streamable HTTP 布置 |
+| MCP 传输范围（`StreamableHttpTransport` + OAuth 动态客户端注册，P-96） | **已完成（S41）**：`braid_mcp.transports.http` 实现 POST + SSE、`Mcp-Session-Id`、GET 监听流与 DELETE；`braid_mcp.oauth` 实现资源元数据与授权服务器元数据发现、动态客户端注册、授权码 + PKCE(S256)、刷新与 `~/.braid/mcp_oauth.json`（0600）。旧版 HTTP+SSE（2024-11-05 之前的双端点）不实现：当前服务端都按 Streamable HTTP 布置 |
 | 网络工具（`webfetch` / `websearch`） | **已完成（S41）**：`braid_coding_agent.network` 新增两个工具、`[web]` 配置与 `[permission.domains]`；`webfetch` 每跳重定向重新校验主机，链路本地地址永远拒绝 |
 | `prepareRequest` / `prepareNextTurn` 两个"run 中间换上下文/换模型"的钩子 | **已完成（S15）**：以循环已有的 `transform_context` 融合两个注入点的语义（投影 + 阈值检查），见 P-56；S12 的会话恢复与提示词补丁不需要它们：补丁在 `prompt()` 开头算好、作为普通消息进转录（见 P-49） |
 | `agent_settled`、会话级事件 | **已完成（S12）**：`agent_settled` / `queue_update` / `model_changed` / `thinking_level_changed` |

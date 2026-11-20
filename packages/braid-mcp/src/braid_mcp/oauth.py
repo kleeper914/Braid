@@ -20,7 +20,7 @@ MCP 的客户端是**公开客户端**：它跑在用户机器上，没有可以
 
 ## 令牌存哪里
 
-``~/.braid/agent/mcp_oauth.json``，权限 0600，写入走「临时文件 + 原子替换」。
+``~/.braid/mcp_oauth.json``，权限 0600，写入走「临时文件 + 原子替换」。
 存三类东西：客户端注册信息（``client_id`` 与可选的 secret）、令牌（含过期时间）、
 发现到的授权服务器元数据。存元数据是为了令牌过期时不必重新走一遍发现。
 
@@ -57,7 +57,7 @@ HTTP_TIMEOUT_S = 20.0
 EXPIRY_SKEW_S = 60.0
 #: 动态注册时声明的授权类型。
 GRANT_TYPES = ("authorization_code", "refresh_token")
-#: 令牌存储文件名（相对 ``~/.braid/agent``）。
+#: 令牌存储文件名（相对 ``~/.braid``）。
 TOKEN_FILE_NAME = "mcp_oauth.json"
 
 
@@ -664,7 +664,7 @@ def _describe_error(value: JsonValue) -> str:
 
 
 def token_store(agent_dir: Path) -> TokenStore:
-    """``~/.braid/agent/mcp_oauth.json`` 的默认位置。"""
+    """``~/.braid/mcp_oauth.json`` 的默认位置。"""
     return TokenStore(agent_dir / TOKEN_FILE_NAME)
 
 

@@ -15,7 +15,7 @@ Braid 是独立的、基于 Python 的 Agent Harness 客户端工具。它连接
 | 项目名与命令 | `braid` |
 | 五个包 | `braid-ai`、`braid-agent`、`braid-coding-agent`、`braid-mcp`、`braid-tui` |
 | 五个 Python 模块 | `braid_ai`、`braid_agent`、`braid_coding_agent`、`braid_mcp`、`braid_tui` |
-| 全局配置目录 | `~/.braid/agent/`（会话、REPL 历史、MCP 与模型目录） |
+| 全局配置目录 | `~/.braid/`（会话、REPL 历史、MCP 与模型目录） |
 | 项目配置目录 | `<cwd>/.braid/` |
 | 全局目录覆盖变量 | `BRAID_AGENT_DIR` |
 | 程序化启动 | `uv run braid`，或 `uv run python -m braid_coding_agent.cli` |

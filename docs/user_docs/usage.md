@@ -57,7 +57,7 @@ braid models
 内置默认值 → 全局配置 → 项目配置 → --config 指定的文件 → 环境变量 → 命令行参数
 ```
 
-全局配置在 `~/.braid/agent/config.toml`，项目配置在当前工作目录的 `.braid/config.toml`。`--config PATH` 可以重复，按给出顺序后者覆盖前者。设置 `BRAID_AGENT_DIR` 可以把整个全局目录搬到别处。
+全局配置在 `~/.braid/config.toml`，项目配置在当前工作目录的 `.braid/config.toml`。`--config PATH` 可以重复，按给出顺序后者覆盖前者。设置 `BRAID_AGENT_DIR` 可以把整个全局目录搬到别处。
 
 ## 五种运行模式
 
@@ -187,7 +187,7 @@ faux 模型必须有 `--script`，脚本文件要自己准备，安装包里不�
 
 ## 会话与文件改动
 
-默认情况下每次会话都落盘，目录在 `~/.braid/agent/sessions/` 下按工作目录归类。需要干净环境时用 `--no-session`。
+默认情况下每次会话都落盘，目录在 `~/.braid/sessions/` 下按工作目录归类。需要干净环境时用 `--no-session`。
 
 Braid 有七个读写文件的内建工具：`read`、`write`、`edit`、`bash`、`grep`、`find`、`ls`，以及两个网络工具 `webfetch`、`websearch`。工具执行前经过权限引擎判定：
 
@@ -206,7 +206,7 @@ Braid 有七个读写文件的内建工具：`read`、`write`、`edit`、`bash`�
 
 ## 配置文件
 
-配置文件用 TOML。下面这份示例覆盖模型、重试、权限、网络工具四组常用设置，存成 `~/.braid/agent/config.toml` 或项目里的 `.braid/config.toml`：
+配置文件用 TOML。下面这份示例覆盖模型、重试、权限、网络工具四组常用设置，存成 `~/.braid/config.toml` 或项目里的 `.braid/config.toml`：
 
 ```toml
 default_model = "deepseek/deepseek-flash"
@@ -255,7 +255,7 @@ max_tokens = 4096
 
 `context_window` 与 `max_tokens` 是必填项，分别用于上下文压缩阈值和请求体的输出上限。未知键、非法数字与缺失必填项都在启动时报错，消息带文件路径与键名。远端端点的密钥只走环境变量或系统钥匙串；配置里的静态 `api_key` 只接受 `127.0.0.1`、`localhost` 或 `::1` 这类本机地址。
 
-MCP 服务器写在 `~/.braid/agent/mcp.json` 或 `<工作目录>/.braid/mcp.json`，形状是其它 MCP 客户端共用的 `mcpServers` 对象。本地服务器用 `command`，远程服务器用 `url`：
+MCP 服务器写在 `~/.braid/mcp.json` 或 `<工作目录>/.braid/mcp.json`，形状是其它 MCP 客户端共用的 `mcpServers` 对象。本地服务器用 `command`，远程服务器用 `url`：
 
 ```json
 {

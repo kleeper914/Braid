@@ -9,7 +9,7 @@
 5. **收尾**：进程退出后 fake server 子进程不在了（pid 文件 + ``os.kill(pid, 0)``）；
 6. **状态**：REPL 的 ``/mcp`` 与 RPC 的 ``mcp_status`` 报出服务器、状态与工具数。
 
-所有用例把 ``HOME`` 指到临时目录：``~/.braid/agent/mcp.json`` 属于用户个人配置，
+所有用例把 ``HOME`` 指到临时目录：``~/.braid/mcp.json`` 属于用户个人配置，
 让它参与断言会让测试依赖跑测试那个人的机器。
 """
 

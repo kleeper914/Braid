@@ -2,7 +2,7 @@
 
 ```bash
 braid mcp status              # 每个服务器的传输、地址、信任与令牌状态
-braid mcp login issue-tracker # 浏览器授权一次，令牌写进 ~/.braid/agent/mcp_oauth.json
+braid mcp login issue-tracker # 浏览器授权一次，令牌写进 ~/.braid/mcp_oauth.json
 braid mcp logout issue-tracker
 ```
 
@@ -175,7 +175,7 @@ def _print_status(
         raise CommandError(f"未知 MCP 服务器: {only}（可用: {known}）")
     if not loaded.servers:
         print(
-            "没有配置 MCP 服务器（~/.braid/agent/mcp.json 或 <工作目录>/.braid/mcp.json）",
+            "没有配置 MCP 服务器（~/.braid/mcp.json 或 <工作目录>/.braid/mcp.json）",
             file=out,
         )
         return

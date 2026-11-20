@@ -53,6 +53,12 @@ from braid_ai.providers.openai_compat import (
     convert_messages,
     convert_tools,
 )
+from braid_ai.providers.openai_responses import (
+    OpenAIResponsesProvider,
+    build_responses_request,
+    convert_responses_input,
+    convert_responses_tools,
+)
 from braid_ai.retry import (
     DEFAULT_MAX_AGENT_RETRY_DELAY_MS,
     RetryBackoffCancelled,
@@ -164,6 +170,7 @@ __all__ = [
     "ModelsErrorCode",
     "OpenAICompatConfig",
     "OpenAICompatProvider",
+    "OpenAIResponsesProvider",
     "Provider",
     "ProviderError",
     "RetryBackoffCancelled",
@@ -204,10 +211,13 @@ __all__ = [
     "__version__",
     "backoff_sleep",
     "build_chat_completions_request",
+    "build_responses_request",
     "clamp_thinking_level",
     "collapse_system_messages",
     "content_text",
     "convert_messages",
+    "convert_responses_input",
+    "convert_responses_tools",
     "convert_tools",
     "declarations_equal",
     "faux_message",

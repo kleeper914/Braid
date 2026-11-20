@@ -59,7 +59,7 @@ def run_cli(
         env={
             **os.environ,
             "HOME": str(home),
-            "BRAID_AGENT_DIR": str(home / ".braid" / "agent"),
+            "BRAID_AGENT_DIR": str(home / ".braid"),
         },
         timeout=300.0,
     )
@@ -97,9 +97,7 @@ def test_refresh_pulls_and_then_serves_a_real_request(tmp_path: Path) -> None:
     ), refresh.stdout
     assert "端点刷新" in refresh.stdout
 
-    cache = json.loads(
-        (home / ".braid" / "agent" / "models-cache.json").read_text(encoding="utf-8")
-    )
+    cache = json.loads((home / ".braid" / "models-cache.json").read_text(encoding="utf-8"))
     assert [m["id"] for m in cache["providers"]["ds-alt"]["models"]] == [
         "deepseek-flash",
         "deepseek-v4-pro",

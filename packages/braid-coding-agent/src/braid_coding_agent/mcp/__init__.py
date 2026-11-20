@@ -1,6 +1,6 @@
 """MCP 接入产品装配：配置文件、连接状态机与工具适配。
 
-- :mod:`.config` —— 读 ``~/.braid/agent/mcp.json`` 与 ``<cwd>/.braid/mcp.json``；
+- :mod:`.config` —— 读 ``~/.braid/mcp.json`` 与 ``<cwd>/.braid/mcp.json``；
 - :mod:`.runtime` —— ``McpServerConnection``（连接与重连）与 ``McpRuntime``
   （扩展：注册工具、会话释放时关连接、``/mcp`` 的状态来源）。
 

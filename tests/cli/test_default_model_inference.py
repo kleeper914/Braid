@@ -159,7 +159,7 @@ def test_script_flag_keeps_faux_fallback_even_with_credentials(tmp_path: Path) -
     )
     env = {
         **os.environ,
-        "BRAID_AGENT_DIR": str(tmp_path / "home" / ".braid" / "agent"),
+        "BRAID_AGENT_DIR": str(tmp_path / "home" / ".braid"),
         "DS_TEST_KEY": "test-key",
         "BRAID_MODEL": "",
         "PYTHON_KEYRING_BACKEND": "keyring.backends.fail.Keyring",
@@ -210,7 +210,7 @@ def test_bare_start_uses_credentialed_provider_without_script(tmp_path: Path) ->
     )
     env = {
         **os.environ,
-        "BRAID_AGENT_DIR": str(tmp_path / "home" / ".braid" / "agent"),
+        "BRAID_AGENT_DIR": str(tmp_path / "home" / ".braid"),
         "DS_TEST_KEY": "test-key",
         "DEEPSEEK_API_KEY": "",
         "OPENAI_API_KEY": "",

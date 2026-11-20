@@ -19,7 +19,7 @@ stdio 的指纹构成保持不变：升级不该让用户已有的信任记录�
 {"servers": {"filesystem": {"fingerprint": "…", "trusted_at": "2026-11-14T12:00:00+08:00"}}}
 ```
 
-文件在 ``~/.braid/agent/mcp_trust.json``。删掉一项就等于要求重新确认；用户不需要
+文件在 ``~/.braid/mcp_trust.json``。删掉一项就等于要求重新确认；用户不需要
 记文件名，``--trust-mcp`` 与交互确认都会写它。
 
 ## 非交互通道的失败关闭
@@ -40,7 +40,7 @@ from pathlib import Path
 from braid_ai.types import JsonValue
 from braid_coding_agent.mcp.config import McpServerConfig
 
-#: 信任记录文件名（相对 ``~/.braid/agent``）。
+#: 信任记录文件名（相对 ``~/.braid``）。
 TRUST_FILE_NAME = "mcp_trust.json"
 
 

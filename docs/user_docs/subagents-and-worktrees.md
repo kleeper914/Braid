@@ -129,7 +129,7 @@ max_turns = 12
 | `model` | 否 | `provider/模型 id`；省略时继承父会话模型 |
 | `max_turns` | 否 | 子代理的回合上限，缺省 20 |
 
-读取顺序固定为内置定义 → 全局 `~/.braid/agent/agents/` → 项目 `.braid/agents/`，后加载的同名定义整体替换先加载的。`subagents/definitions.py:load_definitions()` 按文件名排序读取，任何一份文件写错都抛 `DefinitionError` 并指出路径，CLI 在连 MCP、建会话之前就转成 `CliError` 退出。
+读取顺序固定为内置定义 → 全局 `~/.braid/agents/` → 项目 `.braid/agents/`，后加载的同名定义整体替换先加载的。`subagents/definitions.py:load_definitions()` 按文件名排序读取，任何一份文件写错都抛 `DefinitionError` 并指出路径，CLI 在连 MCP、建会话之前就转成 `CliError` 退出。
 
 选择 TOML frontmatter 的理由是系统提示词通常有多行。把它塞进 TOML 的多行字符串，每改一段都要与引号和缩进较劲；正文原样保留更适合写提示词。解析 frontmatter 用标准库 `tomllib`，正文按分隔符取出，没有自己实现格式解析器。
 

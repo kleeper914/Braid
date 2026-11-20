@@ -155,7 +155,7 @@ Linux 的 ``bwrap``），"开箱就起不来"不该是默认体验。显式开�
 从低到高：
 
 1. 内置默认值（``_builtin_providers`` / ``_builtin_models``，只放核对过官方文档的条目）
-2. ``~/.braid/agent/config.toml``（全局）
+2. ``~/.braid/config.toml``（全局）
 3. ``<cwd>/.braid/config.toml``（项目）
 4. ``--config PATH``（可重复，按给出顺序后者覆盖前者）
 5. 环境变量（``BRAID_MODEL``、``BRAID_THINKING``、``BRAID_RETRY_*``、``BRAID_COMPACTION_*``）
@@ -197,7 +197,14 @@ from types import MappingProxyType
 from typing import Literal, cast
 from urllib.parse import urlsplit
 
-from braid_ai import Model, ModelCost, Models, OpenAICompatConfig, OpenAICompatProvider
+from braid_ai import (
+    Model,
+    ModelCost,
+    Models,
+    OpenAICompatConfig,
+    OpenAICompatProvider,
+    OpenAIResponsesProvider,
+)
 from braid_ai.auth import AuthResolver, EnvAuthResolver
 from braid_ai.models import EXTENDED_THINKING_LEVELS
 from braid_ai.types import JsonValue, ModelInput, ModelThinkingLevel
@@ -247,6 +254,12 @@ from braid_coding_agent.sandbox.policy import (
     SandboxSettings,
     dedupe_domains,
 )
+from braid_coding_agent.settings import (
+    SETTINGS_FILE_NAME,
+    SettingsError,
+    SettingsFile,
+    read_settings,
+)
 from braid_coding_agent.subagents.settings import MAX_ALLOWED_DEPTH, SubagentSettings
 from braid_coding_agent.verify.settings import (
     DEFAULT_MAX_CONSECUTIVE_FAILURES,
@@ -255,12 +268,13 @@ from braid_coding_agent.verify.settings import (
     VerifySettings,
 )
 
-#: 全局配置文件（相对 ``~/.braid/agent``）。
+#: 全局配置文件（相对 ``~/.braid``）。
 CONFIG_FILE_NAME = "config.toml"
 #: 项目配置目录（相对工作目录）。
 PROJECT_CONFIG_DIR = ".braid"
-#: 本仓库只有 OpenAI 兼容适配器，目录里的模型因此都走这个 api。
+#: 本仓库内置的两种 OpenAI 协议适配器。``Model.api`` 决定运行时走哪一个。
 MODEL_API = "openai-completions"
+MODEL_API_RESPONSES = "openai-responses"
 #: 内置条目的来源标签，出现在错误消息与 ``/models`` 里。
 BUILTIN_SOURCE = "内置默认值"
 #: 本机端点的主机名。写静态 ``api_key`` 时只认这三个。
@@ -299,6 +313,13 @@ ENV_VARS: tuple[str, ...] = (
 )
 
 type MaxTokensField = Literal["max_tokens", "max_completion_tokens"]
+type ModelApi = Literal["openai-completions", "openai-responses"]
+
+#: 字符串到协议字面量的查表。
+_MODEL_API_BY_NAME: Mapping[str, ModelApi] = {
+    MODEL_API: MODEL_API,
+    MODEL_API_RESPONSES: MODEL_API_RESPONSES,
+}
 
 #: 最大输出 token 的请求字段名。OpenAI 的新推理模型只认后一个。
 _MAX_TOKENS_FIELDS: tuple[MaxTokensField, ...] = ("max_tokens", "max_completion_tokens")
@@ -348,6 +369,7 @@ _PROVIDER_KEYS = frozenset(
         "base_url",
         "env_key",
         "api_key",
+        "api",
         "max_tokens_field",
         "discover",
         "discover_context_window",
@@ -462,6 +484,10 @@ class ProviderEntry:
     models: tuple[Model, ...]
     #: 配置里写的静态密钥。只允许本机端点，见模块文档。
     api_key: str | None = None
+    #: 静态密钥来自哪个文件。settings.json 的密钥允许用于远端端点。
+    api_key_source: str | None = None
+    #: 这个 provider 的模型走哪一套 OpenAI 协议。
+    api: ModelApi = MODEL_API
     #: 是否允许 ``--refresh-models`` 拉这个端点的 ``GET /models``。
     discover: bool = False
     #: 端点只回 id 清单时用这两个数补齐（端点自己给了元数据就不看它们）。
@@ -579,6 +605,8 @@ class _ProviderDraft:
     base_url: str | None = None
     env_key: str | None = None
     api_key: str | None = None
+    api_key_source: str | None = None
+    api: ModelApi = MODEL_API
     max_tokens_field: MaxTokensField = "max_tokens"
     discover: bool = False
     discover_context_window: int | None = None
@@ -641,7 +669,7 @@ def load_config(
 ) -> AgentConfig:
     """按"内置默认值 → 全局 → 项目 → ``--config`` → 环境变量"的顺序合成配置。
 
-    :param agent_dir: 全局配置目录（通常是 ``~/.braid/agent``）。
+    :param agent_dir: 全局配置目录（通常是 ``~/.braid``）。
     :param cwd: 工作目录，项目配置在它的 ``.braid/`` 下。
     :param extra_files: ``--config`` 给出的文件，按给出顺序读取，后者覆盖前者。
         这些文件是显式指定的，不存在时报错；全局与项目配置不存在属于正常情况。
@@ -664,6 +692,20 @@ def load_config(
     observability = ObservabilitySettings()
     instructions: list[str] = []
     sources: list[str] = []
+
+    # settings.json 在 config.toml 之前：后者可以逐字段改从 settings.json 生成的模型。
+    try:
+        user_settings = read_settings(agent_dir)
+    except SettingsError as exc:
+        raise ConfigError(str(exc)) from exc
+    if user_settings is not None:
+        _merge_settings(
+            user_settings,
+            providers=providers,
+            models=models,
+            defaults=defaults,
+            sources=sources,
+        )
 
     explicit = {str(path.expanduser()) for path in extra_files}
     for path in (
@@ -729,6 +771,55 @@ def load_config(
         formatting=formatting,
         observability=observability,
     )
+
+
+def _merge_settings(
+    document: SettingsFile,
+    *,
+    providers: dict[str, _ProviderDraft],
+    models: dict[tuple[str, str], _ModelDraft],
+    defaults: _Defaults,
+    sources: list[str],
+) -> None:
+    """把 settings.json 的供应商与默认模型并进草稿，复用 TOML 的合并入口。
+
+    先写 provider、再写模型，顺序与 TOML 一致。``api_key_source`` 单独记下来：
+    settings.json 的凭证允许配置在远端端点上（文件在用户主目录，不进仓库），
+    而 config.toml 的静态密钥仍受"只限本机"的约束。
+    """
+    where = str(document.path)
+    for entry in document.providers:
+        raw: dict[str, JsonValue] = {
+            "base_url": entry.base_url,
+            "api": entry.api,
+            "max_tokens_field": entry.max_tokens_field,
+        }
+        if entry.env_key is not None:
+            raw["env_key"] = entry.env_key
+        if entry.api_key is not None:
+            raw["api_key"] = entry.api_key
+        _merge_provider(entry.id, raw, where=where, providers=providers)
+        draft = providers[entry.id]
+        draft.api_key_source = SETTINGS_FILE_NAME if entry.api_key is not None else None
+        for model_id in entry.models:
+            _merge_model(
+                f"{entry.id}/{model_id}",
+                {
+                    "context_window": entry.context_window,
+                    "max_tokens": entry.max_tokens,
+                },
+                where=where,
+                models=models,
+            )
+    if document.default_model is not None:
+        defaults.model = document.default_model
+        defaults.model_source = where
+    if document.default_thinking is not None:
+        defaults.thinking = _as_thinking_level(
+            document.default_thinking, where=f"{where}: default_thinking"
+        )
+        defaults.thinking_source = where
+    sources.append(where)
 
 
 def _builtin_providers() -> dict[str, _ProviderDraft]:
@@ -1524,6 +1615,12 @@ def _merge_provider(
         draft.env_key = _non_empty_text(raw["env_key"], where=f"{spot}.env_key")
     if "api_key" in raw:
         draft.api_key = _non_empty_text(raw["api_key"], where=f"{spot}.api_key")
+    if "api" in raw:
+        name = _non_empty_text(raw["api"], where=f"{spot}.api")
+        api = _MODEL_API_BY_NAME.get(name)
+        if api is None:
+            raise ConfigError(f"{spot}.api: 只支持 {', '.join(_MODEL_API_BY_NAME)}，收到 {name!r}")
+        draft.api = api
     if "max_tokens_field" in raw:
         draft.max_tokens_field = _as_max_tokens_field(
             raw["max_tokens_field"], where=f"{spot}.max_tokens_field"
@@ -2050,14 +2147,19 @@ def _build_config(
             raise ConfigError(
                 f"{where}.base_url: 必填（端点的根地址，例如 https://api.deepseek.com/v1）"
             )
-        if draft.api_key is not None and not is_local_endpoint(draft.base_url):
+        if (
+            draft.api_key is not None
+            and draft.api_key_source is None
+            and not is_local_endpoint(draft.base_url)
+        ):
             raise ConfigError(
                 f"{where}.api_key: 静态密钥只允许用于本机端点"
                 f"（{', '.join(sorted(LOCAL_ENDPOINT_HOSTS))}）；远端端点请改用 env_key，"
-                f"或运行 `braid auth login {provider_id}` 把密钥写进系统钥匙串"
+                f"运行 `braid auth login {provider_id}` 把密钥写进系统钥匙串，"
+                f"或在 ~/.braid/settings.json 里声明 api_key"
             )
         provider_models = tuple(
-            _build_model(provider_id, model_draft)
+            _build_model(provider_id, model_draft, draft.api)
             for (owner, _), model_draft in models.items()
             if owner == provider_id
         )
@@ -2071,6 +2173,8 @@ def _build_config(
                 max_tokens_field=draft.max_tokens_field,
                 models=provider_models,
                 api_key=draft.api_key,
+                api_key_source=draft.api_key_source,
+                api=draft.api,
                 discover=draft.discover,
                 discover_context_window=draft.discover_context_window,
                 discover_max_tokens=draft.discover_max_tokens,
@@ -2147,7 +2251,7 @@ def _build_lsp(lsp: Mapping[str, _LspDraft]) -> LspSettings:
     return LspSettings(servers=tuple(servers))
 
 
-def _build_model(provider_id: str, draft: _ModelDraft) -> Model:
+def _build_model(provider_id: str, draft: _ModelDraft, api: ModelApi = MODEL_API) -> Model:
     where = f'{draft.source}: models."{provider_id}/{draft.id}"'
     if draft.context_window is None:
         raise ConfigError(f"{where}.context_window: 必填（这个模型能读多少 token）")
@@ -2162,7 +2266,7 @@ def _build_model(provider_id: str, draft: _ModelDraft) -> Model:
     return Model(
         id=draft.id,
         name=draft.name if draft.name is not None else draft.id,
-        api=MODEL_API,
+        api=api,
         provider=provider_id,
         base_url="",
         reasoning=reasoning,
@@ -2206,25 +2310,36 @@ def is_local_endpoint(base_url: str) -> bool:
 
 
 def create_models(config: AgentConfig, *, clock: Clock, auth: AuthResolver | None = None) -> Models:
-    """把目录变成运行时注册表：一家端点一个 :class:`OpenAICompatProvider`。
+    """把目录变成运行时注册表：按 ``ProviderEntry.api`` 分派适配器。
 
-    ``faux`` 不在这里：它由 CLI 按 ``--script`` 注册，属于测试入口。``auth`` 缺省
-    只读环境变量；产品装配传入 :class:`~braid_coding_agent.credentials.Credentials`
-    的解析链，钥匙串与配置里的静态值才会参与。
+    ``openai-completions`` 打 ``/chat/completions``，``openai-responses`` 打 ``/responses``；
+    两者对外吐同一套事件，所以上层装配不需要知道端点说的是哪一种协议。``faux`` 不在这里：
+    它由 CLI 按 ``--script`` 注册，属于测试入口。``auth`` 缺省只读环境变量；产品装配传入
+    :class:`~braid_coding_agent.credentials.Credentials` 的解析链，钥匙串与配置里的静态值
+    才会参与。
     """
     models = Models(auth=auth if auth is not None else EnvAuthResolver(), clock=clock)
     for entry in config.providers:
-        models.set_provider(
-            OpenAICompatProvider(
-                OpenAICompatConfig(
-                    base_url=entry.base_url, max_tokens_field=entry.max_tokens_field
-                ),
+        connection = OpenAICompatConfig(
+            base_url=entry.base_url, max_tokens_field=entry.max_tokens_field
+        )
+        if entry.api == MODEL_API_RESPONSES:
+            provider: OpenAICompatProvider | OpenAIResponsesProvider = OpenAIResponsesProvider(
+                connection,
                 provider_id=entry.id,
                 env_keys=entry.credential_names,
                 models=entry.models,
                 clock=clock,
             )
-        )
+        else:
+            provider = OpenAICompatProvider(
+                connection,
+                provider_id=entry.id,
+                env_keys=entry.credential_names,
+                models=entry.models,
+                clock=clock,
+            )
+        models.set_provider(provider)
     return models
 
 
@@ -2238,7 +2353,9 @@ __all__ = [
     "ENV_VARS",
     "LOCAL_ENDPOINT_HOSTS",
     "MODEL_API",
+    "MODEL_API_RESPONSES",
     "PROJECT_CONFIG_DIR",
+    "SETTINGS_FILE_NAME",
     "AgentConfig",
     "ConfigError",
     "MaxTokensField",

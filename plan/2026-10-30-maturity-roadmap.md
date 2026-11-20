@@ -93,7 +93,7 @@ Claude Code 在每个会话读取 `CLAUDE.md`，仓库存在 `AGENTS.md` 时可�
 实施内容：
 
 1. 配置文件：
-   - 全局 `~/.braid/agent/config.toml`
+   - 全局 `~/.braid/config.toml`
    - 项目 `<cwd>/.braid/config.toml`
    - `--config PATH` 指定额外文件
 2. 优先级从低到高：内置默认值、全局配置、项目配置、`--config`、环境变量、CLI 参数。
@@ -368,7 +368,7 @@ Claude Code 支持子代理、代理团队与后台代理。Codex CLI 提供多�
 
 1. 新增子代理配置：
    - 名称、描述、系统提示词、模型、工具白名单、权限模式
-   - 全局目录 `~/.braid/agent/agents/`
+   - 全局目录 `~/.braid/agents/`
    - 项目目录 `.braid/agents/`
 2. 新增 `task` 工具，参数包含 `agent`、`prompt`、`run_in_background`。
 3. 子代理使用独立 `AgentSession` 与独立会话文件，父会话只接收摘要与关键文件路径。
@@ -447,7 +447,7 @@ OpenCode 内置多种 LSP，文件打开时启动语言服务器，把诊断作�
 
 1. 发现路径：
    - 项目 `.braid/skills/*/SKILL.md`
-   - 全局 `~/.braid/agent/skills/*/SKILL.md`
+   - 全局 `~/.braid/skills/*/SKILL.md`
    - 兼容 `.claude/skills/*/SKILL.md`
 2. 解析 frontmatter 中的 `name`、`description`、`disable-model-invocation`。
 3. 技能清单进入系统提示词，正文只在模型调用 `read` 或 `skill` 工具时加载。

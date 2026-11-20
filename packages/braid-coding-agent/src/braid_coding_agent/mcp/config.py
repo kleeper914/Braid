@@ -26,7 +26,7 @@
 }
 ```
 
-读取顺序：``~/.braid/agent/mcp.json``（全局）→ ``<cwd>/.braid/mcp.json``（项目）。
+读取顺序：``~/.braid/mcp.json``（全局）→ ``<cwd>/.braid/mcp.json``（项目）。
 项目配置里同名条目**整体替换**全局条目：项目内改一个命令参数，不该出现"全局的
 args 拼上项目的 args"这种谁也说不清的合并结果。
 
@@ -64,7 +64,7 @@ from urllib.parse import urlsplit
 from braid_ai.types import JsonValue
 from braid_coding_agent.netsafe import is_loopback
 
-#: 全局配置文件（相对 ``~/.braid/agent``）。
+#: 全局配置文件（相对 ``~/.braid``）。
 GLOBAL_CONFIG_NAME = "mcp.json"
 #: 项目配置目录（相对工作目录）。
 PROJECT_CONFIG_DIR = ".braid"

@@ -118,7 +118,7 @@ CLI 的 `build_session()` 构造会话时没有给这个参数，于是 README �
 
 ### 2.3 配置模型与优先级
 
-`[retry]` 与模型目录共用 `~/.braid/agent/config.toml` 与 `<cwd>/.braid/config.toml`。
+`[retry]` 与模型目录共用 `~/.braid/config.toml` 与 `<cwd>/.braid/config.toml`。
 后者按字段覆盖前者，与 `[defaults]`、`[providers.*]` 的合并规则一致；字段写错在
 装配之前报错，消息带文件路径和 `retry.<字段>`。
 

@@ -75,6 +75,43 @@ def test_theme_option_is_accepted_in_default_interactive_mode() -> None:
     assert "braid 0.1.0 · faux/faux-1" in result.stdout
 
 
+def test_auto_theme_is_accepted_and_is_the_default() -> None:
+    result = run_cli("--theme", "auto", stdin="/quit\n")
+    assert result.returncode == 0, result.stderr
+    assert "braid 0.1.0 · faux/faux-1" in result.stdout
+    default = run_cli(stdin="/quit\n")
+    assert default.returncode == 0, default.stderr
+    assert "braid 0.1.0 · faux/faux-1" in default.stdout
+
+
+def test_braid_theme_env_is_accepted() -> None:
+    import os
+
+    env = {**os.environ, "BRAID_THEME": "light"}
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "braid_coding_agent.cli",
+            "--model",
+            "faux/faux-1",
+            "--script",
+            str(HELLO),
+            "--no-session",
+            "--theme",
+            "auto",
+        ],
+        input="/quit\n",
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+        env=env,
+        timeout=60.0,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "braid 0.1.0 · faux/faux-1" in result.stdout
+
+
 def test_unknown_theme_reports_a_usage_error() -> None:
     result = run_cli("--theme", "solarized")
     assert result.returncode == 1

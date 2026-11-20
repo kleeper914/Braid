@@ -55,7 +55,7 @@ def run_cli(
         cwd=str(project),
         env={
             **os.environ,
-            "BRAID_AGENT_DIR": str(home / ".braid" / "agent"),
+            "BRAID_AGENT_DIR": str(home / ".braid"),
         },
         timeout=300.0,
     )

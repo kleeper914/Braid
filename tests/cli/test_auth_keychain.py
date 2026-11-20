@@ -33,7 +33,7 @@ def run(tmp_path: Path, *args: str, stdin: str | None = None) -> subprocess.Comp
     # 全局配置目录仍然指到临时位置，配置这一层是隔离的。
     env = {
         **os.environ,
-        "BRAID_AGENT_DIR": str(tmp_path / "home" / ".braid" / "agent"),
+        "BRAID_AGENT_DIR": str(tmp_path / "home" / ".braid"),
         # 环境变量这一层留空：要让断言落在钥匙串上。
         f"{PROVIDER.upper()}_API_KEY": "",
     }

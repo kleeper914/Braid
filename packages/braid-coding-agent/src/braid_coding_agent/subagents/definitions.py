@@ -19,7 +19,7 @@ frontmatter 用标准库 :mod:`tomllib` 解析，正文原样作为 ``system_pro
 用户每改一段就要和引号、缩进较劲；Markdown 正文天然适合写提示词。
 一家产品用 YAML frontmatter，本项目其余配置都用 TOML，于是沿用 TOML。
 
-覆盖顺序：内置 → 全局 ``~/.braid/agent/agents/`` → 项目 ``.braid/agents/``。
+覆盖顺序：内置 → 全局 ``~/.braid/agents/`` → 项目 ``.braid/agents/``。
 后加载的同名定义整体替换先加载的。任何一份文件写错都直接报错并指出路径：
 静默跳过一个坏定义，用户只会看到"我配的代理怎么没生效"。
 """

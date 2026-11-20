@@ -32,7 +32,7 @@ def run_cli(
     merged = {
         **os.environ,
         "HOME": str(home),
-        "BRAID_AGENT_DIR": str(home / ".braid" / "agent"),
+        "BRAID_AGENT_DIR": str(home / ".braid"),
         "BRAID_MODEL": "",
         "BRAID_THINKING": "",
         "BRAID_COMPACTION_ENABLED": "",
@@ -160,7 +160,7 @@ def test_missing_extra_config_is_an_error(tmp_path: Path) -> None:
 
 def test_models_marks_the_project_default(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    write(home / ".braid" / "agent" / "config.toml", 'default_model = "deepseek/deepseek-flash"\n')
+    write(home / ".braid" / "config.toml", 'default_model = "deepseek/deepseek-flash"\n')
     project = tmp_path / "project"
     write(project / ".braid" / "config.toml", 'default_model = "openai/gpt-6.1-sol"\n')
 
@@ -183,7 +183,7 @@ def test_models_marks_the_project_default(tmp_path: Path) -> None:
 def test_models_command_reports_both_config_files(tmp_path: Path) -> None:
     home = tmp_path / "home"
     global_file = write(
-        home / ".braid" / "agent" / "config.toml", 'default_model = "deepseek/deepseek-flash"\n'
+        home / ".braid" / "config.toml", 'default_model = "deepseek/deepseek-flash"\n'
     )
     project = tmp_path / "project"
     project_file = write(project / ".braid" / "config.toml", 'default_thinking = "low"\n')

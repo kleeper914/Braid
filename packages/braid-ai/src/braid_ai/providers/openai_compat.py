@@ -950,12 +950,37 @@ def _first_int(*values: JsonValue) -> int:
     return 0
 
 
+# -------------------------------------------------------- 同包适配器共享的内部件
+#
+# Responses 适配器复用这一层的帧解析、取消判定、用量折算与工具参数流，避免把同一套
+# 边界处理复制两份。用显式别名而不是在另一个模块里 import 下划线开头的名字：
+# pyright strict 会把跨模块的私有引用判为错误，而这里的复用是有意为之。
+DEFAULT_TIMEOUT = _DEFAULT_TIMEOUT
+Aborted = _Aborted
+apply_cost = _apply_cost
+as_int = _as_int
+cancelled = _cancelled
+decode_chunk = _decode_chunk
+format_http_error = _format_http_error
+ToolCallState = _ToolCallState
+ToolCallStreams = _ToolCallStreams
+
+
 __all__ = [
+    "DEFAULT_TIMEOUT",
+    "Aborted",
     "MissingApiKeyError",
     "OpenAICompatConfig",
     "OpenAICompatProvider",
     "ProviderError",
+    "ToolCallState",
+    "ToolCallStreams",
+    "apply_cost",
+    "as_int",
     "build_chat_completions_request",
+    "cancelled",
     "convert_messages",
     "convert_tools",
+    "decode_chunk",
+    "format_http_error",
 ]

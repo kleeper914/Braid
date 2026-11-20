@@ -199,7 +199,7 @@ MCP 服务器由 `McpRuntime` 直接 `create_subprocess_exec`，既不在 Seatbe
 
 - `mcp.json` 条目写 `"trusted": true` → 直接连；
 - `--trust-mcp` → 本次运行全部信任，不落盘；
-- 终端里回答 `y` → 记进 `~/.braid/agent/mcp_trust.json`，指纹是 `command + args + cwd`
+- 终端里回答 `y` → 记进 `~/.braid/mcp_trust.json`，指纹是 `command + args + cwd`
   的 sha256，参数一变就重新问；
 - 无终端且未确认 → **不连接**，stderr 说明怎么确认。
 

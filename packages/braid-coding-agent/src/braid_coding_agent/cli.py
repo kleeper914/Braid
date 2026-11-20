@@ -23,7 +23,7 @@ braid [options] [--] [@files...] [message...]
   --config PATH                额外配置文件（可重复，后者覆盖前者）
   --session PATH               恢复指定会话文件
   --no-session                 不落盘（内存会话）
-  --session-dir DIR            会话目录（默认 ~/.braid/agent/sessions/--cwd编码--）
+  --session-dir DIR            会话目录（默认 ~/.braid/sessions/--cwd编码--）
   --tools LIST                 逗号分隔的工具白名单（默认全部内建工具）
   --permission-mode MODE       运行模式：read-only/plan/accept-edits/full（默认取配置）
   --sandbox MODE               沙箱：off/network-only/workspace-write/read-only（默认取配置）
@@ -34,7 +34,7 @@ braid [options] [--] [@files...] [message...]
   --no-mcp                     不连接任何 MCP 服务器
   --trust-mcp                  信任全部 MCP 服务器，跳过首次连接的风险确认
   --refresh-models             拉取 discover 端点的最新模型清单并写入缓存
-  --theme light|dark           界面主题（默认 light；NO_COLOR 或非 TTY 输出纯文本）
+  --theme auto|light|dark  界面主题（默认 auto：按终端背景探测；NO_COLOR 或非 TTY 输出纯文本）
   --log-format text|json       结构化日志格式（默认 text；日志走 stderr）
   --log-level LEVEL            日志级别 DEBUG/INFO/WARNING/ERROR/CRITICAL（默认 WARNING）
   --cwd PATH                   工作目录（工具与 @file 的基准）
@@ -108,7 +108,7 @@ HTTP + SSE，给编辑器、Web 前端与其他程序用。五种通道两两互
 再叠一层环境变量，命令行参数最后压上去：
 
 ```text
-内置默认值 → ~/.braid/agent/config.toml → <cwd>/.braid/config.toml
+内置默认值 → ~/.braid/config.toml → <cwd>/.braid/config.toml
            → --config PATH（可重复）→ 环境变量 → 命令行
 ```
 
@@ -145,7 +145,7 @@ max_agent_delay_ms=60000)``。库层的
 
 ## MCP 服务器
 
-配置写在 ``~/.braid/agent/mcp.json`` 与 ``<cwd>/.braid/mcp.json``，形状是其它 MCP
+配置写在 ``~/.braid/mcp.json`` 与 ``<cwd>/.braid/mcp.json``，形状是其它 MCP
 客户端共用的 ``mcpServers`` 对象（见 :mod:`braid_coding_agent.mcp.config`）。两种
 传输：``command`` 起一个本地子进程，``url`` 连一个远程 Streamable HTTP 服务端。
 默认连接全部条目；``--mcp NAME`` 只启用指定的几个，``--no-mcp`` 一个都不连。
@@ -156,7 +156,7 @@ max_agent_delay_ms=60000)``。库层的
 时关闭全部连接；REPL 的 ``/clear`` 之后下一次工具调用会重连。
 
 远程服务器的 OAuth 令牌由 ``braid mcp login <服务器名>`` 取得，存在
-``~/.braid/agent/mcp_oauth.json``（0600）。令牌过期时传输层在 401 上刷新一次；
+``~/.braid/mcp_oauth.json``（0600）。令牌过期时传输层在 401 上刷新一次；
 刷新失败就把「运行 braid mcp login」写进 ``/mcp`` 的最近错误与工具结果。``braid mcp
 status`` 看每个服务器的传输、信任与令牌状态，``logout`` 删掉本地令牌。
 
@@ -296,7 +296,7 @@ from braid_coding_agent.permissions.engine import (
 from braid_coding_agent.prompt import InstructionFileError, ProjectContext, strip_bom
 from braid_coding_agent.questions import QuestionHandler
 from braid_coding_agent.render.stream import RenderStyle, StreamRenderer
-from braid_coding_agent.render.theme import resolve_theme
+from braid_coding_agent.render.theme import THEME_NAMES, resolve_theme
 from braid_coding_agent.sandbox import (
     SANDBOX_MODES,
     SandboxMode,
@@ -370,7 +370,7 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
   --no-instructions        不加载配置里的 instructions 额外指令文件
   --append-system-prompt T 追加一段系统提示词；T 是已存在的文件时读它的正文，可重复
   --script PATH            testing-only: faux 响应脚本，只对 faux/* 模型有效
-  --theme light|dark       界面主题（默认 light；NO_COLOR 或非 TTY 输出纯文本）
+  --theme auto|light|dark  界面主题（默认 auto：按终端背景探测；NO_COLOR 或非 TTY 输出纯文本）
   --host ADDR               serve 监听地址（默认 127.0.0.1）
   --port N                 serve 监听端口（默认 4096，0 由系统分配）
   --token TOKEN            serve 的 Bearer Token（也可用 BRAID_SERVER_TOKEN）
@@ -403,7 +403,7 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
   python -m braid_coding_agent.cli -p "现在几点？" --model deepseek/deepseek-flash \\
       --extension examples/extensions/clock_tool.py
 
-  # 接 MCP 服务器（配置写在 ~/.braid/agent/mcp.json 或 .braid/mcp.json）
+  # 接 MCP 服务器（配置写在 ~/.braid/mcp.json 或 .braid/mcp.json）
   python -m braid_coding_agent.cli -p "用 add 算一下 3+4" --model deepseek/deepseek-flash \\
       --mcp fake
 
@@ -433,7 +433,6 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
 """
 
 THINKING_LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
-THEME_NAMES: tuple[str, ...] = ("light", "dark")
 
 #: 全局配置目录的环境变量名。
 AGENT_DIR_ENV = "BRAID_AGENT_DIR"
@@ -489,7 +488,7 @@ class CliArgs:
     no_instructions: bool = False
     append_system_prompt: list[str] = field(default_factory=list[str])
     script: str | None = None
-    theme: str = "light"
+    theme: str = "auto"
     log_format: str | None = None
     log_level: str | None = None
     help: bool = False
@@ -1050,7 +1049,7 @@ def _terminal_width() -> int:
 
 
 def _agent_dir() -> Path:
-    """全局配置目录 ``~/.braid/agent``：会话、REPL 历史、MCP 与模型目录都在这里。
+    """全局配置目录 ``~/.braid``：规则、技能、设置、会话、REPL 历史、MCP 与模型目录都在这里。
 
     ``BRAID_AGENT_DIR`` 可以整目录换掉：
     容器与测试需要一份隔离的全局配置，而改 ``HOME`` 会连带影响别的工具。
@@ -1058,7 +1057,7 @@ def _agent_dir() -> Path:
     override = os.environ.get(AGENT_DIR_ENV)
     if override:
         return Path(override).expanduser()
-    return Path.home() / ".braid" / "agent"
+    return Path.home() / ".braid"
 
 
 def _history_path() -> Path | None:
@@ -1243,7 +1242,7 @@ async def _connect_mcp(args: CliArgs, cwd: str) -> McpRuntime | None:
     服务器不存在则是用法错误——用户明确要的东西给不出来，退出比"少了一个工具"清楚。
 
     连接之前先过一道信任确认：MCP 服务器是外部进程，不经过操作系统沙箱。首次连接
-    要么在终端里回答一次（记进 ``~/.braid/agent/mcp_trust.json``），要么用
+    要么在终端里回答一次（记进 ``~/.braid/mcp_trust.json``），要么用
     ``--trust-mcp`` / 条目上的 ``"trusted": true`` 显式表达。无终端又不确认的服务器
     直接跳过——「悄悄启动一个不受保护的进程」不该是默认行为。
 

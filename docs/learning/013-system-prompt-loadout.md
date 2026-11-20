@@ -127,7 +127,7 @@ flowchart TD
 文件被 `unshift` 到前面，于是最终顺序是"最外层在前、`cwd` 自己最后"。
 
 ```text
-~/.braid/agent/AGENTS.md        最先渲染（用户级偏好）
+~/.braid/AGENTS.md        最先渲染（用户级偏好）
 /repo/AGENTS.md              仓库级
 /repo/packages/app/AGENTS.md 最后渲染（最具体）
 ```
