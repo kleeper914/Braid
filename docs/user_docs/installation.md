@@ -142,16 +142,110 @@ uv run braid --version
 
 ## 各平台说明
 
-命令在 macOS、Linux 与 Windows 的终端里都能运行，差别只在虚拟环境里可执行文件的路径：
+一条 `make install`（或 `./install.sh`）在 macOS 与 Linux 上完全一样。Windows 没有 bash，用同一组 `uv` 命令手动安装。三个平台的程序代码相同，差别只在启动器路径、PATH 配置方式与沙箱后端。
 
-| 平台 | 虚拟环境的 braid 路径 |
-|---|---|
-| macOS / Linux | `.venv/bin/braid` |
-| Windows | `.venv\Scripts\braid.exe` |
+### macOS
 
-Windows 上建议使用 PowerShell，把上面的 `source .venv/bin/activate` 换成 `.venv\Scripts\Activate.ps1`。Python 版本要求是同一个 3.12，安装命令里把路径分隔符换成平台对应的写法。
+系统自带的 `sandbox-exec` 就是沙箱后端，不需要额外安装。安装命令：
 
-沙箱功能依赖操作系统工具：macOS 用 `sandbox-exec`，Linux 用 `bubblewrap`。两者都不存在时，`--sandbox workspace-write` 会拒绝启动并给出安装说明。只做对话、不开沙箱不需要这些工具。
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+make install
+```
+
+启动器落在 `~/.local/bin/braid`。沙箱在虚拟化环境、MDM 策略或 App 沙箱里可能无法应用 profile（`braid doctor` 会写出原因），此时 `--sandbox workspace-write` 会拒绝启动，`network-only` 仍可用。
+
+### Linux
+
+先看发行版有没有 `bubblewrap`，没有就按发行版安装：
+
+```bash
+sudo apt install bubblewrap     # Debian / Ubuntu
+sudo dnf install bubblewrap     # Fedora
+sudo pacman -S bubblewrap       # Arch
+```
+
+然后与 macOS 一样安装：
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+make install
+```
+
+启动器同样在 `~/.local/bin/braid`。`bwrap` 需要允许非特权用户命名空间（`sysctl kernel.unprivileged_userns_clone=1`），部分发行版默认关闭它，`braid doctor` 会写出探测失败的原因。
+
+### Windows
+
+Windows 上跑同一组 `uv` 命令。先装 [uv](https://docs.astral.sh/uv/)，然后在仓库根目录：
+
+```powershell
+uv build --all --out-dir dist
+uv tool install --reinstall --force --find-links dist braid-coding-agent
+uv tool update-shell
+```
+
+启动器落在 `%USERPROFILE%\.local\bin\braid.exe`。`uv tool update-shell` 把该目录写进用户 PATH，**重开终端**后 `braid --version` 才可用。卸载同样是 `uv tool uninstall braid-coding-agent`。
+
+仓库里的 `install.sh` 需要 POSIX shell：在 Git Bash 或 WSL 里可以运行它，但 WSL 里装的是 Linux 版本，与 Windows 原生终端里的 `braid` 是两套安装。
+
+沙箱要求 WSL2：Windows 原生沙箱尚未实现，`--sandbox workspace-write` 会拒绝启动并给出 WSL 的提示。只做对话与文件编辑不需要沙箱。
+
+## 安装后自检
+
+装完先跑一次自检，它会说清楚这台机器上什么能用、什么还差一步：
+
+```bash
+braid doctor
+```
+
+输出逐项给结论：`ok` 正常，`warn` 建议处理，`fail` 现在用不起来。
+
+```text
+braid 0.1.0（darwin，Python 3.12.13，/Users/roy/.local/bin/python3.12）
+
+[ok]   安装方式：已安装包（/Users/roy/.local/share/uv/tools/braid-coding-agent/lib/python3.12/site-packages）
+[ok]   Python：3.12.13（/Users/roy/.local/bin/python3.12）
+[ok]   入口：/Users/roy/.local/bin/braid
+[ok]   全局配置：/Users/roy/.braid/config.toml（版本 1）
+[info] 项目配置：/repo/.braid/config.toml 不存在（使用内置默认值）
+[ok]   凭证：deepseek：环境变量 DEEPSEEK_API_KEY
+[warn] 凭证：openai：未配置：环境变量 OPENAI_API_KEY 为空；运行 braid auth login openai 写入系统钥匙串
+[info] 默认模型：未设置 default_model（按凭证推断一家可用端点）
+[info] 沙箱：后端不可用（sandbox-exec 探测失败：…）；当前 mode = off，不依赖沙箱
+[info] MCP：没有配置 MCP 服务器（mcp.json 不存在或为空）
+[ok]   会话目录：/Users/roy/.braid/sessions/--repo--
+[ok]   终端：交互终端，120 列（TUI 可用）
+
+检查完成：7 项通过，1 项建议处理，0 项必须处理
+```
+
+退出码只有两种：全部必须项通过是 `0`，有必须处理的问题是 `1`。脚本里要机器可读的结果加 `--json`。自检不联网、不发模型请求。
+
+## 升级
+
+```bash
+braid upgrade --check        # 只查：当前版本与索引里的最新版本
+braid upgrade                # 有新版时询问，回车确认后安装
+braid upgrade --yes          # 不询问，直接装（脚本用）
+braid upgrade --dist dist/   # 从本地产物重装，不查索引
+```
+
+`--check` 读包索引的 JSON API（默认 `https://pypi.org/pypi`，`--index` 可以换），按 PEP 440 比较版本，同时核对该版本要求的 Python 与本机是否兼容。退出码 `10` 表示「有新版但没装」，`0` 表示已是最新，`1` 是检查失败。脚本据此区分"确实该升级"与"查不到"。
+
+升级动作是 `uv tool install --reinstall --force`。在源码树里用 `uv run braid` 的用户会被拒绝执行：那条命令装的是另一份代码，正在运行的这份不会变，`git pull` 加 `uv sync` 才是升级方式。安装完成后打印的新版本号来自 `uv tool` 的启动器，确认装上去的就是这个版本。
+
+## 配置文件与迁移
+
+```bash
+braid config path             # 程序会读哪些配置文件，各自的版本
+braid config init             # 写一份带注释的默认模板到 ~/.braid/config.toml
+braid config migrate          # 把旧版本配置与旧目录迁到当前版本
+braid config migrate --check  # 只报告要做什么，不写任何文件
+```
+
+`config.toml` 顶部的 `config_version` 是文件格式版本，与程序版本无关。缺少这个键的文件按版本 0 处理，读取时就地迁移到当前版本，磁盘上的文件保持原样；`braid doctor` 与 `braid config path` 会标出哪一份待迁移。写回保留原有注释与字段顺序，旁边留一份 `.bak`。
+
+早期版本的全局目录是 `~/.braid/agent/`，现在直接是 `~/.braid/`。`braid config migrate` 会把旧目录里的条目逐个搬上来；新位置已有同名文件时整体停下，列出冲突的两条路径，不做部分迁移，也不覆盖任何一份。搬完旧目录本身保留，确认无误后可以手动删除。
 
 ## 依赖如何解析
 
@@ -191,3 +285,8 @@ wheel 内容只包含包代码与 `dist-info`，自带 MIT 许可证，不含测
 | 提示 Python 版本过低 | 系统 Python 低于 3.12 | 用 `uv python install 3.12` 准备解释器后重建虚拟环境 |
 | `--sandbox workspace-write` 拒绝启动 | 系统没有沙箱后端 | 按提示安装 `sandbox-exec` 或 `bubblewrap`，或先用默认 `off` |
 | faux 模型报需要 `--script` | 没有给响应脚本 | 按上面的验证一节准备 `reply.json`；真实端点改用 `--model <provider>/<模型>` |
+| `braid doctor` 报「没有任何可用的 provider 凭证」 | 环境变量与钥匙串里都没有 Key | 运行 `braid auth login <provider>`，或导出对应的环境变量；`braid models` 列出每个 provider 认哪个变量 |
+| `braid upgrade` 报「索引里没有 braid-coding-agent」 | 产物还没有发布到包索引 | 用 `braid upgrade --dist <含 wheel 的目录>` 从本地产物重装 |
+| `braid upgrade` 报「源码可编辑安装」 | 当前进程来自 `uv run` 或可编辑安装 | 在源码树里 `git pull` 后 `uv sync`；要装工具版本先 `uv tool uninstall braid-coding-agent` |
+| `braid config migrate` 报同名冲突 | 旧目录 `~/.braid/agent/` 与新位置都有同名文件 | 按输出的两条路径确认保留哪一份，改名或删除后再运行 |
+| `braid config path` 显示「版本 0，需要迁移」 | 配置里没有 `config_version`，读取时已就地迁移 | 运行 `braid config migrate` 写回磁盘（保留注释，另存 `.bak`） |

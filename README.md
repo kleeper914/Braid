@@ -23,6 +23,7 @@
 | 扩展机制 | 7 类钩子（提示词补丁、工具拦截、上下文注入等）与 Python 扩展文件装载 |
 | MCP 客户端 | JSON-RPC 2.0、initialize 握手、tools/list 与 tools/call、超时 / 取消 / 进程组清理；两种传输（本地 stdio 与远程 Streamable HTTP + OAuth）、`tools/list_changed` 动态刷新、配置驱动的命令行接入（`mcp__<服务器>__<工具>`、`/mcp`、`mcp_status`、`braid mcp login`） |
 | 网络工具 | `webfetch` 抓取 URL 并转成文本（每跳重定向重新校验主机、拒绝回环与链路本地地址、TTL + LRU 缓存）；`websearch` 按配置选来源（`bing` 免密钥，`tavily` / `brave` 走各自的 Key）；两者受 `[permission.domains]` 约束，结果包在 `<untrusted-content>` 里 |
+| 安装与自检 | 一键安装脚本把 `braid` 放进 `~/.local/bin`；`braid doctor` 逐项检查 Python、配置版本、凭证来源、沙箱后端、MCP 服务器、会话目录与终端（`--json` 给脚本用）；`braid upgrade` 查包索引、核对 Python 依赖、确认后 `uv tool install`；`braid config init/path/migrate` 管理配置模板与旧版本迁移 |
 | 终端差分渲染 | 最小 TUI 库：行 diff、宽字符测量、光标定位、CSI 2026 同步输出、resize 重排 |
 
 ## 快速开始
@@ -34,7 +35,7 @@ uv sync          # 安装全部成员包（可编辑）与开发工具链
 make verify      # lint + 格式 + 类型 + 全部离线测试
 ```
 
-`uv sync` 之后会生成 `braid` 命令，也可以继续用 `uv run python -m braid_coding_agent.cli` 启动。
+`uv sync` 之后会生成 `braid` 命令，也可以继续用 `uv run python -m braid_coding_agent.cli` 启动。装完或改完配置后跑一次 `uv run braid doctor`，它会逐项报告 Python 版本、配置文件、凭证来源、沙箱后端与 MCP 服务器的状态。
 
 ### 本地产物安装
 
@@ -374,8 +375,8 @@ flowchart LR
 | S36 / S37 / S38（已完成） | 权限引擎与运行模式、操作系统沙箱与网络边界、检查点与撤销 |
 | S39（已完成）/ S40（已完成） | 计划与任务清单、澄清工具；子代理与工作树 |
 | S41（已完成）/ S42（已完成）/ S43（已完成） | MCP 与网络工具完整接入；Skills 发现与加载；LSP、格式化与验证闭环 |
-| S44 / S45 | TUI 产品化、HTTP 服务与 Python SDK |
-| S46 / S47 / S48 | 可观测性与审计、行为评测集、安装入口与发布 |
+| S44（已完成）/ S45（已完成） | TUI 产品化、HTTP 服务与 Python SDK |
+| S46（已完成）/ S48（已完成）/ S47 | 可观测性与审计、安装入口与发布；行为评测集 |
 
 开发约束：每个切片保持最小可验证范围，先补测试再改实现；涉及协议字段的改动先更新契约测试与行为差异台账，再改 wire 映射；新增依赖说明用途，配置读取优先使用标准库 `tomllib`；外部命令、网络请求与 MCP 调用必须可取消、可超时、可审计；安全相关默认值失败关闭；真实 provider 测试使用显式预算，禁止把 API Key 写入仓库。
 

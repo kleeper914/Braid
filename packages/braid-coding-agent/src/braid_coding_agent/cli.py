@@ -8,6 +8,9 @@ braid serve [options]            启动 HTTP 服务（默认 127.0.0.1:4096）
 braid models [--refresh]         列出模型目录、价格与凭证来源
 braid auth status|login|logout   管理系统钥匙串里的 API Key
 braid mcp status|login|logout    管理 MCP 服务器与远程服务器的 OAuth 令牌
+braid doctor                     检查安装、配置、凭证、沙箱后端与终端能力
+braid upgrade [--check]          检查（并询问后执行）版本升级
+braid config path|init|migrate   查看、创建与迁移配置文件
 braid [options] [--] [@files...] [message...]
   -p, --print                  非交互式单发：处理完提示就退出
   --repl                       行式交互 REPL（显式指定）
@@ -120,6 +123,22 @@ HTTP + SSE，给编辑器、Web 前端与其他程序用。五种通道两两互
 配置写错一律停在装配之前：未知字段、非法的数字、默认模型不在目录里，都会以退出码 1
 和一条带文件路径与键名的消息结束。命令行参数与环境的完整说明见
 :mod:`braid_coding_agent.config` 的模块文档。
+
+## 安装面：doctor、upgrade 与 config
+
+三个子命令都只做"检查或修改安装状态"，不发提示、不建会话：
+
+```text
+braid doctor            Python 版本、配置文件、凭证、沙箱后端、MCP 服务器与终端能力
+braid upgrade           查索引最新版本，询问后执行 uv tool install；--check 只查
+braid config            配置路径、默认模板与旧版本迁移
+```
+
+``doctor`` 不联网：它读配置文件、环境变量、钥匙串、``PATH``，再起一个最小
+``/bin/true`` 探测沙箱后端。``upgrade`` 是唯一会访问包索引的命令，退出码 ``10``
+表示"有新版但没装"，脚本据此区分"查不到"与"确实该升级"。配置文件的版本戳
+（``config_version``）在读取时就地迁移，磁盘上的写回由 ``braid config migrate``
+完成并留 ``.bak``。
 
 ## 凭证
 
@@ -234,8 +253,11 @@ from braid_ai.utils.clock import Clock
 from braid_coding_agent.assembly import AssemblyOptions, Channels, SessionAssembler
 from braid_coding_agent.commands import CommandError
 from braid_coding_agent.commands.auth import run as run_auth_command
+from braid_coding_agent.commands.config import run as run_config_command
+from braid_coding_agent.commands.doctor import run as run_doctor_command
 from braid_coding_agent.commands.mcp import run as run_mcp_command
 from braid_coding_agent.commands.models import run as run_models_command
+from braid_coding_agent.commands.upgrade import run as run_upgrade_command
 from braid_coding_agent.config import (
     AgentConfig,
     ConfigError,
@@ -332,6 +354,9 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
   braid serve              启动 HTTP 服务（默认 127.0.0.1:4096，OpenAPI 见 /openapi.json）
   braid auth status        查看每个 provider 的凭证来源（login / logout 见 braid auth -h）
   braid mcp status         查看 MCP 服务器的传输、信任与令牌（login / logout 见 braid mcp -h）
+  braid doctor             检查本机安装：Python、配置、凭证、沙箱、MCP 与终端
+  braid upgrade            检查最新版本，询问后升级（--check 只检查）
+  braid config init        写一份带注释的默认配置模板（path / migrate 见 braid config -h）
 
 用法:
   braid [options] [--] [@files...] [message...]
@@ -1079,7 +1104,7 @@ def _history_path() -> Path | None:
 
 #: 子命令名。出现在第一个位置时不由主解析器处理——``braid models`` 后面的东西
 #: 永远不是提示文本。``serve`` 不在这里：它要走完整的装配流程。
-SUBCOMMANDS = frozenset({"models", "auth", "mcp"})
+SUBCOMMANDS = frozenset({"models", "auth", "mcp", "doctor", "upgrade", "config"})
 
 
 async def _run_subcommand(argv: Sequence[str]) -> int:
@@ -1092,6 +1117,12 @@ async def _run_subcommand(argv: Sequence[str]) -> int:
             return await run_models_command(rest, agent_dir=_agent_dir(), cwd=cwd)
         if name == "mcp":
             return await run_mcp_command(rest, agent_dir=_agent_dir(), cwd=cwd)
+        if name == "doctor":
+            return run_doctor_command(rest, agent_dir=_agent_dir(), cwd=cwd)
+        if name == "upgrade":
+            return await run_upgrade_command(rest, agent_dir=_agent_dir(), cwd=cwd)
+        if name == "config":
+            return run_config_command(rest, agent_dir=_agent_dir(), cwd=cwd)
         return run_auth_command(rest, agent_dir=_agent_dir(), cwd=cwd)
     except CommandError as exc:
         raise CliError(str(exc)) from exc

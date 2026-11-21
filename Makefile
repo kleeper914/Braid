@@ -2,7 +2,7 @@
 
 .DEFAULT_GOAL := verify
 
-.PHONY: sync verify test lint fmt dist smoke install uninstall
+.PHONY: sync verify test lint fmt dist smoke install uninstall doctor release
 
 sync: ## 按 uv.lock 安装/更新 workspace 环境
 	uv sync
@@ -40,3 +40,10 @@ install: dist ## 一键安装 braid 命令到本机（等价于 ./install.sh）
 
 uninstall: ## 卸载本机 braid 命令
 	uv tool uninstall braid-coding-agent
+
+doctor: ## 检查本机安装：Python、配置、凭证、沙箱、MCP 与终端
+	uv run braid doctor
+
+# 发布前的门禁：静态检查与全量测试（含 wheel / sdist 内容契约），
+# 再在干净环境里离线装一遍本地产物并跑一次 faux 单发。
+release: verify smoke ## 发布前必过：全量检查 + 干净环境安装

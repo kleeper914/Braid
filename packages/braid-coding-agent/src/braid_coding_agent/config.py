@@ -7,6 +7,7 @@
 ## 文件形状
 
 ```toml
+config_version = 1
 default_model = "deepseek/deepseek-flash"
 default_thinking = "off"
 instructions = ["CONTRIBUTING.md", "docs/guidelines.md", "packages/*/AGENTS.md"]
@@ -174,6 +175,15 @@ Linux 的 ``bwrap``），"开箱就起不来"不该是默认体验。显式开�
 都会在读取时抛 :class:`ConfigError`，消息带文件路径与字段路径。配置错误留在启动
 阶段修，比留到第一次请求变成 400 便宜得多——尤其是那些"看起来生效了"的错字。
 
+## 配置版本
+
+``config_version`` 缺失按版本 0 处理，读取时由
+:func:`braid_coding_agent.config_files.migrate_text` 就地迁到当前版本，``AgentConfig``
+把发生迁移的文件记进 ``pending_migrations``。运行中只读内存里的迁移结果，不改用户
+文件；把迁移写回磁盘是 ``braid config migrate`` 的动作，配置状态由 ``braid doctor``
+与 ``braid config path`` 报告——启动路径不往 stderr 写这类提示，RPC 与 JSON 通道的
+诊断输出因此保持干净。
+
 模型条目把 ``context_window`` 与 ``max_tokens`` 定为必填。它们分别喂给压缩阈值
 与请求体的输出预算：给个默认值意味着 8K 输出的模型按 16K 发请求，或者压缩按
 128K 算账。前者花钱，后者毁上下文。
@@ -188,7 +198,6 @@ Linux 的 ``bwrap``），"开箱就起不来"不该是默认体验。显式开�
 from __future__ import annotations
 
 import os
-import re
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -211,6 +220,14 @@ from braid_ai.types import JsonValue, ModelInput, ModelThinkingLevel
 from braid_ai.utils.clock import Clock
 from braid_coding_agent.checkpoint import CheckpointSettings
 from braid_coding_agent.compaction.prepare import CompactionSettings
+from braid_coding_agent.config_files import (
+    CONFIG_FILE_NAME,
+    CURRENT_CONFIG_VERSION,
+    PROJECT_CONFIG_DIR,
+    ConfigFileError,
+    migrate_text,
+    toml_error_line,
+)
 from braid_coding_agent.formatting.settings import (
     DEFAULT_FORMAT_TIMEOUT_SECONDS,
     PATH_PLACEHOLDER,
@@ -268,10 +285,8 @@ from braid_coding_agent.verify.settings import (
     VerifySettings,
 )
 
-#: 全局配置文件（相对 ``~/.braid``）。
-CONFIG_FILE_NAME = "config.toml"
-#: 项目配置目录（相对工作目录）。
-PROJECT_CONFIG_DIR = ".braid"
+# 全局配置文件名与项目配置目录由 :mod:`braid_coding_agent.config_files` 定义，
+# 它们与配置模板、版本迁移放在一起。
 #: 本仓库内置的两种 OpenAI 协议适配器。``Model.api`` 决定运行时走哪一个。
 MODEL_API = "openai-completions"
 MODEL_API_RESPONSES = "openai-responses"
@@ -346,6 +361,7 @@ _PERMISSION_MODE_BY_NAME: Mapping[str, PermissionMode] = {mode: mode for mode in
 
 _TOP_LEVEL_KEYS = frozenset(
     {
+        "config_version",
         "default_model",
         "default_thinking",
         "instructions",
@@ -448,8 +464,6 @@ _SANDBOX_MODE_BY_NAME: Mapping[str, SandboxMode] = {mode: mode for mode in SANDB
 _NETWORK_MODE_BY_NAME: Mapping[str, NetworkMode] = {mode: mode for mode in NETWORK_MODES}
 _READ_SCOPE_BY_NAME: Mapping[str, ReadScope] = {scope: scope for scope in READ_SCOPES}
 _BACKEND_BY_NAME: Mapping[str, BackendName] = {name: name for name in BACKEND_NAMES}
-#: tomllib 在 Python 3.12 的错误消息里带 ``at line N, column M``，没有该属性可查。
-_TOML_LINE = re.compile(r"at line (\d+), column (\d+)")
 
 
 class ConfigError(Exception):
@@ -548,6 +562,10 @@ class AgentConfig:
     format: FormatSettings = field(default_factory=FormatSettings)
     #: 可观测性：结构化日志、span、权限审计。OTel 导出默认关闭。
     observability: ObservabilitySettings = field(default_factory=ObservabilitySettings)
+    #: 读到的配置格式版本。``config_version`` 缺失的文件按 0 迁移到当前版本。
+    config_version: int = CURRENT_CONFIG_VERSION
+    #: 读取时发生过版本迁移的文件路径。``braid doctor`` 与 ``braid config path`` 据此报告。
+    pending_migrations: tuple[str, ...] = ()
 
     def provider_ids(self) -> list[str]:
         return [entry.id for entry in self.providers]
@@ -692,6 +710,7 @@ def load_config(
     observability = ObservabilitySettings()
     instructions: list[str] = []
     sources: list[str] = []
+    pending_migrations: list[str] = []
 
     # settings.json 在 config.toml 之前：后者可以逐字段改从 settings.json 生成的模型。
     try:
@@ -713,9 +732,11 @@ def load_config(
         Path(cwd) / PROJECT_CONFIG_DIR / CONFIG_FILE_NAME,
         *(path.expanduser() for path in extra_files),
     ):
-        document = _read_document(path, required=str(path) in explicit)
+        document, migrated = _read_document(path, required=str(path) in explicit)
         if document is None:
             continue
+        if migrated:
+            pending_migrations.append(str(path))
         (
             retry,
             compaction,
@@ -770,6 +791,7 @@ def load_config(
         verify=verify,
         formatting=formatting,
         observability=observability,
+        pending_migrations=tuple(pending_migrations),
     )
 
 
@@ -948,16 +970,19 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
     }
 
 
-def _read_document(path: Path, *, required: bool) -> dict[str, JsonValue] | None:
-    """读一个 TOML 文件并规范成 JSON 形状的值树。
+def _read_document(path: Path, *, required: bool) -> tuple[dict[str, JsonValue] | None, bool]:
+    """读一个 TOML 文件并规范成 JSON 形状的值树，返回 ``(文档, 是否做过版本迁移)``。
 
     文件不存在时：``required`` 为真就报错（``--config`` 指了一个不存在的路径），
-    否则返回 ``None``（全局与项目配置都可以没有）。
+    否则返回 ``(None, False)``（全局与项目配置都可以没有）。
+
+    迁移在解析之前完成：文件没有 ``config_version`` 时先补上版本戳再读，读到的内容
+    与用户磁盘上的文件因此可以不一致——写回是 ``braid config migrate`` 的动作。
     """
     if not path.is_file():
         if required:
             raise ConfigError(f"{path}: 配置文件不存在（--config 指向的路径必须可读）")
-        return None
+        return None, False
     try:
         raw = path.read_bytes()
     except OSError as exc:
@@ -968,14 +993,18 @@ def _read_document(path: Path, *, required: bool) -> dict[str, JsonValue] | None
     except UnicodeDecodeError as exc:
         raise ConfigError(f"{path}: 配置文件不是 UTF-8：{exc}") from exc
     try:
+        text, applied = migrate_text(text, where=str(path))
+    except ConfigFileError as exc:
+        raise ConfigError(str(exc)) from exc
+    try:
         parsed: JsonValue = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
-        line = _toml_error_line(str(exc), text)
+        line = toml_error_line(str(exc), text)
         raise ConfigError(f"{path}: 第 {line} 行不是合法的 TOML：{exc}") from exc
     document = _normalize(parsed, where=str(path))
     if not isinstance(document, dict):
         raise ConfigError(f"{path}: 顶层必须是表")
-    return document
+    return document, bool(applied)
 
 
 def _normalize(value: JsonValue, *, where: str) -> JsonValue:
@@ -2104,12 +2133,6 @@ def _as_string_mapping(value: JsonValue, *, where: str) -> dict[str, str]:
     return mapping
 
 
-def _toml_error_line(message: str, text: str) -> int:
-    """从 tomllib 的错误消息里取行号；"at end of document" 时算到文件末行。"""
-    match = _TOML_LINE.search(message)
-    return int(match.group(1)) if match is not None else text.count("\n") + 1
-
-
 # ------------------------------------------------------------------- 构建
 
 
@@ -2132,6 +2155,7 @@ def _build_config(
     verify: _VerifyDraft,
     formatting: _FormatDraft,
     observability: ObservabilitySettings,
+    pending_migrations: tuple[str, ...] = (),
 ) -> AgentConfig:
     for (provider_id, model_id), draft in models.items():
         if provider_id not in providers:
@@ -2211,6 +2235,8 @@ def _build_config(
             commands=dict(formatting.commands),
         ),
         observability=observability,
+        config_version=CURRENT_CONFIG_VERSION,
+        pending_migrations=pending_migrations,
     )
     _check_default_model(config)
     return config

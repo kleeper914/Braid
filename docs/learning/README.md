@@ -62,6 +62,7 @@
 | 054 | [全屏 TUI 产品化与状态呈现：底部输入框、思考小卡与实时计划面板](./054-tui-productization-and-state-rendering.md) | S44 | 完成 |
 | 055 | [HTTP 服务与 SDK：让会话被编辑器、Web 前端与其他程序驱动](./055-http-service-and-sdk.md) | S45 | 完成 |
 | 056 | [可观测性与审计：让每次运行回答看到了什么、调用了什么、谁批准了什么、花了多少](./056-observability-and-audit.md) | S46 | 完成 |
+| 057 | [安装自检、版本升级与配置迁移：让一台机器上的 braid 状态可查询](./057-install-doctor-upgrade-and-config-migration.md) | S48 | 完成 |
 
 相关文档：
 
@@ -282,6 +283,11 @@
   提炼成服务化的核心问题。§5 的 104 个用例与 §6 的 2 次真实请求分别覆盖离线契约与
   真实链路。改 `server/hub.py` 的订阅模型、`server/http_server.py` 的分帧、
   `assembly.py` 的装配参数或 `sdk/` 的请求形状之前先读 §3 与 §4。
+- `057` 的 §2 记录**配置迁移为什么在文本上做**（写回器会压平用户手写的注释与顺序）、
+  `doctor` 的三档结论如何决定退出码、升级为什么只对 `uv tool` 安装成立。§4 给出隔离
+  `uv tool` 安装、真实升级（`Installed 1 executable`）、对真实索引的 404 处置与两次
+  真实端点请求。改 `config_files.py` 的迁移表、`commands/doctor.py` 的检查项、
+  `commands/upgrade.py` 的索引查询或 `installation_kind()` 的判据之前先读 §2 与 §3。
 
 ## 阅读顺序
 

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
+import tarfile
 import tomllib
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -103,3 +107,95 @@ def test_package_declares_license_file(package: str) -> None:
 def test_root_declares_cli_entry_point() -> None:
     scripts = _pyproject("braid-coding-agent")["project"].get("scripts", {})
     assert scripts.get("braid") == "braid_coding_agent.cli:main"
+
+
+#: 构建产物里不允许出现的路径片段：测试缓存、字节码、仓库里的临时目录与系统垃圾文件。
+FORBIDDEN_FRAGMENTS = (
+    "__pycache__",
+    ".pyc",
+    ".pytest_cache",
+    ".DS_Store",
+    ".scratch",
+    "/tests/",
+    "tests/",
+    ".coverage",
+)
+
+
+@pytest.fixture(scope="module")
+def artifacts(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """离线构建五个包，产物放临时目录。
+
+    ``uv build`` 只读工作区与本地缓存，不访问索引；每次跑测试都重新构建，才能保证
+    检查的是当前源码打出来的产物，而不是上一次留下的 ``dist/``。
+    """
+    uv = shutil.which("uv")
+    assert uv is not None, "测试需要 uv 在 PATH 上（仓库的验证流程通过 uv 运行）"
+    out = tmp_path_factory.mktemp("artifacts")
+    completed = subprocess.run(
+        [uv, "build", "--all", "--out-dir", str(out), "--offline"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=300.0,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return out
+
+
+def test_build_produces_five_wheels_and_five_sdists(artifacts: Path) -> None:
+    wheels = sorted(path.name for path in artifacts.glob("*.whl"))
+    sdists = sorted(path.name for path in artifacts.glob("*.tar.gz"))
+    assert len(wheels) == len(PACKAGES), wheels
+    assert len(sdists) == len(PACKAGES), sdists
+
+
+@pytest.mark.parametrize("package", PACKAGES)
+def test_wheel_carries_no_caches_or_tests(package: str, artifacts: Path) -> None:
+    module = MODULE_NAMES[package]
+    wheel = next(artifacts.glob(f"{module}-*.whl"))
+
+    with zipfile.ZipFile(wheel) as archive:
+        names = archive.namelist()
+
+    offenders = [
+        name for name in names if any(fragment in f"/{name}" for fragment in FORBIDDEN_FRAGMENTS)
+    ]
+    assert offenders == [], f"{wheel.name} 里混进了缓存或测试文件: {offenders}"
+    assert any(name.endswith(".dist-info/licenses/LICENSE") for name in names), (
+        f"{wheel.name} 没有带许可证"
+    )
+
+
+@pytest.mark.parametrize("package", PACKAGES)
+def test_sdist_carries_no_caches_or_tests(package: str, artifacts: Path) -> None:
+    module = MODULE_NAMES[package]
+    sdist = next(artifacts.glob(f"{module}-*.tar.gz"))
+
+    with tarfile.open(sdist) as archive:
+        names = archive.getnames()
+
+    offenders = [
+        name for name in names if any(fragment in f"/{name}" for fragment in FORBIDDEN_FRAGMENTS)
+    ]
+    assert offenders == [], f"{sdist.name} 里混进了缓存或测试文件: {offenders}"
+    assert any(name.endswith("/pyproject.toml") for name in names), (
+        f"{sdist.name} 缺少 pyproject.toml"
+    )
+    assert any(name.endswith(f"src/{module}/__init__.py") for name in names), (
+        f"{sdist.name} 缺少包源码"
+    )
+
+
+def test_cli_wheel_declares_the_runtime_dependencies(artifacts: Path) -> None:
+    """``braid upgrade`` 依赖 ``packaging``；漏了它装机后第一次升级就会 ImportError。"""
+    wheel = next(artifacts.glob("braid_coding_agent-*.whl"))
+
+    with zipfile.ZipFile(wheel) as archive:
+        metadata = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
+        text = archive.read(metadata).decode("utf-8")
+
+    requirements = [line for line in text.splitlines() if line.startswith("Requires-Dist: ")]
+    assert any(re.match(r"Requires-Dist: packaging[<>=]", line) for line in requirements), (
+        requirements
+    )

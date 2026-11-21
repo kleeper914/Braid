@@ -209,6 +209,7 @@ Braid 有七个读写文件的内建工具：`read`、`write`、`edit`、`bash`�
 配置文件用 TOML。下面这份示例覆盖模型、重试、权限、网络工具四组常用设置，存成 `~/.braid/config.toml` 或项目里的 `.braid/config.toml`：
 
 ```toml
+config_version = 1
 default_model = "deepseek/deepseek-flash"
 default_thinking = "off"
 
@@ -255,6 +256,14 @@ max_tokens = 4096
 
 `context_window` 与 `max_tokens` 是必填项，分别用于上下文压缩阈值和请求体的输出上限。未知键、非法数字与缺失必填项都在启动时报错，消息带文件路径与键名。远端端点的密钥只走环境变量或系统钥匙串；配置里的静态 `api_key` 只接受 `127.0.0.1`、`localhost` 或 `::1` 这类本机地址。
 
+顶部的 `config_version` 是文件格式版本。手写配置可以省略它：读取时程序按版本 0 处理并就地迁移，磁盘上的文件不动。要把迁移结果写回磁盘、保留注释并留一份 `.bak`，运行：
+
+```bash
+braid config migrate
+braid config path        # 看程序实际读哪几份文件、各自什么版本
+braid config init        # 需要一份带注释的模板时
+```
+
 MCP 服务器写在 `~/.braid/mcp.json` 或 `<工作目录>/.braid/mcp.json`，形状是其它 MCP 客户端共用的 `mcpServers` 对象。本地服务器用 `command`，远程服务器用 `url`：
 
 ```json
@@ -279,6 +288,24 @@ braid mcp login issue-tracker # 浏览器授权一次（--no-browser 只打印�
 braid mcp logout issue-tracker
 ```
 
+## 自检与升级
+
+装好之后、改完配置之后、或者报错不知道从哪查起时，先跑自检：
+
+```bash
+braid doctor
+braid doctor --json          # 脚本用，输出同一份结论
+```
+
+它按固定顺序检查 Python 版本、安装方式与命令入口、全局与项目配置（含版本）、每个 provider 的凭证来源、默认模型、沙箱后端、MCP 服务器、会话目录与终端能力。`fail` 让退出码变成 1，`warn` 只提示不失败。自检不联网、不发模型请求。
+
+```bash
+braid upgrade --check        # 当前版本与索引里的最新版本
+braid upgrade                # 询问后升级
+```
+
+升级只装 `uv tool` 那一份；`uv run braid` 的源码安装会被拒绝，那种情况用 `git pull` 加 `uv sync`。完整说明见[安装指南](./installation.md)的「升级」一节。
+
 ## 故障排查
 
 | 现象 | 原因与处理 |
@@ -291,5 +318,8 @@ braid mcp logout issue-tracker
 | 沙箱启动失败 | 系统缺少 `sandbox-exec` 或 `bubblewrap`，按提示安装，或保留默认 `off` |
 | 会话文件被占用 | 另一个进程正写同一个会话，等它结束或换 `--session-dir` |
 | 输出是纯文本没有颜色 | `NO_COLOR` 已设置或 stdout 不是终端，这是预期行为 |
+| 不知道哪一项没配好 | 先跑 `braid doctor`，它会把缺失的凭证、沙箱后端与配置问题逐条列出来 |
+| 改完配置没生效 | `braid config path` 看程序读的是哪几份文件；项目配置会覆盖全局配置 |
+| `braid config path` 显示配置需要迁移 | 读取时已就地迁移，磁盘上的文件还是旧格式 | `braid config migrate` 写回磁盘（保留注释，另存 `.bak`） |
 
 真实模型调用按 token 计费。控制成本用 `--max-tokens` 限制单次输出、`--max-turns` 限制回合数，必要时加 `--no-retry`。
