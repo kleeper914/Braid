@@ -14,13 +14,13 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 from braid_agent.tools import AgentToolResult
 from braid_agent.types import (
-    AgentEndEvent,
     MessageEndEvent,
     MessageStartEvent,
     MessageUpdateEvent,
@@ -56,6 +56,10 @@ from braid_coding_agent.session.agent_session import (
     PlanUpdateEvent,
     QueueUpdateEvent,
     SessionEvent,
+    SummarizationRetryAttemptStartEvent,
+    SummarizationRetryFinishedEvent,
+    SummarizationRetryScheduledEvent,
+    ThinkingLevelChangedEvent,
 )
 from braid_coding_agent.session.plan import PlanState
 
@@ -63,7 +67,9 @@ __all__ = [
     "ActivityEntry",
     "CompletionItem",
     "PlanView",
+    "StatusView",
     "ToolCardView",
+    "TranscriptEntry",
     "TuiCommand",
     "TuiKeyMap",
     "TuiModel",
@@ -71,6 +77,20 @@ __all__ = [
     "command_completions",
     "parse_tui_command",
 ]
+
+# 思考与工具结果可能夹带终端控制序列（ANSI SGR、光标移动、OSC 等）与 \x00，
+# 直接塞进 FormattedText 会渲染成乱码。这里统一剥掉，只留可见字符与换行。
+_ANSI_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"  # CSI
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC
+    r"|\x1b[@-Z\\-_]"  # 两字符 ESC 序列
+)
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _clean_text(text: str) -> str:
+    """去掉终端控制字符与 ANSI 转义，保留换行和制表符，输出可读纯文本。"""
+    return _CONTROL_RE.sub("", _ANSI_RE.sub("", text))
 
 
 # ------------------------------------------------------------------ 配置
@@ -181,11 +201,14 @@ def command_completions(value: str) -> tuple[CompletionItem, ...]:
 
 @dataclass(slots=True, frozen=True)
 class ActivityEntry:
-    """思考活动卡片：标题 + 滚动中的若干行。"""
+    """思考活动卡片：标题 + 当前可见的若干行。"""
 
     title: str
     lines: tuple[str, ...]
     max_lines: int
+    #: 全文行数；卡片折叠时只展示末尾几行，标题用它说明还有多少内容。
+    total_lines: int = 0
+    expanded: bool = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -224,6 +247,54 @@ class PlanView:
 
 
 @dataclass(slots=True, frozen=True)
+class TranscriptEntry:
+    """按 Claude Code 风格逐条呈现的会话记录。
+
+    ``kind`` 决定前缀与渲染方式；``text`` 永远是干净的可读文本，不含 ANSI 转义。
+    ``answer`` 的文本是整段 Markdown 源（可以含换行），交给渲染层做富文本；
+    其余种类按行存储，便于逐行核对。
+    """
+
+    kind: Literal["user", "thinking", "tool", "result", "answer", "notice", "diff"]
+    text: str
+    detail: str = ""
+    #: 结果与通知的角色：``ok`` / ``warn`` / ``err``，空串表示普通文本。
+    level: str = ""
+
+
+@dataclass(slots=True, frozen=True)
+class StatusView:
+    """状态栏的结构化字段。
+
+    渲染层按终端宽度决定保留哪些字段，``summary`` 保留拼接后的整串文本，
+    供测试与不支持富渲染的出口使用。
+    """
+
+    model: str
+    context_percent: float
+    cost: float
+    tool_count: int
+    permission: str
+    plan: str = ""
+    background: int = 0
+
+    @property
+    def summary(self) -> str:
+        parts = [
+            self.model,
+            f"上下文 {self.context_percent:.1f}%",
+            f"${self.cost:.4f}",
+            f"工具 {self.tool_count}",
+            f"权限 {self.permission}",
+        ]
+        if self.plan:
+            parts.append(self.plan)
+        if self.background:
+            parts.append(f"后台 {self.background}")
+        return " · ".join(parts)
+
+
+@dataclass(slots=True, frozen=True)
 class TuiSnapshot:
     """一次渲染所需的全部只读状态。"""
 
@@ -233,6 +304,16 @@ class TuiSnapshot:
     tool_cards: tuple[ToolCardView, ...] = ()
     plan: PlanView | None = None
     status: str = ""
+    #: 尚未提交的流式文本。TextEndEvent 到达时转入 history_lines 并清空。
+    streaming_answer: str = ""
+    #: 单一可滚动的会话记录（用户、思考、工具、结果、回答、通知按时间顺序）。
+    transcript: tuple[TranscriptEntry, ...] = ()
+    #: 状态版本号：任何字段变化都会递增，渲染层用它判断缓存是否失效。
+    revision: int = 0
+    #: 状态栏的结构化投影；``status`` 是它的纯文本形式。
+    status_view: StatusView | None = None
+    #: 思考卡片是否展开全文。折叠时只显示末尾几行。
+    thinking_expanded: bool = False
 
 
 @dataclass(slots=True)
@@ -255,6 +336,7 @@ class TuiModel:
 
     THINKING_TAIL_LINES = 4
     HISTORY_MAX_LINES = 400
+    DIFF_MAX_LINES = 200
 
     def __init__(
         self,
@@ -269,8 +351,13 @@ class TuiModel:
         self._color = color
         self._permission_mode = permission_mode
         self._history: list[str] = []
+        self._transcript: list[TranscriptEntry] = []
+        self._thinking_text: list[str] = []
         self._thinking_buffer: list[str] = []
         self._thinking_active = False
+        #: transcript 里那条思考卡片的位置；卡片随增量增长，不产生碎片条目。
+        self._thinking_entry: int | None = None
+        self._thinking_expanded = False
         self._tools: dict[str, _ToolState] = {}
         self._tool_order: list[str] = []
         self._plan: PlanView | None = None
@@ -280,8 +367,14 @@ class TuiModel:
         self._background = 0
         self._answer: list[str] = []
         self._answer_open = False
+        self._answer_entry_open = False
+        self._revision = 0
 
     # ------------------------------------------------------------ 工具方法
+
+    def _bump(self) -> None:
+        """标记状态已变化。渲染层以它作为缓存键，重复递增只会多失效一次。"""
+        self._revision += 1
 
     def _paint(self, text: str, role: str, *, bold: bool = False) -> str:
         return paint(text, role, self._theme, bold=bold) if self._color else text
@@ -292,6 +385,30 @@ class TuiModel:
         if len(self._history) > self.HISTORY_MAX_LINES:
             del self._history[: len(self._history) - self.HISTORY_MAX_LINES]
 
+    def _transcript_append(
+        self,
+        kind: Literal["user", "thinking", "tool", "result", "answer", "notice", "diff"],
+        text: str,
+        detail: str = "",
+        level: str = "",
+    ) -> None:
+        """追加一条会话记录；text 先清洗控制字符，天然防乱码。"""
+        for line in _clean_text(text).splitlines() or [""]:
+            self._transcript.append(
+                TranscriptEntry(kind=kind, text=line, detail=detail, level=level)
+            )
+        self._trim_transcript()
+
+    def _trim_transcript(self) -> None:
+        overflow = len(self._transcript) - self.HISTORY_MAX_LINES
+        if overflow <= 0:
+            return
+        del self._transcript[:overflow]
+        if self._thinking_entry is not None:
+            self._thinking_entry -= overflow
+            if self._thinking_entry < 0:
+                self._thinking_entry = None
+
     # ------------------------------------------------------------ 语义入口
 
     def on_user(self, text: str) -> None:
@@ -299,43 +416,93 @@ class TuiModel:
         self._history_append(self._paint("▌ 用户 " + first, "user"))
         for line in rest:
             self._history_append(self._paint("    " + line, "user"))
+        self._transcript_append("user", text)
+        self._bump()
 
     def on_thinking(self, delta: str) -> None:
-        """追加一段思考增量；只留末尾若干行，避免长思考顶满屏幕。"""
+        """追加思考增量。
+
+        整段思考只占一条记录，卡片随增量增长；卡片折叠时由渲染层取末尾几行，
+        展开时显示全文。这样既不会产生成百上千条碎片记录，也不会把长思考
+        全部挤进活动区。
+        """
         self._thinking_active = True
-        for line in delta.splitlines() or [delta]:
-            if line:
-                self._thinking_buffer.append(line)
-        if len(self._thinking_buffer) > self.THINKING_TAIL_LINES * 2:
-            del self._thinking_buffer[: len(self._thinking_buffer) - self.THINKING_TAIL_LINES]
+        clean = _clean_text(delta)
+        if clean:
+            self._thinking_text.append(clean)
+            text = "".join(self._thinking_text)
+            if self._thinking_entry is not None and self._thinking_entry < len(self._transcript):
+                self._transcript[self._thinking_entry] = TranscriptEntry("thinking", text)
+            else:
+                self._transcript.append(TranscriptEntry("thinking", text))
+                self._thinking_entry = len(self._transcript) - 1
+                self._trim_transcript()
+            for line in clean.splitlines():
+                if line:
+                    self._thinking_buffer.append(line)
+            if len(self._thinking_buffer) > self.THINKING_TAIL_LINES * 2:
+                del self._thinking_buffer[: len(self._thinking_buffer) - self.THINKING_TAIL_LINES]
+        self._bump()
 
     def on_thinking_end(self) -> None:
-        if not self._thinking_buffer:
-            self._thinking_active = False
-            return
-        chars = sum(len(line) for line in self._thinking_buffer)
-        self._history_append(self._paint(f"◌ 思考 {chars} 字（已折叠）", "muted"))
-        # 保留末尾片段作为折叠后的思考卡，下一次助手消息开始时再清空。
+        chars = sum(len(chunk) for chunk in self._thinking_text)
+        if chars:
+            self._history_append(self._paint(f"◌ 思考 {chars} 字（已折叠）", "muted"))
+        # 卡片内容已固化在会话记录里，活动标记与尾部缓冲到此清除。
+        self._thinking_text = []
+        self._thinking_buffer = []
         self._thinking_active = False
+        self._thinking_entry = None
+        self._bump()
+
+    def toggle_thinking(self) -> None:
+        """展开或收起思考卡片。展开后全文进入记录，由记录区滚动查看。"""
+        self._thinking_expanded = not self._thinking_expanded
+        self._bump()
 
     def on_text(self, delta: str) -> None:
         self._answer_open = True
         self._answer.append(delta)
+        # 流式回答即时可见：并入会话记录末条 answer，避免每片都成新行。
+        # answer 条目保存整段 Markdown 源，换行不能被拆成独立条目。
+        clean = _clean_text(delta)
+        if not clean:
+            self._bump()
+            return
+        if self._answer_entry_open and self._transcript and self._transcript[-1].kind == "answer":
+            last = self._transcript[-1]
+            self._transcript[-1] = TranscriptEntry("answer", last.text + clean, last.detail)
+        else:
+            self._transcript.append(TranscriptEntry("answer", clean))
+            self._answer_entry_open = True
+            self._trim_transcript()
+        self._bump()
 
     def on_text_end(self) -> None:
         if not self._answer:
             return
         text = "".join(self._answer)
+        # 权威全文到达时用校正后的内容覆盖会话记录里的同一条 answer。
+        if self._answer_entry_open and self._transcript and self._transcript[-1].kind == "answer":
+            self._transcript[-1] = TranscriptEntry("answer", _clean_text(text), "")
         if text.strip():
             self._history_append(self._paint(text.rstrip(), "fg"))
         self._answer = []
         self._answer_open = False
+        self._answer_entry_open = False
+        self._bump()
 
     def on_tool_start(self, call_id: str, name: str, args: JsonValue) -> None:
         args_text = _summarize_args(args)
-        self._tools[call_id] = _ToolState(call_id=call_id, name=name, args_text=args_text)
+        previous = self._tools.get(call_id)
+        expanded = previous.expanded if previous is not None else False
+        self._tools[call_id] = _ToolState(
+            call_id=call_id, name=name, args_text=args_text, expanded=expanded
+        )
         if call_id not in self._tool_order:
             self._tool_order.append(call_id)
+        self._transcript_append("tool", f"{name} {args_text}".strip(), detail=call_id)
+        self._bump()
 
     def on_tool_end(
         self,
@@ -348,6 +515,7 @@ class TuiModel:
     ) -> None:
         state = self._tools.get(call_id)
         if state is None:
+            self.on_notice(f"工具 {call_id} 结束事件缺少开始事件，结果已忽略", role="warn")
             return
         state.status = "error" if is_error else "done"
         state.duration_ms = duration_ms
@@ -360,17 +528,37 @@ class TuiModel:
         mark = "✗" if is_error else "✓"
         line = f"{mark} {label}" + (f" · {' · '.join(metrics)}" if metrics else "")
         self._history_append(self._paint(line, "err" if is_error else "ok"))
+        # Claude Code 风格：调用行保留 ●，结果用 ⎿ 缩进展示摘要。
+        summary = " · ".join(filter(None, (*metrics, output_path or "", label)))
+        self._transcript_append(
+            "result", summary or "完成", detail=call_id, level="err" if is_error else "ok"
+        )
+        self._bump()
 
     def toggle_tool(self, call_id: str) -> None:
         state = self._tools.get(call_id)
         if state is not None:
             state.expanded = not state.expanded
+            self._bump()
 
     def on_plan(self, state: PlanState) -> None:
         self._plan = None if state.is_empty else PlanView.from_state(state)
+        self._bump()
+
+    def on_diff(self, patch: str, summary: str = "") -> None:
+        """把会话改动放进可滚动记录，由渲染层做 diff 语法高亮。"""
+        text = _clean_text(patch)
+        lines = text.splitlines()
+        if len(lines) > self.DIFF_MAX_LINES:
+            lines = lines[: self.DIFF_MAX_LINES]
+            lines.append(f"… 差异超过 {self.DIFF_MAX_LINES} 行，已截断")
+        self._transcript.append(TranscriptEntry("diff", "\n".join(lines), summary))
+        self._trim_transcript()
+        self._bump()
 
     def on_model_changed(self, model: Model) -> None:
         self._model = model
+        self._bump()
 
     def on_context(
         self, *, percent: float, cost: float, tool_count: int, background: int = 0
@@ -379,29 +567,51 @@ class TuiModel:
         self._cost = cost
         self._tool_count = tool_count
         self._background = background
+        self._bump()
 
     def on_notice(self, text: str, *, role: str = "muted") -> None:
         self._history_append(self._paint(f"· {text}", role))
+        self._transcript_append("notice", text, level=role)
+        self._bump()
+
+    def on_markdown(self, text: str) -> None:
+        """把一段 Markdown（帮助、状态表）放进会话记录，由渲染层做富文本。"""
+        self._transcript.append(TranscriptEntry("answer", _clean_text(text)))
+        self._trim_transcript()
+        self._bump()
 
     def on_clear_history(self) -> None:
         self._history = []
+        self._transcript = []
+        self._thinking_text = []
         self._thinking_buffer = []
         self._thinking_active = False
+        self._thinking_entry = None
+        self._thinking_expanded = False
         self._tools = {}
         self._tool_order = []
         self._plan = None
         self._answer = []
         self._answer_open = False
+        self._answer_entry_open = False
+        self._bump()
 
     # ------------------------------------------------------------ 事件入口
 
     def handle_event(self, event: SessionEvent) -> None:
         """作为 ``session.subscribe`` 的监听器：把真实事件翻成语义入口。"""
+        self._bump()
         if isinstance(event, MessageStartEvent):
             if isinstance(event.message, AssistantMessage):
+                # 新回合开始：上一回合未提交的内容已在 message_end 兜底提交。
                 self._answer = []
                 self._answer_open = True
+                self._answer_entry_open = False
+                self._thinking_text = []
                 self._thinking_buffer = []
+                self._thinking_active = False
+                # 新回合的思考是一张新卡片，不与上一条记录合并。
+                self._thinking_entry = None
             elif isinstance(event.message, UserMessage):
                 self.on_user(_message_text(event.message))
             return
@@ -414,10 +624,16 @@ class TuiModel:
             elif isinstance(inner, ThinkingEndEvent):
                 self.on_thinking_end()
             elif isinstance(inner, TextStartEvent):
-                self._answer = []
+                # 只有上一块已经提交、没有未提交内容时才清空；否则保留累积文本。
+                if not self._answer:
+                    self._answer = []
+                self._answer_open = True
             elif isinstance(inner, TextDeltaEvent):
                 self.on_text(inner.delta)
             elif isinstance(inner, TextEndEvent):
+                # content 是权威全文：用它校正增量累积的偏差后再提交。
+                if inner.content:
+                    self._answer = [inner.content]
                 self.on_text_end()
             return
         if isinstance(event, MessageEndEvent):
@@ -447,11 +663,25 @@ class TuiModel:
             return
         if isinstance(event, AgentSettledEvent):
             self._thinking_active = False
+            self._thinking_buffer = []
+            return
+        if isinstance(event, ThinkingLevelChangedEvent):
+            self.on_notice(f"思考级别切换为 {event.level}")
+            return
+        if isinstance(event, SummarizationRetryScheduledEvent):
+            self.on_notice(
+                f"摘要重试 {event.attempt}/{event.max_attempts}（{event.delay_ms}ms 后）",
+                role="warn",
+            )
+            return
+        if isinstance(event, SummarizationRetryAttemptStartEvent):
+            self.on_notice("摘要重试请求已发出", role="warn")
+            return
+        if isinstance(event, SummarizationRetryFinishedEvent):
+            self.on_notice("摘要重试已结束")
             return
         if isinstance(event, AgentEndWithRetryEvent) and event.will_retry:
             self.on_notice("请求失败，准备自动重试…", role="warn")
-            return
-        if isinstance(event, AgentEndEvent):
             return
         if isinstance(event, AutoRetryStartEvent):
             self.on_notice(
@@ -498,12 +728,16 @@ class TuiModel:
 
     def snapshot(self) -> TuiSnapshot:
         thinking: ActivityEntry | None = None
-        if self._thinking_buffer:
+        if self._thinking_active and self._thinking_buffer:
             tail = self._thinking_buffer[-self.THINKING_TAIL_LINES :]
+            full = "".join(self._thinking_text)
             thinking = ActivityEntry(
-                title="思考",
-                lines=tuple(self._paint(line, "muted") for line in tail),
+                title="✻ 思考",
+                # 纯文本，不上 ANSI：样式交给渲染层，避免乱码。
+                lines=tuple(_clean_text(line) for line in tail),
                 max_lines=self.THINKING_TAIL_LINES,
+                total_lines=len(full.splitlines()),
+                expanded=self._thinking_expanded,
             )
         cards = tuple(
             ToolCardView(
@@ -517,13 +751,19 @@ class TuiModel:
             for call_id in self._tool_order
             if (state := self._tools.get(call_id)) is not None
         )
+        status_view = self._status_view()
         return TuiSnapshot(
             history_lines=tuple(self._history),
             thinking=thinking,
             thinking_max_lines=self.THINKING_TAIL_LINES,
             tool_cards=cards,
             plan=self._plan,
-            status=self._status_text(),
+            status=status_view.summary,
+            streaming_answer="".join(self._answer),
+            transcript=tuple(self._transcript),
+            revision=self._revision,
+            status_view=status_view,
+            thinking_expanded=self._thinking_expanded,
         )
 
     def _tool_detail(self, state: _ToolState) -> str:
@@ -544,20 +784,16 @@ class TuiModel:
             parts.append(f"输出 {state.output_path}")
         return " | ".join(parts)
 
-    def _status_text(self) -> str:
-        model = f"{self._model.provider}/{self._model.id}"
-        parts = [
-            model,
-            f"上下文 {self._context_percent:.1f}%",
-            f"${self._cost:.4f}",
-            f"工具 {self._tool_count}",
-            f"权限 {self._permission_mode}",
-        ]
-        if self._plan is not None:
-            parts.append(f"计划 {self._plan.completed}/{self._plan.total}")
-        if self._background:
-            parts.append(f"后台 {self._background}")
-        return " · ".join(parts)
+    def _status_view(self) -> StatusView:
+        return StatusView(
+            model=f"{self._model.provider}/{self._model.id}",
+            context_percent=self._context_percent,
+            cost=self._cost,
+            tool_count=self._tool_count,
+            permission=self._permission_mode,
+            plan=(f"计划 {self._plan.completed}/{self._plan.total}" if self._plan else ""),
+            background=self._background,
+        )
 
 
 # ---------------------------------------------------------------- 工具函数

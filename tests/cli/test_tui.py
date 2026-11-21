@@ -7,10 +7,7 @@
 
 from __future__ import annotations
 
-import asyncio
 import io
-import os
-import pty
 import subprocess
 import sys
 import tomllib
@@ -20,7 +17,6 @@ from unittest.mock import patch
 import pytest
 
 from braid_coding_agent.cli import CliError, parse_args, run_cli
-from braid_coding_agent.modes.tui import TerminalKeys
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -59,7 +55,7 @@ async def test_tui_conflicts_with_simple() -> None:
 
 
 def test_coding_agent_declares_braid_tui_dependency() -> None:
-    """安装产物只带声明过的依赖；braid_tui 缺失会让 --tui 一启动就 ModuleNotFoundError。"""
+    """braid_tui 仍作为独立发布的差分渲染库随 workspace 安装，声明必须保留。"""
     pyproject = ROOT / "packages/braid-coding-agent/pyproject.toml"
     data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
     dependencies = data["project"]["dependencies"]
@@ -67,23 +63,12 @@ def test_coding_agent_declares_braid_tui_dependency() -> None:
     assert "braid-tui" in data["tool"]["uv"]["sources"]
 
 
-async def test_terminal_keys_pump_uses_captured_loop() -> None:
-    """读键线程不能调 asyncio.get_running_loop()：那里没有循环。"""
-    master, slave = pty.openpty()
-    stream = os.fdopen(slave, "w")
-    keys = TerminalKeys(stream)
-    keys.start()
-    try:
-        os.write(master, b"hi\r")
-        assert await asyncio.wait_for(keys.read_key(), timeout=3) == "h"
-        assert await asyncio.wait_for(keys.read_key(), timeout=3) == "i"
-        assert await asyncio.wait_for(keys.read_key(), timeout=3) == "\r"
-    finally:
-        # 先关 master 让读线程的 os.read 返回 EOF，再关 slave，否则关闭 slave
-        # 会等阻塞中的读线程，测试卡死。
-        os.close(master)
-        keys.close()
-        stream.close()
+def test_tui_session_enables_compaction() -> None:
+    """TUI 是长驻会话，和 REPL/RPC 一样需要自动压缩。"""
+    from braid_coding_agent.cli import session_uses_compaction
+
+    assert session_uses_compaction(parse_args(["--tui"])) is True
+    assert session_uses_compaction(parse_args(["--simple"])) is False
 
 
 def test_simple_runs_line_repl_over_pipe() -> None:

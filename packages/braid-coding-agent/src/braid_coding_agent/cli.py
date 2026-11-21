@@ -237,6 +237,7 @@ from braid_ai import (
     RetryPolicy,
     SystemClock,
     faux_message,
+    faux_thinking,
     faux_tool_call,
 )
 from braid_ai.types import (
@@ -246,6 +247,7 @@ from braid_ai.types import (
     ModelThinkingLevel,
     StreamOptions,
     TextContent,
+    ThinkingContent,
     ToolCall,
     TranscriptContext,
 )
@@ -807,6 +809,7 @@ def _faux_provider(script_path: str, clock: FakeClock) -> FauxProvider:
 
     - ``{"text": ..., "tool_calls": [...]}``：既定助手消息；
     - ``{"text": [第一段, 第二段], ...}``：同一条消息里的多个文本块；
+    - ``{"thinking": "推理内容", ...}``：推理块，后跟可选的 ``text``；
     - ``{"echo_max_tokens": true}``：把收到的输出预算写进回答（见 :func:`_echo_max_tokens`）。
     """
     try:
@@ -833,7 +836,10 @@ def _faux_provider(script_path: str, clock: FakeClock) -> FauxProvider:
             continue
         # 助手消息的内容块只有两种：工具调用与文本。``text`` 给列表就是同一条
         # 消息里的多个文本块——真实端点很少这么回，但协议允许，渲染必须分开。
-        blocks: list[TextContent | ToolCall] = []
+        blocks: list[TextContent | ToolCall | ThinkingContent] = []
+        thinking = step.get("thinking")
+        if isinstance(thinking, str) and thinking:
+            blocks.append(faux_thinking(thinking))
         tool_calls = step.get("tool_calls") or []
         assert isinstance(tool_calls, list)
         for raw_call in tool_calls:
@@ -1355,6 +1361,11 @@ def _ask_yes_no(prompt: str) -> bool:
     return answer.strip().lower() in ("y", "yes")
 
 
+def session_uses_compaction(args: CliArgs) -> bool:
+    """长驻会话（TUI、行式 REPL、RPC）需要自动压缩；一次性 print 用不上。"""
+    return bool(args.tui or args.repl or args.mode == "rpc")
+
+
 async def run_cli(argv: Sequence[str]) -> int:
     """解析 → 装配 → 按模式跑。返回进程退出码。"""
     # ``braid serve`` 是独立通道：选项与主命令共用同一套解析器，只有"监听在哪里"
@@ -1696,9 +1707,9 @@ async def run_cli(argv: Sequence[str]) -> int:
         else:
             manager = SessionManager.create(cwd, args.session_dir, clock=clock)
 
-        # REPL 与 RPC 的会话活得更久，需要 compact 与自动压缩；print 模式一次性
-        # 往返用不上，故不启用。
-        session = build_session(manager, compaction=args.repl or args.mode == "rpc")
+        # TUI、REPL 与 RPC 的会话活得更久，需要 compact 与自动压缩；print 模式
+        # 一次性往返用不上，故不启用。
+        session = build_session(manager, compaction=session_uses_compaction(args))
 
         # 显式给了 --model 时把选择写进会话：恢复旧会话意味着它的 model_change 条目
         # 可能指着另一个模型，只改内存里的 Agent 会让"这次用的哪个模型"在进程退出后消失。
@@ -1730,20 +1741,25 @@ async def run_cli(argv: Sequence[str]) -> int:
         # ---- 全屏 TUI：历史区 + 思考/工具小卡 + 状态栏 + 底部输入框。
         # 需要真实终端（管道已在参数校验处拒绝）。与行式 REPL 共用同一个会话装配。
         if args.tui:
-            from braid_coding_agent.modes.tui import TerminalKeys, Tui, TuiOptions
+            from braid_coding_agent.modes.tui import Tui, TuiOptions
 
             color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
             theme = resolve_theme(args.theme)
-            keys = TerminalKeys(sys.stdin)
             options = TuiOptions(theme=theme, color=color)
+
+            def tui_new_session(current: AgentSession) -> AgentSession:
+                return assembler.new_session(current)
+
             tui = Tui(
                 session=session,
-                build_session=lambda target: build_session(target, compaction=True),
+                build_session=tui_new_session,
                 models=models,
-                keys=keys,
                 options=options,
                 clock=clock,
             )
+            # 全屏界面提供审批与提问通道：浮层里裁决，失败关闭的默认值不再生效。
+            channels.approval = tui.request_approval
+            channels.question = tui.request_question
             file_text, _ = _load_file_args(args.file_args, cwd)
             parts = [part for part in (file_text, *args.messages) if part]
             return await tui.run("\n\n".join(parts) if parts else None)

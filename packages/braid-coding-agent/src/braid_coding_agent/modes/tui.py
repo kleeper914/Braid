@@ -1,151 +1,129 @@
-"""全屏 TUI 模式：把会话接到一个固定底栏的全屏终端界面。
+"""全屏 TUI：prompt_toolkit 负责交互与布局，Rich 负责内容渲染。
 
-布局用 :class:`braid_tui.Screen`：历史滚动区在上，活动卡片（思考 + 工具）与
-状态栏在中，输入框恒定在最后一行。事件订阅把 :class:`TuiModel` 的快照重画到
-这块屏幕上：思考过程只在小卡里滚动展示末尾几行，每个工具一张独立卡片，计划
-面板随 ``PlanUpdateEvent`` 实时刷新。
+这一层只做装配：订阅会话事件、把快照交给渲染层、绑定按键、把用户输入转成
+会话动作。Agent 循环、工具执行与会话存储都在 ``AgentSession`` 里，界面通过
+公开方法（``prompt`` / ``abort`` / ``set_model`` / ``checkpoints``）使用它们。
 
-这一层只做"输入 → 会话动作 → 重画"的编排，不实现第二套回合判断：是否再来一轮
-由 :class:`~braid_coding_agent.session.agent_session.AgentSession` 决定，行式 REPL
-与全屏 TUI 共用同一个会话装配闭包。
-
-输入源抽象成 :class:`KeySource`（``read_key()``），测试注入脚本键序列，真实终端
-用 :class:`TerminalKeys` 在 raw mode 下读键并识别方向键/折叠键。SIGWINCH 触发
-一次按新尺寸的重排；Ctrl+C 在 run 中取消当前回合、空闲时退出。
+内容区是四个 :class:`RichControl`：会话记录、计划、状态栏与浮层。它们只在
+内容真正变化时重新渲染（缓存键含快照版本号），按键与光标移动不会触发 Rich
+重绘。agent 回合作后台任务运行，事件循环始终可读键，因此 Ctrl+C、Esc、
+Ctrl+D 与窗口变化在生成过程中一样即时生效。
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
-import signal
-import termios
-import threading
-import tty
-from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Any, Protocol, TextIO
+import re
+import time
+from collections.abc import Callable, Hashable, Iterator
+from contextlib import suppress
+from dataclasses import dataclass, field
+from typing import Any
 
-from braid_ai import Models
-from braid_ai.utils.clock import Clock, SystemClock
-from braid_coding_agent.render.theme import LIGHT_THEME, Theme
-from braid_coding_agent.session.agent_session import AgentSession, SessionEvent
-from braid_coding_agent.session.manager import SessionManager
-from braid_tui import (
-    Card,
-    Component,
-    Container,
-    FixedHeight,
-    Input,
-    Renderer,
-    Screen,
-    StatusBar,
-    Terminal,
-    Text,
+from prompt_toolkit.application import Application, get_app
+from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.completion import CompleteEvent, Completer, Completion
+from prompt_toolkit.document import Document
+from prompt_toolkit.filters import Condition
+from prompt_toolkit.input import Input as PtInput
+from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
+from prompt_toolkit.layout import Layout
+from prompt_toolkit.layout.containers import (
+    ConditionalContainer,
+    Float,
+    FloatContainer,
+    HSplit,
+    VSplit,
+    Window,
 )
+from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
+from prompt_toolkit.layout.dimension import Dimension
+from prompt_toolkit.output import Output as PtOutput
+from prompt_toolkit.widgets import Frame
+
+from braid_ai.cancel import CancelToken
+from braid_coding_agent import __version__
+from braid_coding_agent.checkpoint.git import GitError
+from braid_coding_agent.checkpoint.store import CheckpointError
+from braid_coding_agent.permissions.engine import ApprovalAnswer, PermissionPrompt
+from braid_coding_agent.questions import QuestionAnswer, QuestionRequest
+from braid_coding_agent.render.theme import LIGHT_THEME, Theme
+from braid_coding_agent.session.agent_session import AgentSession
 
 from .lifecycle import TerminationHandler, shutdown_session
+from .tui_control import RichControl
 from .tui_model import (
     CompletionItem,
     TuiCommand,
     TuiKeyMap,
     TuiModel,
-    TuiSnapshot,
     command_completions,
     parse_tui_command,
 )
+from .tui_render import (
+    ActivityView,
+    PromptView,
+    RenderBlock,
+    TuiRenderState,
+    activity_block,
+    overlay_blocks,
+    plan_block,
+    status_block,
+    transcript_blocks,
+)
+from .tui_rich import FragmentLine, overlay_line_count, render_blocks
+from .tui_style import build_style
 
-__all__ = ["KeySource", "TerminalKeys", "Tui", "TuiOptions"]
+__all__ = ["CompletionView", "Tui", "TuiOptions"]
 
-APP_NAME = "braid"
+#: 审批三档的中文标签，顺序与 ``APPROVAL_SCOPES`` 一致。
+_APPROVAL_LABELS: dict[str, str] = {
+    "once": "允许一次",
+    "session": "本会话内允许",
+    "deny": "拒绝",
+}
 
+#: 执行中标识的 spinner 帧。与 Codex CLI、opencode 用的是同一组盲文点阵。
+SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+#: spinner 与耗时的推进节拍。10 帧每秒既够顺滑，也不会让终端持续重绘。
+ACTIVITY_TICK_SECONDS = 0.1
 
-# ------------------------------------------------------------------ 输入源
+_HELP_MARKDOWN = """\
+| 命令 | 说明 |
+|---|---|
+| `/help` | 列出命令与按键 |
+| `/models` | 打开模型选择框（↑↓ 选择，Enter 确认） |
+| `/model <provider/id>` | 直接切换模型 |
+| `/sessions` | 查看会话列表 |
+| `/diff` | 本次会话的文件改动（带语法高亮） |
+| `/plan` | 当前任务计划 |
+| `/status` | 模型、上下文、费用与权限 |
+| `/clear` | 开始一个新会话 |
+| `/quit` | 退出 |
 
-
-class KeySource(Protocol):
-    """一次读一个键；EOF 用 ``None`` 表示。"""
-
-    async def read_key(self) -> str | None: ...
-
-    def close(self) -> None: ...
-
-
-class TerminalKeys(KeySource):
-    """真实终端的原始键流：raw mode 读字节，UTF-8 解码，方向键转转义序列。"""
-
-    def __init__(self, stream: TextIO) -> None:
-        self._stream = stream
-        self._fd = stream.fileno()
-        self._saved: Any = None  # termios.tcgetattr 返回不透明属性列表
-        self._queue: asyncio.Queue[str | None] = asyncio.Queue()
-        self._thread: threading.Thread | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._closed = False
-
-    def start(self) -> None:
-        """进入 raw mode 并启动守护读线程。
-
-        事件循环只能从 ``start`` 所在的循环线程取；读线程里调
-        ``asyncio.get_running_loop()`` 会抛 "no running event loop"。
-        """
-        self._loop = asyncio.get_running_loop()
-        self._saved = termios.tcgetattr(self._fd)
-        tty.setraw(self._fd)
-        self._thread = threading.Thread(target=self._pump, name="braid-tui-keys", daemon=True)
-        self._thread.start()
-
-    def _pump(self) -> None:
-        loop = self._loop
-        assert loop is not None  # _pump 只在 start() 之后启动
-        try:
-            while not self._closed:
-                raw = os.read(self._fd, 32)
-                if not raw:
-                    loop.call_soon_threadsafe(self._queue.put_nowait, None)
-                    return
-                for key in _decode_keys(raw):
-                    loop.call_soon_threadsafe(self._queue.put_nowait, key)
-        except OSError:
-            loop.call_soon_threadsafe(self._queue.put_nowait, None)
-
-    async def read_key(self) -> str | None:
-        return await self._queue.get()
-
-    def close(self) -> None:
-        self._closed = True
-        if self._saved is not None:
-            termios.tcsetattr(self._fd, termios.TCSADRAIN, self._saved)
-            self._saved = None
-
-    def push_resize(self) -> None:
-        """SIGWINCH 回调：塞一个特殊键，主循环据此重排。"""
-        self._queue.put_nowait(_RESIZE_KEY)
+按键：`Enter` 提交 · `↑↓` 滚动记录（有浮层时选择） · `PageUp/PageDown` 翻页 ·
+`Tab` 接受补全 / 多选 · `Esc` 关闭浮层或拒绝审批 · `Ctrl+E` 展开最近一次工具 ·
+`Ctrl+C` 中断当前回合 · `Ctrl+D` 退出。
+"""
 
 
-_RESIZE_KEY = "\x1b[tui:resize"
+@dataclass(slots=True, frozen=True)
+class CompletionView:
+    """当前补全弹窗的只读投影。"""
 
+    items: tuple[CompletionItem, ...] = ()
+    selected: int = 0
 
-def _decode_keys(raw: bytes) -> list[str]:
-    """把原始字节切成键：UTF-8 多字节按字符聚合，CSI 序列整段返回。"""
-    text = raw.decode("utf-8", errors="replace")
-    keys: list[str] = []
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        if ch == "\x1b" and i + 1 < len(text) and text[i + 1] == "[":
-            end = i + 2
-            while end < len(text) and not ("\x40" <= text[end] <= "\x7e"):
-                end += 1
-            keys.append(text[i : end + 1])
-            i = end + 1
-        else:
-            keys.append(ch)
-            i += 1
-    return keys
+    @property
+    def active(self) -> bool:
+        return bool(self.items)
 
-
-# ------------------------------------------------------------------ 选项
+    @property
+    def current(self) -> CompletionItem | None:
+        if not self.items:
+            return None
+        return self.items[min(self.selected, len(self.items) - 1)]
 
 
 class TuiOptions:
@@ -167,224 +145,870 @@ class TuiOptions:
         self.banner = banner
 
 
-@dataclass(slots=True, frozen=True)
-class CompletionView:
-    """当前补全弹窗的只读投影。"""
+class _CommandCompleter(Completer):
+    """把 tui_model 的候选接到 prompt_toolkit 的 Buffer。"""
 
-    items: tuple[CompletionItem, ...] = ()
+    def __init__(self, source: Callable[[str], tuple[CompletionItem, ...]]) -> None:
+        self._source = source
+
+    def get_completions(
+        self, document: Document, complete_event: CompleteEvent
+    ) -> Iterator[Completion]:
+        del complete_event
+        for item in self._source(document.text):
+            yield Completion(
+                item.usage,
+                start_position=-len(document.text),
+                display=item.usage,
+                display_meta=item.summary,
+            )
+
+
+@dataclass(slots=True)
+class _ApprovalPending:
+    """等待用户裁决的一次权限请求。"""
+
+    prompt: PermissionPrompt
+    future: asyncio.Future[ApprovalAnswer]
     selected: int = 0
 
     @property
-    def active(self) -> bool:
-        return bool(self.items)
+    def options(self) -> tuple[str, ...]:
+        return self.prompt.options
+
+    def answer(self, scope: str) -> ApprovalAnswer:
+        if scope == "deny":
+            return ApprovalAnswer(scope="deny", note="用户在终端拒绝")
+        return ApprovalAnswer(scope=scope)  # pyright: ignore[reportArgumentType]
+
+    def resolve(self, scope: str) -> None:
+        if not self.future.done():
+            self.future.set_result(self.answer(scope))
+
+
+@dataclass(slots=True)
+class _QuestionPending:
+    """等待用户回答的一次提问。"""
+
+    request: QuestionRequest
+    future: asyncio.Future[QuestionAnswer]
+    selected: int = 0
+    checked: set[int] = field(default_factory=set[int])
 
     @property
-    def current(self) -> CompletionItem | None:
-        if not self.items:
-            return None
-        return self.items[min(self.selected, len(self.items) - 1)]
+    def labels(self) -> tuple[str, ...]:
+        return tuple(option.label for option in self.request.options)
 
+    def toggle(self) -> None:
+        if not self.request.multiple:
+            return
+        if self.selected in self.checked:
+            self.checked.discard(self.selected)
+        else:
+            self.checked.add(self.selected)
 
-# ------------------------------------------------------------------ 主类
+    def resolve(self, answer: QuestionAnswer) -> None:
+        if not self.future.done():
+            self.future.set_result(answer)
 
 
 class Tui:
-    """一次全屏交互会话的输入循环。
+    """一次全屏交互会话的 Application 装配器与生命周期驱动。
 
     :param session: 初始会话，只通过公开动作使用。
-    :param build_session: 换会话（``/clear``、``/resume``）时的装配回调。
+    :param build_session: 换会话（``/clear``）时的装配回调。
     :param models: 模型目录，``/models`` 用它列清单。
-    :param keys: 键输入源。脚本测试注入 :class:`ScriptedKeys` 形状的对象；真实入口
-        传 :class:`TerminalKeys`。
-    :param terminal: 终端抽象。测试注入 :class:`~braid_tui.FakeTerminal`。
-    :param options: 主题、颜色、快捷键与活动区高度。
+    :param keys: 可选的输入源（无头测试注入 ``create_pipe_input``）。
+    :param output: 可选的输出源（无头测试注入 ``DummyOutput``）。
+    :param options: 主题、颜色与快捷键。
     """
 
     def __init__(
         self,
         *,
         session: AgentSession,
-        build_session: Callable[[SessionManager], AgentSession],
-        models: Models,
-        keys: KeySource,
-        terminal: Terminal | None = None,
+        build_session: Callable[[AgentSession], AgentSession] | None = None,
+        models: Any,
+        keys: PtInput | None = None,
+        output: PtOutput | None = None,
         options: TuiOptions | None = None,
-        clock: Clock | None = None,
+        clock: Any = None,
     ) -> None:
         self._session = session
         self._build_session = build_session
         self._models = models
         self._keys = keys
-        self._terminal: Terminal = terminal if terminal is not None else _stdout_terminal()
+        self._output = output
         self._options = options if options is not None else TuiOptions()
-        self._clock: Clock = clock if clock is not None else SystemClock()
-        self._renderer = Renderer(self._terminal)
+        del clock
+
         self._model = TuiModel(
             model=session.model,
             theme=self._options.theme,
             color=self._options.color,
             permission_mode=self._permission_mode(),
         )
-        self._input = Input(prompt="braid> ", placeholder="输入消息或 /help", focused=True)
-        self._input.on_submit = lambda value: None  # run 循环自行处理提交
-        self._history_text = Text("", padding_x=0, padding_y=0)
-        self._history_view = _ScrollAdapter(self._history_text)
-        self._activity_cards: list[Card] = []
-        self._activity_area = FixedHeight(Container([]), height=self._options.activity_height)
-        self._status = StatusBar("")
-        self._screen = Screen(
-            history=self._history_view,
-            activity=self._activity_area,
-            status=self._status,
-            input=self._input,
-            input_height=1,
-        )
-        self._unsubscribe: Callable[[], None] | None = None
-        self._exit_requested = False
-        self._running = False
-        self._run_task: asyncio.Task[None] | None = None
-        self._ticker: asyncio.Task[None] | None = None
         self._termination = TerminationHandler()
+        self._unsubscribe: Callable[[], None] | None = None
+        self._turn_task: asyncio.Task[None] | None = None
+        self._watch_task: asyncio.Task[None] | None = None
+        self._turn_started_at: float | None = None
+        self._spinner_index = 0
+        self._exit_code = 0
+        self._overlay: str | None = None
         self._selected_model_index = 0
-        self._overlay: str | None = None  # "models" | "sessions"
         self._completion: tuple[CompletionItem, ...] = ()
         self._completion_selected = 0
-        self._faux = getattr(self._session.agent, "_faux", None)  # 测试注入用
+        #: 记录区的滚动位置；``None`` 表示跟随末尾。``before_render`` 每帧把它
+        #: 写进窗口与内容控件的光标行，避免 prompt_toolkit 把位置拉回顶部。
+        self._scroll_top: int | None = None
+        self._faux = getattr(session.agent, "_faux", None)
+        self._approval: _ApprovalPending | None = None
+        self._question: _QuestionPending | None = None
+        self._banner = self._banner_lines() if self._options.banner else ()
+        # 上下文统计要遍历整棵会话树；流式增量每片都算会把事件循环拖住。
+        self._status_at = 0.0
+
+        self._buffer = Buffer(
+            completer=_CommandCompleter(command_completions),
+            complete_while_typing=False,
+            multiline=False,
+            on_text_changed=self._on_input_changed,
+        )
+        self._buffer.accept_handler = self._on_buffer_accept
+        self._history_window: Window | None = None
+        self._history_control: RichControl | None = None
+        self._activity_control: RichControl | None = None
+        self._app: Application[int] | None = None
 
     # ------------------------------------------------------------ 只读状态
+
+    def _permission_mode(self) -> str:
+        engine = self._session.permission_engine
+        if engine is None:
+            return "off"
+        return str(getattr(engine.settings, "mode", "off"))
+
+    def _banner_lines(self) -> tuple[str, ...]:
+        model = f"{self._session.model.provider}/{self._session.model.id}"
+        cwd = self._session.session.get_cwd()
+        return (
+            f"braid {__version__} · {model}",
+            cwd,
+            "/help 查看命令 · Ctrl+C 中断 · Ctrl+D 退出",
+        )
 
     @property
     def session(self) -> AgentSession:
         return self._session
 
     @property
-    def renderer(self) -> Renderer:
-        return self._renderer
-
-    @property
     def model(self) -> TuiModel:
         return self._model
 
     @property
-    def screen(self) -> Screen:
-        return self._screen
-
-    @property
-    def input(self) -> Input:
-        return self._input
-
-    @property
     def completion(self) -> CompletionView:
-        return CompletionView(
-            items=self._completion,
-            selected=self._completion_selected,
+        return CompletionView(items=self._completion, selected=self._completion_selected)
+
+    @property
+    def application(self) -> Application[int]:
+        if self._app is None:
+            raise RuntimeError("Application 尚未装配，先调用 build_application()")
+        return self._app
+
+    # ------------------------------------------------------------ 控件树
+
+    def build_application(self) -> Application[int]:
+        """装配完整控件树，返回 Application。重复调用返回同一实例。"""
+        if self._app is not None:
+            return self._app
+        self._history_control = RichControl(self._history_source)
+        self._history_window = Window(
+            self._history_control,
+            wrap_lines=False,
+            allow_scroll_beyond_bottom=True,
+            height=Dimension(weight=1),
         )
+        plan_window = Window(
+            RichControl(self._plan_source),
+            wrap_lines=False,
+            height=Dimension(min=1, max=self._options.activity_height),
+        )
+        status_window = Window(
+            RichControl(self._status_source),
+            wrap_lines=False,
+            height=1,
+            style="class:status",
+        )
+        # Codex CLI 风格：执行中的标识独占状态栏与输入框之间的一行，空闲时整行收起。
+        self._activity_control = RichControl(self._activity_source)
+        activity_window = Window(
+            self._activity_control,
+            wrap_lines=False,
+            height=1,
+        )
+        prompt_window = Window(
+            FormattedTextControl([("class:accent", "braid> ")], focusable=False),
+            width=7,
+            height=Dimension(min=1, max=1),
+        )
+        input_window = Window(
+            BufferControl(buffer=self._buffer),
+            height=Dimension(min=1, max=1),
+        )
+        # Claude Code 风格：输入框用可见边框圈起来，提示与内容都在框内。
+        input_box = Frame(
+            VSplit([prompt_window, input_window]),
+            title=" 消息 ",
+            height=3,
+        )
+        overlay_window = Window(
+            RichControl(self._overlay_source),
+            wrap_lines=False,
+        )
+        root = FloatContainer(
+            content=HSplit(
+                [
+                    self._history_window,
+                    ConditionalContainer(plan_window, filter=Condition(self._plan_visible)),
+                    status_window,
+                    ConditionalContainer(activity_window, filter=Condition(self._activity_visible)),
+                    input_box,
+                ]
+            ),
+            floats=[
+                Float(
+                    content=ConditionalContainer(
+                        overlay_window, filter=Condition(self._overlay_active)
+                    ),
+                    # 输入框 3 行、状态栏 1 行；浮层画在它们上方，不遮挡焦点控件。
+                    bottom=4,
+                    left=1,
+                    right=1,
+                    height=self._overlay_height,
+                )
+            ],
+        )
+        self._app = Application(
+            layout=Layout(root, focused_element=input_window),
+            key_bindings=self._build_key_bindings(),
+            style=build_style(self._options.theme),
+            full_screen=True,
+            mouse_support=False,
+            erase_when_done=True,
+            min_redraw_interval=0.016,
+            max_render_postpone_time=0.01,
+            terminal_size_polling_interval=0.5,
+            before_render=self._before_render,
+            input=self._keys,
+            output=self._output,
+        )
+        return self._app
 
-    # ---------------------------------------------------------------- 主循环
+    # ------------------------------------------------------------ 内容来源
 
-    async def run(self, initial: str | None = None) -> int:
-        """跑到 EOF / ``/quit`` / 空闲 Ctrl+C。正常退出返回 0。"""
-        self._unsubscribe = self._session.subscribe(self._on_event)
-        self._refresh_status()
-        if isinstance(self._keys, TerminalKeys):
-            self._keys.start()
-        self._install_signals()
-        try:
-            self.render_frame(force=True)
-            if initial:
-                await self._turn(initial)
-            while not self._exit_requested:
-                key = await self._keys.read_key()
-                if key is None:
-                    break
-                await self._handle_key(key)
-        finally:
-            self._keys.close()
-            self._remove_signals()
-            await self._stop_ticker()
-            await self._cancel_run()
-            await shutdown_session(self._session, unsubscribe=self._unsubscribe, flush=self._flush)
-            self._unsubscribe = None
-        return 0
-
-    def _flush(self) -> None:
-        write = getattr(self._terminal, "write", None)
-        del write
-
-    # ---------------------------------------------------------------- 渲染
-
-    def render_frame(self, *, force: bool = False) -> str:
-        """把模型快照画成一帧，返回渲染器写出的字节串。"""
-        self._terminal_rows_cols()
+    def _history_source(self, width: int) -> tuple[Hashable, list[FragmentLine]]:
         snapshot = self._model.snapshot()
-        self._sync_history(snapshot)
-        self._sync_activity(snapshot)
-        self._status.set_text(snapshot.status)
-        if self._overlay == "models":
-            self._screen.set_overlay(self._models_overlay(snapshot))
-        elif self._overlay == "sessions":
-            self._screen.set_overlay(self._sessions_overlay())
-        elif self._completion:
-            self._screen.set_overlay(self._completion_overlay())
-        else:
-            self._screen.set_overlay(None)
-        return self._renderer.render(self._screen, force=force)
-
-    def _terminal_rows_cols(self) -> None:
-        self._screen.layout(rows=self._terminal.rows)
-
-    def _sync_history(self, snapshot: TuiSnapshot) -> None:
-        text = "\n".join(snapshot.history_lines)
-        self._history_text.set_text(text)
-
-    def _sync_activity(self, snapshot: TuiSnapshot) -> None:
-        cards: list[Card] = []
-        if snapshot.plan is not None:
-            plan_lines = [
-                f"计划 v{snapshot.plan.revision} · {snapshot.plan.completed}/{snapshot.plan.total}",
-                *snapshot.plan.lines,
-            ]
-            cards.append(
-                Card(
-                    "任务计划",
-                    lines=list(plan_lines),
-                    collapsed=False,
-                    max_lines=len(plan_lines),
-                )
+        blocks = transcript_blocks(snapshot, banner=self._banner)
+        if snapshot.streaming_answer and blocks and blocks[-1].kind == "answer":
+            blocks = (
+                *blocks[:-1],
+                RenderBlock(kind="answer", text=blocks[-1].text, state="streaming"),
             )
-        if snapshot.thinking is not None:
-            cards.append(
-                Card(
-                    snapshot.thinking.title,
-                    lines=list(snapshot.thinking.lines),
-                    collapsed=False,
-                    max_lines=snapshot.thinking_max_lines,
-                )
-            )
-        for tool in snapshot.tool_cards:
-            lines = [tool.detail] if tool.detail else []
-            cards.append(
-                Card(
-                    f"{tool.marker} {tool.label}",
-                    lines=lines,
-                    collapsed=not tool.expanded,
-                    max_lines=3,
-                )
-            )
-        self._activity_cards = cards
-        self._activity_area = FixedHeight(
-            Container(list(cards)), height=self._options.activity_height
+        lines = render_blocks(
+            blocks, width=width, theme=self._options.theme, color=self._options.color
         )
-        # Screen 持有旧 area，替换它。
-        self._screen.set_activity(self._activity_area)
+        return (snapshot.revision, self._banner, width), lines
 
-    # ---------------------------------------------------------------- 事件
+    def _plan_source(self, width: int) -> tuple[Hashable, list[FragmentLine]]:
+        snapshot = self._model.snapshot()
+        block = plan_block(snapshot)
+        if block is None:
+            return (snapshot.revision, width), [[]]
+        lines = render_blocks(
+            (block,), width=width, theme=self._options.theme, color=self._options.color
+        )
+        return (snapshot.revision, width), lines
 
-    def _on_event(self, event: SessionEvent) -> None:
+    def _status_source(self, width: int) -> tuple[Hashable, list[FragmentLine]]:
+        snapshot = self._model.snapshot()
+        lines = render_blocks(
+            (status_block(snapshot),),
+            width=width,
+            theme=self._options.theme,
+            color=self._options.color,
+        )
+        return (snapshot.revision, width), lines
+
+    def _activity_source(self, width: int) -> tuple[Hashable, list[FragmentLine]]:
+        view = self._activity_view()
+        if view is None:
+            return ("idle",), [[]]
+        block = activity_block(view)
+        lines = render_blocks(
+            (block,), width=width, theme=self._options.theme, color=self._options.color
+        )
+        # 键里带 spinner 帧与秒级耗时：同一条阶段文案也会随节拍重绘。
+        return ((block.label, block.state, block.text), width), lines
+
+    def _activity_visible(self) -> bool:
+        return self._turn_task is not None and not self._turn_task.done()
+
+    def _activity_view(self) -> ActivityView | None:
+        if not self._activity_visible() or self._turn_started_at is None:
+            return None
+        return ActivityView(
+            frame=SPINNER_FRAMES[self._spinner_index % len(SPINNER_FRAMES)],
+            label=self._activity_label(),
+            elapsed_seconds=time.monotonic() - self._turn_started_at,
+        )
+
+    def _activity_label(self) -> str:
+        """按当前最具体的事实给出阶段文案，越靠前越能解释"在等什么"。"""
+        if self._approval is not None:
+            return "等待权限确认"
+        if self._question is not None:
+            return "等待回答"
+        snapshot = self._model.snapshot()
+        for card in reversed(snapshot.tool_cards):
+            if card.status == "running":
+                return f"执行 {card.label.split()[0]}"
+        if snapshot.thinking is not None:
+            return "思考中"
+        if snapshot.streaming_answer:
+            return "生成回答"
+        return "准备工作区"
+
+    def _overlay_source(self, width: int) -> tuple[Hashable, list[FragmentLine]]:
+        blocks = overlay_blocks(self._render_state())
+        lines = render_blocks(
+            blocks, width=width, theme=self._options.theme, color=self._options.color
+        )
+        return (blocks, width), lines
+
+    def _render_state(self) -> TuiRenderState:
+        return TuiRenderState(
+            color=self._options.color,
+            overlay=self._overlay,
+            completion=self._completion,
+            completion_selected=self._completion_selected,
+            completion_capacity=max(1, self._options.activity_height - 1),
+            model_options=tuple(self._model_options()),
+            session_options=tuple(self._session_options()),
+            selection_selected=self._selected_model_index,
+            selection_current=(
+                f"{self._session.model.provider}/{self._session.model.id}"
+                if self._overlay == "models"
+                else ""
+            ),
+            prompt=self._prompt_view(),
+            banner=self._banner,
+            activity=self._activity_view(),
+        )
+
+    def _prompt_view(self) -> PromptView | None:
+        if self._approval is not None:
+            pending = self._approval
+            request = pending.prompt.request
+            target = ", ".join(request.paths) or request.command or request.host or "（无目标）"
+            return PromptView(
+                kind="approval",
+                title="权限请求",
+                lines=(
+                    f"工具 {request.tool_name}：{pending.prompt.reason}",
+                    f"命中规则 {pending.prompt.rule}",
+                    f"目标 {target}",
+                ),
+                options=tuple(_APPROVAL_LABELS.get(scope, scope) for scope in pending.options),
+                selected=pending.selected,
+                hint="↑↓ 选择 · Enter 确认 · y 允许一次 / s 本会话 / n 拒绝 · Esc 拒绝",
+            )
+        if self._question is not None:
+            pending = self._question
+            request = pending.request
+            lines = [request.question]
+            if request.header:
+                lines.insert(0, request.header)
+            options: list[str] = []
+            for option in request.options:
+                label = option.label
+                if option.description:
+                    label = f"{label}（{option.description}）"
+                options.append(label)
+            hint = (
+                "↑↓ 选择 · Tab 多选 · Enter 确认 · 直接输入文字回答 · Esc 取消"
+                if request.multiple
+                else "↑↓ 选择 · Enter 确认 · 直接输入文字回答 · Esc 取消"
+            )
+            return PromptView(
+                kind="question",
+                title="提问",
+                lines=tuple(lines),
+                options=tuple(options),
+                selected=pending.selected,
+                checked=tuple(sorted(pending.checked)),
+                multiple=request.multiple,
+                hint=hint,
+            )
+        return None
+
+    def _plan_visible(self) -> bool:
+        return self._model.snapshot().plan is not None
+
+    def _overlay_active(self) -> bool:
+        return (
+            self._overlay is not None
+            or bool(self._completion)
+            or self._approval is not None
+            or self._question is not None
+        )
+
+    def _terminal_size(self) -> tuple[int, int]:
+        if self._app is None:
+            return (80, 24)
+        size = self._app.output.get_size()
+        return (size.columns, size.rows)
+
+    def _overlay_width(self) -> int:
+        columns, _ = self._terminal_size()
+        return max(8, columns - 2)
+
+    def _overlay_height(self) -> int:
+        """浮层高度取实际渲染行数，封顶在状态栏与输入框之上。"""
+        _, rows = self._terminal_size()
+        count = overlay_line_count(
+            self._render_state(),
+            width=self._overlay_width(),
+            theme=self._options.theme,
+        )
+        return max(1, min(count, max(1, rows - 5)))
+
+    def _before_render(self, app: Application[int]) -> None:
+        """每帧把记录区的滚动位置写进窗口与内容控件。
+
+        跟随末尾时取当前内容的最后一行；否则用用户指定的位置。内容行数从
+        控件当前帧取，窗口高度沿用上一帧：流式输出在同一帧里增长几十行时，
+        只用上一帧的 ``content_height`` 会让视口停在旧底部。
+        """
+        window = self._history_window
+        control = self._history_control
+        if window is None or control is None:
+            return
+        info = window.render_info
+        if info is None:
+            app.invalidate()
+            return
+        content_height = control.line_count(info.window_width)
+        max_scroll = max(0, content_height - info.window_height)
+        if self._scroll_top is None:
+            target = max_scroll
+        else:
+            target = max(0, min(self._scroll_top, max_scroll))
+            if target >= max_scroll:
+                self._scroll_top = None
+        window.vertical_scroll = target
+        control.scroll_hint = target
+
+    def _scroll_by(self, delta: int) -> None:
+        window = self._history_window
+        control = self._history_control
+        if window is None or control is None:
+            return
+        info = window.render_info
+        if info is None:
+            return
+        content_height = control.line_count(info.window_width)
+        max_scroll = max(0, content_height - info.window_height)
+        current = info.vertical_scroll
+        target = max(0, min(max_scroll, current + delta))
+        self._scroll_top = None if target >= max_scroll else target
+        window.vertical_scroll = target
+        control.scroll_hint = target
+        self._invalidate()
+
+    def _invalidate(self) -> None:
+        with suppress(RuntimeError):
+            get_app().invalidate()
+
+    def _on_input_changed(self, buffer: Buffer) -> None:
+        """输入变化时刷新补全；审批等待中允许 y/s/n 直达。"""
+        if self._approval is not None:
+            spec = buffer.text.strip().lower()
+            if spec in ("y", "s", "n"):
+                buffer.text = ""
+                self._resolve_approval(spec)
+                return
+        items = command_completions(buffer.text)
+        if items == self._completion:
+            return
+        self._completion = items
+        self._completion_selected = 0
+        self._invalidate()
+
+    # ------------------------------------------------------------ 键绑定
+
+    def _build_key_bindings(self) -> KeyBindings:
+        kb = KeyBindings()
+        km = self._options.keymap
+
+        @kb.add("c-c", eager=True)
+        async def cancel(event: KeyPressEvent) -> None:
+            if self._approval is not None:
+                self._resolve_approval("n")
+                return
+            if self._question is not None:
+                self._cancel_question()
+                return
+            if self._turn_task is not None and not self._turn_task.done():
+                await self._session.abort()
+            else:
+                event.app.exit(result=0)
+
+        @kb.add("c-d", eager=True)
+        def exit_app(event: KeyPressEvent) -> None:
+            event.app.exit(result=0)
+
+        @kb.add("up", eager=True)
+        def scroll_up(event: KeyPressEvent) -> None:
+            del event
+            if self._move_selection(-1):
+                return
+            if self._overlay is not None:
+                self._overlay_move(-1)
+                return
+            if self._completion:
+                self._complete_move(-1)
+                return
+            self._scroll_by(-1)
+
+        @kb.add("down", eager=True)
+        def scroll_down(event: KeyPressEvent) -> None:
+            del event
+            if self._move_selection(1):
+                return
+            if self._overlay is not None:
+                self._overlay_move(1)
+                return
+            if self._completion:
+                self._complete_move(1)
+                return
+            self._scroll_by(1)
+
+        # 只在选择浮层打开时接管 Enter；无浮层时不匹配，让 Buffer 的
+        # accept_handler 照常提交消息（不能无条件绑定，否则会吞掉提交）。
+        @kb.add("enter", filter=Condition(self._overlay_selecting), eager=True)
+        def confirm_selection(event: KeyPressEvent) -> None:
+            event.app.create_background_task(self._overlay_confirm())
+
+        @kb.add("tab", eager=True)
+        def accept_completion(event: KeyPressEvent) -> None:
+            del event
+            if self._question is not None:
+                if self._question.request.multiple:
+                    self._question.toggle()
+                    self._invalidate()
+                return
+            if self._approval is not None:
+                self._resolve_approval("")
+                return
+            if self._overlay is not None:
+                self._overlay_confirm_sync()
+                return
+            if self._completion:
+                self._complete_accept()
+
+        @kb.add("pageup", eager=True)
+        def page_up(event: KeyPressEvent) -> None:
+            del event
+            self._scroll_by(-10)
+
+        @kb.add("pagedown", eager=True)
+        def page_down(event: KeyPressEvent) -> None:
+            del event
+            self._scroll_by(10)
+
+        @kb.add("c-t", eager=True)
+        def toggle_thinking(event: KeyPressEvent) -> None:
+            del event
+            self._model.toggle_thinking()
+            # 展开或收起会改变记录高度；回到跟随末尾，末尾内容立即可见。
+            self._scroll_top = None
+            self._invalidate()
+
+        @kb.add(km.expand_tool, eager=True)
+        def expand_tool(event: KeyPressEvent) -> None:
+            del event
+            cards = self._model.snapshot().tool_cards
+            if cards:
+                self._model.toggle_tool(cards[-1].call_id)
+                self._scroll_top = None
+                self._invalidate()
+
+        @kb.add("escape", eager=True)
+        def dismiss(event: KeyPressEvent) -> None:
+            del event
+            if self._approval is not None:
+                self._resolve_approval("n")
+                return
+            if self._question is not None:
+                self._cancel_question()
+                return
+            self._overlay = None
+            self._selected_model_index = 0
+            self._completion = ()
+            self._completion_selected = 0
+            self._invalidate()
+
+        return kb
+
+    def _move_selection(self, delta: int) -> bool:
+        """审批或提问等待中，↑↓ 移动高亮项。返回是否消费了按键。"""
+        if self._approval is not None:
+            total = len(self._approval.options)
+            if total:
+                self._approval.selected = (self._approval.selected + delta) % total
+                self._invalidate()
+            return True
+        if self._question is not None:
+            total = len(self._question.request.options)
+            if total:
+                self._question.selected = (self._question.selected + delta) % total
+                self._invalidate()
+            return True
+        return False
+
+    # ------------------------------------------------------------ 选择浮层
+
+    def _overlay_selecting(self) -> bool:
+        return self._overlay in ("models", "sessions")
+
+    def _overlay_options(self) -> tuple[str, ...]:
+        if self._overlay == "sessions":
+            return tuple(self._session_options())
+        return tuple(self._model_options())
+
+    def _overlay_move(self, delta: int) -> None:
+        """在选择框内循环移动高亮项。"""
+        options = self._overlay_options()
+        if not options:
+            return
+        self._selected_model_index = (self._selected_model_index + delta) % len(options)
+        self._invalidate()
+
+    async def _overlay_confirm(self) -> None:
+        """Enter：确认高亮项、切换模型并关闭选择框。"""
+        options = self._overlay_options()
+        if self._overlay == "models" and options:
+            index = min(self._selected_model_index, len(options) - 1)
+            await self._switch_model(options[index])
+        self._overlay = None
+        self._selected_model_index = 0
+        self._invalidate()
+
+    def _overlay_confirm_sync(self) -> None:
+        """Tab：与 Enter 同义的确认；会话选择没有切换动作，直接关闭。"""
+        if self._overlay == "models":
+            self.application.create_background_task(self._overlay_confirm())
+        else:
+            self._overlay = None
+            self._selected_model_index = 0
+            self._invalidate()
+
+    # ------------------------------------------------------------ 补全导航
+
+    def _complete_move(self, delta: int) -> None:
+        """在候选间循环移动选中项，浮层高亮随之更新。"""
+        if not self._completion:
+            return
+        self._completion_selected = (self._completion_selected + delta) % len(self._completion)
+        self._invalidate()
+
+    def _complete_accept(self) -> None:
+        """用选中候选替换当前行内命令 token，并把光标放到末尾。"""
+        if not self._completion:
+            return
+        chosen = self._completion[self._completion_selected]
+        self._buffer.text = chosen.usage
+        self._buffer.cursor_position = len(self._buffer.text)
+        self._completion = ()
+        self._completion_selected = 0
+        self._invalidate()
+
+    # ------------------------------------------------------------ 提交与回合
+
+    def _on_buffer_accept(self, buffer: Buffer) -> bool:
+        text = buffer.text
+        buffer.text = ""
+        self._completion = ()
+        self._completion_selected = 0
+        if self._approval is not None:
+            self._resolve_approval(text)
+            return True
+        if self._question is not None:
+            self._resolve_question(text)
+            return True
+        if text.strip():
+            self.application.create_background_task(self._submit(text))
+        return True
+
+    async def _submit(self, value: str) -> None:
+        text = value.strip()
+        if text.startswith("/"):
+            await self._handle_command(parse_tui_command(text))
+            return
+        # 用户消息只由 session 派发的 MessageStartEvent(UserMessage) 写入历史。
+        await self._turn(text)
+
+    async def _turn(self, text: str) -> None:
+        task = asyncio.current_task()
+        self._turn_task = task
+        self._turn_started_at = time.monotonic()
+        self._spinner_index = 0
+        self._invalidate()
+        try:
+            await self._session.prompt(text)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._model.on_notice(str(exc) or type(exc).__name__, role="err")
+            self._invalidate()
+        finally:
+            self._turn_task = None
+            self._turn_started_at = None
+            self._invalidate()
+
+    # ------------------------------------------------------------ 审批与提问
+
+    async def request_approval(
+        self, prompt: PermissionPrompt, signal: CancelToken | None
+    ) -> ApprovalAnswer:
+        """权限引擎的交互通道：浮层里裁决，返回批准范围。
+
+        等待期间的取消来源有三处：界面的 y/s/n 与 Esc、Ctrl+C、以及回合被
+        终止时 ``signal`` 变为已取消。三者都只会 resolve 一次。
+        """
+        loop = asyncio.get_running_loop()
+        pending = _ApprovalPending(prompt=prompt, future=loop.create_future())
+        self._approval = pending
+        self._overlay = "approval"
+        self._invalidate()
+        watcher = asyncio.create_task(self._watch_cancel(signal, lambda: pending.resolve("deny")))
+        try:
+            return await pending.future
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+            if self._approval is pending:
+                self._approval = None
+            self._overlay = None
+            self._invalidate()
+
+    async def request_question(
+        self, request: QuestionRequest, signal: CancelToken | None
+    ) -> QuestionAnswer:
+        """提问工具的交互通道：选项中选，或直接输入文字作答。"""
+        loop = asyncio.get_running_loop()
+        pending = _QuestionPending(request=request, future=loop.create_future())
+        self._question = pending
+        self._overlay = "question"
+        self._invalidate()
+        watcher = asyncio.create_task(
+            self._watch_cancel(signal, lambda: pending.resolve(QuestionAnswer(cancelled=True)))
+        )
+        try:
+            return await pending.future
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+            if self._question is pending:
+                self._question = None
+            self._overlay = None
+            self._invalidate()
+
+    async def _watch_cancel(self, signal: CancelToken | None, action: Callable[[], None]) -> None:
+        """轮询取消令牌。``CancelToken`` 只有标志位，没有事件回调。"""
+        if signal is None:
+            return
+        while not signal.cancelled:
+            await asyncio.sleep(0.05)
+        action()
+
+    def _resolve_approval(self, text: str) -> None:
+        pending = self._approval
+        if pending is None:
+            return
+        spec = text.strip().lower()
+        if spec in ("n", "no", "deny"):
+            scope = "deny"
+        elif spec in ("s", "session"):
+            scope = "session"
+        elif spec in ("y", "yes"):
+            scope = pending.options[pending.selected] if pending.options else "once"
+        else:
+            scope = pending.options[pending.selected] if pending.options else "once"
+        pending.resolve(scope)
+        self._approval = None
+        self._overlay = None
+        self._invalidate()
+
+    def _resolve_question(self, text: str) -> None:
+        pending = self._question
+        if pending is None:
+            return
+        answer = self._parse_question(pending, text)
+        pending.resolve(answer)
+        self._question = None
+        self._overlay = None
+        self._invalidate()
+
+    def _cancel_question(self) -> None:
+        pending = self._question
+        if pending is None:
+            return
+        pending.resolve(QuestionAnswer(cancelled=True))
+        self._question = None
+        self._overlay = None
+        self._invalidate()
+
+    @staticmethod
+    def _parse_question(pending: _QuestionPending, text: str) -> QuestionAnswer:
+        """解析提问回答，规则与行式 REPL 一致。
+
+        全部是合法序号 → 按选项回答；其余非空输入 → 原样作为补充文本；
+        空输入 → 用高亮项（多选时用已勾选项），都没有就取消。
+        """
+        spec = text.strip()
+        options = pending.request.options
+        if spec:
+            tokens = [token for token in re.split(r"[,，、\s]+", spec) if token]
+            if tokens and all(token.isdigit() for token in tokens):
+                values = [int(token) for token in tokens]
+                if all(1 <= value <= len(options) for value in values):
+                    if not pending.request.multiple:
+                        values = values[:1]
+                    labels: list[str] = []
+                    for value in values:
+                        label = options[value - 1].label
+                        if label not in labels:
+                            labels.append(label)
+                    return QuestionAnswer(selected=tuple(labels))
+            return QuestionAnswer(custom=spec)
+        if pending.request.multiple and pending.checked:
+            checked_labels = tuple(options[index].label for index in sorted(pending.checked))
+            return QuestionAnswer(selected=checked_labels)
+        if options:
+            return QuestionAnswer(selected=(options[pending.selected].label,))
+        return QuestionAnswer(cancelled=True)
+
+    # ------------------------------------------------------------ 事件
+
+    def _on_event(self, event: Any) -> None:
         self._model.handle_event(event)
-        self._refresh_status()
-        if not self._running:
-            self.render_frame()
+        now = time.monotonic()
+        if now - self._status_at >= 0.25:
+            self._refresh_status()
+            self._status_at = now
+        self._invalidate()
 
     def _refresh_status(self) -> None:
         status = self._session.context_status()
@@ -401,149 +1025,19 @@ class Tui:
             background=background,
         )
 
-    def _permission_mode(self) -> str:
-        engine = self._session.permission_engine
-        if engine is None:
-            return "off"
-        return str(getattr(engine.settings, "mode", "off"))
-
-    # ---------------------------------------------------------------- 键处理
-
-    async def _handle_key(self, key: str) -> None:
-        km = self._options.keymap
-        if key == _RESIZE_KEY:
-            self.render_frame(force=True)
-            return
-        if key == km.cancel:
-            if self._running:
-                await self._session.abort()
-            else:
-                self._exit_requested = True
-            return
-        if key == km.exit:
-            self._exit_requested = True
-            return
-        if self._overlay is not None:
-            await self._handle_overlay_key(key)
-            return
-        # 补全弹窗优先接收导航键：↑↓ 移动选中项，Tab 接受，Esc 关闭。
-        if self._completion:
-            if key in (km.scroll_up, km.scroll_down):
-                delta = -1 if key == km.scroll_up else 1
-                self._completion_selected = (self._completion_selected + delta) % len(
-                    self._completion
-                )
-                self.render_frame()
-                return
-            if key == km.accept_completion:
-                chosen = self._completion[self._completion_selected]
-                # 命令 token 是输入开头的 "/名字"；删掉已敲的命令名、插入选中项，
-                # 光标随插入文本移到末尾（prompt_toolkit start_position 语义）。
-                typed = self._input.value
-                token = typed[1:] if typed.startswith("/") else typed
-                self._input.replace_before_cursor(len(token), chosen.name)
-                self._set_completion(())
-                self.render_frame()
-                return
-            if key == km.focus_input:
-                self._set_completion(())
-                self.render_frame()
-                return
-        if key == km.scroll_up:
-            self._history_view.scroll_by(-1)
-            self.render_frame()
-            return
-        if key == km.scroll_down:
-            self._history_view.scroll_by(1)
-            self.render_frame()
-            return
-        if key == km.expand_tool:
-            cards = self._model.snapshot().tool_cards
-            if cards:
-                self._model.toggle_tool(cards[0].call_id)
-                self.render_frame()
-            return
-        if key == km.submit:
-            value = self._input.value
-            self._input.clear()
-            self._set_completion(())
-            if value.strip():
-                await self._submit(value)
-            else:
-                self.render_frame()
-            return
-        self._input.handle_input(key)
-        self._set_completion(command_completions(self._input.value))
-        self.render_frame()
-
-    def _set_completion(self, items: tuple[CompletionItem, ...]) -> None:
-        """更新候选项并把选中项钳制在合法范围。"""
-        self._completion = items
-        if not items:
-            self._completion_selected = 0
-        elif self._completion_selected >= len(items):
-            self._completion_selected = len(items) - 1
-
-    async def _submit(self, value: str) -> None:
-        text = value.strip()
-        if text.startswith("/"):
-            await self._handle_command(parse_tui_command(text))
-            return
-        self._model.on_user(text)
-        await self._turn(text)
-
-    async def _turn(self, text: str) -> None:
-        self._running = True
-        self._ticker = asyncio.create_task(self._tick())
-        try:
-            await self._session.prompt(text)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # 交互界面把失败变成一行提示，不吐 traceback
-            self._model.on_notice(str(exc) or type(exc).__name__, role="err")
-        finally:
-            await self._stop_ticker()
-            self._running = False
-            self.render_frame()
-
-    async def _tick(self) -> None:
-        try:
-            while True:
-                await asyncio.sleep(0.12)
-                if not self._exit_requested:
-                    self.render_frame()
-        except asyncio.CancelledError:
-            return
-
-    async def _stop_ticker(self) -> None:
-        if self._ticker is not None:
-            self._ticker.cancel()
-            await asyncio.gather(self._ticker, return_exceptions=True)
-            self._ticker = None
-
-    async def _cancel_run(self) -> None:
-        if self._run_task is not None:
-            self._run_task.cancel()
-            await asyncio.gather(self._run_task, return_exceptions=True)
-            self._run_task = None
-
-    # ---------------------------------------------------------------- 命令
+    # ------------------------------------------------------------ 命令
 
     async def _handle_command(self, command: TuiCommand | None) -> None:
         if command is None:
             self._model.on_notice("无法解析命令")
-            self.render_frame()
+            self._invalidate()
             return
         name = command.name
         if name == "quit":
-            self._exit_requested = True
-            self.render_frame()
+            self.application.exit(result=0)
             return
         if name == "help":
-            self._model.on_notice(
-                "命令：/models /sessions /diff /model /plan /status /clear /quit"
-                " · 输入 / 出补全，↑↓ 选、Tab 接受、Esc 关"
-            )
+            self._model.on_markdown(_HELP_MARKDOWN)
         elif name in ("models", "model"):
             if name == "model" and command.args:
                 await self._switch_model(command.args)
@@ -554,7 +1048,7 @@ class Tui:
             self._overlay = "sessions"
             self._selected_model_index = 0
         elif name == "diff":
-            self._model.on_notice("/diff 在 TUI 中显示最近改动的摘要（完整差异用 --simple）")
+            await self._show_diff(command.args)
         elif name == "plan":
             plan = self._session.plan
             if plan is None or plan.state.is_empty:
@@ -563,15 +1057,55 @@ class Tui:
                 self._model.on_plan(plan.state)
         elif name in ("status", "context"):
             self._refresh_status()
+            self._model.on_markdown(self._status_markdown())
         elif name == "clear":
-            self._model.on_clear_history()
+            await self._clear_session()
         elif name == "resume":
             self._model.on_notice("/resume 请在 --simple 模式下使用")
         elif name == "compact":
             self._model.on_notice("压缩请在 --simple 模式下使用")
         else:
             self._model.on_notice(f"未知命令：/{name}")
-        self.render_frame()
+        self._invalidate()
+
+    def _status_markdown(self) -> str:
+        status = self._session.context_status()
+        model = f"{self._session.model.provider}/{self._session.model.id}"
+        session_dir = self._session.session.get_session_dir() or "内存会话"
+        rows = [
+            ("模型", f"`{model}`"),
+            ("上下文", f"{status.percent:.1f}%"),
+            ("费用", f"${status.totals.cost_total:.4f}"),
+            ("工具调用", str(status.tool_count)),
+            ("权限模式", self._permission_mode()),
+            ("会话", f"`{session_dir}`"),
+        ]
+        lines = ["| 项目 | 值 |", "|---|---|"]
+        lines.extend(f"| {name} | {value} |" for name, value in rows)
+        return "\n".join(lines)
+
+    async def _show_diff(self, args: str) -> None:
+        """``/diff``：把会话基线到当前工作区的差异放进记录，交给 Rich 高亮。"""
+        mode = args.strip()
+        if mode:
+            self._model.on_notice(f"/diff 只接受空参数（收到：{mode}）；完整 git 差异请用 --simple")
+            return
+        checkpoints = self._session.checkpoints
+        if checkpoints is None:
+            self._model.on_notice("检查点未启用：无法读取本次会话改动", role="warn")
+            return
+        try:
+            diff = await checkpoints.diff(max_lines=TuiModel.DIFF_MAX_LINES)
+        except (CheckpointError, GitError) as exc:
+            self._model.on_notice(f"无法读取会话改动：{exc}", role="err")
+            return
+        if not diff.changes:
+            self._model.on_notice("本次会话没有改动文件")
+            return
+        seen = "、".join(change.path for change in diff.changes[:4])
+        suffix = f" 等 {len(diff.changes)} 个文件" if len(diff.changes) > 4 else ""
+        self._model.on_diff(diff.patch, f"{len(diff.changes)} 个文件：{seen}{suffix}")
+        self._scroll_top = None
 
     async def _switch_model(self, spec: str) -> None:
         provider, _, model_id = spec.partition("/")
@@ -583,11 +1117,36 @@ class Tui:
         except (ValueError, KeyError) as exc:
             self._model.on_notice(str(exc), role="err")
 
-    # ---------------------------------------------------------------- 浮层
+    async def _clear_session(self) -> None:
+        """真正换一棵会话树，并迁移事件订阅与模型状态。"""
+        if self._build_session is None:
+            self._model.on_notice("当前入口不支持换会话", role="warn")
+            return
+        old = self._session
+        new = self._build_session(old)
+        if self._unsubscribe is not None:
+            self._unsubscribe()
+        await old.dispose()
+        self._session = new
+        self._unsubscribe = new.subscribe(self._on_event)
+        self._model.on_clear_history()
+        self._model.on_model_changed(new.model)
+        self._banner = self._banner_lines() if self._options.banner else ()
+        self._scroll_top = None
+        self._spinner_index = 0
+        self._refresh_status()
+        self._invalidate()
+
+    # ------------------------------------------------------------ 选项来源
 
     def _model_options(self) -> list[str]:
         options = [f"{m.provider}/{m.id}" for m in self._models.list_models()]
-        return options or [f"{self._session.model.provider}/{self._session.model.id}"]
+        current = f"{self._session.model.provider}/{self._session.model.id}"
+        # 当前模型必须出现在选择框里并标 ●（活动状态可见），即便它来自脚本/
+        # 会话记录而不在目录清单中。
+        if current not in options:
+            options.insert(0, current)
+        return options
 
     def _session_options(self) -> list[str]:
         session_dir = self._session.session.get_session_dir()
@@ -600,142 +1159,51 @@ class Tui:
         files = sorted((name for name in names if name.endswith(".jsonl")), reverse=True)
         return files[:8] or ["（当前会话）"]
 
-    def _models_overlay(self, snapshot: TuiSnapshot) -> Component:
-        options = self._model_options()
-        self._selected_model_index = max(0, min(self._selected_model_index, len(options) - 1))
-        lines: list[str] = []
-        current = f"{self._session.model.provider}/{self._session.model.id}"
-        for i, option in enumerate(options):
-            marker = "●" if option == current else "○"
-            cursor = "▸" if i == self._selected_model_index else " "
-            lines.append(f"{cursor} {marker} {option}")
-        card = Card("选择模型", lines=lines, collapsed=False, max_lines=4)
-        return FixedHeight(card, height=self._options.activity_height)
+    # ------------------------------------------------------------ 主循环与信号
 
-    def _completion_overlay(self) -> Component:
-        """命令补全浮层：占用活动区，↑↓ 选择、Tab 接受、Esc 关闭。
-
-        候选多于活动区高度时只显示选中项附近的一窗，保证高亮始终可见。
-        """
-        capacity = max(1, self._options.activity_height - 2)  # 扣掉卡片上下边框
-        start = self._completion_selected - capacity // 2
-        start = max(0, min(start, max(0, len(self._completion) - capacity)))
-        window = self._completion[start : start + capacity]
-        lines: list[str] = []
-        for offset, item in enumerate(window):
-            index = start + offset
-            marker = "▸" if index == self._completion_selected else " "
-            hint = f"{item.usage:<22}{item.summary}"
-            lines.append(f"{marker} {hint}")
-        card = Card(
-            "命令补全 · ↑↓ 选择 · Tab 接受 · Esc 关闭",
-            lines=lines,
-            collapsed=False,
-            max_lines=capacity,
-        )
-        return FixedHeight(card, height=self._options.activity_height)
-
-    def _sessions_overlay(self) -> Component:
-        options = self._session_options()
-        lines: list[str] = []
-        for i, option in enumerate(options):
-            cursor = "▸" if i == self._selected_model_index else " "
-            lines.append(f"{cursor} {option}")
-        card = Card("会话列表", lines=lines, collapsed=False, max_lines=4)
-        return FixedHeight(card, height=self._options.activity_height)
-
-    async def _handle_overlay_key(self, key: str) -> None:
-        km = self._options.keymap
-        options = self._model_options() if self._overlay == "models" else self._session_options()
-        if key == km.scroll_up:
-            self._selected_model_index = max(0, self._selected_model_index - 1)
-        elif key == km.scroll_down:
-            self._selected_model_index = min(len(options) - 1, self._selected_model_index + 1)
-        elif key == km.focus_input or key == "\x1b":
-            self._overlay = None
-        elif key == km.submit:
-            if self._overlay == "models" and options:
-                await self._switch_model(options[self._selected_model_index])
-            self._overlay = None
-        self.render_frame()
-
-    # ---------------------------------------------------------------- 信号
-
-    def _install_signals(self) -> None:
+    async def run(self, initial: str | None = None) -> int:
+        """跑到 EOF / ``/quit`` / 空闲 Ctrl+C。返回应用退出码。"""
+        app = self.build_application()
+        self._unsubscribe = self._session.subscribe(self._on_event)
+        self._refresh_status()
         self._termination.install()
+        if initial:
+            app.create_background_task(self._turn(initial))
+        if self._termination.installed:
+            self._watch_task = app.create_background_task(self._watch_termination())
+        # spinner 与耗时按固定节拍推进；空闲时只唤醒、不重绘。
+        activity_task = app.create_background_task(self._tick_activity())
         try:
-            loop = asyncio.get_running_loop()
-            loop.add_signal_handler(signal.SIGWINCH, self._on_resize)
-        except (NotImplementedError, RuntimeError, ValueError):
-            pass
+            self._exit_code = await app.run_async()
+        finally:
+            activity_task.cancel()
+            await asyncio.gather(activity_task, return_exceptions=True)
+            if self._watch_task is not None:
+                self._watch_task.cancel()
+                await asyncio.gather(self._watch_task, return_exceptions=True)
+            if self._turn_task is not None and not self._turn_task.done():
+                self._turn_task.cancel()
+                await asyncio.gather(self._turn_task, return_exceptions=True)
+            await app.cancel_and_wait_for_background_tasks()
+            self._termination.close()
+            await shutdown_session(self._session, unsubscribe=self._unsubscribe)
+            self._unsubscribe = None
+        return self._exit_code
 
-    def _remove_signals(self) -> None:
-        self._termination.close()
-        try:
-            loop = asyncio.get_running_loop()
-            loop.remove_signal_handler(signal.SIGWINCH)
-        except (NotImplementedError, RuntimeError, ValueError):
-            pass
+    async def _tick_activity(self) -> None:
+        """回合进行中推进 spinner 与耗时。回合外不触发重绘。"""
+        while True:
+            await asyncio.sleep(ACTIVITY_TICK_SECONDS)
+            if not self._activity_visible():
+                continue
+            self._spinner_index = (self._spinner_index + 1) % len(SPINNER_FRAMES)
+            self._invalidate()
 
-    def _on_resize(self) -> None:
-        if isinstance(self._keys, TerminalKeys):
-            self._keys.push_resize()
-
-    # ---------------------------------------------------------------- 内部
-
-
-class _ScrollAdapter(Component):
-    """把 Text 包成"可滚动 + 定高视口"的组件。"""
-
-    def __init__(self, text: Text) -> None:
-        self._text = text
-        self._scroll_top = 0
-        self._viewport = 10
-
-    def update_layout(self, *, viewport_height: int) -> None:
-        self._viewport = max(1, viewport_height)
-        self._clamp()
-
-    def scroll_by(self, lines: int) -> int:
-        content = len(self._text.render(80))
-        max_top = max(0, content - self._viewport)
-        old = self._scroll_top
-        self._scroll_top = max(0, min(max_top, old + lines))
-        return self._scroll_top - old
-
-    def _clamp(self) -> None:
-        content = len(self._text.render(80))
-        self._scroll_top = max(0, min(max(0, content - self._viewport), self._scroll_top))
-
-    def render(self, width: int) -> list[str]:
-        lines = self._text.render(width)
-        self._clamp()
-        visible = lines[self._scroll_top : self._scroll_top + self._viewport]
-        return visible
-
-    def invalidate(self) -> None:
-        self._text.invalidate()
-
-
-class _StdoutTerminal:
-    """StdoutTerminal 的本地别名，避免顶层 import 造成循环。"""
-
-    def __init__(self) -> None:
-        from braid_tui import StdoutTerminal
-
-        self._impl = StdoutTerminal()
-
-    def write(self, data: str) -> None:
-        self._impl.write(data)
-
-    @property
-    def columns(self) -> int:
-        return self._impl.columns
-
-    @property
-    def rows(self) -> int:
-        return self._impl.rows
-
-
-def _stdout_terminal() -> Terminal:
-    return _StdoutTerminal()
+    async def _watch_termination(self) -> None:
+        signum = await self._termination.wait()
+        self._exit_code = self._termination.exit_code
+        if self._turn_task is not None and not self._turn_task.done():
+            await self._session.abort()
+        self.application.exit(result=self._exit_code)
+        # signum 已经记录到 TerminationHandler，这里只负责唤醒收尾。
+        del signum

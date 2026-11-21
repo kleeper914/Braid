@@ -1,0 +1,16 @@
+{
+  "description": "TUI 会话记录端到端：思考块 + 长回答 + 工具调用，用于验证可滚动 transcript 与思考无乱码",
+  "provider": { "seed": 0, "chunk_size": [12, 12] },
+  "script": [
+    {
+      "thinking": "先理解用户要读取文件。\n再决定用 read 工具。\n读取后回答文件内容。",
+      "tool_calls": [
+        { "name": "read", "arguments": { "path": "notes.txt" }, "id": "call_t1" }
+      ]
+    },
+    {
+      "text": "第一行回答。\n第二行回答。\n第三行回答。\n第四行回答。\n第五行回答。\n第六行回答。\n第七行回答。\n第八行回答。\n第九行回答。\n第十行回答。\n第十一行回答。\n第十二行回答。",
+      "stop_reason": "stop"
+    }
+  ]
+}

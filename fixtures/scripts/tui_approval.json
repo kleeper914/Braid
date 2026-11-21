@@ -1,0 +1,15 @@
+{
+  "description": "TUI 权限确认端到端：bash 触发 ask，批准后执行并回显",
+  "provider": { "seed": 0, "chunk_size": [12, 12] },
+  "script": [
+    {
+      "tool_calls": [
+        { "name": "bash", "arguments": { "command": "echo braid-ok" }, "id": "call_b1" }
+      ]
+    },
+    {
+      "text": "命令已执行，输出是 braid-ok。",
+      "stop_reason": "stop"
+    }
+  ]
+}

@@ -24,7 +24,7 @@
 | MCP 客户端 | JSON-RPC 2.0、initialize 握手、tools/list 与 tools/call、超时 / 取消 / 进程组清理；两种传输（本地 stdio 与远程 Streamable HTTP + OAuth）、`tools/list_changed` 动态刷新、配置驱动的命令行接入（`mcp__<服务器>__<工具>`、`/mcp`、`mcp_status`、`braid mcp login`） |
 | 网络工具 | `webfetch` 抓取 URL 并转成文本（每跳重定向重新校验主机、拒绝回环与链路本地地址、TTL + LRU 缓存）；`websearch` 按配置选来源（`bing` 免密钥，`tavily` / `brave` 走各自的 Key）；两者受 `[permission.domains]` 约束，结果包在 `<untrusted-content>` 里 |
 | 安装与自检 | 一键安装脚本把 `braid` 放进 `~/.local/bin`；`braid doctor` 逐项检查 Python、配置版本、凭证来源、沙箱后端、MCP 服务器、会话目录与终端（`--json` 给脚本用）；`braid upgrade` 查包索引、核对 Python 依赖、确认后 `uv tool install`；`braid config init/path/migrate` 管理配置模板与旧版本迁移 |
-| 终端差分渲染 | 最小 TUI 库：行 diff、宽字符测量、光标定位、CSI 2026 同步输出、resize 重排 |
+| 终端界面 | 全屏 TUI：prompt_toolkit 负责布局、按键、补全与浮层，Rich 负责 Markdown、代码高亮、Diff、Panel 与进度条；agent 回合作后台任务，alternate screen、跟随末尾与审批浮层齐备。`braid_tui` 仍作为独立的零依赖差分渲染库提供 |
 
 ## 快速开始
 
@@ -325,7 +325,8 @@ flowchart TD
     AGENT --> LOOP["Agent Loop：请求准备 → 流式响应 → 工具 → 下一回合"]
     LOOP --> MODELS["Models / Provider：注册、凭证、请求归一化、事件协议"]
     SESSION -.-> TREE["会话树 / 工具 / 压缩 / 扩展 / MCP"]
-    TUI["braid_tui：差分渲染"] -.-> CLI
+    TUI["braid_tui：独立差分渲染库"] -.-> CLI
+    UI["Rich + prompt_toolkit：CLI 全屏界面"] -.-> CLI
 ```
 
 依赖是严格单向的：`braid_ai ← braid_agent ← braid_coding_agent ← CLI`。工具依赖 `Operations` 协议而非真实文件系统，SSH 或容器实现可以替换进入。子进程导入边界测试钉住了 `braid_mcp`、`braid_tui` 的独立性。

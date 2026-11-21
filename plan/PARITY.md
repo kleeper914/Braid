@@ -347,7 +347,7 @@
 | 执行边界（原 README 声明"本项目不内置沙箱"） | **已完成（S37）**：`sandbox/` 新增四档模式（`off` / `network-only` / `workspace-write` / `read-only`）。macOS 用 `sandbox-exec` 生成 SBPL（写限于工作区与临时目录、网络只留代理端口），Linux 用 `bwrap`（`--ro-bind / /` + `--bind` 工作区，`network = "deny"` 时 `--unshare-net`）。网络域名白名单由本地 `EgressProxy` 执行，拒绝记录写进 `bash` 结果的 `sandbox.network_denials`。默认 `off`；显式要求内核沙箱而后端探测失败时进程退出码 1（不静默降级）。MCP 服务器不在沙箱内，首次连接需信任确认（`mcp_trust.json`，指纹为 `command + args + cwd`） |
 | git worktree 的上下文文件遮蔽（`findShadowedContextFile`） | 不做：它处理"`git worktree add` 出来的目录重复套用主仓库规则"，需要在提示词组装前解析 `.git` 文件并比对 realpath。当前每个目录只取一份文件、按路径去重，重复的只影响预算不影响正确性 |
 | RPC 的树导航、`switch_session`、`bash`、`export_html`、`get_commands`、扩展 UI | **已完成（S38）**：检查点补了 `undo`、`redo`、`get_diff` 三条命令（上游没有对应能力）。树导航要 runtime host 的多会话管理，`bash`/`get_commands` 分别等 P-61 与 S18 |
-| TUI 的 alt-screen / 鼠标 / 图片协议 / 主题 / overlay / 完整布局引擎 / 3D 彩蛋 | **S20 有意不做**（PLAN 非目标）；最小差分渲染器（方案 A）见 P-78 至 P-82，REPL（S16）仍用行式渲染，接入 braid-tui 属后续工作 |
+| TUI 的 alt-screen / 鼠标 / 图片协议 / 主题 / overlay / 完整布局引擎 / 3D 彩蛋 | alt-screen / 主题 / overlay / 布局引擎 / 审批与提问浮层已由 `--tui` 的 prompt_toolkit `Application` 与 Rich 渲染提供；鼠标 / 图片协议 / 3D 彩蛋仍未做。`braid_tui` 保留为独立发布的差分渲染库，CLI 全屏路径不再导入它 |
 | TUI 的 `tui-alt-screen`、`autocomplete`、`fuzzy`、`wheel-scroll`、`kill-ring` 等增强模块 | S20 非目标（P-81）；`layout.ts` 布局引擎未移植（P-82），视口高度显式传参 |
 
 ## 4. 变更流程

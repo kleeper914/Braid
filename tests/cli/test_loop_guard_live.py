@@ -126,7 +126,7 @@ def test_completion_evidence_follows_a_real_write(workdir: Path) -> None:
         for item in of_type(items, "message_end")
         if isinstance(item["message"], dict)
         and item["message"]["role"] == "user"
-        and "[pi] You changed" in str(item["message"]["content"])
+        and "[braid] You changed" in str(item["message"]["content"])
     ]
     assert len(reminder) == 1, "追问只发一次，且以用户消息的形式进转录"
 

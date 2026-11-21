@@ -1577,7 +1577,7 @@ class AgentSession:
         modified = self._evidence.modified_paths
         listed = ", ".join(modified[:5]) + ("…" if len(modified) > 5 else "")
         return (
-            f"[pi] You changed {len(modified)} file(s) in this run ({listed}) but ran no "
+            f"[braid] You changed {len(modified)} file(s) in this run ({listed}) but ran no "
             "verification command. Before answering, do one of these: run the project's "
             "check (for example `uv run pytest -q`, `npm test`, `make verify`), or state "
             "explicitly that the change is unverified and why you could not check it. "

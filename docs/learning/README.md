@@ -63,6 +63,7 @@
 | 055 | [HTTP 服务与 SDK：让会话被编辑器、Web 前端与其他程序驱动](./055-http-service-and-sdk.md) | S45 | 完成 |
 | 056 | [可观测性与审计：让每次运行回答看到了什么、调用了什么、谁批准了什么、花了多少](./056-observability-and-audit.md) | S46 | 完成 |
 | 057 | [安装自检、版本升级与配置迁移：让一台机器上的 braid 状态可查询](./057-install-doctor-upgrade-and-config-migration.md) | S48 | 完成 |
+| 058 | [TUI 用 Rich + prompt_toolkit 重写：内容块渲染、可响应输入与审批浮层](./058-tui-prompt-toolkit-rewrite.md) | S44 优化 | 完成 |
 
 相关文档：
 

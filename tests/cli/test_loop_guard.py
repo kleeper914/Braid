@@ -209,7 +209,9 @@ def test_unverified_write_is_marked_on_stderr_and_in_the_stream(workdir: Path) -
         for item in of_type(items, "message_end")
         if isinstance(item["message"], dict) and item["message"]["role"] == "user"
     ]
-    assert any("[pi] You changed 1 file(s)" in str(message["content"]) for message in user_messages)
+    assert any(
+        "[braid] You changed 1 file(s)" in str(message["content"]) for message in user_messages
+    )
     assert (workdir / "notes.txt").read_text(encoding="utf-8") == "hello\n"
 
 

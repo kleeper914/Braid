@@ -10,7 +10,24 @@ from dataclasses import fields
 
 import pytest
 
+from braid_agent.tools import AgentToolResult
+from braid_agent.types import (
+    MessageEndEvent,
+    MessageStartEvent,
+    MessageUpdateEvent,
+    ToolExecutionEndEvent,
+)
 from braid_ai import Model, ModelCost
+from braid_ai.types import (
+    AssistantMessage,
+    TextContent,
+    TextDeltaEvent,
+    TextEndEvent,
+    TextStartEvent,
+    ThinkingDeltaEvent,
+    ThinkingEndEvent,
+    UserMessage,
+)
 from braid_coding_agent.modes.tui_model import (
     TuiKeyMap,
     TuiModel,
@@ -19,6 +36,14 @@ from braid_coding_agent.modes.tui_model import (
     parse_tui_command,
 )
 from braid_coding_agent.render.theme import LIGHT_THEME
+from braid_coding_agent.session.agent_session import (
+    AgentSettledEvent,
+    ModelChangedEvent,
+    SummarizationRetryAttemptStartEvent,
+    SummarizationRetryFinishedEvent,
+    SummarizationRetryScheduledEvent,
+    ThinkingLevelChangedEvent,
+)
 from braid_coding_agent.session.plan import PlanState, PlanStep
 
 CWD = "/virtual/workspace"
@@ -129,7 +154,6 @@ def test_thinking_card_rolls_keep_small_tail() -> None:
     m = make_model()
     for i in range(12):
         m.on_thinking(f"思考片段{i}\n")
-    m.on_thinking_end()
     snapshot = m.snapshot()
     activity = snapshot.thinking
     assert activity is not None
@@ -137,6 +161,10 @@ def test_thinking_card_rolls_keep_small_tail() -> None:
     assert len(activity.lines) <= snapshot.thinking_max_lines
     assert any("思考片段11" in line for line in activity.lines)
     assert not any("思考片段0" in line for line in activity.lines)
+    # 思考结束时卡片收起，摘要进入历史。
+    m.on_thinking_end()
+    assert m.snapshot().thinking is None
+    assert any("已折叠" in line for line in m.snapshot().history_lines)
 
 
 def test_thinking_card_starts_on_first_delta() -> None:
@@ -246,3 +274,212 @@ def test_snapshot_is_immutable_value() -> None:
     assert snap.history_lines == ()
     assert snap.tool_cards == ()
     assert snap.thinking is None
+
+
+# ------------------------------------------------------- 事件归约契约（S0 优化）
+
+
+def _user_message(text: str) -> UserMessage:
+    return UserMessage(timestamp=1_760_000_000_000, content=text)
+
+
+def _assistant_message() -> AssistantMessage:
+    return AssistantMessage(timestamp=1_760_000_000_000, content=[TextContent(text="")])
+
+
+def test_user_message_is_written_once_from_event() -> None:
+    """用户消息只由 MessageStartEvent(UserMessage) 写入历史。"""
+    m = make_model()
+    user = _user_message("只写一次")
+    m.handle_event(MessageStartEvent(message=user))
+    m.handle_event(MessageEndEvent(message=user))
+    lines = m.snapshot().history_lines
+    assert sum("▌ 用户" in line for line in lines) == 1
+    assert any("只写一次" in line for line in lines)
+
+
+def test_streaming_answer_exposed_in_snapshot() -> None:
+    """TextDeltaEvent 的增量必须实时进快照，TextEndEvent 提交后清空。"""
+    m = make_model()
+    assistant = _assistant_message()
+    m.handle_event(MessageStartEvent(message=assistant))
+    m.handle_event(
+        MessageUpdateEvent(
+            message=assistant,
+            assistant_message_event=TextStartEvent(content_index=0, partial=assistant),
+        )
+    )
+    m.handle_event(
+        MessageUpdateEvent(
+            message=assistant,
+            assistant_message_event=TextDeltaEvent(
+                content_index=0, delta="实时", partial=assistant
+            ),
+        )
+    )
+    assert "实时" in m.snapshot().streaming_answer
+    m.handle_event(
+        MessageUpdateEvent(
+            message=assistant,
+            assistant_message_event=TextEndEvent(
+                content_index=0, content="实时回答", partial=assistant
+            ),
+        )
+    )
+    assert m.snapshot().streaming_answer == ""
+    assert any("实时回答" in line for line in m.snapshot().history_lines)
+
+
+def test_thinking_card_collapses_on_settled() -> None:
+    """回合结束后思考卡必须收起，摘要留在历史。"""
+    m = make_model()
+    assistant = _assistant_message()
+    m.handle_event(MessageStartEvent(message=assistant))
+    m.handle_event(
+        MessageUpdateEvent(
+            message=assistant,
+            assistant_message_event=ThinkingDeltaEvent(
+                content_index=0, delta="思考片段", partial=assistant
+            ),
+        )
+    )
+    assert m.snapshot().thinking is not None
+    m.handle_event(
+        MessageUpdateEvent(
+            message=assistant,
+            assistant_message_event=ThinkingEndEvent(
+                content_index=0, content="思考片段", partial=assistant
+            ),
+        )
+    )
+    m.handle_event(AgentSettledEvent())
+    assert m.snapshot().thinking is None
+    assert any("已折叠" in line for line in m.snapshot().history_lines)
+
+
+def test_text_start_keeps_uncommitted_answer() -> None:
+    """新的文本块开始前若上一块未提交，不能把累积内容清空。"""
+    m = make_model()
+    assistant = _assistant_message()
+    m.handle_event(MessageStartEvent(message=assistant))
+    m.handle_event(
+        MessageUpdateEvent(
+            message=assistant,
+            assistant_message_event=TextDeltaEvent(
+                content_index=0, delta="前文", partial=assistant
+            ),
+        )
+    )
+    m.handle_event(
+        MessageUpdateEvent(
+            message=assistant,
+            assistant_message_event=TextStartEvent(content_index=1, partial=assistant),
+        )
+    )
+    assert "前文" in m.snapshot().streaming_answer
+
+
+def test_repeated_tool_start_keeps_expanded_state() -> None:
+    """同一 call_id 重复 start 不应丢掉已展开状态。"""
+    m = make_model()
+    m.on_tool_start("call_a", "read", {"path": "a.txt"})
+    m.toggle_tool("call_a")
+    m.on_tool_start("call_a", "read", {"path": "a.txt"})
+    card = next(c for c in m.snapshot().tool_cards if c.call_id == "call_a")
+    assert card.expanded is True
+
+
+def test_tool_end_without_start_is_visible() -> None:
+    """缺 start 的 end 不能静默丢弃，必须给出可见提示。"""
+    m = make_model()
+    m.handle_event(
+        ToolExecutionEndEvent(
+            tool_call_id="orphan",
+            tool_name="bash",
+            result=AgentToolResult(),
+            is_error=False,
+        )
+    )
+    assert any("orphan" in line or "bash" in line for line in m.snapshot().history_lines)
+
+
+def test_model_change_updates_status_immediately() -> None:
+    """ModelChangedEvent 一到状态栏必须显示新模型。"""
+    m = make_model()
+    other = Model(
+        id="other-1",
+        name="other-1",
+        api="faux",
+        provider="other",
+        base_url="http://localhost:0",
+        reasoning=False,
+        input=["text"],
+        cost=ModelCost(),
+        context_window=128_000,
+        max_tokens=4096,
+    )
+    m.handle_event(ModelChangedEvent(model=other))
+    assert "other/other-1" in m.snapshot().status
+
+
+def test_thinking_level_and_summarization_retry_are_visible() -> None:
+    """思考级别变化与摘要重试不能没有界面反馈。"""
+    m = make_model()
+    m.handle_event(ThinkingLevelChangedEvent(level="high", previous="medium"))
+    m.handle_event(
+        SummarizationRetryScheduledEvent(
+            attempt=1, max_attempts=3, delay_ms=500, error_message="超时"
+        )
+    )
+    m.handle_event(SummarizationRetryAttemptStartEvent())
+    m.handle_event(SummarizationRetryFinishedEvent())
+    text = "\n".join(m.snapshot().history_lines)
+    assert "思考" in text
+    assert "摘要" in text or "重试" in text
+
+
+def test_transcript_orders_user_thinking_tools_answer() -> None:
+    """Claude Code 风格：用户、思考、工具、结果、回答按时间顺序进会话记录。"""
+    m = make_model()
+    m.on_user("读一下 notes.txt")
+    m.on_thinking("先看看文件在哪")
+    m.on_tool_start("c1", "read", {"path": "notes.txt"})
+    m.on_tool_end("c1", duration_ms=12, size="64B")
+    m.on_text("文件是空的")
+    m.on_text_end()
+
+    kinds = [entry.kind for entry in m.snapshot().transcript]
+    assert kinds == ["user", "thinking", "tool", "result", "answer"]
+
+
+def test_thinking_text_is_clean_without_ansi() -> None:
+    """思考增量里的 ANSI/控制字符必须被剥掉，避免渲染成乱码。"""
+    m = make_model()
+    m.on_thinking("\x1b[38;2;255;0;0m红色\x1b[0m\x07\x00 正文")
+    snap = m.snapshot()
+    assert all("\x1b" not in line and "\x00" not in line for line in snap.thinking.lines)
+    assert all("\x1b" not in e.text for e in snap.transcript)
+    assert any("红色" in e.text and "正文" in e.text for e in snap.transcript)
+
+
+def test_thinking_keeps_full_text_not_only_tail() -> None:
+    """全文留在会话记录里，思考卡只保留末尾几行，两者不冲突。"""
+    m = make_model()
+    for index in range(12):
+        m.on_thinking(f"思考片段{index}\n")
+    snap = m.snapshot()
+    thinking_text = "".join(e.text for e in snap.transcript if e.kind == "thinking")
+    assert "思考片段0" in thinking_text
+    assert "思考片段11" in thinking_text
+    # 活动卡片仍只留末尾几行
+    assert len(snap.thinking.lines) <= snap.thinking_max_lines
+
+
+def test_streaming_answer_updates_single_transcript_entry() -> None:
+    """流式回答增量合并到同一条 answer，不产生海量碎片行。"""
+    m = make_model()
+    m.on_text("第一段")
+    m.on_text("第二段")
+    answers = [e for e in m.snapshot().transcript if e.kind == "answer"]
+    assert len(answers) == 1
+    assert answers[0].text == "第一段第二段"

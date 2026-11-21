@@ -55,7 +55,7 @@ from braid_coding_agent.session.evidence import is_verification_command
 
 T0 = 1_760_000_000_000
 CHUNK = (4, 4)
-REMINDER = "[pi] You changed"
+REMINDER = "[braid] You changed"
 
 PATH_SCHEMA: dict[str, JsonValue] = {
     "type": "object",
