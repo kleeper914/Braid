@@ -158,9 +158,9 @@ SPECS: tuple[CommandSpec, ...] = (
         "插件安装与启停尚未实现；当前版本通过 --extension 装载 Python 扩展",
     ),
     CommandSpec(
-        "permissions",
-        "/permissions [reset]",
-        "查看权限模式、最近判定与批准记录；reset 清空本会话批准",
+        "permission",
+        "/permission [子命令]",
+        "查看或管理权限模式、规则与本会话批准；/permissions 是别名",
         True,
     ),
     CommandSpec("sandbox", "/sandbox", "查看沙箱模式、后端、网络策略与最近的拒绝记录"),
@@ -183,6 +183,7 @@ ALIASES: dict[str, str] = {
     "exit": "quit",
     "new": "clear",
     "ctx": "context",
+    "permissions": "permission",
 }
 
 

@@ -1,0 +1,17 @@
+{
+  "description": "S51 权限命令：单条 bash 调用，用于验证运行时规则与项目信任",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_echo",
+          "name": "bash",
+          "arguments": { "command": "echo S51-PERMISSION-OK" }
+        }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "执行完成。", "stop_reason": "stop" }
+  ]
+}

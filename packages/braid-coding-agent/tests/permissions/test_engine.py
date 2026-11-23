@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -25,6 +27,7 @@ from braid_coding_agent.permissions.engine import (
     build_request,
     evaluate_rules,
 )
+from braid_coding_agent.permissions.store import PermissionStore
 
 CWD = "/workspace/project"
 
@@ -358,3 +361,68 @@ def test_set_mode_rejects_unknown_mode() -> None:
     with pytest.raises(ValueError):
         engine.set_mode("yolo")  # type: ignore[arg-type]
     assert engine.settings.mode == "full"
+
+
+async def test_project_approval_writes_an_exact_rule(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".braid").mkdir(parents=True)
+    (repo / ".braid" / "config.toml").write_text("[permission]\n", encoding="utf-8")
+    store = PermissionStore(agent_dir=tmp_path / "agent", cwd=str(repo))
+    store.remember_project()
+    asked: list[PermissionPrompt] = []
+
+    async def approval(prompt: PermissionPrompt, signal: CancelToken | None) -> ApprovalAnswer:
+        del signal
+        asked.append(prompt)
+        return ApprovalAnswer(scope="project")
+
+    engine = PermissionEngine(
+        settings=rules(
+            mode="accept-edits",
+            default="ask",
+            project_trusted=True,
+            bash=MappingProxyType({"*": "ask"}),
+        ),
+        cwd=str(repo),
+        approval=approval,
+        store=store,
+    )
+
+    decision = await engine.authorize("bash", "call_1", {"command": "echo hi"})
+
+    assert decision.action == "allow"
+    assert decision.scope == "project"
+    assert "project" in asked[0].options
+    assert asked[0].proposal is not None
+    loaded = store.load_project(trusted=True)
+    assert [(rule.pattern, rule.effect) for rule in loaded.rules] == [("echo hi", "allow")]
+
+
+async def test_untrusted_project_does_not_offer_persistence(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    store = PermissionStore(agent_dir=tmp_path / "agent", cwd=str(repo))
+    asked: list[PermissionPrompt] = []
+
+    async def approval(prompt: PermissionPrompt, signal: CancelToken | None) -> ApprovalAnswer:
+        del signal
+        asked.append(prompt)
+        return ApprovalAnswer(scope="project")
+
+    engine = PermissionEngine(
+        settings=rules(
+            mode="accept-edits",
+            default="ask",
+            project_trusted=False,
+            bash=MappingProxyType({"*": "ask"}),
+        ),
+        cwd=str(repo),
+        approval=approval,
+        store=store,
+    )
+
+    decision = await engine.authorize("bash", "call_1", {"command": "echo hi"})
+
+    assert "project" not in asked[0].options
+    assert decision.action == "deny"
+    assert "尚未信任" in decision.reason

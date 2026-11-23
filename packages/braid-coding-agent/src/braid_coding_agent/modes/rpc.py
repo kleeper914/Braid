@@ -730,7 +730,15 @@ class RpcServer:
                 "reason": prompt.reason,
                 "rule": prompt.rule,
                 "mode": prompt.mode,
-                "options": list(APPROVAL_SCOPES),
+                "options": list(prompt.options),
+                "proposal": (
+                    None
+                    if prompt.proposal is None
+                    else {
+                        "table": prompt.proposal.table,
+                        "pattern": prompt.proposal.pattern,
+                    }
+                ),
             }
         )
         try:

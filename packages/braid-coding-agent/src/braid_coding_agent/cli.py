@@ -36,6 +36,7 @@ braid [options] [--] [@files...] [message...]
   --mcp NAME                   只启用指定的 MCP 服务器（配置文件里定义），可重复
   --no-mcp                     不连接任何 MCP 服务器
   --trust-mcp                  信任全部 MCP 服务器，跳过首次连接的风险确认
+  --trust-project              信任当前项目的权限配置（写入项目信任记录）
   --refresh-models             拉取 discover 端点的最新模型清单并写入缓存
   --theme auto|light|dark  界面主题（默认 auto：按终端背景探测；NO_COLOR 或非 TTY 输出纯文本）
   --log-format text|json       结构化日志格式（默认 text；日志走 stderr）
@@ -317,6 +318,10 @@ from braid_coding_agent.permissions.engine import (
     ApprovalHandler,
     PermissionMode,
 )
+from braid_coding_agent.permissions.store import (
+    PermissionStore,
+    PermissionStoreError,
+)
 from braid_coding_agent.prompt import InstructionFileError, ProjectContext, strip_bom
 from braid_coding_agent.questions import QuestionHandler
 from braid_coding_agent.render.stream import RenderStyle, StreamRenderer
@@ -391,6 +396,7 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
   --mcp NAME               只启用指定的 MCP 服务器（配置文件里定义），可重复
   --no-mcp                 不连接任何 MCP 服务器
   --trust-mcp              信任全部 MCP 服务器，跳过首次连接的风险确认
+  --trust-project          信任当前项目的权限配置（写入项目信任记录）
   --refresh-models         拉取 discover 端点的最新模型清单并写入缓存
   --cwd PATH               工作目录（默认当前目录）
   --no-context-files       不加载 AGENTS.md / CLAUDE.md（别名 -nc、--no-project-context）
@@ -509,6 +515,7 @@ class CliArgs:
     mcp: list[str] = field(default_factory=list[str])
     no_mcp: bool = False
     trust_mcp: bool = False
+    trust_project: bool = False
     refresh_models: bool = False
     cwd: str | None = None
     no_context_files: bool = False
@@ -727,6 +734,8 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
             args.no_mcp = True
         elif arg == "--trust-mcp":
             args.trust_mcp = True
+        elif arg == "--trust-project":
+            args.trust_project = True
         elif arg == "--refresh-models":
             args.refresh_models = True
         elif arg == "--cwd":
@@ -1453,11 +1462,19 @@ async def run_cli(argv: Sequence[str]) -> int:
 
     # ---- 配置：内置默认值 + 全局 + 项目 + --config + 环境变量，在这里一次定稿。
     # 配置写错在装配之前停下：一条写错的 base_url 不该等到第一次提问才变成 404。
+    # --trust-project 既是本次运行的信任，也写入项目信任记录；写不进去时只在
+    # stderr 说明，本次仍按显式信任运行。
+    if args.trust_project:
+        try:
+            PermissionStore(agent_dir=_agent_dir(), cwd=cwd).remember_project()
+        except PermissionStoreError as exc:
+            print(f"{APP_NAME}: 无法写入项目信任记录：{exc}", file=sys.stderr)
     try:
         config = load_config(
             agent_dir=_agent_dir(),
             cwd=cwd,
             extra_files=tuple(Path(value) for value in args.configs),
+            trust_project=args.trust_project,
         )
     except ConfigError as exc:
         raise CliError(str(exc)) from exc

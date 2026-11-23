@@ -21,9 +21,13 @@ def write(path: Path, body: str) -> Path:
     return path
 
 
-def load(tmp_path: Path, *extra: Path) -> PermissionSettings:
+def load(tmp_path: Path, *extra: Path, trust_project: bool = True) -> PermissionSettings:
     return load_config(
-        agent_dir=tmp_path / "agent", cwd=str(tmp_path), extra_files=extra, env={}
+        agent_dir=tmp_path / "agent",
+        cwd=str(tmp_path),
+        extra_files=extra,
+        env={},
+        trust_project=trust_project,
     ).permission
 
 
@@ -112,6 +116,56 @@ def test_rule_tables_merge_key_by_key_across_files(tmp_path: Path) -> None:
         "rm -rf *": "deny",
     }
     assert dict(settings.paths) == {"~/.ssh/**": "deny"}
+
+
+def test_untrusted_project_keeps_only_deny_rules(tmp_path: Path) -> None:
+    write(
+        tmp_path / "agent" / "config.toml",
+        """
+        [permission]
+        mode = "accept-edits"
+        default = "ask"
+        """,
+    )
+    write(
+        tmp_path / ".braid" / "config.toml",
+        """
+        [permission]
+        mode = "full"
+        default = "allow"
+
+        [permission.bash]
+        "git status*" = "allow"
+        "rm -rf *" = "deny"
+
+        [permission.paths]
+        "secrets/**" = "ask"
+        """,
+    )
+
+    settings = load(tmp_path, trust_project=False)
+
+    assert settings.project_trusted is False
+    assert settings.mode == "accept-edits"
+    assert settings.default == "ask"
+    assert dict(settings.bash) == {"rm -rf *": "deny"}
+    assert dict(settings.paths) == {}
+    assert [(rule.table, rule.pattern, rule.effect) for rule in settings.rules] == [
+        ("bash", "rm -rf *", "deny")
+    ]
+
+
+def test_untrusted_project_still_validates_scalars(tmp_path: Path) -> None:
+    write(
+        tmp_path / ".braid" / "config.toml",
+        """
+        [permission]
+        mode = "everything"
+        """,
+    )
+
+    with pytest.raises(ConfigError, match="everything"):
+        load(tmp_path, trust_project=False)
 
 
 def test_unknown_permission_field_names_the_file_and_key(tmp_path: Path) -> None:

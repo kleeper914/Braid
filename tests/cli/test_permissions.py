@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HELLO = ROOT / "fixtures" / "scripts" / "hello.json"
 PERMISSION_TOOLS = ROOT / "fixtures" / "scripts" / "s36_permissions.json"
 APPROVAL = ROOT / "fixtures" / "scripts" / "s36_approval.json"
+PERMISSION_ECHO = ROOT / "fixtures" / "scripts" / "s51_permission_echo.json"
 
 SECRET = "S36-SECRET-CANARY"
 
@@ -298,6 +299,115 @@ def test_permissions_command_reports_the_active_mode() -> None:
         assert result.returncode == 0, result.stderr
         assert "权限" in result.stdout
         assert "read-only" in result.stdout
+
+
+def test_permission_mode_command_switches_before_the_next_turn() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        project, home, sessions = root / "project", root / "home", root / "sessions"
+        prepare(project)
+
+        result = run_cli(
+            "--repl",
+            "--model",
+            "faux/faux-1",
+            "--script",
+            str(PERMISSION_TOOLS),
+            "--cwd",
+            str(project),
+            "--session-dir",
+            str(sessions),
+            stdin="/permission mode read-only\n做一个测试\n/quit\n",
+            home=home,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert "权限模式已切换" in result.stdout
+        assert "read-only" in result.stdout
+        assert not (project / "out.txt").exists()
+        assert (project / "s36_canary_dir" / "keep.txt").exists()
+
+
+def test_permission_allow_command_applies_to_the_next_turn() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        project, home, sessions = root / "project", root / "home", root / "sessions"
+        prepare(project)
+
+        result = run_cli(
+            "--repl",
+            "--permission-mode",
+            "accept-edits",
+            "--model",
+            "faux/faux-1",
+            "--script",
+            str(PERMISSION_ECHO),
+            "--cwd",
+            str(project),
+            "--session-dir",
+            str(sessions),
+            stdin='/permission allow bash "echo S51-PERMISSION-OK"\n执行\n/permission\n/quit\n',
+            home=home,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert "已添加会话规则" in result.stdout
+        results = tool_results(sessions)
+        assert any("S51-PERMISSION-OK" in json.dumps(item, ensure_ascii=False) for item in results)
+
+
+def test_trust_project_enables_project_permission_rules() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        project, home, sessions = root / "project", root / "home", root / "sessions"
+        prepare(project)
+        write(
+            project / ".braid" / "config.toml",
+            '[permission.bash]\n"echo S51-PERMISSION-OK" = "allow"\n',
+        )
+
+        untrusted = run_cli(
+            "--mode",
+            "json",
+            "hi",
+            "--permission-mode",
+            "accept-edits",
+            "--model",
+            "faux/faux-1",
+            "--script",
+            str(PERMISSION_ECHO),
+            "--cwd",
+            str(project),
+            "--session-dir",
+            str(sessions),
+            home=home,
+        )
+        assert untrusted.returncode == 0, untrusted.stderr
+        untrusted_end = tool_ends(untrusted)["call_echo"]
+        assert untrusted_end["isError"] is True
+        assert "S51-PERMISSION-OK" not in json.dumps(untrusted_end["result"], ensure_ascii=False)
+
+        trusted = run_cli(
+            "--mode",
+            "json",
+            "hi",
+            "--permission-mode",
+            "accept-edits",
+            "--trust-project",
+            "--model",
+            "faux/faux-1",
+            "--script",
+            str(PERMISSION_ECHO),
+            "--cwd",
+            str(project),
+            "--session-dir",
+            str(sessions),
+            home=home,
+        )
+        assert trusted.returncode == 0, trusted.stderr
+        trusted_end = tool_ends(trusted)["call_echo"]
+        assert trusted_end["isError"] is False
+        assert "S51-PERMISSION-OK" in json.dumps(trusted_end["result"], ensure_ascii=False)
 
 
 def test_rpc_permission_request_and_response(monkeypatch: Any) -> None:

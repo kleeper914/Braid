@@ -134,6 +134,11 @@ cost_cache_read = 0.003
 最具体的那一组里 deny 优先于 ask、ask 优先于 allow，见
 :mod:`braid_coding_agent.permissions.engine`。
 
+运行时规则写在 ``~/.braid/permissions.toml`` 与 ``<cwd>/.braid/permissions.local.toml``；
+项目信任记录在 ``~/.braid/permission_trust.json``。未信任项目的权限配置只保留 deny
+规则，``mode`` 与 ``default`` 沿用全局设置。信任指纹只覆盖项目 ``config.toml``：
+运行时写入 ``permissions.local.toml`` 是用户的显式动作，不该让项目退出信任。
+
 ``[sandbox]`` 是另一条轴：权限回答"要不要问用户"，沙箱回答"放行之后最多能做到什么"。
 默认 ``mode = "off"``——沙箱要求系统提供可用的后端（macOS 的 ``sandbox-exec``、
 Linux 的 ``bwrap``），"开箱就起不来"不该是默认体验。显式开启后，后端探测失败会让
@@ -200,7 +205,7 @@ from __future__ import annotations
 import os
 import tomllib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, cast
@@ -258,6 +263,13 @@ from braid_coding_agent.permissions.engine import (
     PermissionAction,
     PermissionMode,
     PermissionSettings,
+)
+from braid_coding_agent.permissions.model import RuleScope, RuleTable, ScopedRule
+from braid_coding_agent.permissions.store import (
+    PermissionStore,
+    PermissionStoreError,
+    RuleFile,
+    load_rule_file,
 )
 from braid_coding_agent.sandbox.policy import (
     BACKEND_NAMES,
@@ -424,7 +436,7 @@ _WEB_KEYS = frozenset(
 _PERMISSION_KEYS = frozenset(
     {"default", "mode", "approval_timeout_seconds", "tools", "bash", "paths", "domains"}
 )
-_PERMISSION_RULE_TABLES: tuple[str, ...] = ("tools", "bash", "paths", "domains")
+_PERMISSION_RULE_TABLES: tuple[RuleTable, ...] = ("tools", "bash", "paths", "domains")
 #: ``[lsp.<name>]`` 的字段。``command`` 与 ``extensions`` 是数组，整体替换。
 _LSP_KEYS = frozenset(
     {
@@ -684,22 +696,28 @@ def load_config(
     cwd: str,
     extra_files: Sequence[Path] = (),
     env: Mapping[str, str] | None = None,
+    trust_project: bool = False,
 ) -> AgentConfig:
-    """按"内置默认值 → 全局 → 项目 → ``--config`` → 环境变量"的顺序合成配置。
+    """按"内置默认值 → 全局 → 全局运行时规则 → 项目 → 项目运行时规则 → ``--config``
+    → 环境变量"的顺序合成配置。
 
     :param agent_dir: 全局配置目录（通常是 ``~/.braid``）。
     :param cwd: 工作目录，项目配置在它的 ``.braid/`` 下。
     :param extra_files: ``--config`` 给出的文件，按给出顺序读取，后者覆盖前者。
         这些文件是显式指定的，不存在时报错；全局与项目配置不存在属于正常情况。
     :param env: 环境变量表，缺省读 ``os.environ``。测试注入一个普通 dict 即可离线驱动。
+    :param trust_project: 本次运行信任当前项目。未信任项目的权限配置只取 deny 规则，
+        模式与默认动作沿用全局设置。
     :raises ConfigError: 文件读不出来、不是合法 TOML、字段非法或必填项缺失。
     """
+    store = PermissionStore(agent_dir=agent_dir, cwd=cwd)
+    project_trusted = trust_project or store.is_project_trusted()
     providers: dict[str, _ProviderDraft] = _builtin_providers()
     models: dict[tuple[str, str], _ModelDraft] = _builtin_models()
     defaults = _Defaults()
     retry = RetrySettings()
     compaction = CompactionSettings()
-    permission = PermissionSettings()
+    permission = PermissionSettings(project_trusted=project_trusted)
     sandbox = SandboxSettings()
     checkpoint = CheckpointSettings()
     subagents = SubagentSettings()
@@ -727,11 +745,25 @@ def load_config(
         )
 
     explicit = {str(path.expanduser()) for path in extra_files}
-    for path in (
-        agent_dir / CONFIG_FILE_NAME,
-        Path(cwd) / PROJECT_CONFIG_DIR / CONFIG_FILE_NAME,
-        *(path.expanduser() for path in extra_files),
-    ):
+    project_config = Path(cwd) / PROJECT_CONFIG_DIR / CONFIG_FILE_NAME
+    layers: list[tuple[Path, RuleScope, bool, str]] = [
+        (agent_dir / CONFIG_FILE_NAME, "global", True, "config"),
+        (store.global_path, "global", True, "rules"),
+        (project_config, "project", project_trusted, "config"),
+        (store.project_path, "project", project_trusted, "rules"),
+    ]
+    layers.extend((path.expanduser(), "global", True, "config") for path in extra_files)
+
+    for path, scope, trusted, kind in layers:
+        if kind == "rules":
+            try:
+                rule_file = load_rule_file(path, scope=scope, source=str(path), trusted=trusted)
+            except PermissionStoreError as exc:
+                raise ConfigError(str(exc)) from exc
+            if path.is_file():
+                sources.append(str(path))
+            permission = _merge_rule_file(permission, rule_file)
+            continue
         document, migrated = _read_document(path, required=str(path) in explicit)
         if document is None:
             continue
@@ -764,6 +796,9 @@ def load_config(
             formatting=formatting,
             instructions=instructions,
             observability=observability,
+            permission_trusted=trusted,
+            permission_scope=scope,
+            permission_source=str(path),
         )
         sources.append(str(path))
 
@@ -1041,6 +1076,9 @@ def _merge_document(
     formatting: _FormatDraft,
     instructions: list[str],
     observability: ObservabilitySettings,
+    permission_trusted: bool = True,
+    permission_scope: RuleScope = "global",
+    permission_source: str = "",
 ) -> tuple[
     RetrySettings,
     CompactionSettings,
@@ -1104,7 +1142,14 @@ def _merge_document(
     return (
         _merge_retry(document, where=where, retry=retry),
         _merge_compaction(document, where=where, compaction=compaction),
-        _merge_permission(document, where=where, permission=permission),
+        _merge_permission(
+            document,
+            where=where,
+            permission=permission,
+            trusted=permission_trusted,
+            scope=permission_scope,
+            source=permission_source,
+        ),
         _merge_sandbox(document, where=where, sandbox=sandbox),
         _merge_checkpoint(document, where=where, checkpoint=checkpoint),
         _merge_subagents(document, where=where, subagents=subagents),
@@ -1525,9 +1570,19 @@ def _merge_sandbox(
 
 
 def _merge_permission(
-    document: Mapping[str, JsonValue], *, where: str, permission: PermissionSettings
+    document: Mapping[str, JsonValue],
+    *,
+    where: str,
+    permission: PermissionSettings,
+    trusted: bool = True,
+    scope: RuleScope = "global",
+    source: str = "",
 ) -> PermissionSettings:
-    """``[permission]`` 的标量与三张规则表；规则表按键合并，不整体替换。"""
+    """``[permission]`` 的标量与三张规则表；规则表按键合并，不整体替换。
+
+    ``trusted=False`` 时只接受 deny 规则，``default``、``mode`` 与超时沿用已有值：
+    未信任的项目不能放宽权限。
+    """
     raw = document.get("permission", {})
     if not isinstance(raw, dict):
         raise ConfigError(f"{where}: permission 必须是一个表")
@@ -1542,20 +1597,27 @@ def _merge_permission(
     mode = permission.mode
     timeout = permission.approval_timeout_seconds
     if "default" in raw:
-        default = _as_permission_action(raw["default"], where=f"{spot}.default")
+        parsed_default = _as_permission_action(raw["default"], where=f"{spot}.default")
+        if trusted:
+            default = parsed_default
     if "mode" in raw:
-        mode = _as_permission_mode(raw["mode"], where=f"{spot}.mode")
+        parsed_mode = _as_permission_mode(raw["mode"], where=f"{spot}.mode")
+        if trusted:
+            mode = parsed_mode
     if "approval_timeout_seconds" in raw:
-        timeout = _as_positive_float(
+        parsed_timeout = _as_positive_float(
             raw["approval_timeout_seconds"], where=f"{spot}.approval_timeout_seconds"
         )
+        if trusted:
+            timeout = parsed_timeout
 
-    tables: dict[str, dict[str, PermissionAction]] = {
+    tables: dict[RuleTable, dict[str, PermissionAction]] = {
         "tools": dict(permission.tools),
         "bash": dict(permission.bash),
         "paths": dict(permission.paths),
         "domains": dict(permission.domains),
     }
+    new_rules: list[ScopedRule] = []
     for table in _PERMISSION_RULE_TABLES:
         value = raw.get(table)
         if value is None:
@@ -1565,7 +1627,11 @@ def _merge_permission(
         for key, action in value.items():
             if not key:
                 raise ConfigError(f"{spot}.{table}: 规则的模式不能为空")
-            tables[table][key] = _as_permission_action(action, where=f"{spot}.{table}.{key}")
+            effect = _as_permission_action(action, where=f"{spot}.{table}.{key}")
+            if not trusted and effect != "deny":
+                continue
+            tables[table][key] = effect
+            new_rules.append(ScopedRule(table, key, effect, scope, source))
     return PermissionSettings(
         default=default,
         mode=mode,
@@ -1574,7 +1640,34 @@ def _merge_permission(
         bash=MappingProxyType(tables["bash"]),
         paths=MappingProxyType(tables["paths"]),
         domains=MappingProxyType(tables["domains"]),
+        rules=_replace_rules(permission.rules, new_rules),
+        project_trusted=permission.project_trusted,
     )
+
+
+def _merge_rule_file(settings: PermissionSettings, rule_file: RuleFile) -> PermissionSettings:
+    """把一份运行时规则文件并进设置。文件没有 ``mode`` 时保留已有模式。"""
+    mode = rule_file.mode if rule_file.mode is not None else settings.mode
+    return replace(
+        settings,
+        mode=mode,
+        rules=_replace_rules(settings.rules, rule_file.rules),
+    )
+
+
+def _replace_rules(
+    existing: tuple[ScopedRule, ...], incoming: Sequence[ScopedRule]
+) -> tuple[ScopedRule, ...]:
+    """同一 ``(table, pattern, scope)`` 只保留最后一条。"""
+    merged = list(existing)
+    for rule in incoming:
+        merged = [
+            item
+            for item in merged
+            if (item.table, item.pattern, item.scope) != (rule.table, rule.pattern, rule.scope)
+        ]
+        merged.append(rule)
+    return tuple(merged)
 
 
 def _merge_compaction(
@@ -1886,9 +1979,12 @@ def replace_compaction(
 
 
 def replace_permission(
-    settings: PermissionSettings, *, mode: PermissionMode | None = None
+    settings: PermissionSettings,
+    *,
+    mode: PermissionMode | None = None,
+    project_trusted: bool | None = None,
 ) -> PermissionSettings:
-    """按字段替换权限设置。``--permission-mode`` 只改模式，规则表保持不动。"""
+    """按字段替换权限设置。``--permission-mode`` 只改模式，规则保持不动。"""
     return PermissionSettings(
         default=settings.default,
         mode=settings.mode if mode is None else mode,
@@ -1897,6 +1993,8 @@ def replace_permission(
         bash=settings.bash,
         paths=settings.paths,
         domains=settings.domains,
+        rules=settings.rules,
+        project_trusted=(settings.project_trusted if project_trusted is None else project_trusted),
     )
 
 

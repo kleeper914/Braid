@@ -202,10 +202,10 @@ async def test_permissions_command_reports_the_mode(workdir: Path) -> None:
 
     assert await repl.run() == 0
     output = out.getvalue()
-    assert "运行模式 read-only" in output
+    assert "权限模式 read-only" in output
     assert "规则" in output
-    assert "已清空本会话批准记录" in output
-    assert "只接受 reset" in output
+    assert "已清空本会话批准" in output
+    assert "未知子命令 nonsense" in output
 
 
 async def test_permissions_command_without_an_engine_says_so(workdir: Path) -> None:

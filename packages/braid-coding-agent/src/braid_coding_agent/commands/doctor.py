@@ -160,16 +160,42 @@ def check_python(version: tuple[int, int, int], executable: str) -> Check:
 
 
 def check_entry(environment: Environment) -> Check:
-    """``braid`` 在不在 ``PATH`` 上。开发环境的 ``uv run`` 不在，属于提醒。"""
+    """``braid`` 在不在 ``PATH`` 上，以及它是不是当前这份安装。
+
+    已安装包被另一份 braid 遮住时，用户敲的 ``braid`` 跑的不是升级后的代码。
+    这类影子安装多半来自临时目录：安装验证把 ``UV_TOOL_BIN_DIR`` 指到临时目录，
+    ``uv tool update-shell`` 又把它写进了 shell 配置。只报路径不够，必须指出
+    两者不是同一个文件。
+    """
     found = shutil.which("braid", path=environment.env.get("PATH", ""))
-    if found is not None:
-        return Check("入口", "ok", found)
-    return Check(
-        "入口",
-        "warn",
-        "当前 PATH 上找不到 braid 命令",
-        "安装后重开终端；仍不行就运行 uv tool update-shell，或把 ~/.local/bin 加入 PATH",
-    )
+    if found is None:
+        return Check(
+            "入口",
+            "warn",
+            "当前 PATH 上找不到 braid 命令",
+            "安装后重开终端；仍不行就运行 uv tool update-shell，或把 ~/.local/bin 加入 PATH",
+        )
+    kind, _ = installation_kind()
+    expected = _installed_entry()
+    # 源码安装时 PATH 上的 braid 本来就可能来自别处，不做影子判断。
+    if kind == "installed" and expected is not None and Path(found).resolve() != expected:
+        return Check(
+            "入口",
+            "warn",
+            f"PATH 上的 braid 不是当前安装：{found}（当前安装的入口是 {expected}）",
+            "旧安装会遮住新版本：从 shell 配置里删掉它的目录，或卸载旧安装后重开终端",
+        )
+    return Check("入口", "ok", found)
+
+
+def _installed_entry() -> Path | None:
+    """当前解释器所在环境的 ``braid`` 启动器；不存在时返回 ``None``。"""
+    directory = Path(sys.executable).parent
+    for name in ("braid", "braid.exe"):
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
 
 
 def installation_kind() -> tuple[str, Path]:

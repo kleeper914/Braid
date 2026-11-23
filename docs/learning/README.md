@@ -64,6 +64,8 @@
 | 056 | [可观测性与审计：让每次运行回答看到了什么、调用了什么、谁批准了什么、花了多少](./056-observability-and-audit.md) | S46 | 完成 |
 | 057 | [安装自检、版本升级与配置迁移：让一台机器上的 braid 状态可查询](./057-install-doctor-upgrade-and-config-migration.md) | S48 | 完成 |
 | 058 | [TUI 用 Rich + prompt_toolkit 重写：内容块渲染、可响应输入与审批浮层](./058-tui-prompt-toolkit-rewrite.md) | S44 优化 | 完成 |
+| 059 | [权限命令与规则分层：把 `/permission` 接成可持久化的规则系统](./059-permission-command-and-rule-sources.md) | S51 | 完成 |
+| 060 | [PATH 上的旧 braid 遮住了新安装：临时目录被写进 shell 配置](./060-install-path-shadowing.md) | 安装修复 | 完成 |
 
 相关文档：
 
@@ -289,6 +291,13 @@
   `uv tool` 安装、真实升级（`Installed 1 executable`）、对真实索引的 404 处置与两次
   真实端点请求。改 `config_files.py` 的迁移表、`commands/doctor.py` 的检查项、
   `commands/upgrade.py` 的索引查询或 `installation_kind()` 的判据之前先读 §2 与 §3。
+- `059` 的 §2 记录**规则胜负为什么分两层**：同一维度内按具体度，维度之间按严重程度。
+  只按具体度全局排序会让 `tools: bash = deny` 被一条更具体的命令 allow 放行，也会让
+  复合命令里一段 deny 被另一段 allow 压住。§3 是复合命令分段、绝对路径 basename 与
+  符号链接真实路径的处理；§4 是运行时规则文件、项目信任指纹与 `project` 批准作用域；
+  §5 是行为变化与已知边界。改 `permissions/evaluate.py` 的维度合并、
+  `permissions/matching.py` 的分段、`permissions/store.py` 的信任指纹或
+  `/permission` 的命令语法之前先读 §2 与 §4。
 
 ## 阅读顺序
 

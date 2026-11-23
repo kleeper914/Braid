@@ -46,6 +46,11 @@ from braid_ai.cancel import CancelToken
 from braid_coding_agent import __version__
 from braid_coding_agent.checkpoint.git import GitError
 from braid_coding_agent.checkpoint.store import CheckpointError
+from braid_coding_agent.permissions.command import (
+    PermissionCommandError,
+    execute_permission_command,
+    parse_permission_command,
+)
 from braid_coding_agent.permissions.engine import ApprovalAnswer, PermissionPrompt
 from braid_coding_agent.questions import QuestionAnswer, QuestionRequest
 from braid_coding_agent.render.theme import LIGHT_THEME, Theme
@@ -77,10 +82,11 @@ from .tui_style import build_style
 
 __all__ = ["CompletionView", "Tui", "TuiOptions"]
 
-#: 审批三档的中文标签，顺序与 ``APPROVAL_SCOPES`` 一致。
+#: 审批各档的中文标签。``project`` 只在引擎允许写入项目规则时出现。
 _APPROVAL_LABELS: dict[str, str] = {
     "once": "允许一次",
     "session": "本会话内允许",
+    "project": "写入项目规则并允许",
     "deny": "拒绝",
 }
 
@@ -99,6 +105,7 @@ _HELP_MARKDOWN = """\
 | `/diff` | 本次会话的文件改动（带语法高亮） |
 | `/plan` | 当前任务计划 |
 | `/status` | 模型、上下文、费用与权限 |
+| `/permission [子命令]` | 查看或管理权限模式、规则与项目信任 |
 | `/clear` | 开始一个新会话 |
 | `/quit` | 退出 |
 
@@ -511,17 +518,20 @@ class Tui:
             pending = self._approval
             request = pending.prompt.request
             target = ", ".join(request.paths) or request.command or request.host or "（无目标）"
+            lines = [
+                f"工具 {request.tool_name}：{pending.prompt.reason}",
+                f"命中规则 {pending.prompt.rule}",
+                f"目标 {target}",
+            ]
+            if pending.prompt.proposal is not None:
+                lines.append(f"写入项目规则：{pending.prompt.proposal.describe()} = allow")
             return PromptView(
                 kind="approval",
                 title="权限请求",
-                lines=(
-                    f"工具 {request.tool_name}：{pending.prompt.reason}",
-                    f"命中规则 {pending.prompt.rule}",
-                    f"目标 {target}",
-                ),
+                lines=tuple(lines),
                 options=tuple(_APPROVAL_LABELS.get(scope, scope) for scope in pending.options),
                 selected=pending.selected,
-                hint="↑↓ 选择 · Enter 确认 · y 允许一次 / s 本会话 / n 拒绝 · Esc 拒绝",
+                hint="↑↓ 选择 · Enter 确认 · y 一次 / s 本会话 / p 项目规则 / n 拒绝 · Esc 拒绝",
             )
         if self._question is not None:
             pending = self._question
@@ -942,6 +952,8 @@ class Tui:
             scope = "deny"
         elif spec in ("s", "session"):
             scope = "session"
+        elif spec in ("p", "project") and "project" in pending.options:
+            scope = "project"
         elif spec in ("y", "yes"):
             scope = pending.options[pending.selected] if pending.options else "once"
         else:
@@ -1058,6 +1070,8 @@ class Tui:
         elif name in ("status", "context"):
             self._refresh_status()
             self._model.on_markdown(self._status_markdown())
+        elif name == "permission":
+            self._run_permission_command(command.args)
         elif name == "clear":
             await self._clear_session()
         elif name == "resume":
@@ -1067,6 +1081,25 @@ class Tui:
         else:
             self._model.on_notice(f"未知命令：/{name}")
         self._invalidate()
+
+    def _run_permission_command(self, args: str) -> None:
+        engine = self._session.permission_engine
+        if engine is None:
+            self._model.on_notice("本次运行没有装配权限引擎", role="err")
+            return
+        try:
+            parsed = parse_permission_command(args)
+        except PermissionCommandError as exc:
+            self._model.on_notice(str(exc), role="err")
+            return
+        result = execute_permission_command(parsed, engine)
+        for role, text in result.lines:
+            if role == "error":
+                self._model.on_notice(text, role="err")
+            elif role == "dim":
+                self._model.on_notice(text, role="muted")
+            else:
+                self._model.on_notice(text)
 
     def _status_markdown(self) -> str:
         status = self._session.context_status()

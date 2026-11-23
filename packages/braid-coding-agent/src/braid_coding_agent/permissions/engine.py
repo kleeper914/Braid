@@ -1,177 +1,73 @@
-"""在工具执行之前把一次调用折成 allow / ask / deny。
+"""工具执行前的权限运行时：规则集合、批准通道、会话记忆与最近判定。
 
-判定分两层：:func:`evaluate_rules` 是纯函数，只读规则与运行模式；
-:class:`PermissionEngine` 才负责交互批准、会话记忆与决策留痕。
+判定本身在 :mod:`braid_coding_agent.permissions.evaluate`，本模块只负责：
 
-## 规则的胜负顺序
+- 把配置与运行时规则合成一份不可变的 ``RuleSet``；
+- 在工具执行前调用纯判定；
+- 需要询问时等待批准通道，把 ``once`` / ``session`` / ``project`` / ``deny``
+  折成允许或拒绝；
+- 把最近的判定留给 ``/permission`` 展示。
 
-所有命中规则按"具体度"排队，字面字符越多的规则越具体。取最具体的那一组，
-组内按 deny > ask > allow 取最严，因此 ``rm -rf * = deny`` 能压住 ``* = ask``，
-而用户写一条更具体的 ``rm -rf build = allow`` 又能覆盖内置拒绝。
-``default`` 的具体度固定为 -1，只在没有别的规则命中时生效。
+## 批准的作用域
 
-## 运行模式与规则是两件事
-
-模式回答"这次运行允许哪一类动作"，规则回答"这一类动作具体要不要问"。
-``read-only`` / ``plan`` 的模式级拒绝不可被规则覆盖；``accept-edits`` 把
-``write`` / ``edit`` 的询问取消，但 deny 规则照样拦下 ``.env``；``full``
-不发起任何交互询问，ask 直接按 allow 处理。
-
-网络工具（``webfetch`` / ``websearch``）不碰工作区，因此在 ``read-only`` 与
-``plan`` 里也放行；它们要不要问由 ``[permission.domains]`` 与 ``default`` 决定，
-批准记忆按主机分组——批准一次 ``example.com`` 就覆盖它的所有页面。
+``once`` 只对本次调用有效；``session`` 把请求的 ``fingerprint`` 记在内存里，
+同一会话内同类操作不再询问；``project`` 把一条精确的 allow 规则写进
+``.braid/permissions.local.toml``，跨会话有效。子代理没有批准通道，``ask``
+一律按拒绝处理。
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field, replace
-from fnmatch import fnmatchcase
-from types import MappingProxyType
-from typing import Literal
+from collections.abc import Mapping
+from dataclasses import replace
 from urllib.parse import urlsplit
 
 from braid_ai.cancel import CancelToken
 from braid_ai.types import JsonValue
-from braid_coding_agent.sandbox.policy import host_matches
+from braid_coding_agent.permissions.evaluate import compile_ruleset, evaluate, evaluate_rules
+from braid_coding_agent.permissions.matching import (
+    ShellCommand,
+    command_fingerprint,
+    is_external,
+    real_path_variants,
+    split_shell_command,
+)
+from braid_coding_agent.permissions.model import (
+    APPROVAL_SCOPES,
+    BUILTIN_BASH_RULES,
+    BUILTIN_PATH_RULES,
+    DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+    NETWORK_TOOLS,
+    PERMISSION_ACTIONS,
+    PERMISSION_MODES,
+    PLAN_FILE_NAMES,
+    PLAN_TOOLS,
+    READ_ONLY_TOOLS,
+    RULE_SCOPES,
+    RULE_TABLES,
+    SHELL_TOOLS,
+    WRITE_TOOLS,
+    ApprovalAnswer,
+    ApprovalHandler,
+    ApprovalScope,
+    PermissionAction,
+    PermissionContext,
+    PermissionDecision,
+    PermissionMode,
+    PermissionPrompt,
+    PermissionRequest,
+    PermissionSettings,
+    RuleProposal,
+    RuleScope,
+    RuleSet,
+    ScopedRule,
+)
+from braid_coding_agent.permissions.store import PermissionStore, PermissionStoreError
 from braid_coding_agent.tools.path_utils import relative_posix, resolve_to_cwd, to_posix
 
-type PermissionAction = Literal["allow", "ask", "deny"]
-type PermissionMode = Literal["read-only", "plan", "accept-edits", "full"]
-type ApprovalScope = Literal["once", "session", "deny"]
-
-PERMISSION_ACTIONS: tuple[PermissionAction, ...] = ("allow", "ask", "deny")
-PERMISSION_MODES: tuple[PermissionMode, ...] = ("read-only", "plan", "accept-edits", "full")
-APPROVAL_SCOPES: tuple[ApprovalScope, ...] = ("once", "session", "deny")
-
-_ACTION_STRENGTH: Mapping[PermissionAction, int] = MappingProxyType(
-    {"deny": 2, "ask": 1, "allow": 0}
-)
-
-#: 只读工具：read-only 与 plan 模式只放行这几类。``lsp`` 归在这里——它启动语言服务器
-#: 进程、读文件、算诊断，但不写工作区，规划模式正需要它来判断"这么改会不会错"。
-READ_ONLY_TOOLS = frozenset({"read", "grep", "find", "ls", "lsp"})
-#: 文件写入工具：accept-edits 自动放行，read-only 与 plan 拒绝。``format`` 会重写文件，
-#: 按写工具处理；路径规则（``**/.env`` 之类）因此对它同样生效。
-WRITE_TOOLS = frozenset({"write", "edit", "format"})
-#: 命令执行工具：所有模式都按命令规则判定。``verify`` 跑的是项目配置的检查命令，
-#: 与 ``bash`` 同一类：它会执行外部程序、可能写缓存目录，plan 模式不该跑它。
-SHELL_TOOLS = frozenset({"bash", "verify"})
-#: 不改动工作区的计划工具，plan 模式放行（S39 注册）。
-PLAN_TOOLS = frozenset({"update_plan", "question"})
-#: 网络工具：不碰工作区，但会把数据送出去。默认走 ``default``（ask），
-#: 域名规则可以按主机收紧或放宽。
-NETWORK_TOOLS = frozenset({"webfetch", "websearch"})
-#: plan 模式允许写入的计划文件。
-PLAN_FILE_NAMES = frozenset({"plan.md", "PLAN.md"})
-
-DEFAULT_APPROVAL_TIMEOUT_SECONDS = 60.0
 _RECENT_LIMIT = 50
-
-#: 内置命令规则。``*`` 兜底成 ask，具体规则覆盖它；用户配置逐键叠加在后面。
-BUILTIN_BASH_RULES: Mapping[str, PermissionAction] = MappingProxyType(
-    {
-        "*": "ask",
-        "git status*": "allow",
-        "git diff*": "allow",
-        "git log*": "allow",
-        "git show*": "allow",
-        "git branch*": "allow",
-        "git rev-parse*": "allow",
-        "ls*": "allow",
-        "pwd*": "allow",
-        "rm -rf *": "deny",
-        "rm -fr *": "deny",
-    }
-)
-
-#: 内置凭证规则。``.env.example`` 与 ``.env.sample`` 用更具体的 allow 放行。
-BUILTIN_PATH_RULES: Mapping[str, PermissionAction] = MappingProxyType(
-    {
-        "**/.env": "deny",
-        "**/.env.*": "deny",
-        "**/.env.example": "allow",
-        "**/.env.sample": "allow",
-        "**/id_rsa*": "deny",
-        "**/id_ed25519*": "deny",
-        "**/*.pem": "deny",
-        "**/*.key": "deny",
-        "**/.npmrc": "deny",
-        "**/.pypirc": "deny",
-        "**/credentials.json": "deny",
-        "~/.ssh/**": "deny",
-        "~/.aws/**": "deny",
-        "~/.config/gcloud/**": "deny",
-    }
-)
-
-
-@dataclass(slots=True, frozen=True)
-class PermissionSettings:
-    """一份合并完成的权限配置。四张规则表按具体度参与判定，不按书写顺序。"""
-
-    default: PermissionAction = "ask"
-    mode: PermissionMode = "full"
-    approval_timeout_seconds: float = DEFAULT_APPROVAL_TIMEOUT_SECONDS
-    tools: Mapping[str, PermissionAction] = field(default_factory=dict[str, PermissionAction])
-    bash: Mapping[str, PermissionAction] = field(default_factory=dict[str, PermissionAction])
-    paths: Mapping[str, PermissionAction] = field(default_factory=dict[str, PermissionAction])
-    #: 网络工具的目标域名规则（``*.example.com`` / ``example.com``）。
-    domains: Mapping[str, PermissionAction] = field(default_factory=dict[str, PermissionAction])
-
-
-@dataclass(slots=True, frozen=True)
-class PermissionRequest:
-    """一次工具调用里与权限有关的部分。路径已经按 cwd 归一化成 posix 绝对路径。"""
-
-    tool_name: str
-    tool_call_id: str
-    args: Mapping[str, JsonValue]
-    cwd: str
-    paths: tuple[str, ...]
-    command: str | None
-    external: bool
-    fingerprint: str
-    #: 网络工具的目标主机；其余工具为 ``None``。
-    host: str | None = None
-
-
-@dataclass(slots=True, frozen=True)
-class PermissionDecision:
-    """一次判定的最终结论。``reason`` 会作为工具结果文本回到模型上下文。"""
-
-    action: PermissionAction
-    reason: str
-    rule: str
-    tool_name: str
-    tool_call_id: str
-    fingerprint: str
-    scope: ApprovalScope | None = None
-
-
-@dataclass(slots=True, frozen=True)
-class PermissionPrompt:
-    """交给交互通道的一次批准请求。"""
-
-    request: PermissionRequest
-    reason: str
-    rule: str
-    mode: PermissionMode
-    options: tuple[ApprovalScope, ...] = APPROVAL_SCOPES
-
-
-@dataclass(slots=True, frozen=True)
-class ApprovalAnswer:
-    """用户或 RPC 客户端的选择。``note`` 用于把拒绝原因带回模型。"""
-
-    scope: ApprovalScope
-    note: str = ""
-
-
-#: 批准通道由运行模式提供：REPL 读一行输入，RPC 配对一次请求与响应。
-type ApprovalHandler = Callable[[PermissionPrompt, CancelToken | None], Awaitable[ApprovalAnswer]]
 
 
 def build_request(
@@ -180,16 +76,32 @@ def build_request(
     args: Mapping[str, JsonValue],
     cwd: str,
 ) -> PermissionRequest:
-    """从已校验的工具参数里取出路径、命令与目标主机，算出外部目录标记和会话记忆键。"""
+    """从已校验的工具参数里取出路径、命令与目标主机。
+
+    路径同时保留词法形式与真实形式；``bash`` 命令预先分段并标记动态求值。真实
+    路径只参与权限判定，工具本身仍使用词法路径。
+    """
     root = to_posix(resolve_to_cwd(".", cwd))
+    real_root = to_posix(os.path.realpath(root))
+
     paths: list[str] = []
     raw_path = args.get("path")
     if isinstance(raw_path, str) and raw_path.strip():
         paths.append(to_posix(resolve_to_cwd(raw_path, cwd)))
+    real_paths: list[str] = []
+    for path in paths:
+        for variant in real_path_variants(path):
+            if variant not in real_paths:
+                real_paths.append(variant)
+    resolved_paths = [to_posix(os.path.realpath(path)) for path in paths]
+
     raw_command = args.get("command") if tool_name in SHELL_TOOLS else None
     command = raw_command.strip() if isinstance(raw_command, str) and raw_command.strip() else None
+    shell = split_shell_command(command) if command is not None else None
     host = _target_host(tool_name, args)
-    external = any(path != root and not path.startswith(root + "/") for path in paths)
+    external = any(is_external(path, root) for path in paths) or any(
+        is_external(path, real_root) for path in resolved_paths
+    )
     return PermissionRequest(
         tool_name=tool_name,
         tool_call_id=tool_call_id,
@@ -199,8 +111,34 @@ def build_request(
         command=command,
         external=external,
         host=host,
-        fingerprint=_fingerprint(tool_name, command, tuple(paths), host),
+        fingerprint=_fingerprint(tool_name, command, tuple(paths), host, shell),
+        segments=shell.segments if shell is not None else (),
+        dynamic=shell.dynamic if shell is not None else False,
+        real_paths=tuple(real_paths),
     )
+
+
+def proposal_for(request: PermissionRequest) -> RuleProposal | None:
+    """批准提示里"写入项目规则"的候选。
+
+    复合命令与动态命令没有可保存的单条规则：命令规则按段匹配，整条命令的规则
+    不会命中任何一段。这类调用只提供一次、本会话与拒绝。
+    """
+    if request.command is not None:
+        if len(request.segments) > 1 or request.dynamic:
+            return None
+        return RuleProposal("bash", " ".join(request.command.split()))
+    if request.host is not None:
+        return RuleProposal("domains", request.host)
+    if request.paths:
+        path = request.paths[0]
+        relative = relative_posix(path, request.cwd)
+        if relative in (".", ""):
+            return RuleProposal("paths", path)
+        return RuleProposal("paths", relative)
+    if request.tool_name:
+        return RuleProposal("tools", request.tool_name)
+    return None
 
 
 def _target_host(tool_name: str, args: Mapping[str, JsonValue]) -> str | None:
@@ -214,139 +152,28 @@ def _target_host(tool_name: str, args: Mapping[str, JsonValue]) -> str | None:
 
 
 def _fingerprint(
-    tool_name: str, command: str | None, paths: tuple[str, ...], host: str | None
+    tool_name: str,
+    command: str | None,
+    paths: tuple[str, ...],
+    host: str | None,
+    shell: ShellCommand | None,
 ) -> str:
-    """同类操作的键：命令按前两个词分组，文件工具按目标路径，网络工具按主机。"""
+    """同类操作的键：命令按段数分组，文件工具按目标路径，网络工具按主机。"""
     if command is not None:
-        tokens = command.split()
-        return f"bash:{' '.join(tokens[:2])}"
+        return command_fingerprint(
+            command,
+            shell.segments if shell is not None else (),
+            shell.dynamic if shell is not None else False,
+        )
     if host is not None:
-        # 按主机而不是按完整 URL：批准一次 example.com 就该覆盖它的所有页面。
         return f"{tool_name}:{host}"
     if paths:
         return f"{tool_name}:{paths[0]}"
     return tool_name
 
 
-def _specificity(pattern: str) -> int:
-    return sum(1 for char in pattern if char not in "*?")
-
-
-def _path_matches(pattern: str, path: str, root: str) -> bool:
-    """路径规则同时匹配相对写法与绝对写法；``**/`` 前缀允许零层目录。"""
-    expanded = to_posix(os.path.expanduser(pattern))
-    variants = [expanded]
-    if expanded.startswith("**/"):
-        variants.append(expanded[3:])
-    candidates = (relative_posix(path, root), path)
-    return any(fnmatchcase(candidate, variant) for variant in variants for candidate in candidates)
-
-
-@dataclass(slots=True, frozen=True)
-class _RuleHit:
-    action: PermissionAction
-    specificity: int
-    source: str
-    pattern: str
-
-
-def _collect_hits(settings: PermissionSettings, request: PermissionRequest) -> list[_RuleHit]:
-    hits: list[_RuleHit] = []
-    for pattern, action in settings.tools.items():
-        if fnmatchcase(request.tool_name, pattern):
-            hits.append(_RuleHit(action, _specificity(pattern), "tools", pattern))
-    if request.command is not None:
-        for pattern, action in (*BUILTIN_BASH_RULES.items(), *settings.bash.items()):
-            if fnmatchcase(request.command, pattern):
-                hits.append(_RuleHit(action, _specificity(pattern), "bash", pattern))
-    for path in request.paths:
-        for pattern, action in (*BUILTIN_PATH_RULES.items(), *settings.paths.items()):
-            if _path_matches(pattern, path, request.cwd):
-                hits.append(_RuleHit(action, _specificity(pattern), "paths", pattern))
-    if request.host is not None:
-        for pattern, action in settings.domains.items():
-            if host_matches(pattern, request.host):
-                hits.append(_RuleHit(action, _specificity(pattern), "domains", pattern))
-    if request.external:
-        hits.append(_RuleHit("ask", 0, "external_directory", "工作目录之外的路径"))
-    # read-only 与 plan 已经在模式层挡住了超出范围的动作；模式放行的工具在这里兜底
-    # 放行，唯独网络工具仍按 ``default`` 判定——它们不写工作区，但会把数据发出去。
-    if settings.mode in ("read-only", "plan") and request.tool_name not in NETWORK_TOOLS:
-        fallback: PermissionAction = "allow"
-    else:
-        fallback = settings.default
-    hits.append(_RuleHit(fallback, -1, "default", "*"))
-    return hits
-
-
-def _mode_allows_tool(mode: PermissionMode, request: PermissionRequest) -> bool:
-    if request.tool_name in READ_ONLY_TOOLS or request.tool_name in NETWORK_TOOLS:
-        return True
-    if mode == "plan" and request.tool_name in PLAN_TOOLS:
-        return True
-    if mode == "plan" and request.tool_name in WRITE_TOOLS:
-        return bool(request.paths) and all(
-            path.rsplit("/", 1)[-1] in PLAN_FILE_NAMES for path in request.paths
-        )
-    return False
-
-
-def _decision(
-    request: PermissionRequest,
-    action: PermissionAction,
-    detail: str,
-    rule: str,
-    scope: ApprovalScope | None = None,
-) -> PermissionDecision:
-    if action == "deny":
-        reason = f"权限拒绝：{detail}（规则 {rule}）。请改用只读工具，或请用户调整权限模式与规则。"
-    elif action == "allow":
-        reason = f"权限允许：{detail}（规则 {rule}）"
-    else:
-        reason = f"{detail}（规则 {rule}）"
-    return PermissionDecision(
-        action=action,
-        reason=reason,
-        rule=rule,
-        scope=scope,
-        tool_name=request.tool_name,
-        tool_call_id=request.tool_call_id,
-        fingerprint=request.fingerprint,
-    )
-
-
-def evaluate_rules(settings: PermissionSettings, request: PermissionRequest) -> PermissionDecision:
-    """纯规则判定。``full`` 模式的"不询问"留在 :meth:`PermissionEngine.authorize`。"""
-    if settings.mode in ("read-only", "plan") and not _mode_allows_tool(settings.mode, request):
-        return _decision(
-            request,
-            "deny",
-            f"{settings.mode} 模式拒绝调用 {request.tool_name}",
-            f"mode:{settings.mode}",
-        )
-
-    hits = _collect_hits(settings, request)
-    best = max(hit.specificity for hit in hits)
-    winner = max(
-        (hit for hit in hits if hit.specificity == best),
-        key=lambda hit: _ACTION_STRENGTH[hit.action],
-    )
-    action = winner.action
-    detail = f"命中 {winner.source} 规则 {winner.pattern!r}（{action}）"
-    rule = f"{winner.source}:{winner.pattern}"
-    if settings.mode == "accept-edits" and request.tool_name in WRITE_TOOLS and action != "deny":
-        action = "allow"
-        detail = f"accept-edits 模式自动允许 {request.tool_name}；{detail}"
-        rule = f"mode:accept-edits/{rule}"
-    return _decision(request, action, detail, rule)
-
-
 class PermissionEngine:
-    """一个会话的权限状态：规则、批准通道、会话内批准记忆与最近决策。
-
-    ``/clear`` 与 RPC 的 ``new_session`` 会换掉整个 ``AgentSession``，
-    因此也换掉引擎，本会话批准自然清空。
-    """
+    """一个会话的权限状态：规则、批准通道、会话内批准记忆与最近决策。"""
 
     def __init__(
         self,
@@ -354,17 +181,36 @@ class PermissionEngine:
         settings: PermissionSettings,
         cwd: str,
         approval: ApprovalHandler | None = None,
+        store: PermissionStore | None = None,
+        session_id: str = "",
     ) -> None:
         self._settings = settings
         self._cwd = cwd
         self._approval = approval
+        self._store = store
+        self._session_id = session_id
         self._approved: set[str] = set()
         self._recent: list[PermissionDecision] = []
         self._approval_lock = asyncio.Lock()
 
+        compiled = compile_ruleset(settings)
+        self._base_rules: list[ScopedRule] = [
+            rule for rule in compiled.rules if rule.scope != "builtin"
+        ]
+        self._session_rules: list[ScopedRule] = []
+        self._ruleset = self._compile()
+
     @property
     def settings(self) -> PermissionSettings:
         return self._settings
+
+    @property
+    def store(self) -> PermissionStore | None:
+        return self._store
+
+    @property
+    def rules(self) -> tuple[ScopedRule, ...]:
+        return self._ruleset.rules
 
     @property
     def recent(self) -> tuple[PermissionDecision, ...]:
@@ -376,14 +222,7 @@ class PermissionEngine:
 
     @property
     def rule_count(self) -> int:
-        return (
-            len(BUILTIN_BASH_RULES)
-            + len(BUILTIN_PATH_RULES)
-            + len(self._settings.tools)
-            + len(self._settings.bash)
-            + len(self._settings.paths)
-            + len(self._settings.domains)
-        )
+        return len(self._ruleset)
 
     def set_approval_handler(self, handler: ApprovalHandler | None) -> None:
         self._approval = handler
@@ -392,19 +231,85 @@ class PermissionEngine:
         self._approved.clear()
 
     def set_mode(self, mode: PermissionMode) -> PermissionMode:
-        """原地切换运行模式，返回切换前的模式。
-
-        工具钩子持有的是本对象引用，判定每次都读 ``self._settings``；因此原地替换
-        设置就能让下一次 ``authorize`` 按新模式走，无需重建会话或钩子。调用方用
-        返回值在 ``finally`` 里恢复，保证一次临时模式切换不会泄漏到后续回合。
-
-        拒绝未知模式：模式拼错时立刻报错，而不是静默落到一个更宽松的默认值上。
-        """
+        """原地切换运行模式，返回切换前的模式。"""
         if mode not in PERMISSION_MODES:
             raise ValueError(f"未知权限模式：{mode}")
         previous = self._settings.mode
         self._settings = replace(self._settings, mode=mode)
         return previous
+
+    def add_rule(self, rule: ScopedRule) -> None:
+        """添加一条规则。``session`` 只改内存，其余来源改内存中的基础规则。"""
+        if rule.scope == "session":
+            self._session_rules = [
+                item
+                for item in self._session_rules
+                if (item.table, item.pattern, item.scope) != (rule.table, rule.pattern, rule.scope)
+            ]
+            self._session_rules.append(rule)
+        else:
+            self.add_base_rule(rule)
+        self._ruleset = self._compile()
+
+    def remove_rule(self, rule: ScopedRule) -> bool:
+        """删除一条规则。内置规则不能删除，返回 ``False``。"""
+        if rule.scope == "builtin":
+            return False
+        if rule.scope == "session":
+            before = len(self._session_rules)
+            self._session_rules = [
+                item
+                for item in self._session_rules
+                if (item.table, item.pattern, item.scope) != (rule.table, rule.pattern, rule.scope)
+            ]
+            self._ruleset = self._compile()
+            return len(self._session_rules) != before
+        return self.remove_base_rule(rule)
+
+    def add_base_rule(self, rule: ScopedRule) -> None:
+        """把项目或全局来源的规则加入内存，供本次会话立即生效。"""
+        self._base_rules = [
+            item
+            for item in self._base_rules
+            if (item.table, item.pattern, item.scope) != (rule.table, rule.pattern, rule.scope)
+        ]
+        self._base_rules.append(rule)
+        self._ruleset = self._compile()
+
+    def remove_base_rule(self, rule: ScopedRule) -> bool:
+        before = len(self._base_rules)
+        self._base_rules = [
+            item
+            for item in self._base_rules
+            if (item.table, item.pattern, item.scope) != (rule.table, rule.pattern, rule.scope)
+        ]
+        self._ruleset = self._compile()
+        return len(self._base_rules) != before
+
+    def reset_session_rules(self) -> int:
+        count = len(self._session_rules)
+        self._session_rules = []
+        self._ruleset = self._compile()
+        return count
+
+    def reset_base_rules(self, scope: RuleScope, *, source: str | None = None) -> int:
+        """清空某个来源的内存规则，返回删除的条数。
+
+        ``source`` 给出时只删除该文件来源的规则；``/permission reset`` 用它区分
+        运行时文件与手写 ``config.toml``，避免把下次启动还会加载的规则一起清掉。
+        """
+        before = len(self._base_rules)
+        self._base_rules = [
+            rule
+            for rule in self._base_rules
+            if rule.scope != scope or (source is not None and rule.source != source)
+        ]
+        self._ruleset = self._compile()
+        return before - len(self._base_rules)
+
+    def set_project_trusted(self, trusted: bool) -> None:
+        """更新本次会话的项目信任状态，影响后续批准提示是否提供 ``project``。"""
+        self._settings = replace(self._settings, project_trusted=trusted)
 
     async def authorize(
         self,
@@ -415,14 +320,15 @@ class PermissionEngine:
     ) -> PermissionDecision:
         """判定一次调用；需要询问时等待批准通道，超时或通道缺失按拒绝处理。"""
         request = build_request(tool_name, tool_call_id, args, self._cwd)
-        verdict = evaluate_rules(self._settings, request)
-        if verdict.action == "ask" and self._settings.mode == "full":
-            verdict = replace(
-                verdict,
-                action="allow",
-                reason=f"权限允许：full 模式不发起询问；{verdict.reason}",
-                rule=f"mode:full/{verdict.rule}",
-            )
+        context = PermissionContext(
+            request=request,
+            mode=self._settings.mode,
+            workspace=self._cwd,
+            default=self._settings.default,
+            project_trusted=self._settings.project_trusted,
+            session_id=self._session_id,
+        )
+        verdict = evaluate(self._ruleset, context)
         if verdict.action != "ask":
             self._record(verdict)
             return verdict
@@ -431,12 +337,7 @@ class PermissionEngine:
             self._record(decision)
             return decision
         if signal is not None and signal.cancelled:
-            decision = replace(
-                verdict,
-                action="deny",
-                reason=f"权限拒绝：运行已取消（{signal.reason}）；{verdict.reason}",
-                rule="cancel",
-            )
+            decision = self._cancel(verdict, signal)
             self._record(decision)
             return decision
 
@@ -446,28 +347,116 @@ class PermissionEngine:
                 self._record(decision)
                 return decision
             answer = await self._ask(request, verdict, signal)
+            decision = self._from_answer(request, verdict, answer)
+            if answer.scope == "session":
+                self._approved.add(request.fingerprint)
+            self._record(decision)
+            return decision
 
-        if answer.scope == "session":
-            self._approved.add(request.fingerprint)
+    def _compile(self) -> RuleSet:
+        current = replace(self._settings, rules=tuple((*self._base_rules, *self._session_rules)))
+        return compile_ruleset(current)
+
+    def _approval_options(self, proposal: RuleProposal | None) -> tuple[ApprovalScope, ...]:
+        if self._store is not None and self._settings.project_trusted and proposal is not None:
+            return ("once", "session", "project", "deny")
+        return ("once", "session", "deny")
+
+    async def _ask(
+        self,
+        request: PermissionRequest,
+        verdict: PermissionDecision,
+        signal: CancelToken | None,
+    ) -> ApprovalAnswer:
+        if self._approval is None:
+            return ApprovalAnswer(scope="deny", note="当前运行模式没有批准通道")
+        proposal = proposal_for(request)
+        prompt = PermissionPrompt(
+            request=request,
+            reason=verdict.reason,
+            rule=verdict.rule,
+            mode=self._settings.mode,
+            options=self._approval_options(proposal),
+            proposal=proposal,
+        )
+        try:
+            return await asyncio.wait_for(
+                self._approval(prompt, signal),
+                timeout=self._settings.approval_timeout_seconds,
+            )
+        except TimeoutError:
+            return ApprovalAnswer(scope="deny", note="等待批准超时")
+
+    def _from_answer(
+        self,
+        request: PermissionRequest,
+        verdict: PermissionDecision,
+        answer: ApprovalAnswer,
+    ) -> PermissionDecision:
+        if answer.scope == "project":
+            return self._persist_project(request, verdict)
         if answer.scope in ("once", "session"):
-            decision = replace(
+            return replace(
                 verdict,
                 action="allow",
                 scope=answer.scope,
                 reason=f"权限允许：用户批准（{answer.scope}）；{verdict.reason}",
                 rule=f"approval:{verdict.rule}",
             )
-        else:
-            note = answer.note or "用户拒绝这次调用"
-            decision = replace(
+        note = answer.note or "用户拒绝这次调用"
+        return replace(
+            verdict,
+            action="deny",
+            scope=answer.scope,
+            reason=(f"权限拒绝：{note}；{verdict.reason}。请改用只读工具，或请用户放宽规则。"),
+            rule=f"approval:{verdict.rule}",
+        )
+
+    def _persist_project(
+        self, request: PermissionRequest, verdict: PermissionDecision
+    ) -> PermissionDecision:
+        proposal = proposal_for(request)
+        if self._store is None:
+            return self._refuse(verdict, "当前会话没有规则存储，不能写入项目规则", scope="deny")
+        if not self._settings.project_trusted:
+            return self._refuse(
                 verdict,
-                action="deny",
-                scope=answer.scope,
-                reason=(f"权限拒绝：{note}；{verdict.reason}。请改用只读工具，或请用户放宽规则。"),
-                rule=f"approval:{verdict.rule}",
+                "项目配置尚未信任；先运行 /permission trust 再写入项目规则",
+                scope="deny",
             )
-        self._record(decision)
-        return decision
+        if proposal is None:
+            return self._refuse(verdict, "这次调用没有可保存的规则", scope="deny")
+        rule = ScopedRule(
+            proposal.table,
+            proposal.pattern,
+            "allow",
+            "project",
+            str(self._store.project_path),
+        )
+        try:
+            self._store.append_rule(rule)
+        except PermissionStoreError as exc:
+            return self._refuse(verdict, f"写入项目规则失败：{exc}", scope="deny")
+        self.add_base_rule(rule)
+        return replace(
+            verdict,
+            action="allow",
+            scope="project",
+            reason=(f"权限允许：用户批准并写入项目规则 {proposal.describe()}；{verdict.reason}"),
+            rule=f"project:{proposal.table}:{proposal.pattern}",
+        )
+
+    @staticmethod
+    def _refuse(
+        verdict: PermissionDecision, note: str, *, scope: ApprovalScope
+    ) -> PermissionDecision:
+        return replace(
+            verdict,
+            action="deny",
+            scope=scope,
+            reason=f"权限拒绝：{note}；{verdict.reason}。",
+            rule=f"approval:{verdict.rule}",
+        )
 
     @staticmethod
     def _session_allow(
@@ -482,29 +471,52 @@ class PermissionEngine:
             rule=f"session:{verdict.rule}",
         )
 
-    async def _ask(
-        self,
-        request: PermissionRequest,
-        verdict: PermissionDecision,
-        signal: CancelToken | None,
-    ) -> ApprovalAnswer:
-        if self._approval is None:
-            return ApprovalAnswer(scope="deny", note="当前运行模式没有批准通道")
-        prompt = PermissionPrompt(
-            request=request,
-            reason=verdict.reason,
-            rule=verdict.rule,
-            mode=self._settings.mode,
+    @staticmethod
+    def _cancel(verdict: PermissionDecision, signal: CancelToken) -> PermissionDecision:
+        return replace(
+            verdict,
+            action="deny",
+            reason=f"权限拒绝：运行已取消（{signal.reason}）；{verdict.reason}",
+            rule="cancel",
         )
-        try:
-            return await asyncio.wait_for(
-                self._approval(prompt, signal),
-                timeout=self._settings.approval_timeout_seconds,
-            )
-        except TimeoutError:
-            return ApprovalAnswer(scope="deny", note="等待批准超时")
 
     def _record(self, decision: PermissionDecision) -> None:
         self._recent.append(decision)
         if len(self._recent) > _RECENT_LIMIT:
             del self._recent[:-_RECENT_LIMIT]
+
+
+__all__ = [
+    "APPROVAL_SCOPES",
+    "BUILTIN_BASH_RULES",
+    "BUILTIN_PATH_RULES",
+    "DEFAULT_APPROVAL_TIMEOUT_SECONDS",
+    "NETWORK_TOOLS",
+    "PERMISSION_ACTIONS",
+    "PERMISSION_MODES",
+    "PLAN_FILE_NAMES",
+    "PLAN_TOOLS",
+    "READ_ONLY_TOOLS",
+    "RULE_SCOPES",
+    "RULE_TABLES",
+    "SHELL_TOOLS",
+    "WRITE_TOOLS",
+    "ApprovalAnswer",
+    "ApprovalHandler",
+    "ApprovalScope",
+    "PermissionAction",
+    "PermissionContext",
+    "PermissionDecision",
+    "PermissionEngine",
+    "PermissionMode",
+    "PermissionPrompt",
+    "PermissionRequest",
+    "PermissionSettings",
+    "RuleProposal",
+    "RuleScope",
+    "RuleSet",
+    "ScopedRule",
+    "build_request",
+    "evaluate_rules",
+    "proposal_for",
+]

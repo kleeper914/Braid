@@ -102,6 +102,11 @@ from braid_coding_agent.checkpoint import (
 from braid_coding_agent.checkpoint.git import GitError
 from braid_coding_agent.mcp import McpRuntime
 from braid_coding_agent.models_view import catalog_lines
+from braid_coding_agent.permissions.command import (
+    PermissionCommandError,
+    execute_permission_command,
+    parse_permission_command,
+)
 from braid_coding_agent.permissions.engine import ApprovalAnswer, PermissionPrompt
 from braid_coding_agent.project_init import (
     INIT_TIMEOUT_SECONDS,
@@ -631,13 +636,20 @@ class Repl:
         self._renderer.section("权限请求")
         self._renderer.notice(f"工具 {request.tool_name}：{prompt.reason}")
         self._renderer.notice(f"命中规则 {prompt.rule}；目标 {target}")
-        self._renderer.notice("允许？[y=一次 / s=本会话 / n=拒绝]")
+        if prompt.proposal is not None and "project" in prompt.options:
+            self._renderer.notice(f"写入项目规则：{prompt.proposal.describe()} = allow")
+        options = "y=一次 / s=本会话"
+        if "project" in prompt.options:
+            options += " / p=写入项目规则"
+        self._renderer.notice(f"允许？[{options} / n=拒绝]")
         answer = await self._input.read_line("")
         text = (answer or "").strip().lower()
         if text in ("y", "yes"):
             return ApprovalAnswer(scope="once")
         if text in ("s", "session"):
             return ApprovalAnswer(scope="session")
+        if text in ("p", "project") and "project" in prompt.options:
+            return ApprovalAnswer(scope="project")
         return ApprovalAnswer(scope="deny", note="用户在终端拒绝")
 
     async def request_question(
@@ -748,7 +760,7 @@ class Repl:
                 self._cmd_skills(command.args)
             case "skill":
                 await self._cmd_skill(command.args)
-            case "permissions":
+            case "permission":
                 self._cmd_permissions(command.args)
             case "sandbox":
                 self._cmd_sandbox()
@@ -932,37 +944,26 @@ class Repl:
         self._renderer.notice(f"已加载技能 {doc.name}（{doc.file_path}），下一回合模型可见")
 
     def _cmd_permissions(self, args: str) -> None:
-        """展示当前权限模式与最近判定；``reset`` 清空本会话批准记忆。"""
+        """``/permission``：查看状态、切换模式、管理规则与项目信任。"""
         engine = self._session.permission_engine
         if engine is None:
             self._renderer.notice("本次运行没有装配权限引擎")
             return
-        subcommand = args.strip()
-        if subcommand == "reset":
-            engine.clear_approvals()
-            self._renderer.notice("已清空本会话批准记录")
+        try:
+            command = parse_permission_command(args)
+        except PermissionCommandError as exc:
+            self._renderer.error(str(exc))
             return
-        if subcommand:
-            self._renderer.error(f"/permissions 只接受 reset，收到：{subcommand}")
-            return
-        settings = engine.settings
-        self._renderer.section("权限")
-        self._renderer.notice(
-            f"运行模式 {settings.mode} · 默认动作 {settings.default} · 规则 {engine.rule_count} 条"
-        )
-        self._renderer.notice(
-            f"批准等待上限 {settings.approval_timeout_seconds:g} 秒 · "
-            f"本会话已批准 {len(engine.approved_fingerprints)} 类操作"
-        )
-        recent = engine.recent[-8:]
-        if not recent:
-            self._renderer.notice("最近没有权限判定")
-            return
-        for decision in recent:
-            role = "err" if decision.action == "deny" else "ok"
-            self._renderer.write_line(
-                f"{decision.tool_name} {decision.action} · {decision.rule}", role
-            )
+        result = execute_permission_command(command, engine)
+        for role, text in result.lines:
+            if role == "error":
+                self._renderer.error(text)
+            elif role == "notice":
+                self._renderer.notice(text)
+            elif role == "dim":
+                self._renderer.write_line(text, "dim")
+            else:
+                self._renderer.write_line(text)
 
     def _cmd_sandbox(self) -> None:
         """展示命令执行的技术边界：模式、后端、网络策略与最近的拒绝记录。

@@ -127,7 +127,7 @@ def test_specs_cover_every_command_the_repl_dispatches() -> None:
         "skill",
         "plugin",
         "hooks",
-        "permissions",
+        "permission",
         "sandbox",
     }
     assert len(SPECS) == len({spec.name for spec in SPECS})
@@ -160,7 +160,8 @@ def test_specs_cover_every_command_the_repl_dispatches() -> None:
         ("/skills list", "skills", "list"),
         ("/plugin enable demo", "plugin", "enable demo"),
         ("/hooks", "hooks", ""),
-        ("/permissions allow bash", "permissions", "allow bash"),
+        ("/permission allow bash", "permission", "allow bash"),
+        ("/permissions allow bash", "permission", "allow bash"),
     ],
 )
 def test_new_commands_parse(text: str, name: str, args: str) -> None:

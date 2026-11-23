@@ -165,12 +165,26 @@ read = "allow"
 
 | 模式 | 行为 |
 |---|---|
-| `read-only` | 只放行 `read` / `grep` / `find` / `ls`，其余工具直接拒绝 |
+| `read-only` | 只放行 `read` / `grep` / `find` / `ls` 与网络工具，其余工具直接拒绝 |
 | `plan` | 只读工具之外，另放行计划工具与 `plan.md` 的写入 |
-| `accept-edits` | `write` / `edit` 自动允许，`bash` 仍按规则询问 |
-| `full` | 按规则执行，不发起交互批准 |
+| `accept-edits` | 文件修改的兜底询问放行；显式 ask 与命令仍按规则 |
+| `full` | 兜底询问放行；显式 ask 规则仍然询问 |
 
-三张规则表（`tools` / `bash` / `paths`）与网络域名表（`domains`）按键合并，判定按规则的具体程度排序；最具体的一组里 `deny` 优先于 `ask`、`ask` 优先于 `allow`。凭证文件（`.env`、`*.pem`、`~/.ssh/**` 等）与 `rm -rf *` 有内置拒绝规则。返回 `ask` 时，REPL 在终端询问"一次 / 本会话 / 拒绝"，RPC 写出 `permission_request` 记录并等待 `permission_response` 命令；print 模式与客户端离线时按拒绝处理。`/permissions` 列出当前模式、规则条数与最近判定，`/permissions reset` 清空本会话批准记录。
+三张规则表（`tools` / `bash` / `paths`）与网络域名表（`domains`）按键合并。判定分两层：同一维度内按具体度排序，最具体的一组里 `deny` 优先于 `ask`、`ask` 优先于 `allow`；维度之间按严重程度合并，任意一组拒绝就是拒绝。凭证文件（`.env`、`*.pem`、`~/.ssh/**` 等）与 `rm -rf *` 有内置拒绝规则。返回 `ask` 时，REPL 在终端询问「一次 / 本会话 / 写入项目规则 / 拒绝」，RPC 写出 `permission_request` 记录并等待 `permission_response` 命令；print 模式与客户端离线时按拒绝处理。
+
+`/permission` 查看模式、规则来源与最近判定，并管理规则：
+
+```text
+/permission
+/permission show bash
+/permission mode plan
+/permission allow bash "git status*"
+/permission deny paths "secrets/**"
+/permission reset session
+/permission trust
+```
+
+`/permissions` 是别名，旧的 `/permissions reset` 仍然可用。运行时规则写在 `~/.braid/permissions.toml` 与 `<cwd>/.braid/permissions.local.toml`，不改手写的 `config.toml`。项目配置默认未信任：项目里的 allow / ask 规则与 `mode` 不生效，只采用 deny 规则；`--trust-project` 或 `/permission trust` 打开。完整说明见 [权限与 `/permission`](./docs/user_docs/permissions.md)。
 
 `BRAID_AGENT_DIR` 可以把整个全局目录搬走。MCP 服务器写在 `~/.braid/mcp.json`（全局）与 `<cwd>/.braid/mcp.json`（项目），形状是其它 MCP 客户端共用的 `mcpServers` 对象。本地服务器用 `command`，远程服务器用 `url`：
 
@@ -235,7 +249,7 @@ braid [options] [--] [@files...] [message...]
 
 不给 `-p`、`--repl`、`--mode` 时默认进入交互会话；显式给出 `--mode text` 仍保持单发语义。
 
-REPL 内命令分两组。可用命令：`/help` `/model` `/models` `/mcp` `/status` `/context` `/init` `/compact` `/resume` `/clear` `/quit` `/branch` `/export` `/effort` `/plan` `/diff` `/undo` `/redo` `/commit` `/worktree` `/git` `/hooks` `/permissions` `/sandbox`（别名 `?` `h` `q` `exit` `new` `ctx`）。`/models` 列出目录与每个模型的可用性，`/model <provider/id>` 切换；`/branch` 从当前会话的某条消息开新会话，`/export [路径]` 把对话导出为 Markdown，`/effort [级别]` 设置推理强度，`/plan` 显示当前计划的每一步与完成状态（模型调用 `update_plan` 时计划会实时打印，状态行也带进度），`/diff` 列出本次会话改过的文件与 diff（`/diff --git` 退回工作树的 `git diff`），`/undo` 与 `/redo` 按用户回合回退与重做文件改动，`/commit` 确认后提交当前仓库，`/worktree` 与 `/git` 管工作树、分支与历史，`/hooks` 列出已装载扩展钩子与支持的事件，`/permissions` 列出权限模式与最近判定，`/sandbox` 列出沙箱后端与最近的网络拒绝。在行首输入 `/` 会显示命令候选，按 Tab 把候选写入输入行；方向键与 Shift+Tab 在候选之间移动。
+REPL 内命令分两组。可用命令：`/help` `/model` `/models` `/mcp` `/status` `/context` `/init` `/compact` `/resume` `/clear` `/quit` `/branch` `/export` `/effort` `/plan` `/diff` `/undo` `/redo` `/commit` `/worktree` `/git` `/hooks` `/permission` `/sandbox`（别名 `?` `h` `q` `exit` `new` `ctx`；`/permissions` 是 `/permission` 的别名）。`/models` 列出目录与每个模型的可用性，`/model <provider/id>` 切换；`/branch` 从当前会话的某条消息开新会话，`/export [路径]` 把对话导出为 Markdown，`/effort [级别]` 设置推理强度，`/plan` 显示当前计划的每一步与完成状态（模型调用 `update_plan` 时计划会实时打印，状态行也带进度），`/diff` 列出本次会话改过的文件与 diff（`/diff --git` 退回工作树的 `git diff`），`/undo` 与 `/redo` 按用户回合回退与重做文件改动，`/commit` 确认后提交当前仓库，`/worktree` 与 `/git` 管工作树、分支与历史，`/hooks` 列出已装载扩展钩子与支持的事件，`/permission` 查看与管理权限模式、规则与项目信任，`/sandbox` 列出沙箱后端与最近的网络拒绝。在行首输入 `/` 会显示命令候选，按 Tab 把候选写入输入行；方向键与 Shift+Tab 在候选之间移动。
 
 预留接口（只保留指令入口，未实现执行能力）：`/rewind` `/memory` `/btw` `/review` `/agents` `/tasks` `/skills` `/plugin`。执行时给出对应依赖说明，逐条记录见 `docs/refactor/`。`/status` 显示全部状态（含工作区与检查点计数），`/context` 只显示上下文占用与压缩阈值。进程契约：stdout 永远是协议通道，诊断走 stderr；`SIGINT` 取消当前 run（退出码 130）。
 

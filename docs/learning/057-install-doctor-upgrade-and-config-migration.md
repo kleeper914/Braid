@@ -124,7 +124,7 @@ export UV_TOOL_DIR="$TMP/tools" UV_TOOL_BIN_DIR="$TMP/bin"
 BRAID_AGENT_DIR="$TMP/home" PATH="$TMP/bin:/usr/bin:/bin" "$TMP/bin/braid" doctor --cwd "$TMP/project"
 ```
 
-`install.sh` 输出 `安装完成：braid 0.1.0`，`uv tool list` 列出 `braid-coding-agent v0.1.0`。`doctor` 在装机环境下逐项判定，末尾为：
+`install.sh` 输出 `安装完成：braid 0.1.0`，`uv tool list` 列出 `braid-coding-agent v0.1.0`。这次安装设置了 `UV_TOOL_*`，脚本按隔离安装处理，只打印入口路径，不执行 `uv tool update-shell`——否则临时目录会被写进 `~/.zshenv`，见 [060](./060-install-path-shadowing.md)。`doctor` 在装机环境下逐项判定，末尾为：
 
 ```text
 [ok] 安装方式：已安装包（…/tools/braid-coding-agent/lib/python3.13/site-packages）

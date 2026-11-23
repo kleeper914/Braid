@@ -16,10 +16,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+import braid_coding_agent.commands.doctor as doctor_module
 from braid_coding_agent.commands.doctor import (
     Check,
     Environment,
     build_report,
+    check_entry,
     check_python,
     collect_checks,
     format_report,
@@ -247,6 +249,63 @@ def test_old_python_is_a_hard_failure() -> None:
     assert check.status == "fail"
     assert "低于要求的 3.12" in check.detail
     assert check.hint is not None and "uv python install 3.12" in check.hint
+
+
+def test_entry_warns_when_path_points_at_another_install(tmp_path: Path, monkeypatch: Any) -> None:
+    install_bin = tmp_path / "install" / "bin"
+    install_bin.mkdir(parents=True)
+    (install_bin / "braid").write_text("#!/bin/sh\n", encoding="utf-8")
+    shadow = tmp_path / "tmp-install" / "braid"
+    shadow.parent.mkdir()
+    shadow.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    monkeypatch.setattr(sys, "executable", str(install_bin / "python3"))
+    monkeypatch.setattr(doctor_module.shutil, "which", lambda *_, **__: str(shadow))
+    monkeypatch.setattr(doctor_module, "installation_kind", lambda: ("installed", tmp_path))
+
+    check = check_entry(
+        Environment(
+            agent_dir=tmp_path / ".braid",
+            cwd=str(tmp_path),
+            env={"PATH": str(shadow.parent)},
+            python_version=(3, 12, 0),
+            executable=str(install_bin / "python3"),
+            platform="darwin",
+            isatty=False,
+            columns=80,
+        )
+    )
+
+    assert check.status == "warn"
+    assert "不是当前安装" in check.detail
+    assert check.hint is not None and "shell 配置" in check.hint
+
+
+def test_entry_accepts_the_current_install(tmp_path: Path, monkeypatch: Any) -> None:
+    install_bin = tmp_path / "install" / "bin"
+    install_bin.mkdir(parents=True)
+    entry = install_bin / "braid"
+    entry.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    monkeypatch.setattr(sys, "executable", str(install_bin / "python3"))
+    monkeypatch.setattr(doctor_module.shutil, "which", lambda *_, **__: str(entry))
+    monkeypatch.setattr(doctor_module, "installation_kind", lambda: ("installed", tmp_path))
+
+    check = check_entry(
+        Environment(
+            agent_dir=tmp_path / ".braid",
+            cwd=str(tmp_path),
+            env={"PATH": str(install_bin)},
+            python_version=(3, 12, 0),
+            executable=str(install_bin / "python3"),
+            platform="darwin",
+            isatty=False,
+            columns=80,
+        )
+    )
+
+    assert check.status == "ok"
+    assert str(entry) in check.detail
 
 
 def test_report_renders_hints_under_their_check() -> None:

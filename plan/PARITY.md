@@ -343,7 +343,7 @@
 | PowerShell 工具 | 不移植（PLAN S10 非目标）；`ShellOperations` 换 shell 路径即可承载 |
 | 远端 `Operations`（SSH / 容器） | 协议已留好，实现等 T2 轨道；当前遍历依赖本地目录 |
 | `bash` 注入的 `PI_*` 环境变量 | 未做：S16 没有 bash 模式，`bash` 工具仍以继承环境执行（S10 的行为） |
-| 工具分组（`createCodingTools` / `createReadOnlyTools`，对应权限模式） | **已完成（S36）**：`braid_coding_agent.permissions.engine` 用只读工具白名单实现 read-only / plan 模式，accept-edits / full 按规则判定；没有按分组重建工具对象 |
+| 工具分组（`createCodingTools` / `createReadOnlyTools`，对应权限模式） | **已完成（S36 / S51）**：`braid_coding_agent.permissions` 用只读工具白名单实现 read-only / plan 模式，accept-edits / full 按规则判定；没有按分组重建工具对象。S51 增加 `/permission` 命令、`permissions.toml` / `permissions.local.toml` 运行时规则与项目信任；判定改为维度内按具体度、维度间按严重程度，`bash` 命令按 shell 运算符分段 |
 | 执行边界（原 README 声明"本项目不内置沙箱"） | **已完成（S37）**：`sandbox/` 新增四档模式（`off` / `network-only` / `workspace-write` / `read-only`）。macOS 用 `sandbox-exec` 生成 SBPL（写限于工作区与临时目录、网络只留代理端口），Linux 用 `bwrap`（`--ro-bind / /` + `--bind` 工作区，`network = "deny"` 时 `--unshare-net`）。网络域名白名单由本地 `EgressProxy` 执行，拒绝记录写进 `bash` 结果的 `sandbox.network_denials`。默认 `off`；显式要求内核沙箱而后端探测失败时进程退出码 1（不静默降级）。MCP 服务器不在沙箱内，首次连接需信任确认（`mcp_trust.json`，指纹为 `command + args + cwd`） |
 | git worktree 的上下文文件遮蔽（`findShadowedContextFile`） | 不做：它处理"`git worktree add` 出来的目录重复套用主仓库规则"，需要在提示词组装前解析 `.git` 文件并比对 realpath。当前每个目录只取一份文件、按路径去重，重复的只影响预算不影响正确性 |
 | RPC 的树导航、`switch_session`、`bash`、`export_html`、`get_commands`、扩展 UI | **已完成（S38）**：检查点补了 `undo`、`redo`、`get_diff` 三条命令（上游没有对应能力）。树导航要 runtime host 的多会话管理，`bash`/`get_commands` 分别等 P-61 与 S18 |

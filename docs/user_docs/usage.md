@@ -81,7 +81,7 @@ braid --repl                   # 显式指定交互模式
 | `/resume`、`/clear`、`/branch` | 切换会话、开新会话、从某条消息分叉 |
 | `/export` | 把对话导出成 Markdown |
 | `/diff`、`/undo`、`/redo` | 查看文件改动、回退与重做 |
-| `/permissions`、`/sandbox` | 查看权限判定与沙箱状态 |
+| `/permission`、`/sandbox` | 查看或管理权限规则与沙箱状态 |
 | `/quit` | 退出会话 |
 
 空闲时按 Ctrl+C 或 Ctrl+D 退出；回答生成中按 Ctrl+C 取消当前任务并保留已产生的内容。
@@ -212,6 +212,7 @@ faux 模型必须有 `--script`，脚本文件要自己准备，安装包里不�
 | `--session PATH`、`--no-session` | 恢复指定会话、关闭会话落盘 |
 | `--session-dir DIR` | 修改会话存放目录 |
 | `--permission-mode MODE` | 运行模式：`read-only`、`plan`、`accept-edits`、`full` |
+| `--trust-project` | 信任当前项目的权限配置，并写入项目信任记录 |
 | `--sandbox MODE` | 沙箱：`off`、`network-only`、`workspace-write`、`read-only` |
 | `--tools LIST` | 工具白名单，逗号分隔 |
 | `--config PATH` | 额外配置文件，可重复 |
@@ -230,8 +231,24 @@ Braid 有七个读写文件的内建工具：`read`、`write`、`edit`、`bash`�
 |---|---|
 | `read-only` | 只放行读类工具与网络工具；网络工具仍按规则询问 |
 | `plan` | 只读工具之外，另放行计划工具与 `plan.md` 的写入 |
-| `accept-edits` | 文件写入自动允许，`bash` 与网络工具仍按规则询问 |
-| `full` | 按规则执行，不发起交互批准 |
+| `accept-edits` | 文件修改的兜底询问放行；显式 ask 与命令仍按规则 |
+| `full` | 兜底询问放行；显式 ask 规则仍然询问 |
+
+判定分两层。同一维度内按规则的具体程度排序，最具体的一组里 deny 优先于 ask、ask 优先于 allow；维度之间按严重程度合并，工具、命令、路径、域名任意一组拒绝就是拒绝。`bash` 命令先按运算符切段，再逐段匹配，一段拒绝则整条拒绝。
+
+`/permission` 查看模式、规则来源与最近判定，也可以切换模式、增删规则、信任项目：
+
+```text
+/permission
+/permission show bash
+/permission mode plan
+/permission allow bash "git status*"
+/permission deny paths "secrets/**"
+/permission reset session
+/permission trust
+```
+
+`/permissions` 是别名。运行时规则写在 `~/.braid/permissions.toml` 与 `<cwd>/.braid/permissions.local.toml`。项目配置默认未信任：项目里的 allow / ask 规则与 `mode` 不生效，只采用 deny 规则；`--trust-project` 或 `/permission trust` 打开。完整说明见 [权限与 `/permission`](./permissions.md)。
 
 网络工具的目标主机由 `[permission.domains]` 判定，批准「本会话同类操作」之后，同一主机的后续抓取不再询问。`webfetch` 默认拒绝回环与私有网段（`[web] allow_private_hosts = true` 可以打开内网访问，链路本地地址永远拒绝），结果按 `<untrusted-content source="…">` 包裹。
 

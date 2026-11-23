@@ -40,6 +40,8 @@ braid -p "你好"           # 配好密钥后发一条真实请求
 
 如果当前终端一时找不到 `braid`，重开终端即可；脚本已经把 `~/.local/bin` 写进 shell 配置，新终端会读到。这条路径把包装进 uv 管理的隔离环境，不碰系统 Python，也不需要手动建虚拟环境。
 
+把 `UV_TOOL_DIR` 或 `UV_TOOL_BIN_DIR` 指到临时目录时，脚本会跳过 shell 配置，只打印入口路径。临时目录不该留在 `~/.zshenv` 里：目录清掉后那条 `PATH` 就永久失效，目录留着则会遮住真正的安装，让 `braid` 一直跑旧代码。需要在这个环境里用 `braid`，把脚本打印的目录临时加进 `PATH`。
+
 拿到的是产物目录（含 `install.sh` 与 `dist/`）而非整个仓库时，直接运行脚本：
 
 ```bash
@@ -278,6 +280,7 @@ wheel 内容只包含包代码与 `dist-info`，自带 MIT 许可证，不含测
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | 一键安装后 `braid: command not found` | 当前终端还没刷新 PATH | 重开终端；仍不行就运行 `uv tool update-shell` 或手动把 `~/.local/bin` 加进 PATH |
+| `braid` 跑的不是刚装的版本（界面没变化、`--version` 还是旧构建） | PATH 上有另一个 braid，遮住了 `~/.local/bin/braid` | `braid doctor` 的「入口」会指出两个路径；把旧目录从 shell 配置里删掉，或卸载旧安装后重开终端 |
 | 脚本提示「未找到 uv」 | 机器上没有 uv | 按提示运行 `curl -LsSf https://astral.sh/uv/install.sh \| sh`，再重跑脚本 |
 | 脚本提示「没有 braid 的 wheel」 | `dist/` 为空或脚本不在产物目录 | 先 `make dist`，或用 `./install.sh <dist目录>` 指定位置 |
 | pip 报 `Could not find a version that satisfies the requirement braid-ai` | 漏了 `--find-links dist/`，或 `dist/` 里缺内部包 wheel | 重新构建，带上完整五个 wheel 安装 |

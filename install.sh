@@ -44,18 +44,40 @@ ARGS+=(braid-coding-agent)
 
 "$UV" "${ARGS[@]}"
 
-# 把安装目录写进 shell 配置，让新终端直接识别 braid
-if ! "$UV" tool update-shell >/dev/null 2>&1; then
-  echo "无法自动配置 PATH，请把 ~/.local/bin 加入 PATH 后重开终端" >&2
+# 安装目录。隔离安装时 `uv` 用的是 UV_TOOL_BIN_DIR，不能假定 ~/.local/bin。
+BIN_DIR="$("$UV" tool dir --bin 2>/dev/null || true)"
+if [ -z "$BIN_DIR" ]; then
+  # 旧版 uv 没有 `tool dir --bin`：退回 uv 的默认启动器目录。
+  BIN_DIR="$HOME/.local/bin"
+fi
+
+# 把安装目录写进 shell 配置，让新终端直接识别 braid。
+# 隔离安装（UV_TOOL_BIN_DIR / UV_TOOL_DIR 指向临时目录）必须跳过：`uv tool
+# update-shell` 不看这两个变量是不是临时的，会把它们写进 ~/.zshenv。临时目录
+# 留下一个永久 PATH 条目，轻则指向不存在的目录，重则遮住真正的安装，让旧版本
+# 一直生效。
+if [ -n "${UV_TOOL_BIN_DIR:-}" ] || [ -n "${UV_TOOL_DIR:-}" ]; then
+  echo "隔离安装：跳过 shell 配置，入口在 $BIN_DIR/braid"
+elif ! "$UV" tool update-shell >/dev/null 2>&1; then
+  echo "无法自动配置 PATH，请把 $BIN_DIR 加入 PATH 后重开终端" >&2
 fi
 
 echo ""
-if command -v braid >/dev/null 2>&1; then
+if [ -x "$BIN_DIR/braid" ]; then
   echo "安装完成："
-  braid --version
+  "$BIN_DIR/braid" --version
 else
   echo "安装完成。当前会话尚未刷新 PATH，请重开终端后运行："
   echo "  braid --version"
+fi
+
+# PATH 上已经有别的 braid 时明确指出来：它可能是一个临时安装或旧版本，
+# 继续用 `braid` 得到的不是刚装好的这份代码。
+FOUND="$(command -v braid 2>/dev/null || true)"
+if [ -n "$FOUND" ] && [ "$FOUND" != "$BIN_DIR/braid" ]; then
+  echo ""
+  echo "注意：PATH 上的 braid 是 ${FOUND}，不是刚安装的 ${BIN_DIR}/braid。"
+  echo "      旧安装会遮住新版本；调整 PATH 顺序，或运行 braid doctor 查看。"
 fi
 echo ""
 echo "卸载命令：uv tool uninstall braid-coding-agent"

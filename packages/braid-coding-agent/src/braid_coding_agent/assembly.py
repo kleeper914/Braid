@@ -34,6 +34,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from braid_agent import Agent
@@ -58,6 +59,7 @@ from braid_coding_agent.permissions.engine import (
     PermissionPrompt,
     PermissionSettings,
 )
+from braid_coding_agent.permissions.store import PermissionStore
 from braid_coding_agent.prompt import ProjectContext
 from braid_coding_agent.prompt.context_files import ContextFile
 from braid_coding_agent.questions import QuestionAnswer, QuestionHandler, QuestionRequest
@@ -232,11 +234,19 @@ class SessionAssembler:
             if spec is not None
             else options.permission.mode
         )
+        permission_store = (
+            PermissionStore(agent_dir=Path(options.agent_dir), cwd=session_cwd)
+            if spec is None
+            else None
+        )
         permission_engine = PermissionEngine(
             settings=replace(options.permission, mode=child_mode),
             cwd=session_cwd,
             # 子代理没有交互批准通道：ask 一律按拒绝处理（失败关闭）。
             approval=bound.request_approval if spec is None else None,
+            # 子代理不能写项目规则：它的规则集合是父会话的只读副本。
+            store=permission_store,
+            session_id=target.get_session_id(),
         )
         # 技能工具只属于主会话：清单在提示词里，正文由模型按名字按需加载。
         if spec is None and "skill" in allowed and options.skills.documents:

@@ -1,0 +1,277 @@
+"""权限领域模型：规则、请求、判定与运行模式。
+
+这一层不读文件、不弹窗、不做 I/O。规则从配置或运行时命令来，判定函数只读
+:class:`PermissionContext`，结果是一份 :class:`PermissionDecision`。把类型集中
+在这里，:mod:`braid_coding_agent.permissions.engine` 才能只保留运行时协调。
+
+## 规则胜负
+
+所有命中的规则按具体度排队，具体度是模式里非 ``*``、``?`` 字符的数量。取最具体
+的一组，组内按 deny > ask > allow 取最严。``default`` 的具体度固定为 -1，只在
+没有别的规则命中时生效。
+
+## 模式与规则
+
+模式回答"这次运行允许哪一类动作"，规则回答"这一类动作具体要不要问"。模式只能
+放宽 `default` 兜底，不能改写显式规则：``full`` 把兜底的 ``ask`` 变成 ``allow``，
+用户显式写的 ``ask`` 仍然询问；``accept-edits`` 只放宽写工具的兜底，显式 ``ask``
+同样保留。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Literal
+
+from braid_ai.cancel import CancelToken
+from braid_ai.types import JsonValue
+
+type PermissionAction = Literal["allow", "ask", "deny"]
+type PermissionMode = Literal["read-only", "plan", "accept-edits", "full"]
+type ApprovalScope = Literal["once", "session", "project", "deny"]
+type RuleTable = Literal["tools", "bash", "paths", "domains"]
+type RuleScope = Literal["builtin", "global", "project", "session"]
+
+PERMISSION_ACTIONS: tuple[PermissionAction, ...] = ("allow", "ask", "deny")
+PERMISSION_MODES: tuple[PermissionMode, ...] = ("read-only", "plan", "accept-edits", "full")
+APPROVAL_SCOPES: tuple[ApprovalScope, ...] = ("once", "session", "project", "deny")
+RULE_TABLES: tuple[RuleTable, ...] = ("tools", "bash", "paths", "domains")
+RULE_SCOPES: tuple[RuleScope, ...] = ("builtin", "global", "project", "session")
+
+#: 只读工具：read-only 与 plan 模式只放行这几类。``lsp`` 归在这里——它启动语言服务器
+#: 进程、读文件、算诊断，但不写工作区，规划模式正需要它来判断"这么改会不会错"。
+READ_ONLY_TOOLS = frozenset({"read", "grep", "find", "ls", "lsp"})
+#: 文件写入工具：accept-edits 自动放行兜底询问，read-only 与 plan 拒绝。``format`` 会
+#: 重写文件，按写工具处理；路径规则（``**/.env`` 之类）因此对它同样生效。
+WRITE_TOOLS = frozenset({"write", "edit", "format"})
+#: 命令执行工具：所有模式都按命令规则判定。``verify`` 跑的是项目配置的检查命令，
+#: 与 ``bash`` 同一类：它会执行外部程序、可能写缓存目录，plan 模式不该跑它。
+SHELL_TOOLS = frozenset({"bash", "verify"})
+#: 不改动工作区的计划工具，plan 模式放行。
+PLAN_TOOLS = frozenset({"update_plan", "question"})
+#: 网络工具：不碰工作区，但会把数据送出去。默认走 ``default``（ask），
+#: 域名规则可以按主机收紧或放宽。
+NETWORK_TOOLS = frozenset({"webfetch", "websearch"})
+#: plan 模式允许写入的计划文件。
+PLAN_FILE_NAMES = frozenset({"plan.md", "PLAN.md"})
+
+DEFAULT_APPROVAL_TIMEOUT_SECONDS = 60.0
+
+#: 内置命令规则。``*`` 不作为规则出现：没有别的命令规则命中时，由判定层按
+#: ``default`` 给出 ``bash:*`` 兜底（``default = "deny"`` 时为 deny，其余为 ask）。
+#: 这样 ``full`` 可以放宽兜底，而用户显式写的 ``* = ask`` 仍然询问。
+BUILTIN_BASH_RULES: Mapping[str, PermissionAction] = MappingProxyType(
+    {
+        "git status*": "allow",
+        "git diff*": "allow",
+        "git log*": "allow",
+        "git show*": "allow",
+        "git branch*": "allow",
+        "git rev-parse*": "allow",
+        "ls*": "allow",
+        "pwd*": "allow",
+        "rm -rf *": "deny",
+        "rm -fr *": "deny",
+    }
+)
+
+#: 内置凭证规则。``.env.example`` 与 ``.env.sample`` 用更具体的 allow 放行。
+BUILTIN_PATH_RULES: Mapping[str, PermissionAction] = MappingProxyType(
+    {
+        "**/.env": "deny",
+        "**/.env.*": "deny",
+        "**/.env.example": "allow",
+        "**/.env.sample": "allow",
+        "**/id_rsa*": "deny",
+        "**/id_ed25519*": "deny",
+        "**/*.pem": "deny",
+        "**/*.key": "deny",
+        "**/.npmrc": "deny",
+        "**/.pypirc": "deny",
+        "**/credentials.json": "deny",
+        "~/.ssh/**": "deny",
+        "~/.aws/**": "deny",
+        "~/.config/gcloud/**": "deny",
+    }
+)
+
+
+@dataclass(slots=True, frozen=True)
+class ScopedRule:
+    """一条带来源的规则。``scope`` 用于展示、信任过滤与持久化，不参与胜负。"""
+
+    table: RuleTable
+    pattern: str
+    effect: PermissionAction
+    scope: RuleScope
+    source: str = ""
+
+
+#: 判定结果里携带的规则引用。字段与 :class:`ScopedRule` 相同，单独命名是为了让
+#: "规则定义"与"命中记录"在类型上分开。
+type RuleRef = ScopedRule
+
+
+@dataclass(slots=True, frozen=True)
+class RuleSet:
+    """一组不可变规则。运行时替换整个对象，避免半更新。"""
+
+    rules: tuple[ScopedRule, ...] = ()
+
+    def by_table(self, table: RuleTable) -> tuple[ScopedRule, ...]:
+        return tuple(rule for rule in self.rules if rule.table == table)
+
+    def __len__(self) -> int:
+        return len(self.rules)
+
+    def __iter__(self) -> Iterator[ScopedRule]:
+        return iter(self.rules)
+
+
+@dataclass(slots=True, frozen=True)
+class PermissionSettings:
+    """一份合并完成的权限配置。
+
+    ``rules`` 是带来源的完整规则列表，判定以它为准；四张表保留为配置层的派生
+    视图，供 ``replace_permission``、``/permission show`` 与旧测试使用。``rules``
+    为空时，判定会从四张表现编译一份，来源记为 ``global``。
+    """
+
+    default: PermissionAction = "ask"
+    mode: PermissionMode = "full"
+    approval_timeout_seconds: float = DEFAULT_APPROVAL_TIMEOUT_SECONDS
+    tools: Mapping[str, PermissionAction] = field(default_factory=dict[str, PermissionAction])
+    bash: Mapping[str, PermissionAction] = field(default_factory=dict[str, PermissionAction])
+    paths: Mapping[str, PermissionAction] = field(default_factory=dict[str, PermissionAction])
+    #: 网络工具的目标域名规则（``*.example.com`` / ``example.com``）。
+    domains: Mapping[str, PermissionAction] = field(default_factory=dict[str, PermissionAction])
+    #: 带来源的规则。为空表示从四张表现编译。
+    rules: tuple[ScopedRule, ...] = ()
+    #: 当前项目配置是否已信任。未信任时只加载项目来源的 deny 规则。
+    project_trusted: bool = False
+
+
+@dataclass(slots=True, frozen=True)
+class PermissionRequest:
+    """一次工具调用里与权限有关的部分。路径已经按 cwd 归一化成 posix 绝对路径。"""
+
+    tool_name: str
+    tool_call_id: str
+    args: Mapping[str, JsonValue]
+    cwd: str
+    paths: tuple[str, ...]
+    command: str | None
+    external: bool
+    fingerprint: str
+    #: 网络工具的目标主机；其余工具为 ``None``。
+    host: str | None = None
+    #: ``bash`` 命令按 shell 运算符切出的段；其余工具为空。
+    segments: tuple[str, ...] = ()
+    #: 命令包含动态求值（命令替换、反引号、heredoc、``eval``、``bash -c`` 等）。
+    dynamic: bool = False
+    #: 词法路径对应的真实路径；用于识别符号链接指向。
+    real_paths: tuple[str, ...] = ()
+
+
+@dataclass(slots=True, frozen=True)
+class RuleProposal:
+    """批准提示里"写入项目规则"将要保存的规则。"""
+
+    table: RuleTable
+    pattern: str
+
+    def describe(self) -> str:
+        return f'{self.table} "{self.pattern}"'
+
+
+@dataclass(slots=True, frozen=True)
+class PermissionDecision:
+    """一次判定的最终结论。``reason`` 会作为工具结果文本回到模型上下文。"""
+
+    action: PermissionAction
+    reason: str
+    rule: str
+    tool_name: str
+    tool_call_id: str
+    fingerprint: str
+    scope: ApprovalScope | None = None
+    #: 命中规则所在的层级；模式级拒绝与兜底也有来源。
+    origin: RuleScope | None = None
+    #: 所有命中的规则，按具体度从高到低排列，供展示与审计使用。
+    matched: tuple[RuleRef, ...] = ()
+
+
+@dataclass(slots=True, frozen=True)
+class PermissionPrompt:
+    """交给交互通道的一次批准请求。"""
+
+    request: PermissionRequest
+    reason: str
+    rule: str
+    mode: PermissionMode
+    #: 这次请求可用的作用域。默认三档；引擎在可持久化时追加 ``project``。
+    options: tuple[ApprovalScope, ...] = ("once", "session", "deny")
+    #: 选择 ``project`` 时会写入的规则；不可持久化时为 ``None``。
+    proposal: RuleProposal | None = None
+
+
+@dataclass(slots=True, frozen=True)
+class ApprovalAnswer:
+    """用户或 RPC 客户端的选择。``note`` 用于把拒绝原因带回模型。"""
+
+    scope: ApprovalScope
+    note: str = ""
+
+
+#: 批准通道由运行模式提供：REPL 读一行输入，RPC 配对一次请求与响应。
+type ApprovalHandler = Callable[[PermissionPrompt, CancelToken | None], Awaitable[ApprovalAnswer]]
+
+
+@dataclass(slots=True, frozen=True)
+class PermissionContext:
+    """一次判定需要的全部输入。判定函数只读它。"""
+
+    request: PermissionRequest
+    mode: PermissionMode
+    workspace: str
+    default: PermissionAction = "ask"
+    project_trusted: bool = False
+    session_id: str = ""
+    agent_depth: int = 0
+    now_ms: int = 0
+
+
+__all__ = [
+    "APPROVAL_SCOPES",
+    "BUILTIN_BASH_RULES",
+    "BUILTIN_PATH_RULES",
+    "DEFAULT_APPROVAL_TIMEOUT_SECONDS",
+    "NETWORK_TOOLS",
+    "PERMISSION_ACTIONS",
+    "PERMISSION_MODES",
+    "PLAN_FILE_NAMES",
+    "PLAN_TOOLS",
+    "READ_ONLY_TOOLS",
+    "RULE_SCOPES",
+    "RULE_TABLES",
+    "SHELL_TOOLS",
+    "WRITE_TOOLS",
+    "ApprovalAnswer",
+    "ApprovalHandler",
+    "ApprovalScope",
+    "PermissionAction",
+    "PermissionContext",
+    "PermissionDecision",
+    "PermissionMode",
+    "PermissionPrompt",
+    "PermissionRequest",
+    "PermissionSettings",
+    "RuleProposal",
+    "RuleRef",
+    "RuleScope",
+    "RuleSet",
+    "RuleTable",
+    "ScopedRule",
+]
