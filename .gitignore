@@ -25,3 +25,6 @@ htmlcov/
 graphify-out/
 
 .env.user
+
+docs/
+plan/
