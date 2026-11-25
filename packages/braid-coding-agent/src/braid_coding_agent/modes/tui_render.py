@@ -76,6 +76,9 @@ class RenderBlock:
     revision: int = 0
     current: str = ""
     view: StatusView | None = None
+    #: 计划面板的实施计划正文（Markdown 原文）与它的版本号。``lines`` 是执行步骤表。
+    document: str = ""
+    document_revision: int = 0
 
 
 @dataclass(slots=True, frozen=True)
@@ -206,6 +209,9 @@ def plan_block(snapshot: TuiSnapshot) -> RenderBlock | None:
         completed=plan.completed,
         total=plan.total,
         revision=plan.revision,
+        label=plan.mode,
+        document="\n".join(plan.document),
+        document_revision=plan.document_revision,
     )
 
 

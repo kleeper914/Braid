@@ -44,7 +44,7 @@ from braid_coding_agent.permissions.model import (
     RuleSet,
     ScopedRule,
 )
-from braid_coding_agent.permissions.policy import mode_allows_tool, mode_default
+from braid_coding_agent.permissions.policy import mode_block_reason, mode_default
 
 _ACTION_STRENGTH: Mapping[PermissionAction, int] = {"deny": 2, "ask": 1, "allow": 0}
 
@@ -91,23 +91,23 @@ def evaluate(ruleset: RuleSet, context: PermissionContext) -> PermissionDecision
     request = context.request
     mode = context.mode
 
-    if mode in ("read-only", "plan") and not mode_allows_tool(
-        mode, request.tool_name, request.paths
-    ):
-        label = f"mode:{mode}"
-        return PermissionDecision(
-            action="deny",
-            reason=(
-                f"权限拒绝：{mode} 模式拒绝调用 {request.tool_name}（规则 {label}）。"
-                "请改用只读工具，或请用户调整权限模式与规则。"
-            ),
-            rule=label,
-            tool_name=request.tool_name,
-            tool_call_id=request.tool_call_id,
-            fingerprint=request.fingerprint,
-            origin=None,
-            matched=(),
-        )
+    if mode in ("read-only", "plan"):
+        blocked = mode_block_reason(mode, request)
+        if blocked is not None:
+            label = f"mode:{mode}"
+            return PermissionDecision(
+                action="deny",
+                reason=(
+                    f"权限拒绝：{blocked}（规则 {label}）。"
+                    "请改用只读工具，或请用户调整权限模式与规则。"
+                ),
+                rule=label,
+                tool_name=request.tool_name,
+                tool_call_id=request.tool_call_id,
+                fingerprint=request.fingerprint,
+                origin=None,
+                matched=(),
+            )
 
     winners, matched_hits = collect_hits(ruleset, request, default=context.default)
     winner = max(

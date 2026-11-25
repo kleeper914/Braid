@@ -45,6 +45,7 @@ from braid_coding_agent.session.agent_session import (
     ThinkingLevelChangedEvent,
 )
 from braid_coding_agent.session.plan import PlanState, PlanStep
+from braid_coding_agent.session.plan_mode import PlanModeState
 
 CWD = "/virtual/workspace"
 
@@ -246,6 +247,46 @@ def test_plan_empty_clears_panel() -> None:
     assert m.snapshot().plan is None
 
 
+def test_plan_mode_document_shows_in_the_panel() -> None:
+    """实施计划正文与执行步骤表同处一个面板：前者是"要做什么"，后者是"做到哪了"。"""
+    m = make_model()
+    m.on_plan(PlanState(steps=(PlanStep(step="读代码", status="in_progress"),), revision=1))
+    m.on_plan_mode(
+        PlanModeState(active=True, goal="加 MCP", plan="# 计划\n\n1. 读代码", revision=1),
+        "submitted",
+    )
+
+    plan = m.snapshot().plan
+    assert plan is not None
+    assert plan.document == ("# 计划", "", "1. 读代码")
+    assert plan.document_revision == 1
+    assert plan.mode == "规划中"
+
+
+def test_plan_mode_without_steps_still_opens_the_panel() -> None:
+    m = make_model()
+    assert m.snapshot().plan is None
+
+    m.on_plan_mode(PlanModeState(active=True, plan="# 计划", revision=1), "submitted")
+
+    plan = m.snapshot().plan
+    assert plan is not None
+    assert plan.total == 0
+    assert plan.document == ("# 计划",)
+
+
+def test_plan_mode_transitions_are_recorded() -> None:
+    m = make_model()
+    m.on_plan_mode(PlanModeState(active=True, goal="加 MCP"), "entered")
+    m.on_plan_mode(
+        PlanModeState(active=False, plan="# 计划", revision=1, approved=True), "approved"
+    )
+
+    kinds = [entry.text for entry in m.snapshot().transcript if entry.kind == "notice"]
+    assert any("已进入规划模式" in text for text in kinds)
+    assert any("已批准第 1 版计划" in text for text in kinds)
+
+
 # ------------------------------------------------------------- 状态栏文本
 
 
@@ -262,6 +303,16 @@ def test_status_line_contains_required_fields() -> None:
     assert "计划 1/1" in text
     assert "后台 2" in text
     assert "full" in text  # 权限模式
+
+
+def test_status_line_follows_the_permission_mode() -> None:
+    """进入规划模式会把引擎切到 ``plan``：状态栏必须跟着变，而不是停在启动时的值。"""
+    m = make_model()
+    m.on_context(percent=1.0, cost=0.0, tool_count=3, permission_mode="plan")
+    assert "权限 plan" in m.snapshot().status
+
+    m.on_context(percent=1.0, cost=0.0, tool_count=3, permission_mode="full")
+    assert "权限 full" in m.snapshot().status
 
 
 # --------------------------------------------------------------- 快照接口

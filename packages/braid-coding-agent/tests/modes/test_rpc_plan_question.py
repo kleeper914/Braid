@@ -39,11 +39,14 @@ from braid_ai.types import TextContent, ToolResultMessage
 from braid_coding_agent.messages import convert_to_llm
 from braid_coding_agent.modes.json_mode import session_event_to_wire
 from braid_coding_agent.modes.rpc import RpcServer
+from braid_coding_agent.permissions.engine import PermissionEngine, PermissionSettings
 from braid_coding_agent.questions import QuestionAnswer, QuestionHandler, QuestionRequest
 from braid_coding_agent.session import AgentSession, PlanUpdateEvent, PromptBuilder, SessionManager
 from braid_coding_agent.session.plan import PlanStore
+from braid_coding_agent.session.plan_mode import PlanMode
 from braid_coding_agent.tools.plan import create_update_plan_tool
 from braid_coding_agent.tools.question import create_question_tool
+from braid_coding_agent.tools.submit_plan import create_submit_plan_tool
 
 T0 = 1_760_000_000_000
 
@@ -77,6 +80,8 @@ class Harness:
     manager: SessionManager
     session: AgentSession
     store: PlanStore
+    plan_mode: PlanMode
+    engine: PermissionEngine
 
     @classmethod
     def build(cls) -> Harness:
@@ -86,6 +91,11 @@ class Harness:
         models.set_provider(faux)
         manager = SessionManager.in_memory("/proj", clock=clock)
         store = PlanStore(session=manager)
+        engine = PermissionEngine(
+            settings=PermissionSettings(mode="full", default="allow"), cwd="/proj"
+        )
+        plan_mode = PlanMode(session=manager, engine=engine)
+        plan_mode.attach_tool(create_submit_plan_tool(plan_mode))
         tools: list[AgentTool] = [create_update_plan_tool(store), create_question_tool(_ask)]
         builder = PromptBuilder(
             cwd="/proj", tools=tools, tool_snippets={}, tool_guidelines={}, clock=clock
@@ -104,9 +114,18 @@ class Harness:
             prompt_builder=builder,
             clock=clock,
             plan=store,
+            plan_mode=plan_mode,
+            permission_engine=engine,
         )
         return cls(
-            clock=clock, faux=faux, models=models, manager=manager, session=session, store=store
+            clock=clock,
+            faux=faux,
+            models=models,
+            manager=manager,
+            session=session,
+            store=store,
+            plan_mode=plan_mode,
+            engine=engine,
         )
 
     def respond(self, *replies: AssistantMessage) -> None:
@@ -369,3 +388,96 @@ def test_question_handler_type_is_importable() -> None:
     """REPL 与 RPC 都实现 :data:`QuestionHandler`；类型必须从公开入口可导入。"""
     handler: QuestionHandler = _ask
     assert handler is not None
+
+
+# ------------------------------------------------------------------ plan 命令
+
+
+async def test_plan_command_enters_and_reports_state() -> None:
+    harness = Harness.build()
+    async with Pipe(RpcServer(session=harness.session)) as pipe:
+        pipe.send({"id": "p1", "type": "plan", "action": "enter", "goal": "加 MCP"})
+        response = await pipe.wait_for(lambda r: r.get("id") == "p1")
+
+        assert response["success"] is True
+        assert response["data"]["planMode"]["active"] is True
+        assert response["data"]["planMode"]["goal"] == "加 MCP"
+        assert harness.engine.settings.mode == "plan"
+        events = pipe.records_of("plan_mode")
+        assert events and events[0]["reason"] == "entered"
+
+        pipe.send({"id": "s1", "type": "get_state"})
+        state = await pipe.wait_for(lambda r: r.get("id") == "s1")
+        assert state["data"]["planMode"]["active"] is True
+
+
+async def test_plan_command_approve_reports_a_missing_plan() -> None:
+    harness = Harness.build()
+    async with Pipe(RpcServer(session=harness.session)) as pipe:
+        pipe.send({"id": "p1", "type": "plan", "action": "enter"})
+        await pipe.wait_for(lambda r: r.get("id") == "p1")
+
+        pipe.send({"id": "p2", "type": "plan", "action": "approve"})
+        response = await pipe.wait_for(lambda r: r.get("id") == "p2")
+
+        assert response["success"] is False
+        assert "没有可批准" in response["error"]
+        assert harness.engine.settings.mode == "plan"
+
+
+async def test_plan_command_leave_restores_the_mode() -> None:
+    harness = Harness.build()
+    async with Pipe(RpcServer(session=harness.session)) as pipe:
+        pipe.send({"id": "p1", "type": "plan", "action": "enter", "goal": "加 MCP"})
+        await pipe.wait_for(lambda r: r.get("id") == "p1")
+
+        pipe.send({"id": "p2", "type": "plan", "action": "leave"})
+        response = await pipe.wait_for(lambda r: r.get("id") == "p2")
+
+        assert response["success"] is True
+        assert response["data"]["planMode"]["active"] is False
+        assert harness.engine.settings.mode == "full"
+
+
+async def test_submit_plan_reaches_the_client_and_can_be_approved() -> None:
+    harness = Harness.build()
+    async with Pipe(RpcServer(session=harness.session)) as pipe:
+        pipe.send({"id": "e", "type": "plan", "action": "enter", "goal": "加 MCP"})
+        await pipe.wait_for(lambda r: r.get("id") == "e")
+
+        harness.respond(
+            faux_message(
+                [faux_tool_call("submit_plan", {"plan": "# 计划\n\n1. 读 mcp 模块"}, id="submit")],
+                stop_reason="toolUse",
+            ),
+            faux_message("计划已提交。"),
+        )
+        pipe.send({"id": "p", "type": "prompt", "message": "给个方案"})
+        await pipe.settled()
+
+        submitted = [r for r in pipe.records_of("plan_mode") if r["reason"] == "submitted"]
+        assert submitted
+        assert submitted[0]["planMode"]["plan"].startswith("# 计划")
+
+        pipe.send({"id": "a", "type": "plan", "action": "approve"})
+        approved = await pipe.wait_for(lambda r: r.get("id") == "a")
+        assert approved["success"] is True
+        assert approved["data"]["planMode"]["approved"] is True
+        assert harness.engine.settings.mode == "full"
+
+
+def test_plan_mode_event_wire_shape() -> None:
+    from braid_coding_agent.session.agent_session import PlanModeEvent
+    from braid_coding_agent.session.plan_mode import PlanModeState
+
+    event = PlanModeEvent(
+        state=PlanModeState(active=True, goal="加 MCP", plan="# 计划", revision=1),
+        reason="submitted",
+    )
+
+    wire = session_event_to_wire(event)
+
+    assert wire["type"] == "plan_mode"
+    assert wire["reason"] == "submitted"
+    assert wire["planMode"]["revision"] == 1
+    assert wire["planMode"]["plan"] == "# 计划"

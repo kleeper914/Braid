@@ -74,7 +74,7 @@ from braid_coding_agent.server.router import (
     query_str,
 )
 from braid_coding_agent.server.schema import SCHEMA_KEY, decode_body
-from braid_coding_agent.session.status import plan_wire, status_wire_parts
+from braid_coding_agent.session.status import plan_mode_wire, plan_wire, status_wire_parts
 from braid_coding_agent.tools.find import find_paths
 from braid_coding_agent.tools.grep import search_contents
 from braid_coding_agent.tools.operations import LocalFileOperations
@@ -164,6 +164,16 @@ class CompactBody:
     """``POST /sessions/{id}/compact``。"""
 
     instructions: str | None = field(default=None, metadata={SCHEMA_KEY: "给摘要模型的额外要求"})
+
+
+@dataclass(slots=True)
+class PlanBody:
+    """``POST /sessions/{id}/plan``。"""
+
+    action: Literal["enter", "approve", "leave"] = field(
+        metadata={SCHEMA_KEY: "enter 进入规划模式；approve 批准待批计划；leave 退出"}
+    )
+    goal: str | None = field(default=None, metadata={SCHEMA_KEY: "enter 时的规划目标"})
 
 
 @dataclass(slots=True)
@@ -359,6 +369,14 @@ def create_service(
         "手动压缩上下文",
         body=CompactBody,
         timeout=300.0,
+    )
+    add(
+        "POST",
+        "/sessions/{sessionId}/plan",
+        plan_session,
+        "进入、批准或退出规划模式",
+        body=PlanBody,
+        tags=("sessions",),
     )
 
     # ---- 检查点
@@ -638,6 +656,29 @@ async def compact_session(ctx: RequestContext) -> Response:
     return json_response(compaction_result_to_wire(result))
 
 
+async def plan_session(ctx: RequestContext) -> Response:
+    """规划模式的进入、批准与退出。
+
+    ``approve`` 是客户端的一次显式动作，与模型无关：协议层不提供"模型自己批准"的
+    路径。计划正文在 ``get_session`` 的 ``planMode`` 字段里。
+    """
+    body: PlanBody = ctx.body()
+    hub = await _hub(ctx)
+    session = hub.session
+    if session.plan_mode is None:
+        raise conflict("本次运行没有装配规划模式")
+    try:
+        if body.action == "enter":
+            state = await session.enter_plan_mode(body.goal or "")
+        elif body.action == "approve":
+            state = await session.approve_plan()
+        else:
+            state = await session.leave_plan_mode()
+    except RuntimeError as exc:
+        raise conflict(str(exc)) from exc
+    return json_response({"planMode": state.to_wire()})
+
+
 # ---------------------------------------------------------------- 检查点
 
 
@@ -882,6 +923,9 @@ def state_wire(hub: SessionHub) -> dict[str, JsonValue]:
     plan = plan_wire(status)
     if plan is not None:
         state["plan"] = plan
+    plan_mode = plan_mode_wire(status)
+    if plan_mode is not None:
+        state["planMode"] = plan_mode
     if session.checkpoints is not None:
         state["checkpoint"] = checkpoint_wire(session.checkpoints)
     session_file = manager.get_session_file()

@@ -8,11 +8,11 @@
 │prompt_ │──►│ run 循环              │──►│ StreamRenderer      │
 │toolkit /│   │  ├ parse_slash_command│   │  （render/stream.py）│
 │ stdin   │◄──│  ├ session.prompt     │◄──│  订阅 SessionEvent   │
-│         │   │  ├ session.prompt_plan│   │                      │
+│         │   │  ├ /plan 审批         │   │                      │
 └────────┘   │  └ session.compact/…  │   └────────────────────┘
              └──────────┬───────────┘
                         │ 只调这几个公开动作
-           AgentSession（prompt / prompt_plan / abort / compact / set_model）
+           AgentSession（prompt / enter_plan_mode / approve_plan / abort / compact）
 ```
 
 这条边界的意义：**REPL 不实现循环，只订阅事件、渲染、转发输入**。
@@ -117,13 +117,19 @@ from braid_coding_agent.project_init import (
     request_rules_draft,
     scan_repository,
 )
-from braid_coding_agent.questions import QuestionAnswer, QuestionRequest
+from braid_coding_agent.questions import QuestionAnswer, QuestionOption, QuestionRequest
 from braid_coding_agent.render.stream import RenderStyle, StreamRenderer
 from braid_coding_agent.render.theme import LIGHT_THEME, Theme
 from braid_coding_agent.session.agent_session import AgentSession, SessionEvent
 from braid_coding_agent.session.entries import SessionMessageEntry
 from braid_coding_agent.session.lock import SessionLockedError
 from braid_coding_agent.session.manager import SessionManager
+from braid_coding_agent.session.plan_mode import (
+    PLAN_APPROVAL_APPROVE,
+    PLAN_APPROVAL_EXIT,
+    PLAN_APPROVAL_REVISE,
+    plan_command_intent,
+)
 from braid_coding_agent.session.status import ContextStatus
 from braid_coding_agent.subagents.runtime import SubagentRuntime
 
@@ -449,6 +455,13 @@ class Repl:
         self._sigint_installed = False
         #: 已报过冲突的扩展命令名。冲突只提示一次（见 :meth:`_extension_specs`）。
         self._reported_command_conflicts: set[str] = set()
+        #: 已经问过审批的那一版计划。用"版本号 + 提交时间"标识一版：进入规划模式会把
+        #: 版本号归零，单看版本号会让第二轮规划的第一版被当成"已经问过"。
+        #: 恢复出来的待批计划不主动再问，用户可以用 ``/plan approve`` 补上。
+        state = session.plan_mode.state if session.plan_mode is not None else None
+        self._plan_prompted: tuple[int, str | None] | None = (
+            (state.revision, state.updated_at) if state is not None and state.has_plan else None
+        )
 
     # ------------------------------------------------------------ 只读状态
 
@@ -540,37 +553,19 @@ class Repl:
         exit_process(exit_code_for(signum))
 
     async def _turn(self, text: str) -> None:
-        """跑一次 prompt。异常在这里收口，绝不让 traceback 冲出 REPL。"""
-        self._router.begin()
-        self._install_interrupt()
-        ticker = self._start_status_ticker()
-        try:
-            await self._session.prompt(text)
-        except BrokenPipeError:
-            # 输出没人读了：这不是"这一轮失败"，继续跑只会白花模型请求。
-            raise
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # 交互界面必须把失败变成一行提示，不能吐 traceback
-            self._renderer.error(str(exc) or type(exc).__name__)
-        finally:
-            await self._stop_status_ticker(ticker)
-            self._remove_interrupt()
-            self._router.end()
-            await self._drain_aborts()
+        """跑一次 prompt。异常在这里收口，绝不让 traceback 冲出 REPL。
 
-    async def _turn_planned(self, text: str) -> None:
-        """/plan <目标> 的一次规划回合：对外与 _turn 同形，内部走 prompt_plan。
-
-        路由、中断、状态行与异常收口都跟普通回合一致；区别只在会话层临时切到 plan
-        模式并注入规划指引。那段模式切换属于 AgentSession 的职责，REPL 只负责转发。
+        回合结束后如果规划模式里刚提交了一份待批计划，紧接着问用户批不批：
+        审批要切权限模式，只能发生在两次 run 之间。
         """
         self._router.begin()
         self._install_interrupt()
         ticker = self._start_status_ticker()
         try:
-            await self._session.prompt_plan(text)
+            await self._session.prompt(text)
+            await self._ask_plan_decision()
         except BrokenPipeError:
+            # 输出没人读了：这不是"这一轮失败"，继续跑只会白花模型请求。
             raise
         except asyncio.CancelledError:
             raise
@@ -678,8 +673,11 @@ class Repl:
             if option.description:
                 line += f"（{option.description}）"
             self._renderer.write_line(line, "dim")
-        mode = "可多选（逗号分隔序号）" if request.multiple else "单选"
-        self._renderer.notice(f"输入序号（{mode}）、直接输入文字回答；回车或 n 取消")
+        if request.options:
+            mode = "可多选（逗号分隔序号）" if request.multiple else "单选"
+            self._renderer.notice(f"输入序号（{mode}）、直接输入文字回答；回车或 n 取消")
+        else:
+            self._renderer.notice("直接输入回答；回车取消")
         answer = await self._input.read_line("")
         text = (answer or "").strip()
         if not text or text.lower() in ("n", "no", "skip", "取消"):
@@ -748,10 +746,7 @@ class Repl:
             case "hooks":
                 self._cmd_hooks()
             case "plan":
-                if command.args:
-                    await self._turn_planned(command.args)
-                else:
-                    self._cmd_plan()
+                await self._cmd_plan(command.args)
             case "agents":
                 await self._cmd_agents(command.args)
             case "tasks":
@@ -777,30 +772,173 @@ class Repl:
         """预留接口统一说明依赖，用户能直接看出这条命令还缺哪一层能力。"""
         self._renderer.notice(f"/{spec.name} 只保留指令接口：{spec.note}")
 
-    def _cmd_plan(self) -> None:
-        """展示当前计划的每一步与完成状态。
+    async def _cmd_plan(self, args: str) -> None:
+        """``/plan``：进入规划模式、查看状态、批准或退出。
 
-        计划存树上（``custom`` 条目），不随压缩消失：恢复会话之后 ``/plan`` 仍能
-        答出"做到哪一步"，这正是计划不写进模型上下文的收益之一。
+        无参数进入规划模式（已在模式内则显示状态）；``show`` 只看不切；``off`` 退出；
+        ``approve`` 批准待批计划并在下一轮开始实施；其余文本作为本次规划的目标。
         """
-        plan = self._session.plan
-        if plan is None:
-            self._renderer.notice("本次运行没有装配 update_plan 工具，计划不可用")
-            return
-        state = plan.state
-        if state.is_empty:
+        mode = self._session.plan_mode
+        if mode is None:
             self._renderer.notice(
-                "还没有计划。多步骤任务直接交给模型（它会先调用 update_plan）；"
-                "只读审阅用 --permission-mode plan 启动"
+                "本次运行没有装配规划模式（需要权限引擎与计划存储）；"
+                "只读审阅可用 --permission-mode plan 启动"
             )
             return
-        self._renderer.section("计划")
-        updated = state.updated_at or "未知时间"
+        text = args.strip()
+        head = text.partition(" ")[0]
+        action = head.lower()
+        if action in ("off", "exit", "quit"):
+            await self._leave_plan_mode()
+            return
+        if action in ("approve", "ok"):
+            await self._approve_plan()
+            return
+        if action == "show":
+            self._show_plan_mode()
+            return
+        if text:
+            state = await self._session.enter_plan_mode(text)
+            self._renderer.section("规划模式")
+            self._renderer.notice(
+                f"已进入规划模式（只读）：{state.goal}。只读探索之后用 submit_plan 提交计划。"
+            )
+            await self._turn(text)
+            return
+        if mode.active:
+            self._show_plan_mode()
+            return
+        await self._session.enter_plan_mode("")
+        self._renderer.section("规划模式")
         self._renderer.notice(
-            f"第 {state.revision} 版 · {state.completed}/{state.total} 完成 · 更新于 {updated}"
+            "已进入规划模式（只读）。接下来的消息由只读探索与计划产出构成；"
+            "用 /plan off 退出，用 /plan approve 批准计划。"
         )
-        for line in state.lines():
-            self._renderer.write_line("  " + line)
+
+    async def _leave_plan_mode(self) -> None:
+        mode = self._session.plan_mode
+        assert mode is not None
+        if not mode.active and not mode.state.has_plan:
+            self._renderer.notice("当前不在规划模式")
+            return
+        state = await self._session.leave_plan_mode()
+        self._renderer.notice(f"已退出规划模式，权限模式恢复为 {state.restore_mode}")
+
+    async def _approve_plan(self) -> None:
+        mode = self._session.plan_mode
+        assert mode is not None
+        state = mode.state
+        if not state.has_plan:
+            self._renderer.error("还没有可批准的计划：先让模型用 submit_plan 提交一份")
+            return
+        approved = await self._session.approve_plan()
+        self._renderer.notice(
+            f"已批准第 {approved.revision} 版计划，权限模式恢复为 {approved.restore_mode}；"
+            "开始实施。"
+        )
+        await self._turn("计划已获批准，按计划开始实施。")
+
+    def _show_plan_mode(self) -> None:
+        """把模式、计划正文与步骤表一起显示出来。"""
+        mode = self._session.plan_mode
+        assert mode is not None
+        state = mode.state
+        self._renderer.section("规划模式")
+        if not state.active and not state.has_plan:
+            self._renderer.notice("当前不在规划模式。用 /plan 进入，或 /plan <目标> 带目标进入")
+        elif state.active:
+            goal = state.goal or "（未指定目标）"
+            pending = "等待批准" if state.has_plan else "还没有提交计划"
+            self._renderer.notice(
+                f"状态：规划中（只读）· 目标 {goal} · 第 {state.revision} 版 · {pending}"
+            )
+        else:
+            label = "已批准" if state.approved else "未批准"
+            self._renderer.notice(f"状态：已退出规划模式 · 第 {state.revision} 版计划{label}")
+        if state.has_plan:
+            self._renderer.section(f"实施计划（第 {state.revision} 版）")
+            for line in state.plan.splitlines():
+                self._renderer.write_line(line)
+        plan = self._session.plan
+        if plan is not None and not plan.state.is_empty:
+            steps = plan.state
+            self._renderer.section("执行步骤")
+            self._renderer.notice(
+                f"第 {steps.revision} 版 · {steps.completed}/{steps.total} 完成 · "
+                f"更新于 {steps.updated_at or '未知时间'}"
+            )
+            for line in steps.lines():
+                self._renderer.write_line("  " + line)
+
+    async def _ask_plan_decision(self) -> None:
+        """回合结束后审批刚提交的计划。
+
+        审批放在回合边界而不是工具执行中：批准会退出规划模式，而系统提示词里的规划
+        段落按回合计算，同一次 run 里换模式会让提示词与权限打架。放在这里之后，
+        批准后的下一轮拿到的是已批准计划与正常权限。
+
+        用户按 Ctrl+C 或关闭输入时不改变任何状态：计划仍然待批，``/plan approve``
+        随时可以补上。
+        """
+        mode = self._session.plan_mode
+        if mode is None:
+            return
+        state = mode.state
+        if not state.active or not state.has_plan:
+            return
+        key = (state.revision, state.updated_at)
+        if key == self._plan_prompted:
+            return
+        self._plan_prompted = key
+        request = QuestionRequest(
+            question="以上计划是否批准？",
+            header=f"实施计划（第 {state.revision} 版）",
+            options=(
+                QuestionOption(label=PLAN_APPROVAL_APPROVE, description="退出规划模式并开始实施"),
+                QuestionOption(
+                    label=PLAN_APPROVAL_REVISE, description="保持规划模式，说明要改什么"
+                ),
+                QuestionOption(label=PLAN_APPROVAL_EXIT, description="不执行这份计划"),
+            ),
+        )
+        try:
+            answer = await self.request_question(request, None)
+        except KeyboardInterrupt:
+            self._renderer.notice("计划保持待批状态；用 /plan approve 或继续说明修改意见")
+            return
+        if answer.cancelled:
+            self._renderer.notice("计划保持待批状态；用 /plan approve 或继续说明修改意见")
+            return
+        intent = plan_command_intent(answer.custom)
+        if intent == "approve" or PLAN_APPROVAL_APPROVE in answer.selected:
+            approved = await self._session.approve_plan()
+            self._renderer.notice(
+                f"已批准第 {approved.revision} 版计划，权限模式恢复为 {approved.restore_mode}。"
+            )
+            await self._turn("计划已获批准，按计划开始实施。")
+            return
+        if intent == "off" or PLAN_APPROVAL_EXIT in answer.selected:
+            await self._leave_plan_mode()
+            return
+        if answer.custom.strip().startswith("/"):
+            # 审批提示不是命令提示符：/quit 之类的命令不能当成"修改意见"回给模型。
+            self._renderer.notice(
+                "审批提示只接受序号或修改意见；命令请在提示符下执行（计划保持待批）"
+            )
+            return
+        note = answer.custom.strip()
+        if not note:
+            # 选了"继续修改"却没写要求：再问一句，让意见成为下一轮的输入，
+            # 而不是让模型凭猜去改。
+            followup = await self.request_question(
+                QuestionRequest(question="要改什么？", header="计划修改意见", options=()), None
+            )
+            note = followup.custom.strip()
+            if followup.cancelled or not note:
+                self._renderer.notice("保持规划模式；直接说出要改什么，或输入 /plan off 退出")
+                return
+        await mode.revise()
+        await self._turn(f"计划需要修改：{note}")
 
     def _definition_lines(self) -> list[str]:
         runtime = self._subagents
@@ -1544,6 +1682,7 @@ class Repl:
                     ),
                     ("累计费用", f"${totals.cost_total:.4f}"),
                     ("工具", f"{status.tool_count} 个（{names}）"),
+                    ("模式", _plan_mode_label(status)),
                 ]
             )
             self._show_observability()
@@ -1566,6 +1705,7 @@ class Repl:
         self._renderer.notice(f"累计费用：${totals.cost_total:.4f}")
         names = "、".join(status.tool_names) or "无"
         self._renderer.notice(f"工具：{status.tool_count} 个（{names}）")
+        self._renderer.notice(f"模式：{_plan_mode_label(status)}")
         self._show_observability()
         await self._show_workspace()
 
@@ -1717,8 +1857,12 @@ class Repl:
         )
 
     def _status_line_text(self) -> str:
-        """底部状态行：模型、上下文百分比、费用、工具数、计划进度与快捷键。"""
+        """底部状态行：模型、上下文百分比、费用、工具数、模式、计划进度与快捷键。"""
         status = self._session.context_status()
+        mode_part = ""
+        plan_mode = status.plan_mode
+        if plan_mode is not None and plan_mode.active:
+            mode_part = " · 规划模式（只读）"
         plan_part = ""
         if status.plan is not None and not status.plan.is_empty:
             plan_part = f" · 计划 {status.plan.progress_text()}"
@@ -1730,7 +1874,7 @@ class Repl:
         return (
             f"{status.model} · 上下文 {status.percent:.1f}% · "
             f"${status.totals.cost_total:.4f} · 工具 {status.tool_count} 个"
-            f"{plan_part}{agent_part} · /help 帮助 · Ctrl+C 取消"
+            f"{mode_part}{plan_part}{agent_part} · /help 帮助 · Ctrl+C 取消"
         )
 
     async def _cmd_compact(self, args: str) -> None:
@@ -1779,6 +1923,11 @@ class Repl:
         await self._session.dispose()
         self._session = self._build_session(manager)
         self._unsubscribe = self._session.subscribe(self._on_event)
+        # 新会话有自己的规划模式：审批记录跟着会话走，不能沿用上一棵树的版本号。
+        state = self._session.plan_mode.state if self._session.plan_mode is not None else None
+        self._plan_prompted = (
+            (state.revision, state.updated_at) if state is not None and state.has_plan else None
+        )
         self._renderer.write_line(self._session_line())
         self._renderer.notice(f"当前模型：{_model_label(self._session.model)}")
 
@@ -1916,3 +2065,18 @@ def _context_lines(status: ContextStatus) -> list[str]:
 
 def _model_label(model: Model) -> str:
     return f"{model.provider}/{model.id}"
+
+
+def _plan_mode_label(status: ContextStatus) -> str:
+    """``/status`` 里的模式一行。没装配规划模式时说明权限模式就够。"""
+    mode = status.plan_mode
+    if mode is None:
+        return "未装配规划模式"
+    if mode.active:
+        goal = f" · 目标 {mode.goal}" if mode.goal else ""
+        plan = f" · 第 {mode.revision} 版计划待批" if mode.has_plan else ""
+        return f"规划中（只读）{goal}{plan}"
+    if mode.has_plan:
+        label = "已批准" if mode.approved else "未批准"
+        return f"正常执行 · 第 {mode.revision} 版计划{label}"
+    return "正常执行"

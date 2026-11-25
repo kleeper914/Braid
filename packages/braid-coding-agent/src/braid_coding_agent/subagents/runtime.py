@@ -26,6 +26,7 @@ from braid_ai.cancel import CancelToken
 from braid_ai.types import AssistantMessage, JsonValue, TextContent
 from braid_ai.utils.clock import Clock, SystemClock
 from braid_coding_agent.checkpoint import GitError, GitWorkspaceError
+from braid_coding_agent.permissions.model import PermissionMode
 from braid_coding_agent.session.agent_session import (
     AgentEndWithRetryEvent,
     AgentSession,
@@ -52,7 +53,12 @@ SUMMARY_LIMIT = 4000
 
 @dataclass(slots=True, frozen=True)
 class SpawnRequest:
-    """交给会话装配闭包的一次派生请求。"""
+    """交给会话装配闭包的一次派生请求。
+
+    ``permission_mode`` 是派生的那一刻父会话**正在使用**的权限模式。装配层按它
+    与子代理定义里的模式取更严的一个：父会话在运行中进了规划模式或改成只读时，
+    子代理不能还按启动配置里的宽松模式跑。
+    """
 
     task_id: str
     spec: SubagentSpec
@@ -60,6 +66,7 @@ class SpawnRequest:
     depth: int
     session_dir: str
     parent_session_file: str | None
+    permission_mode: PermissionMode | None = None
 
 
 type SpawnFactory = Callable[[SpawnRequest], AgentSession]
@@ -233,6 +240,8 @@ class SubagentRuntime:
 
         parent = owner.session
         parent_file = parent.session.get_session_file() if parent is not None else None
+        parent_engine = parent.permission_engine if parent is not None else None
+        parent_mode = parent_engine.settings.mode if parent_engine is not None else None
         try:
             task = self._registry.create(
                 agent=agent,
@@ -267,7 +276,9 @@ class SubagentRuntime:
             task.cwd = handle.path
             task.worktree = handle.path
             task.branch = handle.branch
-            runner = asyncio.create_task(self._background(task, spec, prompt, handle, parent_file))
+            runner = asyncio.create_task(
+                self._background(task, spec, prompt, handle, parent_file, parent_mode)
+            )
             self._registry.attach(task.id, runner)
             return AgentToolResult(
                 content=[
@@ -282,7 +293,7 @@ class SubagentRuntime:
                 details=task.wire(),
             )
 
-        await self._execute_task(task, spec, prompt, signal, None, parent_file)
+        await self._execute_task(task, spec, prompt, signal, None, parent_file, parent_mode)
         if task.status != "completed":
             return _error_result(task.result_text(), details=task.wire())
         return AgentToolResult(content=[TextContent(text=task.result_text())], details=task.wire())
@@ -294,8 +305,9 @@ class SubagentRuntime:
         prompt: str,
         handle: WorktreeHandle,
         parent_file: str | None,
+        parent_mode: PermissionMode | None,
     ) -> None:
-        await self._execute_task(task, spec, prompt, None, handle, parent_file)
+        await self._execute_task(task, spec, prompt, None, handle, parent_file, parent_mode)
 
     async def _execute_task(
         self,
@@ -305,6 +317,7 @@ class SubagentRuntime:
         signal: CancelToken | None,
         handle: WorktreeHandle | None,
         parent_file: str | None,
+        parent_mode: PermissionMode | None,
     ) -> None:
         """跑一个子代理并把结果写进登记记录。异常一律变成 failed 状态。"""
         child: AgentSession | None = None
@@ -320,6 +333,7 @@ class SubagentRuntime:
                     depth=task.depth,
                     session_dir=os.path.join(self._session_root, task.id),
                     parent_session_file=parent_file,
+                    permission_mode=parent_mode,
                 )
             )
             task.session_file = child.session.get_session_file()

@@ -177,16 +177,19 @@ sequenceDiagram
 
 ### 3.4 运行模式
 
-`_mode_allows_tool`（`engine.py:282-291`）决定模式级放行：
+`_mode_block_reason`（`policy.py:28-52`）决定模式级放行，返回拒绝理由或 `None`：
 
 | 模式 | 模式级行为 |
 |---|---|
 | `read-only` | 只放行 `READ_ONLY_TOOLS`（`read`、`grep`、`find`、`ls`、`lsp`）与 `NETWORK_TOOLS`；其余直接 deny。网络工具通过模式门后仍按规则判定，`default` 的兜底不改成 allow |
-| `plan` | 在 `read-only` 基础上放行 `PLAN_TOOLS`（`update_plan`、`question`）与 `plan.md` / `PLAN.md` 的写入 |
+| `plan` | 在 `read-only` 基础上放行 `PLAN_TOOLS`（`update_plan`、`question`、`submit_plan`）、`skill`、`task`、`plan.md` / `PLAN.md` 的写入，以及**经结构判定确认只读**的命令（`permissions/readonly.py`） |
 | `accept-edits` | 不做模式级限制；写工具的非 deny 结论改成 allow |
 | `full` | 不做模式级限制；`authorize` 把 `ask` 改成 `allow` |
 
-`prompt_plan`（`agent_session.py:1045-1073`）临时切到 `plan` 模式，在 `finally` 里恢复。`PermissionEngine.set_mode` 原地替换设置，钩子持有的是引擎引用，下一次 `authorize` 立刻按新模式判定。
+规划模式（`session/plan_mode.py` 的 `PlanMode`）进入时调 `PermissionEngine.set_mode("plan")`，
+退出时切回进入前的模式；状态写会话树的 `custom` 条目，恢复时对账引擎。
+`set_mode` 原地替换设置，钩子持有的是引擎引用，下一次 `authorize` 立刻按新模式判定。
+模式级拒绝先于批准判定，所以批准通道无法把 `deny` 翻过来。
 
 ### 3.5 批准通道
 
@@ -249,8 +252,8 @@ flowchart LR
 | 工具执行前的统一判定 | 已有 | `loop.py:741-758`；内建工具、由扩展运行时装载的 MCP 工具、扩展工具都进入同一张可执行工具表 |
 | allow / ask / deny 三值结论 | 已有 | `PermissionAction` 与 `evaluate_rules` |
 | 规则按具体度与严重程度裁决 | 已有 | `_collect_hits`、`_specificity`、`_ACTION_STRENGTH` |
-| 四种运行模式 | 已有 | `_mode_allows_tool`、`authorize` 的 full 降级 |
-| 模式运行时切换 | 已有 | `PermissionEngine.set_mode`，`prompt_plan` 使用 |
+| 四种运行模式 | 已有 | `_mode_block_reason`、`authorize` 的 full 降级 |
+| 模式运行时切换 | 已有 | `PermissionEngine.set_mode`；`PlanMode` 进入 / 批准 / 退出时调用 |
 | 会话内批准记忆 | 已有 | `_approved` 指纹集合，`/permissions reset` 清空 |
 | 一次性 / 会话 / 拒绝三种批准 | 已有 | `APPROVAL_SCOPES` 与四种通道 |
 | 批准超时与失败关闭 | 已有 | 默认 60 秒，超时、通道缺失、客户端离线都拒绝 |
@@ -405,8 +408,10 @@ MCP stdio 服务器由 `McpRuntime` 直接启动，不经过沙箱，也不受�
 | `packages/braid-coding-agent/src/braid_coding_agent/permissions/engine.py` | 权限类型、请求构造、规则判定、运行时批准与会话记忆 | `build_request` 177、`evaluate_rules` 318、`PermissionEngine` 344、`authorize` 409 |
 | `packages/braid-coding-agent/src/braid_coding_agent/permissions/__init__.py` | 导出判定接口与常量 | 全文 |
 | `packages/braid-coding-agent/src/braid_coding_agent/config.py` | 六层配置合并、`[permission]` 解析、`ConfigError` | `load_config` 681、`_merge_permission` 1527、`replace_permission` 1888 |
-| `packages/braid-coding-agent/src/braid_coding_agent/assembly.py` | 会话装配、权限引擎构造、子代理模式收紧 | 229-240、340 |
-| `packages/braid-coding-agent/src/braid_coding_agent/session/agent_session.py` | 工具钩子安装、plan 模式临时切换、技能加载预检 | `prompt_plan` 1045、`load_skill` 1085、`_install_tool_hooks` 2059 |
+| `packages/braid-coding-agent/src/braid_coding_agent/assembly.py` | 会话装配、权限引擎构造、规划模式装配、子代理模式收紧 | `build` 184-370、`_spawn_child` 382 |
+| `packages/braid-coding-agent/src/braid_coding_agent/session/plan_mode.py` | 规划模式状态、会话树持久化、权限模式切换 | `PlanMode` 130 |
+| `packages/braid-coding-agent/src/braid_coding_agent/permissions/readonly.py` | plan 模式的只读命令结构判定 | `read_only_command_problem` 160 |
+| `packages/braid-coding-agent/src/braid_coding_agent/session/agent_session.py` | 工具钩子安装、规划模式入口、技能加载预检 | `enter_plan_mode` 1082、`load_skill` 1180、`_install_tool_hooks` 2140 |
 | `packages/braid-agent/src/braid_agent/loop.py` | 工具调用预检、串行与并行批次、结果收尾 | `_prepare_tool_call` 707、`_execute_tool_calls` 875、`tool.execute` 779 |
 | `packages/braid-agent/src/braid_agent/types.py` | `BeforeToolCall`、`BeforeToolCallContext`、`BeforeToolCallResult` | 128-164 |
 | `packages/braid-coding-agent/src/braid_coding_agent/modes/repl.py` | 行式批准通道、`/permissions` 命令 | `request_approval` 616、`_cmd_permissions` 934 |

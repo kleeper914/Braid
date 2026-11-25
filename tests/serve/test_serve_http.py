@@ -122,6 +122,31 @@ def test_session_crud(client: BraidClient) -> None:
     assert excinfo.value.status == 404
 
 
+def test_plan_mode_over_http(client: BraidClient) -> None:
+    """HTTP 入口也能进入、查看与退出规划模式：模式是会话状态，不是界面状态。"""
+    session = client.create_session()
+
+    entered = client.plan(session.id, "enter", goal="加 MCP 支持")
+    assert entered["active"] is True
+    assert entered["goal"] == "加 MCP 支持"
+    assert client.state(session.id)["planMode"]["active"] is True
+
+    left = client.plan(session.id, "leave")
+    assert left["active"] is False
+    assert client.state(session.id)["planMode"]["active"] is False
+
+
+def test_plan_approve_without_a_plan_is_409(client: BraidClient) -> None:
+    session = client.create_session()
+    client.plan(session.id, "enter")
+
+    with pytest.raises(BraidApiError) as excinfo:
+        client.plan(session.id, "approve")
+
+    assert excinfo.value.status == 409
+    assert "没有可批准" in str(excinfo.value)
+
+
 def test_run_returns_the_faux_text_and_settles(client: BraidClient) -> None:
     session = client.create_session()
     seen: list[str] = []

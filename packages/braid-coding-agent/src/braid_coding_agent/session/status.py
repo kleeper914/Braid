@@ -20,6 +20,7 @@ from braid_coding_agent.session.entries import (
     UsageEntry,
 )
 from braid_coding_agent.session.plan import PlanState, plan_to_wire
+from braid_coding_agent.session.plan_mode import PlanModeState
 
 __all__ = [
     "CONTEXT_WARNING_RATIO",
@@ -27,6 +28,7 @@ __all__ = [
     "SessionTotals",
     "context_wire",
     "cost_wire",
+    "plan_mode_wire",
     "plan_wire",
     "status_wire_parts",
     "tools_wire",
@@ -131,6 +133,9 @@ class ContextStatus:
     #: 当前计划。这次运行没装配 ``update_plan`` 时为 ``None``；有计划但还没提交过
     #: 步骤时是空的 :class:`PlanState`（``total == 0``）。
     plan: PlanState | None = None
+    #: 规划模式状态。没装配规划模式时为 ``None``；装配了但从未进入过时是
+    #: ``active=False`` 的默认状态——两种情况的区别是"这个入口支不支持规划模式"。
+    plan_mode: PlanModeState | None = None
 
     @property
     def tool_count(self) -> int:
@@ -205,3 +210,14 @@ def status_wire_parts(status: ContextStatus) -> dict[str, JsonValue]:
         "cost": cost_wire(status.totals),
         "tools": tools_wire(status),
     }
+
+
+def plan_mode_wire(status: ContextStatus) -> dict[str, JsonValue] | None:
+    """规划模式 → wire。没装配时为 ``None``。
+
+    装配了但从未进入过时仍然给出 ``active=false`` 的对象：客户端据此画出"可以 /plan"
+    的入口，空 ``None`` 只能说明这个入口不支持规划模式。
+    """
+    if status.plan_mode is None:
+        return None
+    return status.plan_mode.to_wire()

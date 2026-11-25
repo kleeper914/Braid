@@ -1,14 +1,21 @@
-# Braid 的计划、任务清单与澄清工具（update_plan / question）
+# Braid 的计划、规划模式与澄清工具（update_plan / submit_plan / question）
 
-本文讲清楚两件事：**模型怎么把一个多步骤任务变成一份可审阅、可恢复的计划**，以及**模型在歧义处怎么向用户提问、用户取消之后会发生什么**。内容来自本仓库 S39 的实现（`packages/braid-coding-agent/src/braid_coding_agent/session/plan.py`、`tools/plan.py`、`tools/question.py`、`questions.py`），文中给出的文件与类名都能在源码里找到。
+本文讲清楚三件事：**模型怎么把一个多步骤任务变成一份可审阅、可恢复的步骤表**、
+**怎么进入规划模式、产出一份实施计划并等用户批准**，以及**模型在歧义处怎么向用户
+提问、用户取消之后会发生什么**。内容来自本仓库的实现（`session/plan.py`、
+`session/plan_mode.py`、`tools/plan.py`、`tools/submit_plan.py`、`tools/question.py`、
+`questions.py`），文中给出的文件与类名都能在源码里找到。
 
-这也是 Agent 面试的高频考点：**Plan-and-Execute、上下文管理（计划为什么不进上下文）、Human-in-the-loop 的交互协议**。第 10 节把这些考点单独列出来。
+这也是 Agent 面试的高频考点：**Plan-and-Execute、上下文管理（计划为什么不进上下文）、
+Human-in-the-loop 的交互协议、只读模式为什么必须在工具层拦**。第 10 节把这些考点
+单独列出来。
 
-阅读前不需要了解任何一家产品的实现；第 3 节把用到的名词单独解释，后文遇到 `revision`、`custom` 条目、`question_request` 时回头看那一节即可。
+阅读前不需要了解任何一家产品的实现；第 3 节把用到的名词单独解释，后文遇到
+`revision`、`custom` 条目、`question_request`、`restore_mode` 时回头看那一节即可。
 
 ---
 
-## 1 问题：模型缺一张"做到哪一步"的表
+## 1 问题：模型缺一张"做到哪一步"的表，也缺一个"先别动手"的挡板
 
 一个没有计划机制的编码 Agent，接到"为认证模块补测试并运行"这样的多步骤任务时，行为由模型自由发挥：
 
@@ -18,10 +25,12 @@
 | 用户无法在执行前审阅 | 没有一个结构化的中间产物可供确认 |
 | 压缩或恢复之后"做到哪一步"丢失 | 进度只存在于模型的"记忆"（上下文）里 |
 | 遇到歧义只能瞎猜或停机 | 模型没有向用户发起结构化提问的能力 |
+| 只想让 Agent 看看代码，它却开始改 | 没有"只读"这个会话级的工作方式 |
 
-Braid 在 S39 之前只有 `steer` / `follow_up`（用户主动插话），模型是单向输出。S39 补上两个工具，方向相反：
+Braid 用三个机制覆盖这三种需求，它们互相独立、可以同时存在：
 
 - **`update_plan`：模型 → 用户与未来回合**。把步骤表写进会话树，让用户看得到进度、让恢复后的会话看得到历史、让模型自己看得到当前状态。
+- **`submit_plan` + 规划模式：模型 → 用户，停下来等批准**。把一份完整实施计划交给用户审阅，批准之后才动手。
 - **`question`：模型 → 用户，同步等待**。把"你想用 MySQL 还是 SQLite？"变成一次结构化的往返。
 
 ---
@@ -74,14 +83,23 @@ flowchart TB
 
 一个异步回调 `(QuestionRequest, CancelToken) -> QuestionAnswer`，由运行模式实现：REPL 读一行输入，RPC 配对一条命令，print/json 干脆没有。**取消用 `cancelled=True` 表达，不用 `None`**——两种通道返回同一种类型，工具侧不需要写两套分支。
 
-### 3.5 plan 运行模式
+### 3.5 plan 权限模式与规划模式
 
-S36 权限引擎的四种模式之一（`read-only` / `plan` / `accept-edits` / `full`）。`plan` 模式放行四个只读工具 + 两个计划工具 + `plan.md` 写入，拒绝其余一切写操作。进入方式有两种：
+名字里都有 plan，是两个层次的东西：
 
-- 启动时定下：`braid --permission-mode plan`，整段会话都处于 plan 模式；
-- 单次请求临时进入：在 REPL 里执行 `/plan <目标>`，只把这一次规划请求切到 plan 模式，请求结束自动恢复原模式（见 §7.3）。
+- **`plan` 权限模式**（`PERMISSION_MODES` 之一，与 `read-only` / `accept-edits` /
+  `full` 并列）是工具层的硬边界：拒绝写操作、只放行只读工具与计划工具。
+- **规划模式**（`session/plan_mode.py` 的 `PlanMode`）是会话的工作方式：只读探索 →
+  澄清 → 产出计划 → 等用户批准。它进入时把权限引擎切到 `plan`，退出时切回进入前的
+  那个模式。
 
-后者的实现是 `PermissionEngine.set_mode()` 原地切换、`AgentSession.prompt_plan()` 在 `finally` 里恢复。恢复这一步很关键：确认计划后用户要能照常执行，不能永久停在只读状态。
+进入规划模式只有一条路：`/plan`（或 RPC/HTTP 的 `plan` 命令）。`--permission-mode plan`
+只是把权限模式定成 `plan`，没有规划指引、没有 `submit_plan`、没有审批——它回答
+"能不能写"，不回答"这一段会话在做什么"。
+
+状态写在会话树上的 `custom` 条目（`customType == "plan_mode"`），含 `active`、`goal`、
+`plan`、`revision`、`approved`、`restore_mode`。恢复会话时按最后一条条目重建状态，
+并把权限引擎对账到 `plan`——只读承诺不能只存在于内存里。
 
 ---
 
@@ -307,22 +325,53 @@ print/json 模式不回填 → 每次提问按取消收尾。**没有交互方�
 
 ---
 
-## 6 plan 权限模式：先看后改的边界
+## 6 只读边界：模式先判，规则后判
 
-`--permission-mode plan`（S36 实现，S39 验证接缝）：
+`plan` 模式（`permissions/policy.py` 的 `mode_block_reason`）：
 
 | 工具 | plan 模式下 |
 |---|---|
-| `read` `grep` `find` `ls` | 放行 |
-| `update_plan` `question` | 放行（`PLAN_TOOLS`） |
-| `write` `edit`（目标是 plan.md/PLAN.md） | 放行 |
-| `write` `edit`（其他路径）、`bash` | 拒绝，理由写进工具结果 |
+| `read` `grep` `find` `ls` `lsp` | 放行 |
+| `update_plan` `question` `submit_plan` | 放行（`PLAN_TOOLS`） |
+| `skill` `task` | 放行（技能正文只读；子代理继承同一个只读模式） |
+| `webfetch` `websearch` | 按 `default` 与域名规则，不放宽出网 |
+| `write` `edit` `format`（目标是 plan.md/PLAN.md） | 放行 |
+| `write` `edit` `format`（其他路径）、`verify` | 拒绝，理由写进工具结果 |
+| `bash` | 只有**结构判定确认只读**时放行（见 §6.1） |
+| MCP 工具、扩展工具 | 拒绝：副作用未知，失败关闭 |
 
-拒绝是一条数据（`is_error` 结果 + 中文理由），不是异常：模型看到"plan 模式拒绝调用 write"后可以继续探索，用户在界面上看到拒绝原因（验收 2）。
+拒绝是一条数据（`is_error` 结果 + 中文理由），不是异常：模型看到"plan 模式拒绝调用
+write"后可以继续探索，用户在界面上看到拒绝原因。
 
-这张表对两种进入方式同样成立。`--permission-mode plan` 让整段会话都按它判定；`/plan <目标>` 让它只在这一次规划请求里生效。临时切换靠 `PermissionEngine.set_mode()` 原地替换设置——工具钩子持有的是引擎对象引用，判定每次都读引擎上的当前模式，所以切换对下一次工具调用立即生效，不必重建会话或重装钩子。请求结束后 `prompt_plan()` 在 `finally` 里恢复原模式。
+模式级拒绝发生在规则判定**之前**，所以批准提示里的"允许"不能把它翻过来：
+`PermissionEngine.authorize` 先拿到 `deny`，就不会走批准通道。批准计划与批准某次
+工具调用是两件事。
 
-> 边界：没有装配权限引擎时，`/plan <目标>` 直接报错退出，不会退化成"只靠提示词劝模型别改文件"。规划模式的只读保证落在工具层，提示词只是引导；少了权限引擎这层硬约束，宁可失败关闭。
+### 6.1 命令行为什么按 argv 判
+
+"命令里没有 `rm` 就安全"会被两条路绕开：`git commit` 里没有危险词，
+`python -c "open('f','w')"` 里也没有。`permissions/readonly.py` 因此按段检查
+程序名与参数：
+
+1. 含动态求值（`$(...)`、反引号、heredoc、`bash -c`）→ 拒绝；
+2. 含重定向（`>`、`>>`、`<`）→ 拒绝；`2>&1` 这类文件描述符复制与 `>/dev/null`
+   除外，它们只改变输出去处；
+3. 程序必须在只读白名单里（`ls` `cat` `head` `git` `find` `rg` 等）；
+4. 逐程序拒绝写文件或执行外部程序的参数（`find -delete`、`sort -o`、`git --output`、
+   `git --ext-diff`）；
+5. `git` 的子命令必须在只读表里（`status` `diff` `log` `show` `rev-parse` 等），
+   `git -c` 这类能改配置的全局选项不在表里；
+6. 命令行里出现的凭证文件名（`.env`、`*.pem`、`id_rsa*`）→ 拒绝。
+
+未列出的程序与参数一律拒绝：漏掉一种写法等于规划模式被绕开，多拒绝一条命令只是
+模型换用 `read`。
+
+### 6.2 子代理不能绕过
+
+`task` 在规划模式放行，前提是子代理也受同样约束。派生时 `SubagentRuntime` 把
+**父会话当前**的权限模式写进 `SpawnRequest.permission_mode`，装配层按
+`clamp_permission_mode(parent_mode, spec.permission_mode)` 取更严的一个。只看启动
+配置会让"运行中切到只读或规划模式"对子代理失效。
 
 ---
 
@@ -352,48 +401,86 @@ faux/faux-1 · 上下文 2.0% · $0.0000 · 工具 10 个 · 计划 1/2 · 正�
 
 计划为空时这一段整个消失，不给状态行加噪音。
 
-### 7.3 `/plan`：查看计划，或按目标做一次规划
+### 7.3 `/plan`：进入规划模式、查看、批准、退出
 
-`/plan` 有两种用法，按有没有参数区分。
+`/plan` 有五种用法，按第一个词区分：
 
-**不带参数**：展示当前计划的完整视图。
+| 输入 | 行为 |
+|---|---|
+| `/plan` | 进入规划模式（已在模式内则显示当前状态） |
+| `/plan <目标>` | 带目标进入，并立即发起一轮只读规划 |
+| `/plan show` | 显示模式、计划正文与执行步骤表，不切换模式 |
+| `/plan approve` | 批准当前待批计划并开始实施 |
+| `/plan off` | 退出规划模式（不执行计划） |
 
+**带目标进入**是主路径：
+
+```text
+braid> /plan 给项目加 MCP Server 支持
+· 已进入规划模式（只读）：给项目加 MCP Server 支持。只读探索之后用 submit_plan 提交计划。
+· 实施计划（第 1 版 · 给项目加 MCP Server 支持）：
+# 实施计划
+## 目标 ...
+## 实现方案 ...
+· 计划已提交，等待批准；批准之前不会产生任何文件改动
+提问
+· 实施计划（第 1 版）
+以上计划是否批准？
+  1. 批准并开始执行（退出规划模式，按这份计划实施）
+  2. 继续修改计划（保持规划模式，说明要改什么）
+  3. 退出规划模式（不执行这份计划）
 ```
-braid> /plan
-计划
-· 第 3 版 · 2/3 完成 · 更新于 2025-11-15T01:23:45.000Z
-  [x] 1. 读认证模块
-  [x] 2. 补单元测试
-  [ ] 3. 运行 pytest
+
+选 `1` 之后：权限模式恢复成进入前的那个，下一轮的输入是"计划已获批准，按计划开始
+实施"，系统提示词里带上完整计划（`<approved_plan>`）。选 `2` 时会再问一句"要改
+什么"，把意见作为下一轮输入发回模型；选 `3` 只退出模式，不执行。
+
+**只读是硬约束。** 规划期间模型想调用 `write` / `edit` / `bash` 修改文件，会在工具
+执行前被拒绝，磁盘上没有副作用；用户在批准提示里点"允许"也翻不过来。
+
+**模式会一直生效。** 进入之后每一条普通消息都在规划模式里处理（只读、带规划指引），
+直到用户批准或 `/plan off`。进程重启、`/resume`、上下文压缩之后状态仍在。
+
+**审批只在回合边界发生。** 计划提交后，REPL / TUI 在那一轮结束时问一次；非交互入口
+（`print`、`json`）不会问，计划停在待批状态，需要 `plan approve`（RPC / HTTP）或
+在有交互的入口里 `/plan approve`。批准会切权限模式，而系统提示词按回合计算——在
+一次 run 中间切会让两者对不上，所以审批被放在两次 run 之间。
+
+`/plan show` 的完整视图：
+
+```text
+braid> /plan show
+规划模式
+· 状态：规划中（只读）· 目标 加 MCP 支持 · 第 1 版 · 等待批准
+实施计划（第 1 版）
+# 实施计划
+...
+执行步骤
+· 第 1 版 · 0/2 完成 · 更新于 2025-11-23T06:30:00.000Z
+  [>] 1. 读 mcp 模块
+  [ ] 2. 加客户端
 ```
 
-**带目标**：进入一次只读规划请求，模型只读探索、用 `update_plan` 出计划、停下来等确认，不改源码。
+「实施计划」是规划模式产出的文档，「执行步骤」是 `update_plan` 记的步骤表，两者
+可以同时存在，也可以只有其中一个。
 
+### 7.4 状态行与 `/status` 的模式指示
+
+规划模式生效时，状态行多一段：
+
+```text
+faux/faux-1 · 上下文 2.0% · $0.0000 · 工具 10 个 · 规划模式（只读） · 计划 1/2 · 正在做：读代码 · /help 帮助 · Ctrl+C 取消
 ```
-braid> /plan 根据 notes.txt 给出一个贪吃蛇项目规划
-· 计划（第 1 版 · 0/3 完成 · 正在做：设计数据结构）：
-  [>] 1. 设计数据结构：定义棋盘尺寸、蛇身坐标队列、食物位置
-  [ ] 2. 实现移动与吃食物：推进蛇头、判碰撞、生成食物并计分
-  [ ] 3. 运行验证：跑通移动、吃食物、碰撞结束流程
-（模型给出一段方案说明后停下，等待你确认）
+
+`/status` 的模式一行给出更完整的状态：
+
+```text
+· 模式：规划中（只读）· 目标 加 MCP 支持 · 第 1 版计划待批
+· 模式：正常执行 · 第 1 版计划已批准
+· 模式：正常执行
 ```
 
-带目标时具体发生这些事：
-
-1. 命令解析接受参数（保留内部空格），`Repl` 分流到 `_turn_planned()`；
-2. `AgentSession.prompt_plan()` 把权限引擎临时切到 plan 模式，并在系统提示词末尾追加一段规划指引；
-3. 模型按指引只读探索、产出计划；写源码与 `bash` 被 plan 模式在工具层拒绝；
-4. 请求结束，`finally` 恢复原权限模式与原提示词，确认后可以照常执行。
-
-目标措辞会明显影响结果。让模型**先调用 update_plan、再只读补充细节**，比笼统的"给出规划"更稳——真实端点实测里，笼统的目标把预算花在反复探索上，没来得及出计划（见 `docs/learning/050` §4.3）。
-
-两种用法共同的边界：
-
-- 没装工具时明说"本次运行没有装配 update_plan 工具"；
-- 不带参数且还没有计划时提示"多步骤任务直接交给模型；只读审阅用 `--permission-mode plan` 启动"，也可用 `/plan <目标>` 开一次规划；
-- **恢复会话后立刻可用**——计划在树上，不在被压缩的上下文里。
-
-### 7.4 提问的交互
+### 7.5 提问的交互
 
 ```
 ── 提问 ──────────────────
@@ -413,10 +500,14 @@ braid> /plan 根据 notes.txt 给出一个贪吃蛇项目规划
 （模型收到 is_error 结果，改用默认假设继续，并在最终回答里写明假设）
 ```
 
-### 7.5 RPC / JSON 客户端
+### 7.6 RPC / JSON 客户端
 
 - `get_state.data.plan`：当前计划（没装配或没提交过步骤时无此键）；
+- `get_state.data.planMode`：规划模式状态（`active` / `goal` / `plan` / `revision` /
+  `approved` / `restoreMode`）；
 - `plan_update` 事件：与 `--mode json` 完全同形；
+- `plan_mode` 事件：`reason` 说明是进入、提交、批准、要求修改还是退出；
+- `{"type":"plan","action":"enter|approve|leave"}`：进入、批准、退出；
 - `question_request` / `question_response`：提问配对与审计；
 - 客户端不回答就关 stdin：挂起提问按取消收尾，run 正常落盘结束。
 
@@ -442,11 +533,32 @@ flowchart TD
     G2 --> I2["is_error 结果 → 模型改用默认假设"]
 ```
 
-装配清单（`cli.py` 的 `build_session`）：
+装配清单（`assembly.py` 的 `SessionAssembler.build`）：
 
-- 默认工具白名单：`BUILTIN_TOOL_NAMES = (*ENCODING_TOOL_NAMES, "update_plan", "question")`（内建九件套）；
+- 默认工具白名单：`BUILTIN_TOOL_NAMES`（十六个内建工具）；
 - `PlanStore(session=target)` 造一次，**同一个实例**交给工具与 `AgentSession(plan=...)`；
+- `PlanMode(session=target, engine=permission_engine)` 造一次，`submit_plan` 工具挂在它上面；
+  `submit_plan` 不占白名单位置——它只在规划模式生效期间进入可执行集合；
 - `--tools read,bash` 可以把两个计划工具排除（排除后脚本硬点 `update_plan` 会得到"未知工具"的 `is_error` 结果）。
+
+规划模式的一次提交与批准：
+
+```mermaid
+flowchart TD
+    A["模型输出 toolcall: submit_plan"] --> B["权限引擎：plan 模式放行 PLAN_TOOLS"]
+    B --> C["tools/submit_plan.py<br/>PlanMode.submit"]
+    C --> D["树：session.append_custom('plan_mode', ...)"]
+    D --> E["PlanModeEvent(reason='submitted')"]
+    E --> F["渲染器完整打印计划"]
+    F --> G["ToolExecutionEndEvent"]
+    G --> H["回合结束"]
+    H --> I["REPL/TUI：question 三选一"]
+    I -->|批准| J["AgentSession.approve_plan<br/>引擎切回 restore_mode"]
+    J --> K["PlanModeEvent(reason='approved')"]
+    K --> L["下一轮：提示词带 <approved_plan>"]
+    I -->|修改| M["保持规划模式，意见作为下一轮输入"]
+    I -->|退出| N["leave()，不执行"]
+```
 
 ---
 
@@ -456,13 +568,18 @@ flowchart TD
 |---|---|---|---|---|
 | 计划工具 | Task/TodoWrite | 内置 `update_plan` | `todowrite` | `update_plan` |
 | 计划存储 | 会话内任务列表 | 会话内 | 会话内 + todo API | **会话树 custom 条目**（跨压缩/恢复） |
-| 计划模式 | Plan 权限模式（`/plan <目标>` 进入） | 沙箱+审批（`/plan` 命令） | Build/Plan 双主代理（Tab 切换） | `--permission-mode plan` 或 `/plan <目标>` 单次临时进入 |
+| 规划模式 | Plan 权限模式（`/plan <目标>` 进入，Shift+Tab 切换） | 只读沙箱 + 审批 | Build/Plan 双主代理（Tab 切换） | `/plan` 进入会话级规划模式，状态写会话树 |
+| 计划审批 | 计划完成后的确认动作 | 依赖审批策略 | 工具权限 | `submit_plan` + 回合边界的 `question` 三选一 |
+| 只读约束 | 工具白名单 + 权限模式 | 只读沙箱 | plan 代理默认拒绝编辑 | 模式硬限制 + 只读命令结构判定 + 子代理继承 |
 | 澄清 | SDK 批准回调 | 运行中引导消息 | `question` 工具 | `question` 工具 |
 | 提问协议 | 进程内回调 | 流内引导 | 工具权限 | `question_request`/`question_response` 配对 |
 
-三家的 `/plan` 都是进入 Plan 模式的入口，可带任务种子；Braid 的 `/plan <目标>` 是单次请求级的临时切换，请求结束即恢复，常驻模式仍用 `--permission-mode plan`。
+四家的 `/plan` 都是进入 Plan 模式的入口，可带任务种子。差别在于"模式活多久"：Braid
+把模式做成会话状态（写会话树、跨压缩与恢复），因此进入之后每一条消息都在模式内，
+直到用户批准或显式退出。
 
-Braid 的差异点集中在**持久层**：多数工具把计划放在会话内存里，压缩后靠摘要续命；Braid 把它放树上的 `custom` 条目，投影返回零条消息，恢复即得。
+Braid 的差异点集中在**持久层**：多数工具把计划放在会话内存里，压缩后靠摘要续命；
+Braid 把步骤表与规划模式都放树上的 `custom` 条目，投影返回零条消息，恢复即得。
 
 ---
 
@@ -506,6 +623,33 @@ Braid 的差异点集中在**持久层**：多数工具把计划放在会话内�
 
 计划回答"说好要做什么"，完成证据（S24 的 `completion_evidence`）回答"实际做了什么、验证没有"。两者在最终回答处汇合：改了文件却没跑验证时，会话追问模型一次；计划里标着 completed 但验证没跑的步骤，就是审计时要追问的地方。
 
+### 10.9 规划模式为什么不能只靠提示词
+
+提示词让模型"不想写"，权限引擎让它"写不了"。两者的可靠性差一个数量级：模型可以
+被上下文里的另一段话带偏、可以在压缩后忘记规则、可以被用户一句"直接改吧"说服。
+只读承诺必须落在**工具执行前**的判定上，判定要能被测试直接触发（`engine.authorize`），
+而不是只能通过观察模型行为来间接验证。
+
+`/plan` 在没有权限引擎时会直接报错，而不是退化成"只有提示词的规划模式"——一个
+挡不住写操作的规划模式是危险的：用户以为自己在审阅，Agent 已经在改文件。
+
+### 10.10 为什么审批必须在回合边界
+
+系统提示词按回合计算（`PromptBuilder.patch_for` 在 `prompt()` 开头算一次补丁），
+权限判定按每次工具调用计算。在一次 run 中间切模式，会出现一段"提示词说只读、
+权限已放开"的窗口：模型可能因为提示词而拒绝动手，也可能因为权限放开而做出用户
+没批准的动作。把审批放在 `prompt()` 返回之后，两侧看到的是同一个事实。
+
+代价是批准之后要多一次模型请求（"按计划开始实施"），收益是每个边界的提示词与权限
+一致——这个交换在任何时候都成立。
+
+### 10.11 为什么只读命令要按 argv 判
+
+字符串关键词判定两头都错：`git commit` 没有危险词却写仓库，`grep "rm -rf" docs`
+有危险词却完全无害。按段取程序名与参数之后，判定对象变成"这条命令会调用什么程序、
+带什么参数"，既能挡住 `sed -i`、`find -delete`、`git -c`，也不会误伤搜索命令。
+默认拒绝是这套判定的前提：白名单不可能穷尽，方向必须偏向"多问一句"。
+
 ---
 
 ## 11 边界与失败模式
@@ -516,14 +660,19 @@ Braid 的差异点集中在**持久层**：多数工具把计划放在会话内�
 | 重复提交同一份表 | 不写条目、不发事件、结果照常返回完整摘要 |
 | 清空计划（`steps: []`） | 写一条空计划条目（区分"清空过"与"从来没有"），界面显示"计划已清空" |
 | 会话文件里的 plan 条目损坏 | 跳过并留 warning，退回更早的合法条目 |
-| 压缩 / `/resume` / 进程重启 | `/plan` 与状态行立即恢复同一份表 |
+| 压缩 / `/resume` / 进程重启 | 步骤表与规划模式都立即恢复 |
 | RPC 客户端不回答就断开 | 挂起提问按取消收尾，工具得 `is_error`，run 正常落盘 |
 | `abort` / `new_session` | 同上 |
 | `--tools` 排除两个计划工具 | 模型调用得到"未知工具"错误；`/plan` 显示"没有装配" |
-| plan 模式下 `write` 非计划文件 | 权限拒绝，理由进工具结果，磁盘无副作用 |
-| `/plan` 不带参数 | 展示已有计划，不发模型请求 |
-| `/plan <目标>` 无权限引擎 | 直接报"规划模式需要权限引擎"，不退化成只靠提示词约束 |
-| `/plan <目标>` 请求结束 | 自动恢复原权限模式与原提示词，确认后可照常执行 |
+| `plan` 模式下 `write` 非计划文件 | 权限拒绝，理由进工具结果，磁盘无副作用 |
+| `plan` 模式下 `bash` 跑修改性命令 | 权限拒绝，理由写明是哪条参数不能确认只读 |
+| 规划模式下派生子代理 | 子代理按父会话当前模式钳制，同样只读 |
+| 用户批准计划 | 权限模式恢复为进入前的那个，不放宽任何规则 |
+| 规划模式下用户说"直接改吧" | 写操作仍被拒绝；模型被要求先交付计划并等批准 |
+| `/plan` 不带参数 | 进入规划模式（已在模式内则显示状态），不发模型请求 |
+| `/plan` 无权限引擎 | 直接报错，不退化成只靠提示词约束 |
+| 计划提交后用户按 Ctrl+C | 计划保持待批，`/plan approve` 可以补上 |
+| 运行中切模式（RPC 并发命令） | 拒绝："会话正在运行，不能在回合中途切换规划模式" |
 | 模型不守规则（不更新计划、多个 in_progress） | 提示词只是引导，不做强制；护栏（回合上限、重复调用拦截）兜底 |
 | `--cwd` 不存在的目录 + 检查点开启 | git 子进程起不来，报"找不到 git"（errno 混淆，S38 已知边界，见 learning/046 §3.7） |
 
@@ -536,17 +685,25 @@ Braid 的差异点集中在**持久层**：多数工具把计划放在会话内�
 uv run braid
 > 为认证模块补测试并运行
 
-# 只读审阅：整段会话的计划模式
+# 只读审阅整段会话（只是权限模式，没有规划指引与审批）
 uv run braid --permission-mode plan
 
-# 交互中按目标做一次规划（只读出计划，结束自动恢复）
+# 进入规划模式：只读探索 → 提交计划 → 批准后开始实施
 braid> /plan 为认证模块补测试列一个分步计划
+braid> /plan show      # 看计划正文与步骤表
+braid> /plan approve   # 跳过审批提问，直接批准
+braid> /plan off       # 退出规划模式，不执行
 
 # 排除计划工具
 uv run braid --tools read,bash,edit
 
-# RPC：订阅 plan_update、回答 question
+# RPC：订阅 plan_update / plan_mode，调用 {"type":"plan","action":"enter"}
 # （见 README「RPC」一节与 tests/cli/test_plan_mode.py 的进程级用例）
 ```
 
-相关文档：`docs/learning/046-plan-tasks-and-questions.md`（S39 设计与验证记录）、`docs/learning/050-plan-command-with-goal.md`（`/plan <目标>` 的改动与实测记录）、`docs/user_docs/braid-agent-loop.md`（Agent 循环全景）、`docs/user_docs/checkpoints-and-undo.md`（撤销与检查点）、`docs/learning/043-permission-engine-and-run-modes.md`（plan 模式的判定规则）。
+相关文档：`docs/learning/061-plan-mode.md`（规划模式的状态、权限与审批设计）、
+`docs/learning/046-plan-tasks-and-questions.md`（步骤表与提问的设计记录）、
+`docs/learning/050-plan-command-with-goal.md`（`/plan` 接受目标的那次改动）、
+`docs/user_docs/braid-agent-loop.md`（Agent 循环全景）、
+`docs/user_docs/checkpoints-and-undo.md`（撤销与检查点）、
+`docs/learning/043-permission-engine-and-run-modes.md`（权限模式的判定规则）。

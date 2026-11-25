@@ -56,6 +56,7 @@ from braid_coding_agent.permissions.engine import (
     ApprovalAnswer,
     ApprovalHandler,
     PermissionEngine,
+    PermissionMode,
     PermissionPrompt,
     PermissionSettings,
 )
@@ -64,6 +65,7 @@ from braid_coding_agent.prompt import ProjectContext
 from braid_coding_agent.prompt.context_files import ContextFile
 from braid_coding_agent.questions import QuestionAnswer, QuestionHandler, QuestionRequest
 from braid_coding_agent.session import AgentSession, PlanStore, PromptBuilder, SessionManager
+from braid_coding_agent.session.plan_mode import PlanMode
 from braid_coding_agent.skills.loader import SkillsLoader, create_skill_tool
 from braid_coding_agent.subagents.runtime import SpawnRequest, SubagentRuntime
 from braid_coding_agent.subagents.settings import SubagentSpec, clamp_permission_mode
@@ -77,6 +79,7 @@ from braid_coding_agent.tools import (
     create_update_plan_tool,
 )
 from braid_coding_agent.tools.operations import LocalShellOperations, ShellOperations
+from braid_coding_agent.tools.submit_plan import create_submit_plan_tool
 from braid_coding_agent.verify import VerifyRunner, create_verify_tool
 
 if TYPE_CHECKING:
@@ -190,6 +193,7 @@ class SessionAssembler:
         child_cwd: str | None = None,
         depth: int = 0,
         channels: Channels | None = None,
+        parent_mode: PermissionMode | None = None,
     ) -> AgentSession:
         """按装配参数为新会话造一个 Agent。
 
@@ -199,6 +203,9 @@ class SessionAssembler:
         :param child_cwd: 子会话的工作目录；``None`` 表示与主会话相同。
         :param depth: 子代理嵌套深度，到达上限的会话不再拿到 ``task`` 工具。
         :param channels: 批准与提问通道。服务端为每个会话绑一个，默认用进程级那个。
+        :param parent_mode: 派生这个会话的父会话**当前**的权限模式。子代理按它与
+            定义里的模式取更严的一个——父会话在运行时进了规划模式或改成只读时，
+            子代理不能还按启动配置的宽松模式跑。
         """
         options = self.options
         session_cwd = child_cwd if child_cwd is not None else options.cwd
@@ -229,8 +236,11 @@ class SessionAssembler:
             tools.append(create_question_tool(bound.request_question))
 
         # 子代理的权限模式不能比派生它的会话更宽，否则只读主会话能借子代理写文件。
+        # 比较的基准是父会话**当前**的模式（``parent_mode``），不是启动配置里的那份：
+        # ``/plan`` 与 ``/permission mode`` 都能在运行中改模式，只看配置会让子代理绕过它。
+        base_mode = parent_mode if parent_mode is not None else options.permission.mode
         child_mode = (
-            clamp_permission_mode(options.permission.mode, spec.permission_mode)
+            clamp_permission_mode(base_mode, spec.permission_mode)
             if spec is not None
             else options.permission.mode
         )
@@ -248,6 +258,11 @@ class SessionAssembler:
             store=permission_store,
             session_id=target.get_session_id(),
         )
+        # 规划模式只属于主会话：子代理是被派出去做一件具体事的一次性会话，没有"等用户
+        # 批准计划"的对象；它的只读保证由父会话的模式钳制给出，不需要再进规划模式。
+        plan_mode = PlanMode(session=target, engine=permission_engine) if spec is None else None
+        if plan_mode is not None:
+            plan_mode.attach_tool(create_submit_plan_tool(plan_mode))
         # 技能工具只属于主会话：清单在提示词里，正文由模型按名字按需加载。
         if spec is None and "skill" in allowed and options.skills.documents:
             tools.append(create_skill_tool(options.skills, permission_engine, cwd=session_cwd))
@@ -348,6 +363,7 @@ class SessionAssembler:
             project_context=options.project_context if spec is None else None,
             skills_loader=options.skills if spec is None else None,
             permission_engine=permission_engine,
+            plan_mode=plan_mode,
             sandbox=options.sandbox,
             checkpoints=checkpoints,
             plan=plan_store,
@@ -392,6 +408,7 @@ class SessionAssembler:
             spec=request.spec,
             child_cwd=request.cwd,
             depth=request.depth,
+            parent_mode=request.permission_mode,
         )
 
     def _model_for_spec(self, spec: SubagentSpec | None) -> Model:

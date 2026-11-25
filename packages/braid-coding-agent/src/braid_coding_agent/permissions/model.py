@@ -49,8 +49,9 @@ WRITE_TOOLS = frozenset({"write", "edit", "format"})
 #: 命令执行工具：所有模式都按命令规则判定。``verify`` 跑的是项目配置的检查命令，
 #: 与 ``bash`` 同一类：它会执行外部程序、可能写缓存目录，plan 模式不该跑它。
 SHELL_TOOLS = frozenset({"bash", "verify"})
-#: 不改动工作区的计划工具，plan 模式放行。
-PLAN_TOOLS = frozenset({"update_plan", "question"})
+#: 不改动工作区的计划工具，plan 模式放行。``submit_plan`` 提交实施计划并等用户批准，
+#: 它只写会话树（``plan_mode`` 条目），从不碰工作区。
+PLAN_TOOLS = frozenset({"update_plan", "question", "submit_plan"})
 #: 网络工具：不碰工作区，但会把数据送出去。默认走 ``default``（ask），
 #: 域名规则可以按主机收紧或放宽。
 NETWORK_TOOLS = frozenset({"webfetch", "websearch"})

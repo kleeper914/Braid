@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PLAN = ROOT / "fixtures" / "scripts" / "s39_plan.json"
 QUESTION = ROOT / "fixtures" / "scripts" / "s39_question.json"
 PLAN_MODE = ROOT / "fixtures" / "scripts" / "s39_plan_mode.json"
+PLAN_FLOW = ROOT / "fixtures" / "scripts" / "s61_plan_mode.json"
 
 
 def run_cli(
@@ -59,6 +60,19 @@ def plan_entries(session_dir: Path) -> list[dict[str, Any]]:
                 continue
             record = json.loads(line)
             if record.get("type") == "custom" and record.get("customType") == "plan":
+                entries.append(record)
+    return entries
+
+
+def plan_mode_entries(session_dir: Path) -> list[dict[str, Any]]:
+    """会话文件里的 ``custom``/``plan_mode`` 条目。"""
+    entries: list[dict[str, Any]] = []
+    for path in session_dir.rglob("*.jsonl"):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            if record.get("type") == "custom" and record.get("customType") == "plan_mode":
                 entries.append(record)
     return entries
 
@@ -123,7 +137,7 @@ def test_repl_status_line_and_plan_command() -> None:
             str(PLAN),
             "--cwd",
             str(project),
-            stdin="总结 notes.txt\n/plan\n/status\n/quit\n",
+            stdin="总结 notes.txt\n/plan show\n/status\n/quit\n",
             home=home,
         )
 
@@ -132,14 +146,16 @@ def test_repl_status_line_and_plan_command() -> None:
         assert "计划（第 1 版 · 0/2 完成 · 正在做：读 notes.txt）" in out
         assert "[>] 1. 读 notes.txt" in out
         assert "[ ] 2. 总结内容" in out
-        # /plan 的完整视图
+        # /plan show 的完整视图（模式段 + 执行步骤一节）
+        assert "当前不在规划模式" in out
         assert "第 1 版 · 0/2 完成" in out
-        # /status 的计划一节
+        # /status 的计划与模式一节
         assert "工具：12 个" in out
+        assert "模式：正常执行" in out
 
 
 def test_plan_survives_resume_and_compaction_marker() -> None:
-    """恢复会话后 /plan 仍显示原计划：计划在树上，不在被压缩掉的上下文里。"""
+    """恢复会话后 /plan show 仍显示原计划：计划在树上，不在被压缩掉的上下文里。"""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         project, home, sessions = root / "project", root / "home", root / "sessions"
@@ -171,13 +187,13 @@ def test_plan_survives_resume_and_compaction_marker() -> None:
             str(project),
             "--session",
             str(session_file),
-            stdin="/plan\n/quit\n",
+            stdin="/plan show\n/quit\n",
             home=home,
         )
 
         assert second.returncode == 0, second.stderr
         out = second.stdout
-        # 计划在树上，不在被压缩的上下文里：恢复后 /plan 立即给出同一份表。
+        # 计划在树上，不在被压缩的上下文里：恢复后 /plan show 立即给出同一份表。
         assert "第 1 版 · 0/2 完成" in out
         assert "[>] 1. 读 notes.txt" in out
 
@@ -220,6 +236,111 @@ def test_plan_mode_denies_writes_and_allows_reads() -> None:
         assert ends["call_read"]["isError"] is False
         # 被拒绝的写没有产生副作用。
         assert not (project / "report.md").exists()
+
+
+def test_plan_mode_end_to_end_approval_unlocks_writing() -> None:
+    """``/plan`` → 只读探索 → 提交计划 → 批准 → 同一个目标写入成功。
+
+    这条用例覆盖整条链路：模式进入、工具层拒绝、计划落树、审批交互、模式恢复。
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        project, home, sessions = root / "project", root / "home", root / "sessions"
+        write(project / "notes.txt", "第一行\n")
+
+        result = run_cli(
+            "--model",
+            "faux/faux-1",
+            "--script",
+            str(PLAN_FLOW),
+            "--cwd",
+            str(project),
+            "--session-dir",
+            str(sessions),
+            stdin="/plan 把 notes.txt 整理成 report.md\n1\n/quit\n",
+            home=home,
+        )
+
+        assert result.returncode == 0, result.stderr
+        out = result.stdout
+        assert "已进入规划模式（只读）：把 notes.txt 整理成 report.md" in out
+        assert "实施计划（第 1 版 · 把 notes.txt 整理成 report.md）" in out
+        assert "以上计划是否批准？" in out
+        assert "已批准第 1 版计划，权限模式恢复为 full" in out
+        # 规划期间写入被拒，批准之后同一个文件写成功。
+        assert (project / "report.md").read_text(encoding="utf-8") == "# 报告\n\n第一行"
+        assert "1. 读 notes.txt" in out
+
+        entries = plan_mode_entries(sessions)
+        assert entries, "规划模式状态必须落盘"
+        assert entries[-1]["data"]["active"] is False
+        assert entries[-1]["data"]["approved"] is True
+        assert entries[-1]["data"]["revision"] == 1
+        assert entries[-1]["data"]["plan"].startswith("# 实施计划")
+
+
+def test_plan_approve_without_a_plan_reports_the_problem() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        project, home = root / "project", root / "home"
+        write(project / "notes.txt", "第一行\n")
+
+        result = run_cli(
+            "--model",
+            "faux/faux-1",
+            "--script",
+            str(PLAN),
+            "--cwd",
+            str(project),
+            stdin="/plan\n/plan approve\n/plan off\n/quit\n",
+            home=home,
+        )
+
+        assert result.returncode == 0, result.stderr
+        out = result.stdout
+        assert "还没有可批准的计划" in out
+        assert "已退出规划模式" in out
+
+
+def test_permission_mode_plan_is_not_plan_mode() -> None:
+    """``--permission-mode plan`` 只是只读权限模式：没有规划指引、没有审批、没有模式事件。
+
+    两件事必须分开：权限模式管"能不能写"，规划模式管"这一段会话怎么工作"。前者
+    可以在启动时定下，后者由 ``/plan`` 进入并等待用户批准。
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        project, home, sessions = root / "project", root / "home", root / "sessions"
+        write(project / "notes.txt", "第一行\n")
+
+        result = run_cli(
+            "--mode",
+            "json",
+            "写报告",
+            "--model",
+            "faux/faux-1",
+            "--script",
+            str(PLAN_FLOW),
+            "--cwd",
+            str(project),
+            "--session-dir",
+            str(sessions),
+            "--permission-mode",
+            "plan",
+            home=home,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert not (project / "report.md").exists()
+        records = jsonl(result)
+        assert not [record for record in records if record.get("type") == "plan_mode"]
+        assert not plan_mode_entries(sessions)
+        denied = [
+            record
+            for record in records
+            if record.get("type") == "tool_execution_end" and record.get("isError") is True
+        ]
+        assert denied and "plan 模式拒绝调用 write" in json.dumps(denied[0], ensure_ascii=False)
 
 
 def test_plan_tools_can_be_excluded_from_the_whitelist() -> None:

@@ -89,6 +89,7 @@ from braid_coding_agent.session.agent_session import (
     ContextWarningEvent,
     ExtensionErrorEvent,
     ModelChangedEvent,
+    PlanModeEvent,
     PlanUpdateEvent,
     QueueUpdateEvent,
     SessionEvent,
@@ -454,6 +455,9 @@ class StreamRenderer:
         if isinstance(event, PlanUpdateEvent):
             self._on_plan_update(event)
             return
+        if isinstance(event, PlanModeEvent):
+            self._on_plan_mode(event)
+            return
 
     # ------------------------------------------------------------ 普通输出
 
@@ -721,6 +725,32 @@ class StreamRenderer:
         self._write(self._paint(f"· {header}", "dim") + "\n")
         for line in state.lines():
             self._write("  " + line + "\n")
+
+    def _on_plan_mode(self, event: PlanModeEvent) -> None:
+        """规划模式的状态变化。
+
+        计划正文在这里完整印一遍：审批提示只说"以上计划是否批准"，用户要先看到计划
+        才能回答。其余几个状态只印一行——它们是模式的开关，不是内容。
+        """
+        self._close_status()
+        state = event.state
+        if event.reason == "submitted":
+            header = f"实施计划（第 {state.revision} 版"
+            header += f" · {state.goal}）" if state.goal else "）"
+            self._write(self._paint(f"· {header}：", "dim") + "\n")
+            for line in state.plan.splitlines():
+                self.write_line(line)
+            self._write(
+                self._paint("· 计划已提交，等待批准；批准之前不会产生任何文件改动", "dim") + "\n"
+            )
+            return
+        labels = {
+            "entered": "已进入规划模式（只读）",
+            "approved": f"已批准第 {state.revision} 版计划，规划模式已退出",
+            "revised": f"保持规划模式，第 {state.revision} 版计划待修改",
+            "left": "已退出规划模式",
+        }
+        self.notice(labels.get(event.reason, "规划模式状态变化"))
 
     # ---------------------------------------------------------------- 底层
 

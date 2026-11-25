@@ -1,0 +1,38 @@
+{
+  "description": "规划模式闭环：写文件被拒 → 只读探查 → 提交计划 → 批准后同一目标写入成功",
+  "provider": { "seed": 0, "chunk_size": [4, 4] },
+  "script": [
+    {
+      "tool_calls": [
+        { "id": "first_write", "name": "write", "arguments": { "path": "report.md", "content": "# 报告" } }
+      ],
+      "stop_reason": "toolUse"
+    },
+    {
+      "tool_calls": [
+        { "id": "probe", "name": "read", "arguments": { "path": "notes.txt" } }
+      ],
+      "stop_reason": "toolUse"
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "submit",
+          "name": "submit_plan",
+          "arguments": {
+            "plan": "# 实施计划\n\n## 目标\n把 notes.txt 的内容整理成 report.md。\n\n## 实施步骤\n1. 读 notes.txt\n2. 写 report.md\n\n## 测试与验收\nreport.md 存在且内容与 notes.txt 一致。\n\n## 风险与假设\n假设只需要一个文件。"
+          }
+        }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "计划已提交，请审阅。", "stop_reason": "stop" },
+    {
+      "tool_calls": [
+        { "id": "second_write", "name": "write", "arguments": { "path": "report.md", "content": "# 报告\n\n第一行" } }
+      ],
+      "stop_reason": "toolUse"
+    },
+    { "text": "已按批准的计划写入 report.md。", "stop_reason": "stop" }
+  ]
+}

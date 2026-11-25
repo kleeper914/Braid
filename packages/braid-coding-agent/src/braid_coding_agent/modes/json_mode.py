@@ -75,6 +75,7 @@ from braid_coding_agent.session.agent_session import (
     ContextWarningEvent,
     ExtensionErrorEvent,
     ModelChangedEvent,
+    PlanModeEvent,
     PlanUpdateEvent,
     QueueUpdateEvent,
     SessionEvent,
@@ -288,6 +289,14 @@ def session_event_to_wire(event: SessionEvent) -> dict[str, Any]:
             }
         case PlanUpdateEvent():
             return {"type": "plan_update", "plan": plan_to_wire(event.state)}
+        case PlanModeEvent():
+            # ``reason`` 与完整状态一起给出：客户端既要画模式指示，也要在审批之前
+            # 把计划正文渲染出来（``state.plan``）。
+            return {
+                "type": "plan_mode",
+                "reason": event.reason,
+                "planMode": event.state.to_wire(),
+            }
         case ExtensionErrorEvent():
             # 错误被隔离了，但订阅方要能看见：一条静默的失败等于没有这条规则。
             return {

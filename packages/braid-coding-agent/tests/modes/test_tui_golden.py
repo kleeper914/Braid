@@ -163,6 +163,28 @@ def test_plan_block_shows_progress_and_steps() -> None:
     assert "· 验证" in text
 
 
+def test_plan_mode_panel_shows_the_document() -> None:
+    """规划模式的面板标题是"规划"，正文在步骤表之前完整显示。"""
+    snapshot = TuiSnapshot(
+        plan=PlanView(
+            revision=1,
+            total=0,
+            completed=0,
+            lines=(),
+            document=("# 实施计划", "", "1. 读 mcp 模块"),
+            document_revision=1,
+            mode="规划中",
+        ),
+        revision=1,
+    )
+
+    text = "\n".join(_frame(snapshot, 80))
+
+    assert "▤ 规划 · 规划中" in text
+    assert "# 实施计划" in text
+    assert "1. 读 mcp 模块" in text
+
+
 def test_status_bar_stays_single_line_at_narrow_width() -> None:
     lines = _frame(fixed_snapshot(), 36)
     status = lines[-1]

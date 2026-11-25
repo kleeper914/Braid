@@ -55,7 +55,7 @@
 | 047 | [子代理与工作树：把长任务拆成独立上下文](./047-subagents-and-worktrees.md) | S40 | 完成 |
 | 048 | [命令行安装包：把 workspace 变成可分发的本地产物](./048-app-packaging.md) | S48 分发 | 完成 |
 | 049 | [一键安装：把六种手动步骤收成一条命令](./049-one-command-install.md) | S48 安装 | 完成 |
-| 050 | [/plan 带目标：一次只读规划请求的临时模式切换](./050-plan-command-with-goal.md) | /plan 修复 | 完成 |
+| 050 | [/plan 带目标：命令层接受规划目标](./050-plan-command-with-goal.md) | /plan 修复 | 完成 |
 | 051 | [MCP 远程传输与网络工具：把外部能力接成可审计的工具](./051-mcp-http-and-network-tools.md) | S41 | 完成 |
 | 052 | [Skills 发现与加载：让重复工作流变成模型按需读取的说明](./052-skills-discovery-and-loading.md) | S42 | 完成 |
 | 053 | [LSP、格式化与验证闭环：让模型拿到编译器的判定](./053-lsp-format-and-verification-loop.md) | S43 | 完成 |
@@ -66,6 +66,7 @@
 | 058 | [TUI 用 Rich + prompt_toolkit 重写：内容块渲染、可响应输入与审批浮层](./058-tui-prompt-toolkit-rewrite.md) | S44 优化 | 完成 |
 | 059 | [权限命令与规则分层：把 `/permission` 接成可持久化的规则系统](./059-permission-command-and-rule-sources.md) | S51 | 完成 |
 | 060 | [PATH 上的旧 braid 遮住了新安装：临时目录被写进 shell 配置](./060-install-path-shadowing.md) | 安装修复 | 完成 |
+| 061 | [规划模式：会话级只读状态、计划审批与工具层拦截](./061-plan-mode.md) | /plan Plan Mode | 完成 |
 
 相关文档：
 
@@ -267,11 +268,16 @@
   的四条边界；§4.7 记了包内测试文件重名导致 `import file mismatch` 的收集错误。
   改 `build_session` 的 `spec / depth` 分支、`SubagentRuntime.bind()` 或工作树根目录
   之前先读 §3 与 §4。
-- `050` 的 §2.3 解释**临时模式切换为什么必须在引擎对象上原地做**（工具钩子捕获的是
-  对象引用，换对象不改引用会让 `write` 继续按旧模式放行）；§2.4 是缺少权限引擎时
-  失败关闭的理由；§4.3 记了 DeepSeek 真实端点的 5 次请求、只读约束拦下一次 `bash`，
-  以及第一次因目标措辞太泛、预算花在探索上而没出计划的调整过程。改 `/plan` 的分发、
-  `PermissionEngine.set_mode` 或 `AgentSession.prompt_plan` 之前先读 §2。
+- `050` 的 §2 解释**slash 命令的参数规则为什么要跟着能力走**（命令规格写"不接受
+  参数"时，解析层会在请求发出之前挡下合法用法）；§3 是帮助文本与解析规则同源的
+  理由。改 `/plan` 的命令规格或 `parse_slash_command` 的参数校验之前先读 §2。
+- `061` 的 §2 记录**规划模式为什么写成会话树上的 `custom` 条目**（压缩、`/resume`、
+  重启之后都要能回答"用户批准到哪一步"），以及恢复时为什么要把权限引擎对账到
+  `plan`；§3 是只读约束的分层（模式硬限制先于规则判定、只读命令按 argv 判、子代理
+  继承父会话当前模式）；§4 是审批为什么放在回合边界（提示词按回合算、权限按调用算）
+  与计划如何完整传给执行阶段；§7 是 2670 个用例的全量结果与覆盖点对照。改
+  `session/plan_mode.py`、`permissions/readonly.py`、`tools/submit_plan.py`、
+  `AgentSession.enter_plan_mode/approve_plan` 或 `/plan` 的分支之前先读 §2 与 §4。
 - `051` 的 §4.1 解释**HTTP 传输的 `send` 为什么只等到响应头**（SSE 流可能在响应之后
   继续开着）；§4.2 是收到 404 时会话失效与重新握手的处置；§4.4 讲 PKCE 为什么是
   MCP 客户端的硬要求；§4.8 是 `webfetch` 的重定向逐跳校验与链路本地地址为什么不受

@@ -119,6 +119,11 @@ from braid_coding_agent.session.entries import (
 from braid_coding_agent.session.evidence import RunEvidence
 from braid_coding_agent.session.manager import SessionManager
 from braid_coding_agent.session.plan import PlanState, PlanStore
+from braid_coding_agent.session.plan_mode import (
+    PlanMode,
+    PlanModeReason,
+    PlanModeState,
+)
 from braid_coding_agent.session.projection import ModelRef
 from braid_coding_agent.session.status import (
     CONTEXT_WARNING_RATIO,
@@ -144,15 +149,6 @@ type QueuedDisposition = Literal["queued"]
 #: 思考级别的全部合法取值，用于把会话文件里的字符串收窄成类型。
 _THINKING_LEVELS: frozenset[str] = frozenset(
     {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
-)
-
-#: `/plan <目标>` 临时注入的规划指引。plan 权限模式负责硬约束（拒绝写源码），
-#: 这段提示词负责让模型理解意图：先只读探索、用 update_plan 出计划、停下来等确认。
-PLAN_MODE_INSTRUCTION = (
-    "当前处于规划模式（/plan）。针对用户给出的目标，只用只读工具（read / grep / find / ls）"
-    "探索代码与需求，然后调用 update_plan 工具产出分步计划；不要修改任何源码文件，"
-    "也不要执行写操作。产出计划后用一段话说明方案与关键取舍，停下来等待用户确认，"
-    "不要开始实施。"
 )
 
 
@@ -599,6 +595,20 @@ class PlanUpdateEvent:
     type: ClassVar[Literal["plan_update"]] = "plan_update"
 
 
+@dataclass(slots=True, kw_only=True)
+class PlanModeEvent:
+    """规划模式状态变了：进入、提交计划、批准、要求修改或退出。
+
+    ``state`` 带上完整状态（含计划全文），因为界面要在审批之前把计划显示出来：
+    审批提示只说"以上计划是否批准"，计划正文由这条事件负责呈现与留档。
+    """
+
+    state: PlanModeState
+    reason: PlanModeReason
+
+    type: ClassVar[Literal["plan_mode"]] = "plan_mode"
+
+
 #: 会话对外发出的事件：Agent 事件原样转发，外加会话级事件、重试事件与压缩事件。
 type SessionEvent = (
     AgentEvent
@@ -611,6 +621,7 @@ type SessionEvent = (
     | CompletionEvidenceEvent
     | ContextWarningEvent
     | ExtensionErrorEvent
+    | PlanModeEvent
     | PlanUpdateEvent
     | QueueUpdateEvent
     | ModelChangedEvent
@@ -662,6 +673,8 @@ class AgentSession:
     :param project_context: 可刷新的规则文件快照。
     :param permission_engine: 工具执行前的权限判定。``None`` 表示不启用权限引擎。
         它与扩展钩子装在同一个 ``before_tool_call`` 上，权限先判、扩展后判。
+    :param plan_mode: 规划模式状态。给出了才有 ``/plan`` 的能力：进入时把权限引擎切到
+        ``plan``，退出时切回进入前的模式。``None`` 表示这次运行不支持规划模式。
     :param checkpoints: 文件检查点。给了就启用三件事：``write`` / ``edit`` 执行前
         记下目标文件内容，``bash`` 前后记工作区状态，每次 run 的边界开合一个回合。
         它排在权限判定之后、扩展之前：被拒绝的调用不该产生任何快照。
@@ -690,6 +703,7 @@ class AgentSession:
         project_context: ProjectContext | None = None,
         skills_loader: SkillsLoader | None = None,
         permission_engine: PermissionEngine | None = None,
+        plan_mode: PlanMode | None = None,
         sandbox: SandboxOperations | None = None,
         checkpoints: CheckpointStore | None = None,
         plan: PlanStore | None = None,
@@ -711,6 +725,9 @@ class AgentSession:
         #: 工具集与上下文文件都会随会话变化，其余分节文本不动。
         self._base_prompt = prompt_builder
         self._prompt = prompt_builder
+        #: 调用方给的 ``--append-system-prompt``。规划模式的指引按当前状态拼在它后面：
+        #: 每轮从这份原文重算，退出规划模式后能回到一字不差的原样。
+        self._user_append = prompt_builder.append_system_prompt
         self._extensions = extensions
         #: 权限判定属于会话状态：换会话要连"本会话已批准"一起换掉。
         self._permission_engine = permission_engine
@@ -720,6 +737,8 @@ class AgentSession:
         self._checkpoints = checkpoints
         #: 计划状态。``None`` 表示这次运行没有 ``update_plan`` 工具，也就没有事件。
         self._plan = plan
+        #: 规划模式。``None`` 表示这次运行不支持 ``/plan``（没有权限引擎或没有交互入口）。
+        self._plan_mode = plan_mode
         #: 验证工具的连续失败预算。``None`` 表示本次运行没有 ``verify`` 工具。
         self._verify = verify
         #: 观测收集器。``None`` 表示本会话不采集任何可观测性数据。
@@ -770,6 +789,9 @@ class AgentSession:
 
         self._refresh_tools()
         self._restore_or_initialize()
+        if plan_mode is not None:
+            # 状态变化由规划模式自己发起（工具里也在改），会话负责把它变成事件。
+            plan_mode.bind_notify(self._on_plan_mode_change)
         if compaction_settings is not None:
             self._install_request_projection()
         self._unsubscribe_extension_errors: Callable[[], None] = lambda: None
@@ -820,6 +842,11 @@ class AgentSession:
     def plan(self) -> PlanStore | None:
         """当前会话的计划。``None`` 表示这次运行没有装配 ``update_plan``。"""
         return self._plan
+
+    @property
+    def plan_mode(self) -> PlanMode | None:
+        """规划模式。``None`` 表示这次运行不支持 ``/plan``。"""
+        return self._plan_mode
 
     @property
     def verify_budget(self) -> VerifyBudget | None:
@@ -963,6 +990,7 @@ class AgentSession:
             tool_names=tuple(tool.name for tool in self._effective_tools()),
             queue_length=len(self._steering_texts) + len(self._follow_up_texts),
             plan=self._plan.state if self._plan is not None else None,
+            plan_mode=self._plan_mode.state if self._plan_mode is not None else None,
         )
 
     def get_steering_messages(self) -> list[str]:
@@ -1032,6 +1060,10 @@ class AgentSession:
         if self._verify is not None:
             self._verify.begin_turn()
 
+        # 规划模式的提示词段落按当前状态重算：进入、批准、退出都在这里生效，
+        # 变化会以一条系统消息补丁出现在用户消息之前。
+        self._apply_plan_section()
+
         # 观测边界：一次用户输入 = 一条 trace。放在准备消息之后、进入循环之前，
         # 这样 span 树里第一个事件就是 agent_start。
         if self._observability is not None:
@@ -1042,35 +1074,62 @@ class AgentSession:
             )
         await self._run(await self._prepare_prompts(text, images))
 
-    async def prompt_plan(self, text: str, images: Sequence[ImageContent] | None = None) -> None:
-        """针对 ``text`` 做一次只读规划：临时切 plan 模式并注入规划指引。
+    async def enter_plan_mode(self, goal: str = "") -> PlanModeState:
+        """进入规划模式：切只读、装规划指引、暴露 ``submit_plan``。
 
-        与直接 :meth:`prompt` 的区别有两处，其余（事件顺序、落盘、压缩、护栏）完全一致：
+        模式一直生效到用户批准或主动退出，不随回合结束恢复。状态写在会话树上，
+        所以压缩与 ``/resume`` 之后仍然有效。
 
-        1. 运行模式临时切到 ``plan``——权限引擎拒绝写源码，只放行只读工具与计划工具。
-        2. 系统提示词临时追加 :data:`PLAN_MODE_INSTRUCTION`，让模型先探索、出计划、停下等确认。
-
-        两者都在 ``finally`` 里恢复：一次规划请求不能把会话永久留在 plan 模式，也不能把
-        规划指引泄漏进后续普通回合的提示词。没有权限引擎时拒绝执行——否则"规划模式"
-        只剩提示词约束，模型仍可能改文件，这与 plan 模式的失败关闭约定冲突。
+        :raises RuntimeError: 本次运行没有装配规划模式、没有权限引擎，或正有一次
+            run 在进行。运行中换模式会让这一次 run 的提示词与权限判定不一致。
         """
-        engine = self._permission_engine
-        if engine is None:
-            raise RuntimeError(
-                "规划模式需要权限引擎：本次运行没有装配 PermissionEngine，无法保证只读。"
-            )
+        self._require_active()
+        self._require_idle_for_mode_change()
+        mode = self._plan_mode
+        if mode is None:
+            raise RuntimeError("本次运行没有装配规划模式，无法进入 /plan")
+        state = await mode.enter(goal)
+        # 工具与提示词都在下一次请求前重算；这里先刷新一次，让状态查询立刻一致。
+        self._apply_plan_section()
+        self._refresh_tools()
+        return state
 
-        previous_mode = engine.set_mode("plan")
-        previous_append = self._base_prompt.append_system_prompt
-        combined = f"{previous_append}\n\n{PLAN_MODE_INSTRUCTION}".strip()
-        self._base_prompt = replace(self._base_prompt, append_system_prompt=combined)
-        self._prompt = replace(self._prompt, append_system_prompt=combined)
-        try:
-            await self.prompt(text, images)
-        finally:
-            engine.set_mode(previous_mode)
-            self._base_prompt = replace(self._base_prompt, append_system_prompt=previous_append)
-            self._prompt = replace(self._prompt, append_system_prompt=previous_append)
+    async def approve_plan(self) -> PlanModeState:
+        """批准当前计划：退出规划模式，恢复进入前的权限模式。
+
+        :raises RuntimeError: 没有规划模式、还没有可批准的计划，或正有一次 run 在进行。
+        """
+        self._require_active()
+        self._require_idle_for_mode_change()
+        mode = self._plan_mode
+        if mode is None:
+            raise RuntimeError("本次运行没有装配规划模式，无法批准计划")
+        state = await mode.approve()
+        self._apply_plan_section()
+        self._refresh_tools()
+        return state
+
+    async def leave_plan_mode(self) -> PlanModeState:
+        """退出规划模式（不执行计划）。没在规划模式时同样把状态归零。"""
+        self._require_active()
+        self._require_idle_for_mode_change()
+        mode = self._plan_mode
+        if mode is None:
+            raise RuntimeError("本次运行没有装配规划模式")
+        state = await mode.leave()
+        self._apply_plan_section()
+        self._refresh_tools()
+        return state
+
+    def _require_idle_for_mode_change(self) -> None:
+        """模式切换只在两次 run 之间进行。
+
+        运行中切模式会让"这一轮的提示词"与"这一刻的权限判定"对不上：提示词还说只读，
+        权限已经放开了。审批因此被安排在回合边界（REPL / TUI / RPC 都在 run 结束后
+        才发这条命令）。
+        """
+        if self._agent.state.is_streaming:
+            raise RuntimeError("会话正在运行，不能在回合中途切换规划模式")
 
     async def steer(
         self, text: str, images: Sequence[ImageContent] | None = None
@@ -2028,10 +2087,31 @@ class AgentSession:
                 projection = self._session.build_projection()
         return _as_agent_messages(projection.messages)
 
+    # --------------------------------------------------------- 规划模式
+
+    def _apply_plan_section(self) -> None:
+        """把规划模式的提示词段落按当前状态重算一次。
+
+        每次都从用户给的原文（``self._user_append``）重算，而不是在上一版上追加：
+        进入、修改、批准、退出都走同一条路径，不会因为顺序不同留下残留。
+        提示词分节是转录里可重放的数据，变化在下一次 ``patch_for`` 时变成一条补丁；
+        压缩之后重新算一次就回到正确内容，不依赖任何一条消息活下来。
+        """
+        section = self._plan_mode.prompt_section() if self._plan_mode is not None else ""
+        combined = "\n\n".join(part for part in (self._user_append.strip(), section) if part)
+        if self._base_prompt.append_system_prompt == combined:
+            return
+        self._base_prompt = replace(self._base_prompt, append_system_prompt=combined)
+        self._prompt = replace(self._prompt, append_system_prompt=combined)
+
+    async def _on_plan_mode_change(self, state: PlanModeState, reason: PlanModeReason) -> None:
+        """规划模式变化 → 会话事件。界面据此重画模式指示与计划正文。"""
+        await self._dispatch(PlanModeEvent(state=state, reason=reason))
+
     # --------------------------------------------------------- 扩展
 
     def _refresh_tools(self) -> None:
-        """把扩展注册的工具并进可执行集合。
+        """把扩展注册的工具与当前的规划工具并进可执行集合。
 
         只在 ``prompt()`` 开始时调用，不在事件里调用：工具集变化必须发生在**两次请求
         之间**。若在执行途中改，本回合已发出的调用可能指向一个刚被卸载的工具，
@@ -2049,8 +2129,15 @@ class AgentSession:
         self._agent.state.tools = tools
 
     def _effective_tools(self) -> list[AgentTool]:
-        """可以执行的工具：内置的全留，扩展的追加在后面（同名以内置为准）。"""
+        """可以执行的工具：内置的全留，扩展的追加在后面（同名以内置为准）。
+
+        ``submit_plan`` 只在规划模式生效期间可执行：它是规划模式的协议，不是用户可以
+        从 ``--tools`` 里挑选的能力，所以不占白名单里的位置。
+        """
         tools = list(self._base_prompt.tools)
+        mode = self._plan_mode
+        if mode is not None and mode.tool is not None and mode.active:
+            tools.append(mode.tool)
         if self._extensions is not None:
             known = {tool.name for tool in tools}
             tools.extend(tool for tool in self._extensions.tools() if tool.name not in known)

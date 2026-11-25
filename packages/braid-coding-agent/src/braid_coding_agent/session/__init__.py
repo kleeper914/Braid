@@ -64,6 +64,11 @@ from braid_coding_agent.session.plan import (
     plan_from_data,
     plan_to_wire,
 )
+from braid_coding_agent.session.plan_mode import (
+    PLAN_MODE_CUSTOM_TYPE,
+    PlanMode,
+    PlanModeState,
+)
 from braid_coding_agent.session.projection import (
     ModelRef,
     ProjectedSessionEntry,
@@ -102,6 +107,7 @@ if TYPE_CHECKING:
         ModelChangedEvent,
         OverflowRecoveryHook,
         OverflowRecoveryRequest,
+        PlanModeEvent,
         PlanUpdateEvent,
         PromptBuilder,
         QueuedDisposition,
@@ -135,6 +141,7 @@ _LAZY_AGENT_SESSION: dict[str, str] = {
         "ModelChangedEvent",
         "OverflowRecoveryHook",
         "OverflowRecoveryRequest",
+        "PlanModeEvent",
         "PlanUpdateEvent",
         "PromptBuilder",
         "QueuedDisposition",
@@ -166,6 +173,7 @@ __all__ = [
     "CONTEXT_WARNING_RATIO",
     "CURRENT_SESSION_VERSION",
     "PLAN_CUSTOM_TYPE",
+    "PLAN_MODE_CUSTOM_TYPE",
     "PLAN_STEP_STATUSES",
     "AgentEndWithRetryEvent",
     "AgentSession",
@@ -196,6 +204,9 @@ __all__ = [
     "ModelRef",
     "OverflowRecoveryHook",
     "OverflowRecoveryRequest",
+    "PlanMode",
+    "PlanModeEvent",
+    "PlanModeState",
     "PlanState",
     "PlanStep",
     "PlanStepStatus",

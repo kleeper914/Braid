@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from braid_agent.tools import AgentToolResult
@@ -53,6 +53,7 @@ from braid_coding_agent.session.agent_session import (
     ContextWarningEvent,
     ExtensionErrorEvent,
     ModelChangedEvent,
+    PlanModeEvent,
     PlanUpdateEvent,
     QueueUpdateEvent,
     SessionEvent,
@@ -62,6 +63,7 @@ from braid_coding_agent.session.agent_session import (
     ThinkingLevelChangedEvent,
 )
 from braid_coding_agent.session.plan import PlanState
+from braid_coding_agent.session.plan_mode import PlanModeReason, PlanModeState
 
 __all__ = [
     "ActivityEntry",
@@ -171,7 +173,7 @@ _COMPLETION_ITEMS: tuple[CompletionItem, ...] = (
     CompletionItem("models", "/models", "查看模型目录与当前选中项"),
     CompletionItem("sessions", "/sessions", "查看会话列表"),
     CompletionItem("diff", "/diff", "查看本次会话的文件改动"),
-    CompletionItem("plan", "/plan", "查看当前任务计划"),
+    CompletionItem("plan", "/plan [目标|show|approve|off]", "进入规划模式或查看、批准、退出"),
     CompletionItem("status", "/status", "查看会话状态与用量"),
     CompletionItem("context", "/context", "查看上下文占用与压缩阈值"),
     CompletionItem("permission", "/permission [子命令]", "查看或管理权限模式与规则"),
@@ -231,12 +233,20 @@ class ToolCardView:
 
 @dataclass(slots=True, frozen=True)
 class PlanView:
-    """计划面板的只读投影。"""
+    """计划面板的只读投影。
+
+    ``document`` 是规划模式提交的实施计划正文（Markdown 按行切好），``steps`` 是执行
+    阶段的步骤表。两者可以同时存在：批准之后计划正文还在面板上，步骤表由
+    ``update_plan`` 填。
+    """
 
     revision: int
     total: int
     completed: int
     lines: tuple[str, ...]
+    document: tuple[str, ...] = ()
+    document_revision: int = 0
+    mode: str = ""
 
     @classmethod
     def from_state(cls, state: PlanState) -> PlanView:
@@ -363,6 +373,8 @@ class TuiModel:
         self._tools: dict[str, _ToolState] = {}
         self._tool_order: list[str] = []
         self._plan: PlanView | None = None
+        #: 规划模式状态。计划正文放在 ``_plan_mode.plan``，面板把它与步骤表一起画。
+        self._plan_mode = PlanModeState()
         self._context_percent = 0.0
         self._cost = 0.0
         self._tool_count = 0
@@ -547,6 +559,32 @@ class TuiModel:
         self._plan = None if state.is_empty else PlanView.from_state(state)
         self._bump()
 
+    def on_plan_mode(self, state: PlanModeState, reason: PlanModeReason) -> None:
+        """规划模式变化：更新面板内容，并把状态变化写进记录。
+
+        计划正文进面板而不是记录：面板可以滚动、常驻，用户审批时它一直在屏幕上。
+        状态变化（进入 / 批准 / 退出）写进记录，因为它们要留在时间线上。
+        """
+        self._plan_mode = state
+        labels = {
+            "entered": "已进入规划模式（只读）",
+            "submitted": f"实施计划（第 {state.revision} 版）已提交，等待批准",
+            "approved": f"已批准第 {state.revision} 版计划，规划模式退出",
+            "revised": "计划待修改，保持规划模式",
+            "left": "已退出规划模式",
+        }
+        text = labels.get(reason)
+        if text is not None:
+            role = "ok" if reason == "approved" else "warn" if reason == "revised" else "notice"
+            self._transcript.append(TranscriptEntry("notice", text, role))
+            self._trim_transcript()
+        self._bump()
+
+    def reset_plan_mode(self, state: PlanModeState) -> None:
+        """换会话时静默接管新会话的规划模式状态：不往记录里补一条历史。"""
+        self._plan_mode = state
+        self._bump()
+
     def on_diff(self, patch: str, summary: str = "") -> None:
         """把会话改动放进可滚动记录，由渲染层做 diff 语法高亮。"""
         text = _clean_text(patch)
@@ -563,12 +601,21 @@ class TuiModel:
         self._bump()
 
     def on_context(
-        self, *, percent: float, cost: float, tool_count: int, background: int = 0
+        self,
+        *,
+        percent: float,
+        cost: float,
+        tool_count: int,
+        background: int = 0,
+        permission_mode: str | None = None,
     ) -> None:
         self._context_percent = percent
         self._cost = cost
         self._tool_count = tool_count
         self._background = background
+        if permission_mode is not None:
+            # 权限模式会在运行中被 /plan 与 /permission mode 改掉，状态栏必须跟着变。
+            self._permission_mode = permission_mode
         self._bump()
 
     def on_notice(self, text: str, *, role: str = "muted") -> None:
@@ -658,6 +705,9 @@ class TuiModel:
             return
         if isinstance(event, PlanUpdateEvent):
             self.on_plan(event.state)
+            return
+        if isinstance(event, PlanModeEvent):
+            self.on_plan_mode(event.state, event.reason)
             return
         if isinstance(event, ModelChangedEvent):
             self.on_model_changed(event.model)
@@ -759,13 +809,41 @@ class TuiModel:
             thinking=thinking,
             thinking_max_lines=self.THINKING_TAIL_LINES,
             tool_cards=cards,
-            plan=self._plan,
+            plan=self._plan_panel(),
             status=status_view.summary,
             streaming_answer="".join(self._answer),
             transcript=tuple(self._transcript),
             revision=self._revision,
             status_view=status_view,
             thinking_expanded=self._thinking_expanded,
+        )
+
+    def _plan_panel(self) -> PlanView | None:
+        """面板内容：实施计划正文 + 执行步骤表。两者都没有时返回 ``None``。"""
+        document = tuple(self._plan_mode.plan.splitlines()) if self._plan_mode.has_plan else ()
+        steps = self._plan
+        if not document and steps is None:
+            return None
+        mode = ""
+        if self._plan_mode.active:
+            mode = "规划中"
+        elif self._plan_mode.has_plan:
+            mode = "已批准" if self._plan_mode.approved else "未批准"
+        if steps is None:
+            return PlanView(
+                revision=self._plan_mode.revision,
+                total=0,
+                completed=0,
+                lines=(),
+                document=document,
+                document_revision=self._plan_mode.revision,
+                mode=mode,
+            )
+        return replace(
+            steps,
+            document=document,
+            document_revision=self._plan_mode.revision,
+            mode=mode,
         )
 
     def _tool_detail(self, state: _ToolState) -> str:

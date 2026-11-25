@@ -133,6 +133,16 @@ class AsyncBraidClient:
     async def state(self, session_id: str) -> dict[str, Any]:
         return await self._json("GET", f"/sessions/{seg(session_id)}/state")
 
+    async def plan(
+        self, session_id: str, action: str, *, goal: str | None = None
+    ) -> dict[str, Any]:
+        """进入、批准或退出规划模式，返回 ``planMode`` 状态。"""
+        body: dict[str, Any] = {"action": action}
+        if goal is not None:
+            body["goal"] = goal
+        payload = await self._json("POST", f"/sessions/{seg(session_id)}/plan", body=body)
+        return require_dict(payload.get("planMode"))
+
     # -------------------------------------------------------------------- 消息
 
     async def send_message(

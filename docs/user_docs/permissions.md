@@ -9,9 +9,14 @@ Braid 在工具执行之前做一次权限判定，结论是允许、询问或�
 | 模式 | 模式级行为 | 兜底动作 |
 |---|---|---|
 | `read-only` | 只放行 `read`、`grep`、`find`、`ls`、`lsp` 与网络工具，其余直接拒绝 | 只读工具放行；网络工具按 `default` 与域名规则 |
-| `plan` | 在 `read-only` 基础上放行 `update_plan`、`question` 与 `plan.md` / `PLAN.md` 的写入 | 同 `read-only` |
+| `plan` | 在 `read-only` 基础上放行 `update_plan`、`question`、`submit_plan`、`skill`、`task`、`plan.md` / `PLAN.md` 的写入，以及经结构判定确认只读的命令 | 同 `read-only` |
 | `accept-edits` | 不做模式级拒绝 | 写工具的兜底 `ask` 改成 `allow` |
 | `full` | 不做模式级拒绝 | 兜底 `ask` 改成 `allow` |
+
+`plan` 模式的命令判定在 `permissions/readonly.py`：按命令段检查程序名与参数，程序必须
+在只读白名单里，`find -delete`、`sort -o`、`git --output` 这类参数直接拒绝，含重定向或
+动态求值也拒绝（`2>&1` 与 `>/dev/null` 除外）。白名单之外一律拒绝，所以 `make`、
+`pytest`、`uv` 在规划模式下跑不了。
 
 模式只放宽「没有规则命中时的兜底」。用户显式写下的 `ask` 规则在任何模式下都会询问，显式 `deny` 在任何模式下都不会放行。`read-only` 与 `plan` 的模式级拒绝不能被规则覆盖。
 

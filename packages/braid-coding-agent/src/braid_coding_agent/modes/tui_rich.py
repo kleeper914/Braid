@@ -239,9 +239,13 @@ def _notice_style(level: str, theme: Theme) -> str:
 
 def _plan_renderable(block: RenderBlock, width: int, theme: Theme) -> RenderableType:
     text = Text()
-    text.append("▤ 计划", style=f"bold {theme.color('accent')}")
-    text.append(f" {block.completed}/{block.total}", style=theme.color("muted"))
-    text.append(f" · v{block.revision}", style=theme.color("muted"))
+    title = "▤ 规划" if block.label == "规划中" else "▤ 计划"
+    text.append(title, style=f"bold {theme.color('accent')}")
+    if block.label:
+        text.append(f" · {block.label}", style=theme.color("muted"))
+    if block.total:
+        text.append(f" {block.completed}/{block.total}", style=theme.color("muted"))
+        text.append(f" · v{block.revision}", style=theme.color("muted"))
     bar_width = min(16, max(6, width // 4))
     if width >= 48 and block.total:
         text.append("  ")
@@ -250,6 +254,11 @@ def _plan_renderable(block: RenderBlock, width: int, theme: Theme) -> Renderable
             "░" * (bar_width - round(block.completed / block.total * bar_width)),
             style=theme.color("border"),
         )
+    # 实施计划正文在上，执行步骤表在下：正文是"要做什么"，步骤表是"做到哪了"。
+    # 批准之后正文仍然保留：执行期间要能回头对照计划，而不是只剩进度。
+    if block.document:
+        text.append("\n")
+        text.append(block.document, style=theme.color("fg"))
     for line in block.lines:
         text.append("\n")
         if line.startswith("[x]"):

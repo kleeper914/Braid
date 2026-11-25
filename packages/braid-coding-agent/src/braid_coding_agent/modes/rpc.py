@@ -78,7 +78,7 @@ from braid_coding_agent.permissions.engine import (
 )
 from braid_coding_agent.questions import QuestionAnswer, QuestionRequest
 from braid_coding_agent.session.agent_session import AgentSession, SessionEvent
-from braid_coding_agent.session.status import plan_wire, status_wire_parts
+from braid_coding_agent.session.status import plan_mode_wire, plan_wire, status_wire_parts
 from braid_coding_agent.subagents.runtime import SubagentRuntime
 
 from .lifecycle import TerminationHandler, shutdown_session
@@ -427,6 +427,8 @@ class RpcServer:
                 return await self._question_response(request_id, command)
             case "get_state":
                 return _success(request_id, kind, self._state())
+            case "plan":
+                return await self._plan(request_id, command)
             case "get_messages":
                 return _success(
                     request_id,
@@ -517,6 +519,29 @@ class RpcServer:
             else await self._session.follow_up(text, images)
         )
         return _success(request_id, kind, {"disposition": disposition})
+
+    async def _plan(self, request_id: str | None, command: Mapping[str, JsonValue]) -> JsonRecord:
+        """``plan``：进入、批准或退出规划模式。
+
+        审批在这里是客户端的一次显式动作（``action: "approve"``），与模型无关：
+        协议层不提供"模型自己批准"的路径。计划正文本就在 ``plan_mode`` 事件与
+        ``get_state.planMode`` 里，客户端不必再取一次。
+        """
+        kind = "plan"
+        mode = self._session.plan_mode
+        if mode is None:
+            return _error(request_id, kind, "Session does not support plan mode")
+        action = command.get("action")
+        if action == "enter":
+            goal = command.get("goal")
+            state = await self._session.enter_plan_mode(goal if isinstance(goal, str) else "")
+        elif action == "approve":
+            state = await self._session.approve_plan()
+        elif action == "leave":
+            state = await self._session.leave_plan_mode()
+        else:
+            return _error(request_id, kind, f"Unknown plan action: {action}")
+        return _success(request_id, kind, {"planMode": state.to_wire()})
 
     async def _set_model(
         self, request_id: str | None, command: Mapping[str, JsonValue]
@@ -646,6 +671,9 @@ class RpcServer:
         plan = plan_wire(session.context_status())
         if plan is not None:
             state["plan"] = plan
+        plan_mode = plan_mode_wire(session.context_status())
+        if plan_mode is not None:
+            state["planMode"] = plan_mode
         if session.checkpoints is not None:
             state["checkpoint"] = checkpoint_wire(session.checkpoints)
         session_file = manager.get_session_file()

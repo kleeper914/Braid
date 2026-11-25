@@ -155,6 +155,18 @@ class BraidClient:
         """会话状态：模型、上下文、费用、计划、检查点。"""
         return self._json("GET", f"/sessions/{seg(session_id)}/state")
 
+    def plan(self, session_id: str, action: str, *, goal: str | None = None) -> dict[str, Any]:
+        """进入、批准或退出规划模式，返回 ``planMode`` 状态。
+
+        ``action`` 是 ``enter`` / ``approve`` / ``leave``。批准是客户端的一次显式
+        动作：计划正文本就在 ``state()["planMode"]["plan"]`` 里。
+        """
+        body: dict[str, Any] = {"action": action}
+        if goal is not None:
+            body["goal"] = goal
+        payload = self._json("POST", f"/sessions/{seg(session_id)}/plan", body=body)
+        return require_dict(payload.get("planMode"))
+
     # -------------------------------------------------------------------- 消息
 
     def send_message(
