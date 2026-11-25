@@ -56,6 +56,7 @@ from braid_ai import (
     TextContent,
     TextDeltaEvent,
     TextStartEvent,
+    ToolCall,
     TranscriptContext,
     UserMessage,
     faux_message,
@@ -541,7 +542,96 @@ async def test_listener_error_is_turned_into_an_error_message() -> None:
     assert isinstance(last, AssistantMessage)
     assert last.stop_reason == "error"
     assert last.error_message == "listener boom"
+    # 正文不能为空：空正文的助手消息会被转换层整条丢弃，下一次请求就看不到这次失败。
+    assert text_of(last) == "[error] listener boom"
     assert harness.agent.state.is_streaming is False
+
+
+async def test_failed_run_still_reports_every_message_it_produced() -> None:
+    """``agent_end.messages`` 在失败路径上也带本次 run 产出的全部消息。
+
+    只发一条失败消息会让按契约做保存或统计的调用方丢掉这一圈里已经成功执行的东西
+    （用户指令、模型发起的工具调用）。内置 ``SessionRecorder`` 挂在 ``message_end``
+    上，不受影响；这是协议面的不一致。
+    """
+    harness = Harness.build(tools=[make_tool(lambda: None)])
+    harness.respond(tool_call_message("read"))
+    end_events: list[AgentEndEvent] = []
+
+    def fail_at_tool_start(event: AgentEvent, signal: CancelToken) -> None:
+        if isinstance(event, ToolExecutionStartEvent):
+            raise ValueError("hook boom")
+
+    def record(event: AgentEvent, signal: CancelToken) -> None:
+        if isinstance(event, AgentEndEvent):
+            end_events.append(event)
+
+    # 先注册的监听器先跑：失败发生在工具开始执行的那一刻，此时用户消息与助手消息
+    # 都已经进了转录。
+    harness.agent.subscribe(record)
+    harness.agent.subscribe(fail_at_tool_start)
+
+    await harness.prompt("读一下")
+
+    assert len(end_events) == 1
+    messages = end_events[0].messages
+    assert roles(messages) == ["user", "assistant", "assistant"]
+    assert text_of(messages[0]) == "读一下"
+    assert isinstance(messages[1], AssistantMessage)
+    assert any(isinstance(block, ToolCall) for block in messages[1].content)
+    failure = messages[-1]
+    assert isinstance(failure, AssistantMessage)
+    assert failure.stop_reason == "error"
+
+
+async def test_aborted_run_keeps_its_produced_messages_and_labels_the_failure() -> None:
+    """被外部取消时同一条规则：产出的消息照发，失败消息标 ``aborted``。"""
+    harness = Harness.build()
+    harness.respond(faux_message("不该看到这句"))
+    end_events: list[AgentEndEvent] = []
+
+    def record(event: AgentEvent, signal: CancelToken) -> None:
+        if isinstance(event, AgentEndEvent):
+            end_events.append(event)
+        if isinstance(event, AgentStartEvent):
+            raise asyncio.CancelledError()
+
+    harness.agent.subscribe(record)
+
+    with pytest.raises(asyncio.CancelledError):
+        await harness.prompt("在吗")
+
+    assert len(end_events) == 1
+    messages = end_events[0].messages
+    assert isinstance(messages[-1], AssistantMessage)
+    assert messages[-1].stop_reason == "aborted"
+    assert text_of(messages[-1]) == "[aborted] Run was cancelled"
+
+
+async def test_failure_message_carries_readable_text() -> None:
+    """失败消息必须有正文：空正文的助手消息会被转换层整条丢弃。
+
+    转录里留着一条"下次请求看不到"的失败记录，与
+    :mod:`braid_ai.types` 里"恢复后模型知道上次失败"的承诺相反。
+    """
+    harness = Harness.build()
+    harness.respond(faux_message("不该看到这句"))
+    failed = False
+
+    def failing_once(event: AgentEvent, signal: CancelToken) -> None:
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise ValueError("listener boom")
+
+    harness.agent.subscribe(failing_once)
+
+    await harness.prompt("在吗")
+
+    last = harness.agent.state.messages[-1]
+    assert isinstance(last, AssistantMessage)
+    assert text_of(last) == "[error] listener boom"
+    assert last.error_message == "listener boom"
 
 
 async def test_listener_that_keeps_failing_resets_state_and_raises() -> None:

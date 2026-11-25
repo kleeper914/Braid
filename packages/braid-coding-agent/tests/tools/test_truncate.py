@@ -12,6 +12,7 @@ from braid_coding_agent.tools.truncate import (
     split_lines_for_counting,
     truncate_head,
     truncate_line,
+    truncate_middle,
     truncate_tail,
 )
 
@@ -112,3 +113,46 @@ def test_details_are_json_ready() -> None:
     assert details["total_lines"] == 2
     assert details["max_lines"] == 1
     assert isinstance(result, TruncationResult)
+
+
+def test_middle_keeps_head_and_tail_and_drops_the_centre() -> None:
+    content = "\n".join(f"line{i}" for i in range(1, 101))
+    result = truncate_middle(content, max_lines=6)
+
+    assert result.truncated is True
+    assert result.truncated_by == "lines"
+    assert result.total_lines == 100
+    assert result.output_lines == 6
+    lines = result.content.split("\n")
+    assert lines[:3] == ["line1", "line2", "line3"]
+    assert lines[-3:] == ["line98", "line99", "line100"]
+    assert "line50" not in result.content
+
+
+def test_middle_without_truncation_is_verbatim() -> None:
+    content = "a\nb\nc"
+    result = truncate_middle(content, max_lines=10)
+    assert result.truncated is False
+    assert result.content == content
+    assert result.output_lines == 3
+
+
+def test_middle_splits_the_byte_budget_between_both_ends() -> None:
+    content = "\n".join(["0123456789"] * 20)
+    result = truncate_middle(content, max_lines=100, max_bytes=40)
+
+    assert result.truncated is True
+    assert result.truncated_by == "bytes"
+    # 两端各 20 字节：每侧两行 10 字节的行，加上行间换行刚好 21 字节超限，各留 1 行。
+    assert result.content == "0123456789\n0123456789"
+    assert result.output_bytes <= 40
+
+
+def test_middle_reports_a_first_line_that_alone_exceeds_half_the_budget() -> None:
+    content = "x" * 200 + "\nsecond"
+    result = truncate_middle(content, max_lines=10, max_bytes=100)
+
+    assert result.truncated is True
+    assert result.first_line_exceeds_limit is True
+    assert result.content == ""
+    assert result.output_lines == 0

@@ -131,6 +131,19 @@ class ToolOutputStore:
         """登记"这个文件已经写完"。正在写的文件不会被裁剪策略删掉。"""
         self._open.discard(path)
 
+    def write_output(self, data: bytes, *, prefix: str, suffix: str = ".log") -> str:
+        """一次写完一段内容，返回路径。
+
+        与 :meth:`open_output_file` 的区别只在于调用方不需要自己管描述符：截断后
+        写全文、二进制资源落盘这两条路径都是"拿到完整的字节，写完就算"，开一个
+        描述符再手工关掉只会多一处漏关的机会。
+        """
+        path, descriptor = self.open_output_file(prefix, suffix)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+        self.close_output_file(path)
+        return path
+
     def prune(self) -> list[str]:
         """按数量上限删掉最旧的文件，返回被删的路径。"""
         if self._keep:

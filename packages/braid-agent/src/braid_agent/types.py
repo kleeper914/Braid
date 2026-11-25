@@ -253,6 +253,25 @@ DEFAULT_MAX_TURNS = 200
 DEFAULT_MAX_REQUESTS_PER_RUN = 200
 DEFAULT_MAX_REPEATED_TOOL_CALLS = 3
 
+#: 循环的硬停止比工具自己声明的超时晚多少秒。
+#:
+#: 工具在自己的超时点上终止下层操作（杀进程组、断请求），能带回半截输出；
+#: 循环这一层是网，晚这么多秒才动手，只在工具没有兑现时才触发。留出余量的另一个
+#: 理由是竞争：两个定时器设在同一时刻，谁先到由调度顺序决定，结果文本会变得不可复现。
+DEFAULT_TOOL_TIMEOUT_GRACE_SECONDS = 15.0
+
+
+def failure_message_text(stop_reason: Literal["error", "aborted"], detail: str) -> str:
+    """失败助手消息的正文。
+
+    为什么非要有正文：转换层把"既没有文本、也没有工具调用"的助手消息整条丢弃
+    （空内容会被端点以 ``content or tool_calls required`` 拒绝）。留一条空正文的失败
+    记录，等于"转录里有、下一次请求看不到"，恢复会话的模型于是不知道上一轮为什么
+    没说完。带上方括号里的类型标记，界面与日志也能一眼区分"出错"与"被中止"。
+    """
+    tag = "aborted" if stop_reason == "aborted" else "error"
+    return f"[{tag}] {detail}"
+
 
 @dataclass(slots=True, kw_only=True)
 class AgentLoopConfig:
@@ -304,6 +323,10 @@ class AgentLoopConfig:
     #: 同一 run 内连续相同 ``tool_name + arguments`` 的允许次数。第 N 次在预检阶段
     #: 直接返回错误结果，并附上前 N-1 次的摘要；用户 steering 到达时重新计数。
     max_repeated_tool_calls: int = DEFAULT_MAX_REPEATED_TOOL_CALLS
+    #: 工具自己声明的超时之外，循环还多等多久才硬停止（见
+    #: :data:`DEFAULT_TOOL_TIMEOUT_GRACE_SECONDS`）。它只有在工具没有按自己的上限
+    #: 返回时才生效，调小它会先于工具自身的清理触发。
+    tool_timeout_grace_s: float = DEFAULT_TOOL_TIMEOUT_GRACE_SECONDS
 
     def __post_init__(self) -> None:
         validate_loop_limits(
@@ -613,6 +636,7 @@ __all__ = [
     "DEFAULT_MAX_REPEATED_TOOL_CALLS",
     "DEFAULT_MAX_REQUESTS_PER_RUN",
     "DEFAULT_MAX_TURNS",
+    "DEFAULT_TOOL_TIMEOUT_GRACE_SECONDS",
     "AfterToolCall",
     "AfterToolCallContext",
     "AfterToolCallResult",
@@ -646,5 +670,6 @@ __all__ = [
     "TurnAction",
     "TurnEndEvent",
     "TurnStartEvent",
+    "failure_message_text",
     "validate_loop_limits",
 ]

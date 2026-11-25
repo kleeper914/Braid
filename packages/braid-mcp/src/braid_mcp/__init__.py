@@ -13,7 +13,7 @@ from braid_mcp.client import (
     McpRequestOptions,
     RequestContext,
 )
-from braid_mcp.content import LlmContent, to_llm_content
+from braid_mcp.content import LlmContent, block_to_llm_content, to_llm_content
 from braid_mcp.oauth import (
     AuthorizationDiscovery,
     AuthorizationServerMetadata,
@@ -147,6 +147,7 @@ __all__ = [
     "TokenStore",
     "ToolAnnotations",
     "TransportEvents",
+    "block_to_llm_content",
     "build_authorization_url",
     "create_pkce_pair",
     "discover",

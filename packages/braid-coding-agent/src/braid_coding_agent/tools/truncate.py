@@ -272,6 +272,113 @@ def clip_tail(
     )
 
 
+def truncate_middle(
+    content: str,
+    *,
+    max_lines: int = DEFAULT_MAX_LINES,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+) -> TruncationResult:
+    """保留**开头与结尾**，丢掉中间，用于外部工具结果。
+
+    为什么两头都留：一次外部调用的开头通常是"这是什么"（查询条件、结果表头），
+    结尾通常是"结论"（汇总、最后一条错误），中间才是重复的长列表。只留尾部会让
+    模型看不出结果的结构，只留头部会让它看不到结论。
+
+    预算按两半分配：行数与字节各一半给开头，另一半给结尾。结尾一侧沿用
+    :func:`truncate_tail` 的例外——最后一行自身超过一半预算时取它的末尾若干字节，
+    并置 ``last_line_partial``。
+
+    首行本身就超过一半字节预算时返回空内容并置 ``first_line_exceeds_limit``：
+    这时连"结果长什么样"都表达不了，调用方应当引导模型去读完整输出文件。
+    """
+    total_bytes = byte_length(content)
+    lines = split_lines_for_counting(content)
+    total_lines = len(lines)
+
+    if total_lines <= max_lines and total_bytes <= max_bytes:
+        return TruncationResult(
+            content=content,
+            truncated=False,
+            truncated_by=None,
+            total_lines=total_lines,
+            total_bytes=total_bytes,
+            output_lines=total_lines,
+            output_bytes=total_bytes,
+            last_line_partial=False,
+            first_line_exceeds_limit=False,
+            max_lines=max_lines,
+            max_bytes=max_bytes,
+        )
+
+    if lines and byte_length(lines[0]) > max_bytes // 2:
+        return TruncationResult(
+            content="",
+            truncated=True,
+            truncated_by="bytes",
+            total_lines=total_lines,
+            total_bytes=total_bytes,
+            output_lines=0,
+            output_bytes=0,
+            last_line_partial=False,
+            first_line_exceeds_limit=True,
+            max_lines=max_lines,
+            max_bytes=max_bytes,
+        )
+
+    head_line_budget = max_lines // 2
+    tail_line_budget = max_lines - head_line_budget
+    head_byte_budget = max_bytes // 2
+    tail_byte_budget = max_bytes - head_byte_budget
+
+    head: list[str] = []
+    head_bytes = 0
+    truncated_by: TruncatedBy = "lines"
+    for index, line in enumerate(lines):
+        if len(head) >= head_line_budget:
+            break
+        line_bytes = byte_length(line) + (1 if index > 0 else 0)
+        if head_bytes + line_bytes > head_byte_budget:
+            truncated_by = "bytes"
+            break
+        head.append(line)
+        head_bytes += line_bytes
+
+    tail: list[str] = []
+    tail_bytes = 0
+    last_line_partial = False
+    for index in range(len(lines) - 1, -1, -1):
+        if len(tail) >= tail_line_budget:
+            break
+        line = lines[index]
+        line_bytes = byte_length(line) + (1 if tail else 0)
+        if tail_bytes + line_bytes > tail_byte_budget:
+            truncated_by = "bytes"
+            if not tail:
+                partial = truncate_string_to_bytes_from_end(line, tail_byte_budget)
+                tail.insert(0, partial)
+                tail_bytes = byte_length(partial)
+                last_line_partial = True
+            break
+        tail.insert(0, line)
+        tail_bytes += line_bytes
+
+    keeplines = [*head, *tail]
+    output = "\n".join(keeplines)
+    return TruncationResult(
+        content=output,
+        truncated=True,
+        truncated_by=truncated_by,
+        total_lines=total_lines,
+        total_bytes=total_bytes,
+        output_lines=len(keeplines),
+        output_bytes=byte_length(output),
+        last_line_partial=last_line_partial,
+        first_line_exceeds_limit=False,
+        max_lines=max_lines,
+        max_bytes=max_bytes,
+    )
+
+
 def truncate_string_to_bytes_from_end(text: str, max_bytes: int) -> str:
     """从尾部截到不超过 ``max_bytes`` 个 UTF-8 字节，且不切开字符。"""
     if byte_length(text) <= max_bytes:
@@ -310,6 +417,7 @@ __all__ = [
     "split_lines_for_counting",
     "truncate_head",
     "truncate_line",
+    "truncate_middle",
     "truncate_string_to_bytes_from_end",
     "truncate_tail",
 ]

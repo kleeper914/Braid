@@ -41,6 +41,8 @@ MCP 服务端是外部代码，它返回的正文用 ``<untrusted-content>`` 包
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import logging
 import os
@@ -55,9 +57,19 @@ from braid_ai.cancel import CancelToken
 from braid_ai.types import ImageContent, JsonValue, TextContent
 from braid_coding_agent.extensions import ExtensionAPI
 from braid_coding_agent.mcp.config import McpServerConfig
+from braid_coding_agent.tools.output_store import ToolOutputStore
+from braid_coding_agent.tools.truncate import (
+    DEFAULT_MAX_BYTES,
+    DEFAULT_MAX_LINES,
+    format_size,
+    truncate_middle,
+)
 from braid_coding_agent.untrusted import wrap_untrusted
 from braid_mcp import (
+    AudioBlock,
+    BlobResourceContents,
     CallToolResult,
+    EmbeddedResourceBlock,
     McpClient,
     McpClientOptions,
     McpRequestOptions,
@@ -70,6 +82,7 @@ from braid_mcp import (
     StdioTransportOptions,
     StreamableHttpTransport,
     StreamableHttpTransportOptions,
+    block_to_llm_content,
     to_llm_content,
     token_store,
 )
@@ -369,17 +382,26 @@ class McpRuntime:
         cwd: str,
         agent_dir: Path,
         close_on_session_shutdown: bool = True,
+        output_store: ToolOutputStore | None = None,
     ) -> None:
         """
         :param close_on_session_shutdown: 会话释放时是否关闭全部连接。CLI 一个进程
             一个主会话，关掉是对的；HTTP 服务一个进程多个会话共用这份运行时，
             要设成 ``False``，由进程收尾统一关闭。
+        :param output_store: 截断后的全文与二进制资源落在这里。``None`` 表示用
+            ``<agent_dir>/mcp-outputs``：MCP 连接与工具是进程级的（HTTP 服务里多个
+            会话共用同一批），落盘位置因此也跟进程走，不跟会话走。
         """
         self._connections = [
             McpServerConnection(config, cwd=cwd, agent_dir=agent_dir) for config in configs
         ]
         self._api: ExtensionAPI | None = None
         self._close_on_session_shutdown = close_on_session_shutdown
+        self._output_store = (
+            output_store
+            if output_store is not None
+            else ToolOutputStore(os.path.join(str(agent_dir), "mcp-outputs"))
+        )
         #: 工具名 → 拥有者键（``server\0tool``）。名字一旦分配就不再变。
         self._owners: dict[str, str] = {}
         self._names: dict[str, str] = {}
@@ -392,6 +414,11 @@ class McpRuntime:
     def connections(self) -> list[McpServerConnection]:
         """按配置顺序的服务器列表。"""
         return list(self._connections)
+
+    @property
+    def output_store(self) -> ToolOutputStore:
+        """截断全文与二进制资源的落盘目录。"""
+        return self._output_store
 
     def statuses(self) -> list[McpServerStatus]:
         """每个服务器的状态快照。"""
@@ -515,14 +542,19 @@ class McpRuntime:
             name = self.name_for(connection.name, tool.name)
             if self._tool_filter is not None and name not in self._tool_filter:
                 continue
-            api.register_tool(_build_agent_tool(connection, tool, name))
+            api.register_tool(_build_agent_tool(connection, tool, name, self._output_store))
             current.add(name)
         for name in previous - current:
             api.unregister_tool(name)
         self._registered[connection.name] = current
 
 
-def _build_agent_tool(connection: McpServerConnection, tool: McpTool, name: str) -> AgentTool:
+def _build_agent_tool(
+    connection: McpServerConnection,
+    tool: McpTool,
+    name: str,
+    store: ToolOutputStore,
+) -> AgentTool:
     """一个 MCP 工具 → 一个可执行工具。
 
     取消令牌原样传下去：丢了它，Ctrl+C 之后用户要等满整条请求超时（默认 60 秒）。
@@ -536,12 +568,7 @@ def _build_agent_tool(connection: McpServerConnection, tool: McpTool, name: str)
     ) -> AgentToolResult:
         del tool_call_id, on_update
         result = await connection.call_tool(tool.name, dict(args), signal)
-        content: list[TextContent | ImageContent] = [
-            TextContent(text=wrap_untrusted(f"mcp:{connection.name}/{tool.name}", block.text))
-            if isinstance(block, TextContent)
-            else block
-            for block in to_llm_content(result)
-        ]
+        content: list[TextContent | ImageContent] = _result_content(connection, tool, result, store)
         if result.is_error and not content:
             content = [TextContent(text=f"MCP 工具 {connection.name}/{tool.name} 返回了错误")]
         return AgentToolResult(
@@ -557,7 +584,142 @@ def _build_agent_tool(connection: McpServerConnection, tool: McpTool, name: str)
         description=_tool_description(connection.name, tool),
         parameters=_tool_parameters(tool.input_schema),
         execute=execute,
+        # 服务器自己的请求超时（``timeout_s``）是第一条线，客户端到点报错；循环这一层
+        # 只是兜底，防止某条调用在客户端之外的地方卡住。
+        default_timeout_s=connection.config.timeout_s,
+        max_timeout_s=connection.config.timeout_s,
     )
+
+
+def _result_content(
+    connection: McpServerConnection,
+    tool: McpTool,
+    result: CallToolResult,
+    store: ToolOutputStore,
+) -> list[TextContent | ImageContent]:
+    """一次 ``tools/call`` 的结果 → 模型可见的内容块。
+
+    这里是"外部字节进入转录"的唯一入口，三件事都在这里做：
+
+    1. **文本截中间**。服务端返回几 MB 文本时，整段进转录会把上下文推过窗口，
+       下一回合要么触发压缩（细节丢失），要么被端点拒绝。保头保尾、写全文、
+       在结果里给路径。
+    2. **二进制写盘**。音频与二进制资源没法内联，映射层原本把它们降级成一行占位
+       文本，内容就此消失；这里把它们写成文件，文本里给路径，模型仍能读到。
+    3. **不可信标记**。文本整体包一层 ``<untrusted-content>``：MCP 服务端是外部代码。
+
+    图片块原样保留在文本之后。文本块的先后顺序在拼接时保留，但不再与图片交错——
+    "一段文本 + 若干图片"是模型能处理的形状，"文本、图片、文本"对它的价值没有区别。
+    """
+    if not result.content:
+        # 只有 structuredContent 的结果：映射层负责把它序列化成文本。
+        converted = to_llm_content(result)
+        texts = [block.text for block in converted if isinstance(block, TextContent)]
+        images: list[ImageContent] = [
+            block for block in converted if isinstance(block, ImageContent)
+        ]
+        return _assemble(connection, tool, texts, images, store)
+
+    texts: list[str] = []
+    images: list[ImageContent] = []
+    for block in result.content:
+        if isinstance(block, AudioBlock):
+            # 模型接口不收音频，但"丢掉"与"给个路径"是两回事：写盘之后模型至少知道
+            # 这段音频存在，用户可以按路径取走。
+            data = _decode_blob(block.data, f"音频块（{block.mime_type}）")
+            path = store.write_output(
+                data, prefix=f"{connection.name}-{tool.name}-audio", suffix=".bin"
+            )
+            texts.append(f"[audio {block.mime_type} saved to {path}]")
+            continue
+        if isinstance(block, EmbeddedResourceBlock) and isinstance(
+            block.resource, BlobResourceContents
+        ):
+            resource = block.resource
+            if resource.mime_type is not None and resource.mime_type.startswith("image/"):
+                images.append(ImageContent(data=resource.blob, mime_type=resource.mime_type))
+                continue
+            path = _store_blob(connection, tool, resource, store)
+            texts.append(
+                f"[binary resource {resource.uri} "
+                f"({resource.mime_type or 'unknown type'}) saved to {path}]"
+            )
+            continue
+        converted = block_to_llm_content(block)
+        if isinstance(converted, TextContent):
+            texts.append(converted.text)
+        else:
+            images.append(converted)
+    return _assemble(connection, tool, texts, images, store)
+
+
+def _assemble(
+    connection: McpServerConnection,
+    tool: McpTool,
+    texts: list[str],
+    images: list[ImageContent],
+    store: ToolOutputStore,
+) -> list[TextContent | ImageContent]:
+    """把文本段拼成一段（必要时截断落盘），图片跟在后面。"""
+    body = "\n".join(part for part in texts if part)
+    if not body:
+        return list(images)
+    wrapped = wrap_untrusted(f"mcp:{connection.name}/{tool.name}", body)
+    return [TextContent(text=_bounded_text(connection, tool, wrapped, store)), *images]
+
+
+def _bounded_text(
+    connection: McpServerConnection,
+    tool: McpTool,
+    text: str,
+    store: ToolOutputStore,
+) -> str:
+    """超过展示上限时保留头尾、写全文，并把路径写进结果。
+
+    上限与内建工具一致（2000 行 / 50KB）：模型对"一次工具结果大概多长"的预期不该
+    因为工具来自外部就变。
+    """
+    truncation = truncate_middle(text, max_lines=DEFAULT_MAX_LINES, max_bytes=DEFAULT_MAX_BYTES)
+    if not truncation.truncated:
+        return text
+    path = store.write_output(
+        text.encode("utf-8"),
+        prefix=f"{connection.name}-{tool.name}",
+        suffix=".log",
+    )
+    if truncation.first_line_exceeds_limit:
+        return (
+            f"[MCP 结果共 {format_size(truncation.total_bytes)}，首行就超过单次展示上限"
+            f"（{format_size(DEFAULT_MAX_BYTES)}），因此没有内联。全文：{path}]"
+        )
+    return (
+        f"{truncation.content}\n\n"
+        f"[MCP 结果已截断：共 {truncation.total_lines} 行 / "
+        f"{format_size(truncation.total_bytes)}，中间部分省略。全文：{path}]"
+    )
+
+
+def _store_blob(
+    connection: McpServerConnection,
+    tool: McpTool,
+    resource: BlobResourceContents,
+    store: ToolOutputStore,
+) -> str:
+    """把一个二进制内嵌资源写成文件，返回路径。"""
+    data = _decode_blob(resource.blob, f"MCP 资源 {resource.uri}")
+    return store.write_output(
+        data,
+        prefix=f"{connection.name}-{tool.name}-blob",
+        suffix=".bin",
+    )
+
+
+def _decode_blob(blob: str, label: str) -> bytes:
+    """base64 → 字节。解不开时带上来源再报，不带来源的报错看不出是哪条结果坏的。"""
+    try:
+        return base64.b64decode(blob, validate=True)
+    except binascii.Error as error:
+        raise ValueError(f"{label} 的 base64 不合法：{error}") from error
 
 
 def _tool_description(server: str, tool: McpTool) -> str:

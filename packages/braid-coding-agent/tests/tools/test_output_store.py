@@ -238,3 +238,18 @@ def test_keep_disables_pruning_sweeping_and_release(session_dir: Path, memory_ro
 def test_keep_recent_must_be_positive(session_dir: Path) -> None:
     with pytest.raises(ValueError, match="keep_recent"):
         ToolOutputStore(str(session_dir / "outputs"), keep_recent=0)
+
+
+def test_write_output_writes_once_and_counts_towards_the_limit(root: Path) -> None:
+    """一次写完的接口同样受数量上限约束：截断全文不能变成不受管的孤儿文件。"""
+    store = ToolOutputStore(str(root / "outputs"), keep_recent=2)
+
+    first = store.write_output(b"a" * 4, prefix="mcp-echo")
+    second = store.write_output(b"b" * 4, prefix="mcp-echo")
+    third = store.write_output(b"c" * 4, prefix="mcp-echo", suffix=".bin")
+
+    assert Path(third).read_bytes() == b"c" * 4
+    assert Path(third).suffix == ".bin"
+    assert not Path(first).exists(), "超过数量上限时删最旧的那个"
+    assert Path(second).exists() and Path(third).exists()
+    assert store.files() == [second, third]

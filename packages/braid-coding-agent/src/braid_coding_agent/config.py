@@ -52,7 +52,8 @@ keep_recent_tokens = 20000
 
 [agents]
 max_depth = 1               # 1 或 2
-max_background = 2
+max_background = 2          # 同时在跑的后台子代理
+max_concurrent = 8          # 同时在跑的子代理总数（同步 + 后台）
 timeout_seconds = 300
 
 [web]
@@ -418,7 +419,7 @@ _MODEL_KEYS = frozenset(
 _RETRY_KEYS = frozenset({"enabled", "max_retries", "base_delay_ms", "max_agent_delay_ms"})
 _COMPACTION_KEYS = frozenset({"enabled", "reserve_tokens", "keep_recent_tokens"})
 _CHECKPOINT_KEYS = frozenset({"enabled", "max_file_bytes", "exclude"})
-_AGENTS_KEYS = frozenset({"max_depth", "max_background", "timeout_seconds"})
+_AGENTS_KEYS = frozenset({"max_depth", "max_background", "max_concurrent", "timeout_seconds"})
 _WEB_KEYS = frozenset(
     {
         "enabled",
@@ -1174,6 +1175,7 @@ def _merge_subagents(
     spot = f"{where}: agents"
     max_depth = subagents.max_depth
     max_background = subagents.max_background
+    max_concurrent = subagents.max_concurrent
     timeout_seconds = subagents.timeout_seconds
     if "max_depth" in raw:
         value = raw["max_depth"]
@@ -1188,6 +1190,8 @@ def _merge_subagents(
         max_depth = value
     if "max_background" in raw:
         max_background = _positive_int(raw["max_background"], where=f"{spot}.max_background")
+    if "max_concurrent" in raw:
+        max_concurrent = _positive_int(raw["max_concurrent"], where=f"{spot}.max_concurrent")
     if "timeout_seconds" in raw:
         timeout_seconds = _as_positive_float(
             raw["timeout_seconds"], where=f"{spot}.timeout_seconds"
@@ -1195,6 +1199,7 @@ def _merge_subagents(
     return SubagentSettings(
         max_depth=max_depth,
         max_background=max_background,
+        max_concurrent=max_concurrent,
         timeout_seconds=timeout_seconds,
     )
 

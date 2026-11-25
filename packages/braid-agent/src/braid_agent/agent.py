@@ -38,6 +38,7 @@ from braid_agent.types import (
     TransformContext,
     TurnEndEvent,
     TurnStartEvent,
+    failure_message_text,
     validate_loop_limits,
 )
 from braid_ai.cancel import CancelToken
@@ -468,38 +469,57 @@ class Agent:
         self._state.is_streaming = True
         self._state.streaming_message = None
         self._state.error_message = None
+        # 失败时要把"这一圈已经产出的消息"一起交出去，而转录里混着历史。用长度做基线：
+        # 循环把每条消息都在 ``message_end`` 里追加进同一条列表，位置是可信的。
+        produced_from = len(self._state.messages)
 
         try:
             await executor(token)
         except asyncio.CancelledError:
             # 任务被外部取消：补一条 aborted 消息再让取消继续向上传播。
-            await self._handle_run_failure("Run was cancelled", aborted=True)
+            await self._handle_run_failure(
+                "Run was cancelled",
+                aborted=True,
+                produced=self._state.messages[produced_from:],
+            )
             raise
         except Exception as error:
-            await self._handle_run_failure(_describe(error), aborted=token.cancelled)
+            await self._handle_run_failure(
+                _describe(error),
+                aborted=token.cancelled,
+                produced=self._state.messages[produced_from:],
+            )
         finally:
             self._finish_run()
 
-    async def _handle_run_failure(self, text: str, *, aborted: bool) -> None:
+    async def _handle_run_failure(
+        self, text: str, *, aborted: bool, produced: Sequence[AgentMessage] = ()
+    ) -> None:
         """补一条失败助手消息与完整收尾事件。
 
         形状与低层循环的失败路径一致（``message_start`` → ``message_end`` →
         ``turn_end`` → ``agent_end``），差别只在它是"循环自己抛了异常"时唯一的出口。
+
+        ``agent_end.messages`` 带上本次 run 已经产出的消息：按契约用它做保存或统计的
+        调用方，不该因为最后一步失败就丢掉这一圈里成功执行的用户指令与工具调用。
+
+        :param produced: 本次 run 在此之前产出的消息，按时间顺序。
         """
         model = self._state.model
+        stop_reason = "aborted" if aborted else "error"
         failure = AssistantMessage(
             timestamp=self._clock.now_ms(),
-            content=[TextContent(text="")],
+            content=[TextContent(text=failure_message_text(stop_reason, text))],
             api=model.api,
             provider=model.provider,
             model=model.id,
-            stop_reason="aborted" if aborted else "error",
+            stop_reason=stop_reason,
             error_message=text,
         )
         await self._process_events(MessageStartEvent(message=_snapshot(failure)))
         await self._process_events(MessageEndEvent(message=_snapshot(failure)))
         await self._process_events(TurnEndEvent(message=_snapshot(failure)))
-        await self._process_events(AgentEndEvent(messages=[_snapshot(failure)]))
+        await self._process_events(AgentEndEvent(messages=[*produced, _snapshot(failure)]))
 
     def _finish_run(self) -> None:
         """复位运行时状态并放开等待者。``finally`` 里调用，异常路径也不会漏。"""

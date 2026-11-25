@@ -132,3 +132,52 @@ def test_one_line_is_short_enough_for_a_status_row() -> None:
     registry.finish("task-4", status="completed", summary="结论在 auth/login.py")
     assert "task-4" in task.one_line()
     assert "completed" in task.one_line()
+
+
+# ------------------------------------------------------------------ 总并发上限
+
+
+def test_max_concurrent_counts_sync_and_background_tasks_together() -> None:
+    """总量上限覆盖同批并行发起的同步任务——那是最容易一次打出 N 个会话的路径。"""
+    registry = SubagentRegistry(max_background=8, max_concurrent=3)
+    registry.create(task_id="s1", agent="general", prompt="一", background=False, depth=1, cwd="/w")
+    registry.create(task_id="s2", agent="general", prompt="二", background=False, depth=1, cwd="/w")
+    registry.create(task_id="b1", agent="general", prompt="三", background=True, depth=1, cwd="/w")
+
+    with pytest.raises(SubagentLimitError) as excinfo:
+        registry.create(
+            task_id="s3", agent="general", prompt="四", background=False, depth=1, cwd="/w"
+        )
+
+    message = str(excinfo.value)
+    assert "3" in message
+    assert "max_concurrent" in message
+
+
+def test_finished_tasks_free_a_concurrency_slot() -> None:
+    registry = SubagentRegistry(max_background=8, max_concurrent=2)
+    registry.create(task_id="a", agent="general", prompt="一", background=False, depth=1, cwd="/w")
+    registry.create(task_id="b", agent="general", prompt="二", background=False, depth=1, cwd="/w")
+    registry.finish("a", status="completed")
+
+    third = registry.create(
+        task_id="c", agent="general", prompt="三", background=False, depth=1, cwd="/w"
+    )
+
+    assert third.id == "c"
+    assert [task.id for task in registry.running()] == ["b", "c"]
+
+
+def test_without_a_total_limit_only_the_background_cap_applies() -> None:
+    """库层默认不设总量上限：容器不替调用方决定"多少算多"。"""
+    registry = SubagentRegistry(max_background=1)
+    for index in range(5):
+        registry.create(
+            task_id=f"s{index}",
+            agent="general",
+            prompt="查",
+            background=False,
+            depth=1,
+            cwd="/w",
+        )
+    assert len(registry.running()) == 5

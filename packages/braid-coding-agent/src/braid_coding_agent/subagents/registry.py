@@ -114,10 +114,16 @@ class SubagentTask:
 
 
 class SubagentRegistry:
-    """任务记录的容器。不持有会话对象，只持有句柄。"""
+    """任务记录的容器。不持有会话对象，只持有句柄。
 
-    def __init__(self, *, max_background: int) -> None:
+    ``max_concurrent`` 是**总数**上限（同步与后台一起算），``max_background`` 只约束
+    后台那一类。两条分开是因为它们防的是不同的事：后台任务要占工作树与分支，同步任务
+    不占，但一次并行工具批次里的多个同步调用同样会同时打出多个完整会话。
+    """
+
+    def __init__(self, *, max_background: int, max_concurrent: int | None = None) -> None:
         self._max_background = max_background
+        self._max_concurrent = max_concurrent
         self._counter = itertools.count(1)
         self._tasks: dict[str, SubagentTask] = {}
         self._handles: dict[str, asyncio.Task[None]] = {}
@@ -125,6 +131,10 @@ class SubagentRegistry:
     @property
     def max_background(self) -> int:
         return self._max_background
+
+    @property
+    def max_concurrent(self) -> int | None:
+        return self._max_concurrent
 
     def create(
         self,
@@ -144,6 +154,11 @@ class SubagentRegistry:
             raise SubagentLimitError(
                 f"同时在跑的后台子代理已达上限 {self._max_background}；"
                 "等一个任务结束，或在 [agents] 里调大 max_background"
+            )
+        if self._max_concurrent is not None and len(self.running()) >= self._max_concurrent:
+            raise SubagentLimitError(
+                f"同时在跑的子代理已达上限 {self._max_concurrent}（同步与后台合计）；"
+                "等一个任务结束，或在 [agents] 里调大 max_concurrent"
             )
         identifier = task_id or f"task-{next(self._counter)}"
         if task_id is None:

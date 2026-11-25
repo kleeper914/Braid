@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -429,3 +430,42 @@ async def test_spawn_request_carries_the_live_parent_mode(
     )
 
     assert harness.spawned and harness.spawned[0].permission_mode == mode
+
+
+def test_task_tool_declares_the_child_run_budget(tmp_path: Path) -> None:
+    """``task`` 的执行上限就是子代理的整轮预算：父会话的循环不该比它更早放手。"""
+    harness = ChildHarness(tmp_path)
+    runtime = make_runtime(tmp_path, harness, settings=SubagentSettings(timeout_seconds=42.0))
+
+    tool = runtime.make_task_tool(runtime.new_owner(depth=0))
+
+    assert tool.default_timeout_s == 42.0
+    assert tool.max_timeout_s == 42.0
+    assert tool.timeout_parameter is None
+
+
+async def test_concurrency_limit_rejects_the_extra_child(tmp_path: Path) -> None:
+    """同一批里派生多个子代理时，超出的那些立刻拿到 ``is_error``。
+
+    没有这条约束时，一句"并行做五件事"就是五个完整会话同时打同一个端点：容易触发
+    速率限制，也会把内存与磁盘占满。超限选择立刻失败而不是排队——模型拿到"上限是多少"
+    才能改写计划，排队只会让它以为调用还在跑。
+    """
+    project = tmp_path / "project"
+    project.mkdir()
+    harness = ChildHarness(tmp_path)
+    runtime = make_runtime(
+        tmp_path, harness, settings=SubagentSettings(max_concurrent=1), parent_cwd=project
+    )
+    owner = runtime.new_owner(depth=0)
+
+    first, second = await asyncio.gather(
+        runtime.execute(agent="explore", prompt="一", background=False, owner=owner, signal=None),
+        runtime.execute(agent="explore", prompt="二", background=False, owner=owner, signal=None),
+    )
+
+    errors = [result for result in (first, second) if result.is_error]
+    assert len(errors) == 1
+    text = text_of(errors[0])
+    assert "并发" in text or "上限" in text
+    assert len(harness.spawned) == 1

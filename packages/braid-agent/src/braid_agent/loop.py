@@ -16,8 +16,10 @@ from braid_agent.tools import (
     AgentToolResult,
     ToolUpdateSink,
     tool_declarations,
+    tool_timeout_seconds,
 )
 from braid_agent.types import (
+    DEFAULT_TOOL_TIMEOUT_GRACE_SECONDS,
     AfterToolCall,
     AfterToolCallContext,
     AfterToolCallResult,
@@ -43,6 +45,7 @@ from braid_agent.types import (
     TurnAction,
     TurnEndEvent,
     TurnStartEvent,
+    failure_message_text,
 )
 from braid_ai.cancel import CancelToken
 from braid_ai.event_stream import EventStream
@@ -664,6 +667,7 @@ async def run_tool_call(
     on_update: ToolUpdateSink | None = None,
     before_tool_call: BeforeToolCall | None = None,
     after_tool_call: AfterToolCall | None = None,
+    timeout_grace_s: float = DEFAULT_TOOL_TIMEOUT_GRACE_SECONDS,
 ) -> AgentToolCallOutcome:
     """跑一次工具调用：修补参数 → 校验 → ``before_tool_call`` → 执行 → ``after_tool_call``。
 
@@ -674,6 +678,8 @@ async def run_tool_call(
       修补或校验抛出的异常被翻译成错误结果，工具本身**不会**被调用。
     - **被钩子拦截**：``before_tool_call`` 返回 ``block=True``，不执行，``reason`` 作为内容。
     - **工具抛异常**：捕获，翻译成错误结果。循环继续——工具崩溃不该让整次 run 崩掉。
+    - **超过工具声明的超时**：`execute` 被取消，产出一条写明时长的错误结果。这一条同样
+      不让 run 中断：模型可以换一条更小的操作再来一次。
     - **收尾钩子抛异常**：整条结果换成错误，**不保留**半覆盖的字段。
 
     为什么单独抽成公开函数：模型发起的调用、并发批次、以及工具内部再调用别的工具
@@ -682,6 +688,7 @@ async def run_tool_call(
 
     :param assistant_message: 发起这次调用的助手消息。钩子用它判断语境。
     :param context: 此刻的上下文快照。钩子只读。
+    :param timeout_grace_s: 循环的硬停止比工具声明的时间晚多少秒。
     """
     preparation = await _prepare_tool_call(
         tool_call,
@@ -693,7 +700,9 @@ async def run_tool_call(
     )
     if isinstance(preparation, AgentToolCallOutcome):
         return preparation
-    executed = await _execute_prepared_tool_call(preparation, clock, signal, on_update)
+    executed = await _execute_prepared_tool_call(
+        preparation, clock, signal, on_update, timeout_grace_s=timeout_grace_s
+    )
     return await _finalize_tool_call(
         preparation,
         executed,
@@ -767,20 +776,48 @@ async def _prepare_tool_call(
         )
 
 
+class _ToolTimedOut(Exception):
+    """内部信号：工具在硬停止点上被取消。
+
+    单独一个异常类型而不是直接看 ``TimeoutError``：工具自己也可能抛 ``TimeoutError``
+    （``socket`` 与 ``asyncio`` 用的是同一个内置类型）。那种失败要按工具错误原样报出，
+    不能改写成"循环在 N 秒时终止了它"。
+    """
+
+    def __init__(self, seconds: float) -> None:
+        super().__init__(f"tool stopped after {seconds:g} seconds")
+        self.seconds = seconds
+
+
 async def _execute_prepared_tool_call(
     prepared: _PreparedToolCall,
     clock: Clock,
     signal: CancelToken | None,
     on_update: ToolUpdateSink | None,
+    *,
+    timeout_grace_s: float,
 ) -> _ExecutedToolCall:
-    """执行一次已预检的调用。耗时用单调时钟测量，失败也照样计时。"""
+    """执行一次已预检的调用，并按工具声明的上限给它一个硬停止。
+
+    两层上限是同一件事的两端：工具自己（例如 ``bash``）在声明的时长上终止子进程，
+    能带回"超时前打印了什么"；循环这一层是**网**，比工具自己的停止点晚
+    ``timeout_grace_s`` 秒，只在工具自己没有兑现时兜住——一条不响应取消的外部调用
+    不该让整个会话等下去。
+
+    超时用 ``asyncio.timeout`` 实现：它取消的是 ``execute`` 这个协程，工具里的
+    ``await`` 点会收到 ``CancelledError``，子进程、子任务的清理走它们自己的
+    ``finally``。被外部取消时这里不会抛出 ``TimeoutError``（``asyncio`` 会原样
+    传播 ``CancelledError``），两种中止因此不会混成一条结果。
+    """
     started = clock.monotonic_ms()
     try:
-        result = await prepared.tool.execute(
-            prepared.tool_call.id,
-            prepared.args,
-            signal,
-            on_update if on_update is not None else _ignore_update,
+        limit = tool_timeout_seconds(prepared.tool, prepared.args)
+        result = await _execute_with_limit(prepared, limit, signal, on_update, timeout_grace_s)
+    except _ToolTimedOut as stopped:
+        return _ExecutedToolCall(
+            result=_timeout_result(prepared.tool_call.name, stopped.seconds),
+            is_error=True,
+            duration_ms=clock.monotonic_ms() - started,
         )
     except Exception as error:
         return _ExecutedToolCall(
@@ -793,6 +830,37 @@ async def _execute_prepared_tool_call(
         is_error=result.is_error,
         duration_ms=clock.monotonic_ms() - started,
     )
+
+
+async def _execute_with_limit(
+    prepared: _PreparedToolCall,
+    limit: float | None,
+    signal: CancelToken | None,
+    on_update: ToolUpdateSink | None,
+    timeout_grace_s: float,
+) -> AgentToolResult:
+    """在声明的上限（加上宽限）内执行工具。``None`` 表示不加限制。"""
+
+    async def run() -> AgentToolResult:
+        return await prepared.tool.execute(
+            prepared.tool_call.id,
+            prepared.args,
+            signal,
+            on_update if on_update is not None else _ignore_update,
+        )
+
+    if limit is None:
+        return await run()
+    hard_stop = limit + timeout_grace_s
+    deadline = asyncio.timeout(hard_stop)
+    try:
+        async with deadline:
+            return await run()
+    except TimeoutError as error:
+        # ``expired()`` 区分两种来源：这个上下文到点了，还是工具自己抛的 TimeoutError。
+        if not deadline.expired():
+            raise
+        raise _ToolTimedOut(hard_stop) from error
 
 
 async def _finalize_tool_call(
@@ -964,6 +1032,7 @@ async def _execute_tool_calls_sequential(
             on_update=_update_sink(tool_call, emit),
             before_tool_call=config.before_tool_call,
             after_tool_call=config.after_tool_call,
+            timeout_grace_s=config.tool_timeout_grace_s,
         )
         outcomes.append(outcome)
         messages.append(await _finish_tool_call(outcome, config, emit))
@@ -1026,7 +1095,11 @@ async def _execute_tool_calls_parallel(
             outcome = _aborted_outcome(prepared.tool_call)
         else:
             executed = await _execute_prepared_tool_call(
-                prepared, config.clock, signal, _update_sink(prepared.tool_call, serialized)
+                prepared,
+                config.clock,
+                signal,
+                _update_sink(prepared.tool_call, serialized),
+                timeout_grace_s=config.tool_timeout_grace_s,
             )
             outcome = await _finalize_tool_call(
                 prepared,
@@ -1195,6 +1268,27 @@ def _error_result(message: str) -> AgentToolResult:
     return AgentToolResult(content=[TextContent(text=message)], details={})
 
 
+def _timeout_result(tool_name: str, seconds: float) -> AgentToolResult:
+    """超时结果的文本：说清是哪条调用、等了多久、以及已经中止。
+
+    模型拿到的应当是"我能改什么"，所以同时给出两条可执行的方向：缩小这次操作的范围，
+    或者在该工具允许时把 ``timeout`` 调大。只写 ``timeout`` 会让它反复重试同一条命令。
+    """
+    return AgentToolResult(
+        content=[
+            TextContent(
+                text=(
+                    f'Tool "{tool_name}" was stopped after {seconds:g} seconds and returned '
+                    "no result. The operation is already terminated. Narrow what this call "
+                    "does, or raise its timeout parameter if the tool accepts one."
+                )
+            )
+        ],
+        details={"timeout_seconds": seconds},
+        is_error=True,
+    )
+
+
 # ------------------------------------------------------------------------ 失败
 
 
@@ -1213,7 +1307,7 @@ async def _fail_run_guard(
     await _emit(emit, event)
     failure = AssistantMessage(
         timestamp=config.clock.now_ms(),
-        content=[TextContent(text="")],
+        content=[TextContent(text=failure_message_text("error", event.message))],
         api=config.model.api,
         provider=config.model.provider,
         model=config.model.id,
@@ -1240,7 +1334,7 @@ async def _emit_run_failure(
     """
     failure = AssistantMessage(
         timestamp=config.clock.now_ms(),
-        content=[TextContent(text="")],
+        content=[TextContent(text=failure_message_text(stop_reason, text))],
         api=config.model.api,
         provider=config.model.provider,
         model=config.model.id,

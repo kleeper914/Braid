@@ -38,7 +38,11 @@ from braid_coding_agent.subagents.contract import (
     TASK_TOOL_NAME,
 )
 from braid_coding_agent.subagents.definitions import definition_by_name
-from braid_coding_agent.subagents.registry import SubagentRegistry, SubagentTask
+from braid_coding_agent.subagents.registry import (
+    SubagentLimitError,
+    SubagentRegistry,
+    SubagentTask,
+)
 from braid_coding_agent.subagents.settings import SubagentSettings, SubagentSpec
 from braid_coding_agent.subagents.worktree import (
     WorktreeHandle,
@@ -131,7 +135,10 @@ class SubagentRuntime:
             else os.path.join(os.path.dirname(self._worktree_root), "subagents")
         )
         self._clock: Clock = clock if clock is not None else SystemClock()
-        self._registry = SubagentRegistry(max_background=settings.max_background)
+        self._registry = SubagentRegistry(
+            max_background=settings.max_background,
+            max_concurrent=settings.max_concurrent,
+        )
         self._notified: set[str] = set()
 
     # ---------------------------------------------------------------- 只读
@@ -208,6 +215,10 @@ class SubagentRuntime:
             description=description,
             parameters=TASK_PARAMETERS,
             execute=execute,
+            # 子代理自己有整轮预算（``timeout_seconds``）。循环的硬停止点晚于它，
+            # 只在子会话没有按自己的预算收尾时兜底——一条跑不完的子任务不该拖住父会话。
+            default_timeout_s=self._settings.timeout_seconds,
+            max_timeout_s=self._settings.timeout_seconds,
         )
 
     # ---------------------------------------------------------------- 执行
@@ -251,6 +262,10 @@ class SubagentRuntime:
                 cwd=self._parent_cwd,
                 started_ms=self._clock.monotonic_ms(),
             )
+        except SubagentLimitError as exc:
+            # 超限立刻失败，不排队：模型要知道"上限是多少"才能改写计划，排队只会让
+            # 它以为调用还在跑。
+            return _error_result(f"本次没有启动子代理。{exc}")
         except Exception as exc:
             return _error_result(f"无法登记子代理任务：{type(exc).__name__}: {exc}")
 

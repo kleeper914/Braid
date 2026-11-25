@@ -22,8 +22,10 @@ from braid_agent.tools import (
     ToolExecute,
     ToolExecutionMode,
     ToolUpdateSink,
+    resolve_tool_timeout,
     tool_declaration,
     tool_declarations,
+    tool_timeout_seconds,
 )
 from braid_agent.types import (
     AfterToolCall,
@@ -111,9 +113,11 @@ __all__ = [
     "agent_loop",
     "agent_loop_continue",
     "default_convert_to_llm",
+    "resolve_tool_timeout",
     "run_agent_loop",
     "run_agent_loop_continue",
     "run_tool_call",
     "tool_declaration",
     "tool_declarations",
+    "tool_timeout_seconds",
 ]

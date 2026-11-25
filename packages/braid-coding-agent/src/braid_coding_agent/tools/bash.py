@@ -13,8 +13,9 @@
    结果里给出路径，模型可以接着 ``read`` 或 ``grep`` 它。文件放在调用方给的
    :class:`ToolOutputStore` 里，目录与保留期由会话决定。
 
-超时单位是**秒**，不设默认超时：一条编译命令跑十分钟是正常的，替用户
-决定"太久"只会把正常工作打断。
+超时单位是**秒**。不给参数时用 :data:`DEFAULT_TIMEOUT_SECONDS`（120 秒），上限是
+:data:`MAX_TIMEOUT_SECONDS`（600 秒）：一条编译命令跑几分钟是正常的，但"永远等下去"
+不是——模型看不到终端的计时器，只能靠结果里的那句话知道自己等在哪一步。
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
-from braid_agent.tools import AgentTool, AgentToolResult, ToolUpdateSink
+from braid_agent.tools import AgentTool, AgentToolResult, ToolUpdateSink, resolve_tool_timeout
 from braid_ai.cancel import CancelToken
 from braid_ai.types import JsonValue, TextContent
 from braid_coding_agent.sandbox.proxy import NetworkDenial
@@ -46,8 +47,11 @@ if TYPE_CHECKING:
 
 BASH_UPDATE_THROTTLE_MS = 100
 
-#: 超时上限（秒），由 32 位毫秒上限换算并按浮点比较。
-MAX_TIMEOUT_SECONDS = 2_147_483.647
+#: 模型没给 ``timeout`` 时的执行上限（秒）。
+DEFAULT_TIMEOUT_SECONDS = 120.0
+
+#: ``timeout`` 的上限（秒）。更长的命令应当拆小，或交给后台任务。
+MAX_TIMEOUT_SECONDS = 600.0
 
 #: 更新循环的检查间隔（秒）。50ms 的粒度意味着"停止更新"最多晚 50ms，可忽略。
 _TICK_SECONDS = 0.05
@@ -58,7 +62,10 @@ BASH_PARAMETERS: dict[str, JsonValue] = {
         "command": {"type": "string", "description": "Shell command to execute"},
         "timeout": {
             "type": "number",
-            "description": "Timeout in seconds (optional, no default timeout)",
+            "description": (
+                f"Timeout in seconds. Defaults to {DEFAULT_TIMEOUT_SECONDS:g}; "
+                f"the maximum is {MAX_TIMEOUT_SECONDS:g}."
+            ),
         },
     },
     "required": ["command"],
@@ -101,12 +108,11 @@ def create_bash_tool(
         on_update: ToolUpdateSink,
     ) -> AgentToolResult:
         command = string_arg(args, "command")
-        timeout = optional_number_arg(args, "timeout")
-        if timeout is not None and not 0 < timeout <= MAX_TIMEOUT_SECONDS:
-            raise ValueError(
-                f"Invalid timeout: must be a positive number of seconds, maximum is "
-                f"{MAX_TIMEOUT_SECONDS:g}"
-            )
+        timeout = resolve_tool_timeout(
+            requested=optional_number_arg(args, "timeout"),
+            default_s=DEFAULT_TIMEOUT_SECONDS,
+            max_s=MAX_TIMEOUT_SECONDS,
+        )
         resolved_command = f"{command_prefix}\n{command}" if command_prefix else command
         output = OutputAccumulator(
             store=output_store, max_lines=max_lines, max_bytes=max_bytes, temp_prefix="braid-bash"
@@ -184,7 +190,8 @@ def create_bash_tool(
         "Execute a bash command in the current working directory. Returns stdout and "
         f"stderr. Output is truncated to last {max_lines} lines or {max_bytes // 1024}KB "
         "(whichever is hit first). If truncated, full output is saved to a temp file. "
-        "Optionally provide a timeout in seconds."
+        f"The command is stopped after {DEFAULT_TIMEOUT_SECONDS:g} seconds unless you pass "
+        f"a larger timeout (maximum {MAX_TIMEOUT_SECONDS:g})."
     )
     if sandbox is not None:
         info = sandbox.info
@@ -200,6 +207,9 @@ def create_bash_tool(
         description=description,
         parameters=BASH_PARAMETERS,
         execute=execute,
+        default_timeout_s=DEFAULT_TIMEOUT_SECONDS,
+        max_timeout_s=MAX_TIMEOUT_SECONDS,
+        timeout_parameter="timeout",
     )
 
 
@@ -341,6 +351,7 @@ PROMPT_GUIDELINES: tuple[str, ...] = (
 __all__ = [
     "BASH_PARAMETERS",
     "BASH_UPDATE_THROTTLE_MS",
+    "DEFAULT_TIMEOUT_SECONDS",
     "MAX_TIMEOUT_SECONDS",
     "PROMPT_GUIDELINES",
     "PROMPT_SNIPPET",

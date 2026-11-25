@@ -365,3 +365,84 @@ async def test_missing_completed_is_an_error(provider_factory: object) -> None:
 
     assert types(events)[-1] == "error"
     assert "response.completed" in (message.error_message or "")
+
+
+# --------------------------------------------------------------- 输出截断语义
+
+
+def incomplete(
+    *,
+    reason: object = "max_output_tokens",
+    output_tokens: int = 1000,
+    input_tokens: int = 12,
+) -> dict[str, object]:
+    return event(
+        "response.incomplete",
+        response={
+            "id": "resp-1",
+            "status": "incomplete",
+            "incomplete_details": {"reason": reason},
+            "output": [],
+            "usage": {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 0},
+            },
+        },
+    )
+
+
+async def test_output_limit_incomplete_becomes_length(provider_factory: object) -> None:
+    """被 ``max_output_tokens`` 截断是可恢复的终止，不是网络错误。
+
+    会话层只对 ``stop_reason == "length"`` 走续跑路径；把它当错误抛出会让一次
+    正常的"输出太长"变成一次失败重试。
+    """
+    body = frames(
+        created(),
+        event("response.output_text.delta", item_id="msg-1", delta="一半的回"),
+        incomplete(),
+    )
+    events, message = await run(provider_factory, body)  # type: ignore[arg-type]
+
+    assert types(events) == ["start", "text_start", "text_delta", "text_end", "done"]
+    done = events[-1]
+    assert isinstance(done, DoneEvent)
+    assert done.reason == "length"
+    assert message.stop_reason == "length"
+    assert message.raw_stop_reason == "incomplete"
+    assert text_of(message) == "一半的回"
+    # 截断的那次响应同样带着用量：它照样花钱，统计不能少这一笔。
+    assert message.usage.output == 1000
+
+
+async def test_incomplete_from_a_completed_status_frame_is_honoured(
+    provider_factory: object,
+) -> None:
+    """有的端点把截断塞进 ``response.completed`` 帧，靠 ``status`` 表达。"""
+    body = frames(
+        created(),
+        event(
+            "response.completed",
+            response={
+                "id": "resp-1",
+                "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "output": [],
+            },
+        ),
+    )
+    _events, message = await run(provider_factory, body)  # type: ignore[arg-type]
+
+    assert message.stop_reason == "length"
+
+
+async def test_incomplete_for_another_reason_stays_an_error(provider_factory: object) -> None:
+    """``content_filter`` 之类的截断不可恢复：报出来，不要伪装成"续跑就行"。"""
+    body = frames(created(), incomplete(reason="content_filter"))
+    events, message = await run(provider_factory, body)  # type: ignore[arg-type]
+
+    assert types(events) == ["start", "error"]
+    assert message.stop_reason == "error"
+    assert "content_filter" in (message.error_message or "")

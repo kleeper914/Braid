@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import sys
 import time
 from collections.abc import Callable
@@ -50,6 +51,7 @@ from braid_coding_agent.mcp import (
 )
 from braid_coding_agent.messages import convert_to_llm
 from braid_coding_agent.session import AgentSession, PromptBuilder, SessionManager
+from braid_coding_agent.tools.truncate import DEFAULT_MAX_BYTES
 
 FIXTURE = Path(__file__).resolve().parents[4] / "fixtures" / "mcp" / "fake_server.py"
 T0 = 1_760_000_000_000
@@ -470,3 +472,93 @@ class TestDynamicEnableDisable:
             assert [tool.name for tool in runner.tools()]
         finally:
             await runtime.close()
+
+
+# ------------------------------------------------------- 结果截断与二进制落盘
+
+
+def text_of_result(result: AgentToolResult) -> str:
+    return "".join(block.text for block in result.content if isinstance(block, TextContent))
+
+
+def saved_path(text: str) -> Path:
+    """取出"全文：<path>"或"saved to <path>"里的绝对路径。"""
+    match = re.search(r"(?:全文：|saved to)\s*(/[^\s\]]+)", text)
+    assert match is not None, text[-400:]
+    return Path(match.group(1))
+
+
+async def test_huge_result_is_truncated_in_the_middle_and_saved(tmp_path: Path) -> None:
+    """几 MB 的结果不应该整段进转录：头尾留下，全文落盘，路径写进结果。"""
+    runtime, runner = await start_runtime(
+        tmp_path, server_config(tmp_path, FAKE_MCP_LARGE_OUTPUT="1")
+    )
+    try:
+        tool = tool_by_name(runner, "mcp__fake__big_output")
+        result = await call(tool, {"lines": 5000, "prefix": "row"})
+
+        assert result.is_error is False
+        text = text_of_result(result)
+        assert "row-00000" in text  # 开头是"这是什么"
+        assert "row-04999" in text  # 结尾是"结论"
+        assert "row-02500" not in text  # 中间被省略
+        assert "MCP 结果已截断" in text
+        assert len(text.encode("utf-8")) <= DEFAULT_MAX_BYTES + 400
+
+        path = saved_path(text)
+        assert path.is_absolute()
+        assert path.parent == Path(runtime.output_store.directory)
+        full = path.read_text(encoding="utf-8")
+        assert "row-00000" in full and "row-02500" in full and "row-04999" in full
+    finally:
+        await runtime.close()
+
+
+async def test_binary_resource_is_saved_instead_of_dropped(tmp_path: Path) -> None:
+    """二进制内嵌资源无法内联，写盘并给出路径，而不是留一行"已省略"的占位。"""
+    runtime, runner = await start_runtime(
+        tmp_path, server_config(tmp_path, FAKE_MCP_LARGE_OUTPUT="1")
+    )
+    try:
+        tool = tool_by_name(runner, "mcp__fake__binary_blob")
+        result = await call(tool, {})
+
+        text = text_of_result(result)
+        assert "file:///demo/blob.bin" in text
+        assert "saved to" in text
+        assert "omitted" not in text
+        blob = saved_path(text)
+        assert blob.suffix == ".bin"
+        assert blob.read_bytes() == bytes(range(256)) * 4
+    finally:
+        await runtime.close()
+
+
+async def test_small_result_is_not_written_to_disk(tmp_path: Path) -> None:
+    """没有超限的结果原样给模型，不产生文件。"""
+    runtime, runner = await start_runtime(tmp_path)
+    try:
+        tool = tool_by_name(runner, "mcp__fake__echo")
+        result = await call(tool, {"text": "短结果"})
+
+        assert "短结果" in text_of_result(result)
+        assert runtime.output_store.files() == []
+    finally:
+        await runtime.close()
+
+
+async def test_audio_block_is_saved_with_a_path(tmp_path: Path) -> None:
+    """音频块同样写盘：模型接口不收音频，但"给个路径"比"已省略"有用。"""
+    runtime, runner = await start_runtime(
+        tmp_path, server_config(tmp_path, FAKE_MCP_LARGE_OUTPUT="1")
+    )
+    try:
+        result = await call(tool_by_name(runner, "mcp__fake__audio_blob"), {})
+
+        text = text_of_result(result)
+        assert "[audio audio/wav saved to" in text
+        blob = saved_path(text)
+        assert blob.suffix == ".bin"
+        assert blob.read_bytes().startswith(b"RIFF")
+    finally:
+        await runtime.close()

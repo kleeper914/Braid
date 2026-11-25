@@ -11,6 +11,10 @@
 
 完成信号取 ``response.completed``（对应 completion 侧的 ``finish_reason``），
 ``[DONE]`` 只当传输结束。缺了它一律当错误——半截回答比一条错误更危险。
+
+``response.incomplete`` 不是错误的一种：它说的是"停下来了，但没说完"。
+``incomplete_details.reason`` 为 ``max_output_tokens`` 时映射成 ``length``，
+交给会话层决定续跑；其余取值（内容过滤、拒答）仍然报错，因为重试也不会有结果。
 """
 
 from __future__ import annotations
@@ -129,6 +133,7 @@ class OpenAIResponsesProvider(OpenAICompatProvider):
         tool_calls = ToolCallStreams()
         by_item_id: dict[str, ToolCallState] = {}
         completed = False
+        hit_output_limit = False
 
         async for payload in iter_sse_payloads(chunks):
             if cancelled(signal):
@@ -250,7 +255,7 @@ class OpenAIResponsesProvider(OpenAICompatProvider):
                             state.arguments.append(raw_arguments)
                 continue
 
-            if event_type == "response.completed":
+            if event_type == "response.completed" or event_type == "response.incomplete":
                 response = frame.get("response")
                 if not isinstance(response, dict):
                     continue
@@ -261,13 +266,21 @@ class OpenAIResponsesProvider(OpenAICompatProvider):
                 if isinstance(raw_usage, dict):
                     output.usage = _parse_responses_usage(raw_usage, model)
                 status = response.get("status")
-                if status == "completed":
+                if status == "incomplete" or event_type == "response.incomplete":
+                    # 截断不等于失败。``max_output_tokens`` 是"输出预算用完了"，
+                    # 会话层按 ``length`` 决定要不要让模型接着说完。
+                    truncated_reason = _incomplete_reason(response)
+                    if truncated_reason != "max_output_tokens":
+                        raise ProviderError(f"Responses API incomplete: {truncated_reason}")
+                    completed = True
+                    hit_output_limit = True
+                elif status == "completed":
                     completed = True
                 else:
                     raise ProviderError(f"Responses API status: {status}")
                 continue
 
-            if event_type in ("response.failed", "response.incomplete", "response.error", "error"):
+            if event_type in ("response.failed", "response.error", "error"):
                 raise ProviderError(_error_message(frame))
 
         self._finish_blocks(stream, output, tool_calls)
@@ -276,9 +289,13 @@ class OpenAIResponsesProvider(OpenAICompatProvider):
         if not completed:
             raise ProviderError("Stream ended without response.completed")
         reason = (
-            "toolUse" if any(isinstance(block, ToolCall) for block in output.content) else "stop"
+            "length"
+            if hit_output_limit
+            else "toolUse"
+            if any(isinstance(block, ToolCall) for block in output.content)
+            else "stop"
         )
-        output.raw_stop_reason = "completed"
+        output.raw_stop_reason = "incomplete" if hit_output_limit else "completed"
         output.stop_reason = reason
         stream.push(DoneEvent(reason=reason, message=output))
         stream.end(output)
@@ -302,6 +319,13 @@ def _open_tool_call(
     if isinstance(item_id, str) and item_id:
         by_item_id[item_id] = state
     return state
+
+
+def _incomplete_reason(response: Mapping[str, JsonValue]) -> str:
+    """``incomplete`` 的原因。缺字段时返回一句能读的兜底，而不是空串。"""
+    details = response.get("incomplete_details")
+    reason = details.get("reason") if isinstance(details, dict) else None
+    return reason if isinstance(reason, str) and reason else "unknown reason"
 
 
 def _error_message(frame: Mapping[str, JsonValue]) -> str:

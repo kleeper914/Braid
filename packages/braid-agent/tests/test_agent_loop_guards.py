@@ -191,6 +191,8 @@ async def test_turn_limit_stops_before_the_extra_request() -> None:
     assert final.stop_reason == "error"
     assert "Turn limit reached" in (final.error_message or "")
     assert "used 2 of 2 allowed turns" in (final.error_message or "")
+    # 正文不能为空：空正文的失败消息会在下一次请求的转换里被整条丢弃。
+    assert "".join(block.text for block in final.content) == (f"[error] {final.error_message}")
 
     guards = harness.guard_events()
     assert len(guards) == 1

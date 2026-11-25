@@ -975,8 +975,8 @@ class Repl:
         settings = runtime.settings
         self._renderer.section("子代理任务")
         self._renderer.notice(
-            f"嵌套上限 {settings.max_depth} 层 · 后台并发上限 {settings.max_background} · "
-            f"单任务超时 {settings.timeout_seconds:g} 秒"
+            f"嵌套上限 {settings.max_depth} 层 · 并发上限 {settings.max_concurrent}"
+            f"（后台 {settings.max_background}） · 单任务超时 {settings.timeout_seconds:g} 秒"
         )
         if not lines:
             self._renderer.notice("还没有派生过子代理")
@@ -1009,8 +1009,8 @@ class Repl:
             self._renderer.write_line(line)
         settings = runtime.settings
         self._renderer.notice(
-            f"嵌套上限 {settings.max_depth} 层 · 后台并发上限 {settings.max_background} · "
-            f"单任务超时 {settings.timeout_seconds:g} 秒"
+            f"嵌套上限 {settings.max_depth} 层 · 并发上限 {settings.max_concurrent}"
+            f"（后台 {settings.max_background}） · 单任务超时 {settings.timeout_seconds:g} 秒"
         )
         tasks = self._task_lines()
         self._renderer.section("任务")

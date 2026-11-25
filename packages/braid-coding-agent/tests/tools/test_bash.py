@@ -17,8 +17,9 @@ from pathlib import Path
 
 import pytest
 
-from braid_agent.tools import AgentToolResult
+from braid_agent.tools import AgentToolResult, tool_timeout_seconds
 from braid_ai.cancel import CancelToken
+from braid_coding_agent.tools import bash
 from braid_coding_agent.tools.bash import create_bash_tool
 from braid_coding_agent.tools.operations import LocalShellOperations
 from braid_coding_agent.tools.output_store import ToolOutputStore
@@ -210,8 +211,58 @@ async def test_invalid_timeout_is_rejected(
 ) -> None:
     tool = create_bash_tool(str(workspace), output_store=output_store)
 
-    with pytest.raises(ValueError, match="Invalid timeout"):
+    with pytest.raises(ValueError, match="超时参数"):
         await call(tool, command="echo hi", timeout=0)
+
+
+async def test_timeout_is_clamped_to_the_maximum(
+    workspace: Path,
+    output_store: ToolOutputStore,
+    call: Call,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """超过上限的值按上限算：模型要多久都不会让工具无限等下去。"""
+    monkeypatch.setattr(bash, "DEFAULT_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(bash, "MAX_TIMEOUT_SECONDS", 0.3)
+    tool = create_bash_tool(str(workspace), output_store=output_store)
+
+    with pytest.raises(RuntimeError, match=r"Command timed out after 0\.3 seconds"):
+        await call(tool, command="echo started; sleep 10", timeout=99_999)
+
+
+async def test_default_timeout_applies_when_the_model_omits_it(
+    workspace: Path,
+    output_store: ToolOutputStore,
+    call: Call,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """不给 ``timeout`` 时按默认值掐断，而不是一直等下去。"""
+    monkeypatch.setattr(bash, "DEFAULT_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(bash, "MAX_TIMEOUT_SECONDS", 5.0)
+    tool = create_bash_tool(str(workspace), output_store=output_store)
+
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match=r"Command timed out after 0\.2 seconds"):
+        await call(tool, command="echo started; sleep 10")
+
+    assert time.monotonic() - started < 5
+
+
+def test_tool_declares_the_same_bounds_that_bash_applies(
+    workspace: Path, output_store: ToolOutputStore
+) -> None:
+    """循环侧算出的时长必须与 ``bash`` 自己用的一致，否则结果里写的秒数对不上。"""
+    tool = create_bash_tool(str(workspace), output_store=output_store)
+
+    assert tool.default_timeout_s == bash.DEFAULT_TIMEOUT_SECONDS
+    assert tool.max_timeout_s == bash.MAX_TIMEOUT_SECONDS
+    assert tool.timeout_parameter == "timeout"
+    assert tool_timeout_seconds(tool, {"command": "true"}) == bash.DEFAULT_TIMEOUT_SECONDS
+    assert tool_timeout_seconds(tool, {"command": "true", "timeout": 30}) == 30.0
+    assert (
+        tool_timeout_seconds(tool, {"command": "true", "timeout": 99_999})
+        == bash.MAX_TIMEOUT_SECONDS
+    )
 
 
 async def test_command_prefix_runs_before_the_command(

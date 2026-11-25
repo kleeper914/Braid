@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -76,6 +76,16 @@ class AgentTool:
     ``execution_mode`` 是**单工具**的执行方式覆盖，方向只有一个：把整批拉向更保守的一侧。
     任何一个调用命中 ``"sequential"``，整批退化为串行。反过来不成立——单个工具无法把
     批次变成并发，因为并发的前提是"这一批里没有必须独占的调用"。
+
+    三个超时字段是**上限声明**，由循环兑现：``default_timeout_s`` 是模型没给参数时的
+    允许时长，``max_timeout_s`` 是模型上调时不能越过的硬顶，``timeout_parameter``
+    指向那个可以让模型参与决定的参数名。三者都为 ``None`` 表示"这个工具的执行时长
+    不由循环约束"——本地文件操作属于这一类，它们的时间由下层 I/O 决定，而 ``bash``、
+    ``task`` 这类能无限等下去的工具必须声明。
+
+    声明之外，工具自己也可以在同一组数字上终止下层操作（``bash`` 杀进程组），这样
+    超时时能带回半截输出。两层用的必须是同一份取舍：``resolve_tool_timeout()``
+    就是给这两处共用的。
     """
 
     name: str
@@ -87,6 +97,61 @@ class AgentTool:
     prepare_arguments: PrepareArguments | None = None
     #: 执行方式覆盖。``None`` 表示跟随 ``AgentLoopConfig.tool_execution``。
     execution_mode: ToolExecutionMode | None = None
+    #: 模型没指定超时时的允许时长（秒）。``None`` 表示不设上限。
+    default_timeout_s: float | None = None
+    #: 模型上调的超时不能越过这个值（秒）。``None`` 表示只受 ``default_timeout_s`` 约束。
+    max_timeout_s: float | None = None
+    #: 承载"这次调用等多长时间"的参数名。声明了它，模型才能在一次调用里上调。
+    timeout_parameter: str | None = None
+
+
+def resolve_tool_timeout(
+    *,
+    requested: JsonValue,
+    default_s: float | None,
+    max_s: float | None,
+) -> float | None:
+    """把"模型这次要多长时间"收进工具声明的范围内，返回秒数。
+
+    三条规则，按顺序生效：
+
+    1. 两个声明都为 ``None`` → ``None``，循环不设上限。
+    2. ``requested`` 有值 → 用它，但不越过 ``max_s``。它必须是正的有限数；写成字符串
+       或负数就地报错，不做猜测。
+    3. ``requested`` 为 ``None`` → ``default_s``；它也没声明时退回 ``max_s``。
+
+    ``max_s`` 只限制模型，不限制默认值：默认值是工具作者写下的常量，与模型临时要求的
+    数字不是同一件事。
+
+    抽成纯函数是为了让**工具自己**与**循环**用同一份取舍：``bash`` 在自己的超时点上
+    终止子进程（能带回半截输出），循环在晚一点的硬停止点兜底。两处算出的时长必须一致，
+    否则会出现"提示里写 120 秒、实际 135 秒才停"这种没人能解释的结果。
+    """
+    cap = max_s if max_s is not None else default_s
+    if default_s is None and cap is None:
+        return None
+    if requested is not None:
+        if isinstance(requested, bool) or not isinstance(requested, int | float):
+            raise ValueError(f"超时参数必须是秒数（数字），收到 {requested!r}")
+        seconds = float(requested)
+        if not 0 < seconds < float("inf"):
+            raise ValueError(f"超时参数必须是正的有限秒数，收到 {requested!r}")
+        return seconds if cap is None else min(seconds, cap)
+    return default_s if default_s is not None else cap
+
+
+def tool_timeout_seconds(tool: AgentTool, args: Mapping[str, JsonValue]) -> float | None:
+    """一次调用允许的时间（秒）。``None`` 表示循环不设上限。
+
+    工具没有声明 ``timeout_parameter`` 时，模型写的任何 ``timeout`` 都不参与计算——
+    "这个参数是超时"是工具的声明，不由参数名猜。
+    """
+    requested = args.get(tool.timeout_parameter) if tool.timeout_parameter is not None else None
+    return resolve_tool_timeout(
+        requested=requested,
+        default_s=tool.default_timeout_s,
+        max_s=tool.max_timeout_s,
+    )
 
 
 @dataclass(slots=True)
@@ -126,6 +191,8 @@ __all__ = [
     "ToolExecute",
     "ToolExecutionMode",
     "ToolUpdateSink",
+    "resolve_tool_timeout",
     "tool_declaration",
     "tool_declarations",
+    "tool_timeout_seconds",
 ]

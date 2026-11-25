@@ -27,6 +27,7 @@ def test_defaults_bound_depth_and_concurrency(tmp_path: Path) -> None:
     settings = load(tmp_path)
     assert settings.max_depth == 1
     assert settings.max_background == 2
+    assert settings.max_concurrent == 8
     assert settings.timeout_seconds == 300.0
 
 
@@ -37,12 +38,14 @@ def test_table_is_parsed(tmp_path: Path) -> None:
         [agents]
         max_depth = 2
         max_background = 4
+        max_concurrent = 16
         timeout_seconds = 90.5
         """,
     )
     settings = load(tmp_path, extra)
     assert settings.max_depth == 2
     assert settings.max_background == 4
+    assert settings.max_concurrent == 16
     assert settings.timeout_seconds == 90.5
 
 

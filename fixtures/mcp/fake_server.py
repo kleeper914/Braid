@@ -20,10 +20,18 @@
 
 ``FAKE_MCP_DYNAMIC_TOOLS=1`` 时多一个 ``set_tools`` 工具：调用后把工具表换成
 给定的名字，并发一条 ``notifications/tools/list_changed``（测试客户端刷新工具表）。
+
+``FAKE_MCP_LARGE_OUTPUT=1`` 时多三个工具，专门用来验证客户端的结果处理：
+
+- ``big_output`` → 返回 ``lines`` 行文本（默认 3000 行），用于截断与落盘；
+- ``binary_blob`` → 返回一个 ``application/octet-stream`` 内嵌资源，用于"二进制写盘
+  不内联"；
+- ``audio_blob`` → 返回一个 ``audio/wav`` 音频块，同样写盘。
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
@@ -77,8 +85,35 @@ LONG_DESC = {
 }
 
 DYNAMIC = bool(os.environ.get("FAKE_MCP_DYNAMIC_TOOLS"))
+LARGE_OUTPUT = bool(os.environ.get("FAKE_MCP_LARGE_OUTPUT"))
+
+#: 一次返回几千行的文本：验证客户端截中间、写全文。
+BIG_OUTPUT = {
+    "name": "big_output",
+    "description": "返回很多行文本",
+    "inputSchema": {
+        "type": "object",
+        "properties": {"lines": {"type": "number"}, "prefix": {"type": "string"}},
+    },
+}
+
+#: 二进制内嵌资源：验证客户端写盘，而不是内联成占位文本。
+BINARY_BLOB = {
+    "name": "binary_blob",
+    "description": "返回一个二进制内嵌资源",
+    "inputSchema": {"type": "object"},
+}
+
+#: 音频块：模型接口不收，验证客户端写盘并给出路径。
+AUDIO_BLOB = {
+    "name": "audio_blob",
+    "description": "返回一个音频块",
+    "inputSchema": {"type": "object"},
+}
 
 TOOLS = [*CATALOG, SET_TOOLS, LONG_DESC] if DYNAMIC else list(CATALOG)
+if LARGE_OUTPUT:
+    TOOLS.extend([BIG_OUTPUT, BINARY_BLOB, AUDIO_BLOB])
 
 
 def send(message: dict[str, object]) -> None:
@@ -127,6 +162,36 @@ def handle(request: dict[str, object]) -> None:
             result = {
                 "content": [{"type": "text", "text": "工具内部失败：演示用"}],
                 "isError": True,
+            }
+        elif name == "big_output":
+            lines = int(arguments.get("lines") or 3000)
+            prefix = str(arguments.get("prefix") or "line")
+            body = "\n".join(f"{prefix}-{index:05d} " + "x" * 40 for index in range(lines))
+            result = {"content": [{"type": "text", "text": body}]}
+        elif name == "binary_blob":
+            payload = bytes(range(256)) * 4
+            result = {
+                "content": [
+                    {
+                        "type": "resource",
+                        "resource": {
+                            "uri": "file:///demo/blob.bin",
+                            "mimeType": "application/octet-stream",
+                            "blob": base64.b64encode(payload).decode("ascii"),
+                        },
+                    }
+                ]
+            }
+        elif name == "audio_blob":
+            payload = b"RIFF....WAVEfmt " + bytes(range(64))
+            result = {
+                "content": [
+                    {
+                        "type": "audio",
+                        "mimeType": "audio/wav",
+                        "data": base64.b64encode(payload).decode("ascii"),
+                    }
+                ]
             }
         else:
             # hang：写一行注释到 stderr 再悬挂，帮助诊断卡住的是谁。
