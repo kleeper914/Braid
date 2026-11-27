@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from braid_ai import FakeClock
-from braid_coding_agent.checkpoint import CheckpointSettings, CheckpointStore
+from braid_coding_agent.checkpoint import CheckpointError, CheckpointSettings, CheckpointStore
 
 T0 = 1_760_000_000_000
 
@@ -433,4 +433,136 @@ async def test_restore_leaves_ignored_and_untracked_paths_alone(tmp_path: Path) 
     (root / "keep.cache").write_text("keep\n", encoding="utf-8")
     await store.undo()
     assert (root / "keep.cache").read_text(encoding="utf-8") == "keep\n"
+    assert (root / "app.py").read_text(encoding="utf-8") == "print('v1')\n"
+
+
+# ------------------------------------------------------------------ 回退
+
+
+async def test_bind_message_survives_a_restart(tmp_path: Path) -> None:
+    """用户消息条目与回合的绑定要留在日志里：跨进程回退全靠它。"""
+    root = project_repo(tmp_path / "repo")
+    sessions = tmp_path / "sessions"
+    first = store_for(root, sessions)
+    await first.begin_turn()
+    await first.bind_message("e0000001")
+    await first.end_turn()
+
+    second = store_for(root, sessions)
+    await second.ensure_ready()
+    turn = second.turn_for_message("e0000001")
+    assert turn is not None
+    assert turn.sequence == 1
+    assert second.turn_for_message("e9999999") is None
+
+
+async def test_bind_message_only_takes_the_first_user_message(tmp_path: Path) -> None:
+    """同一个回合里的 steering 消息不该覆盖起点。"""
+    store = store_for(project_repo(tmp_path / "repo"), tmp_path / "sessions")
+    await store.begin_turn()
+    await store.bind_message("e0000001")
+    await store.bind_message("e0000002")
+    await store.end_turn()
+
+    assert store.turn_for_message("e0000001") is not None
+    assert store.turn_for_message("e0000002") is None
+
+
+async def test_changes_to_reports_the_whole_workspace_delta(tmp_path: Path) -> None:
+    root = project_repo(tmp_path / "repo")
+    store = store_for(root, tmp_path / "sessions")
+    start = await store.capture()
+
+    (root / "app.py").write_text("print('v2')\n", encoding="utf-8")
+    (root / "added.txt").write_text("new\n", encoding="utf-8")
+    changes = await store.changes_to(start)
+    by_path = {change.path: change for change in changes}
+    assert by_path["app.py"].status == "modified"
+    # 状态描述的是"恢复动作"：这棵树上没有 added.txt，恢复会把它删掉。
+    assert by_path["added.txt"].status == "deleted"
+    # 已经在那棵树上时没有改动。
+    assert await store.changes_to(await store.capture()) == ()
+
+
+async def test_restore_to_rewinds_the_whole_tree(tmp_path: Path) -> None:
+    """整树恢复：改过的还原、新建的删掉、删掉的回来。"""
+    root = project_repo(tmp_path / "repo")
+    store = store_for(root, tmp_path / "sessions")
+    start = await store.capture()
+
+    (root / "app.py").unlink()
+    (root / "added.txt").write_text("new\n", encoding="utf-8")
+
+    changes = await store.restore_to(start)
+    by_path = {change.path: change for change in changes}
+    assert by_path["app.py"].status == "added"
+    assert by_path["added.txt"].status == "deleted"
+    assert (root / "app.py").read_text(encoding="utf-8") == "print('v1')\n"
+    assert not (root / "added.txt").exists()
+    # 恢复之后工作区就是那棵树，再抓一次必须命中同一棵树。
+    assert await store.capture() == start
+
+
+async def test_truncate_from_drops_later_turns_for_good(tmp_path: Path) -> None:
+    """回退之后被丢弃的回合不能继续留在撤销栈里，重启也不能复活。"""
+    root = project_repo(tmp_path / "repo")
+    sessions = tmp_path / "sessions"
+    store = store_for(root, sessions)
+    await store.begin_turn()
+    (root / "app.py").write_text("print('v2')\n", encoding="utf-8")
+    await store.end_turn()
+    await store.begin_turn()
+    (root / "app.py").write_text("print('v3')\n", encoding="utf-8")
+    second = await store.end_turn()
+    assert second is not None
+    assert store.status().undoable == 2
+
+    await store.truncate_from(second.sequence)
+    assert store.status().turns == 1
+    assert store.status().undoable == 1
+    assert store.turn_for_message("nothing") is None
+
+    result = await store.undo()
+    assert result.applied
+    assert result.turn is not None
+    assert result.turn.sequence == 1
+    assert (root / "app.py").read_text(encoding="utf-8") == "print('v1')\n"
+
+    reopened = store_for(root, sessions)
+    await reopened.ensure_ready()
+    assert reopened.status().undoable == 0
+
+
+async def test_truncate_from_is_rejected_while_a_turn_is_open(tmp_path: Path) -> None:
+    store = store_for(project_repo(tmp_path / "repo"), tmp_path / "sessions")
+    await store.begin_turn()
+    with pytest.raises(CheckpointError):
+        await store.truncate_from(1)
+
+
+async def test_session_directory_inside_the_workspace_never_enters_the_snapshot(
+    tmp_path: Path,
+) -> None:
+    """``--session-dir ./.sessions`` 时，会话文件不能进快照。
+
+    进去的后果不是"多一个文件"：整树恢复会把它当成"目标快照之后新增的文件"删掉，
+    用户回退一次就丢掉自己的会话，而且那份文件此刻正被自己锁着。
+    """
+    root = project_repo(tmp_path / "repo")
+    sessions = root / ".sessions"
+    store = store_for(root, sessions)
+    start = await store.capture()
+
+    sessions.mkdir(parents=True, exist_ok=True)
+    (sessions / "2026-01-01T00-00-00-000Z_abc.jsonl").write_text("{}\n", encoding="utf-8")
+    (sessions / "2026-01-01T00-00-00-000Z_abc.jsonl.lock").write_text("", encoding="utf-8")
+    current = await store.capture()
+
+    # 会话文件不影响树：抓两次得到同一棵树，恢复也就不会删它。
+    assert current == start
+    assert not [path for path in await store.list_tree(current) if ".sessions" in path]
+
+    (root / "app.py").write_text("print('v2')\n", encoding="utf-8")
+    await store.restore_to(start)
+    assert (sessions / "2026-01-01T00-00-00-000Z_abc.jsonl").exists()
     assert (root / "app.py").read_text(encoding="utf-8") == "print('v1')\n"

@@ -328,6 +328,24 @@ class PlanMode:
         await self._emit("left")
         return self._state
 
+    def reload(self) -> PlanModeState:
+        """从当前分支重算状态（``/rewind`` 之后），并让权限引擎对齐。
+
+        回退可能把"进入规划模式"那条条目整个丢掉，也可能把"批准"丢掉。两种情况都要
+        让引擎跟着走：状态说退出、引擎还停在只读，模型会莫名其妙地被拒绝；状态说
+        规划中、引擎已经放开，只读承诺就只剩提示词了。
+        """
+        was_active = self._state.active
+        restore_mode = self._state.restore_mode
+        self._load()
+        if self._state.active:
+            self._restore_engine()
+        elif was_active:
+            engine = self._engine
+            if engine is not None and engine.settings.mode == "plan":
+                engine.set_mode(restore_mode)
+        return self._state
+
     def prompt_section(self) -> str:
         """当前要追加到系统提示词末尾的文本。空串表示不加。
 

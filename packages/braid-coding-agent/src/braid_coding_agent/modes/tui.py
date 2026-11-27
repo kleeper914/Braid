@@ -43,6 +43,7 @@ from prompt_toolkit.output import Output as PtOutput
 from prompt_toolkit.widgets import Frame
 
 from braid_ai.cancel import CancelToken
+from braid_ai.utils.clock import Clock, SystemClock
 from braid_coding_agent import __version__
 from braid_coding_agent.checkpoint.git import GitError
 from braid_coding_agent.checkpoint.store import CheckpointError
@@ -59,11 +60,24 @@ from braid_coding_agent.questions import (
 )
 from braid_coding_agent.render.theme import LIGHT_THEME, Theme
 from braid_coding_agent.session.agent_session import AgentSession
+from braid_coding_agent.session.discovery import SessionSummary, list_sessions
+from braid_coding_agent.session.lock import SessionLockedError
+from braid_coding_agent.session.manager import SessionManager
 from braid_coding_agent.session.plan_mode import (
     PLAN_APPROVAL_APPROVE,
     PLAN_APPROVAL_EXIT,
     PLAN_APPROVAL_REVISE,
     plan_command_intent,
+)
+from braid_coding_agent.session.rewind import (
+    RewindError,
+    RewindMode,
+    RewindTarget,
+    apply_rewind,
+    build_targets,
+    change_breakdown,
+    file_preview,
+    parse_mode_flags,
 )
 
 from .lifecycle import TerminationHandler, shutdown_session
@@ -105,13 +119,17 @@ SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 #: spinner 与耗时的推进节拍。10 帧每秒既够顺滑，也不会让终端持续重绘。
 ACTIVITY_TICK_SECONDS = 0.1
 
+#: ``/sessions`` 浮层最多列几份会话。选择框放不下更多，更早的用行式 REPL 的路径形式。
+_SESSION_LIST_LIMIT = 8
+
 _HELP_MARKDOWN = """\
 | 命令 | 说明 |
 |---|---|
 | `/help` | 列出命令与按键 |
 | `/models` | 打开模型选择框（↑↓ 选择，Enter 确认） |
 | `/model <provider/id>` | 直接切换模型 |
-| `/sessions` | 查看会话列表 |
+| `/sessions` | 查看会话列表并切换 |
+| `/rewind` | 回退到某一轮提问之前（可连同文件） |
 | `/diff` | 本次会话的文件改动（带语法高亮） |
 | `/plan [目标]` | 进入规划模式；`/plan show` 看计划，`/plan approve` 批准，`/plan off` 退出 |
 | `/status` | 模型、上下文、费用与权限 |
@@ -233,7 +251,8 @@ class Tui:
     """一次全屏交互会话的 Application 装配器与生命周期驱动。
 
     :param session: 初始会话，只通过公开动作使用。
-    :param build_session: 换会话（``/clear``）时的装配回调。
+    :param build_session: 换会话（``/clear``、``/sessions`` 选一份旧会话）时的装配回调。
+        与行式 REPL 同一个契约：给一个新的 ``SessionManager``，还一个新的 ``AgentSession``。
     :param models: 模型目录，``/models`` 用它列清单。
     :param keys: 可选的输入源（无头测试注入 ``create_pipe_input``）。
     :param output: 可选的输出源（无头测试注入 ``DummyOutput``）。
@@ -244,7 +263,7 @@ class Tui:
         self,
         *,
         session: AgentSession,
-        build_session: Callable[[AgentSession], AgentSession] | None = None,
+        build_session: Callable[[SessionManager], AgentSession] | None = None,
         models: Any,
         keys: PtInput | None = None,
         output: PtOutput | None = None,
@@ -257,7 +276,11 @@ class Tui:
         self._keys = keys
         self._output = output
         self._options = options if options is not None else TuiOptions()
-        del clock
+        self._clock: Clock = clock if clock is not None else SystemClock()
+        #: 最近一次 ``/sessions`` 列出的会话。序号只在这一次清单里有效。
+        self._session_choices: list[SessionSummary] = []
+        #: 当前会话文件的绝对路径，用于在清单里标出"哪一份是现在这份"。
+        self._session_current_path: str | None = None
 
         self._model = TuiModel(
             model=session.model,
@@ -821,18 +844,24 @@ class Tui:
         self._invalidate()
 
     async def _overlay_confirm(self) -> None:
-        """Enter：确认高亮项、切换模型并关闭选择框。"""
+        """Enter：确认高亮项。模型框切模型，会话框切会话。"""
         options = self._overlay_options()
         if self._overlay == "models" and options:
             index = min(self._selected_model_index, len(options) - 1)
             await self._switch_model(options[index])
+        elif self._overlay == "sessions" and self._session_choices:
+            index = min(self._selected_model_index, len(self._session_choices) - 1)
+            self._overlay = None
+            self._selected_model_index = 0
+            await self._resume_session(index + 1)
+            return
         self._overlay = None
         self._selected_model_index = 0
         self._invalidate()
 
     def _overlay_confirm_sync(self) -> None:
-        """Tab：与 Enter 同义的确认；会话选择没有切换动作，直接关闭。"""
-        if self._overlay == "models":
+        """Tab：与 Enter 同义的确认。"""
+        if self._overlay in ("models", "sessions"):
             self.application.create_background_task(self._overlay_confirm())
         else:
             self._overlay = None
@@ -1176,8 +1205,7 @@ class Tui:
                 self._overlay = "models"
                 self._selected_model_index = 0
         elif name == "sessions":
-            self._overlay = "sessions"
-            self._selected_model_index = 0
+            await self._open_session_list()
         elif name == "diff":
             await self._show_diff(command.args)
         elif name == "plan":
@@ -1190,7 +1218,9 @@ class Tui:
         elif name == "clear":
             await self._clear_session()
         elif name == "resume":
-            self._model.on_notice("/resume 请在 --simple 模式下使用")
+            self._model.on_notice("/resume 请在 --simple 模式下使用；/sessions 可以切换会话")
+        elif name == "rewind":
+            await self._handle_rewind(command.args)
         elif name == "compact":
             self._model.on_notice("压缩请在 --simple 模式下使用")
         else:
@@ -1266,12 +1296,23 @@ class Tui:
             self._model.on_notice(str(exc), role="err")
 
     async def _clear_session(self) -> None:
-        """真正换一棵会话树，并迁移事件订阅与模型状态。"""
+        """开始一个新会话：沿用当前会话的 cwd 与落盘策略。"""
+        current = self._session.session
+        if current.is_persisted():
+            manager = SessionManager.create(
+                current.get_cwd(), current.get_session_dir(), clock=self._clock
+            )
+        else:
+            manager = SessionManager.in_memory(current.get_cwd(), clock=self._clock)
+        await self._switch_session(manager)
+
+    async def _switch_session(self, manager: SessionManager) -> None:
+        """换一棵会话树，并迁移事件订阅、模型状态与计划面板。"""
         if self._build_session is None:
             self._model.on_notice("当前入口不支持换会话", role="warn")
             return
         old = self._session
-        new = self._build_session(old)
+        new = self._build_session(manager)
         if self._unsubscribe is not None:
             self._unsubscribe()
         await old.dispose()
@@ -1292,6 +1333,128 @@ class Tui:
         self._refresh_status()
         self._invalidate()
 
+    # ------------------------------------------------------------ 会话列表
+
+    async def _open_session_list(self) -> None:
+        """``/sessions``：列出会话目录里的会话，Enter 切过去。"""
+        if not self._session.session.is_persisted():
+            self._model.on_notice("内存会话没有会话目录，无法列出其他会话", role="warn")
+            return
+        session_dir = self._session.session.get_session_dir()
+        if not session_dir:
+            self._model.on_notice("内存会话没有会话目录，无法列出其他会话", role="warn")
+            return
+        try:
+            listing = await asyncio.to_thread(list_sessions, session_dir, limit=_SESSION_LIST_LIMIT)
+        except OSError as exc:
+            self._model.on_notice(f"无法读取会话目录 {session_dir}：{exc}", role="err")
+            return
+        if not listing.sessions:
+            self._model.on_notice(f"这个目录里还没有会话：{session_dir}")
+            return
+        current = self._session.session.get_session_file()
+        current_path = os.path.abspath(current) if current is not None else None
+        self._session_choices = list(listing.sessions)
+        self._session_current_path = current_path
+        self._overlay = "sessions"
+        self._selected_model_index = 0
+        if listing.skipped:
+            self._model.on_notice(f"另有 {len(listing.skipped)} 个会话文件读不出来", role="muted")
+        self._invalidate()
+
+    async def _resume_session(self, index: int) -> None:
+        """切到清单里的第 ``index`` 份会话。"""
+        if not 1 <= index <= len(self._session_choices):
+            return
+        choice = self._session_choices[index - 1]
+        if self._session_current_path == choice.path:
+            self._model.on_notice("已经是当前会话")
+            return
+        try:
+            manager = SessionManager.open(choice.path)
+        except SessionLockedError as exc:
+            self._model.on_notice(str(exc), role="err")
+            return
+        except (OSError, ValueError) as exc:
+            self._model.on_notice(f"无法打开会话 {choice.path}：{exc}", role="err")
+            return
+        await self._switch_session(manager)
+        self._model.on_notice(f"已切换到 {choice.title()}")
+        self._session_choices = []
+
+    # ------------------------------------------------------------ 回退
+
+    async def _handle_rewind(self, args: str) -> None:
+        """``/rewind``：列清单，或回退到某一轮提问之前。
+
+        范围要问一次：整树恢复会删掉目标快照之后新增的文件，不能替用户默认。
+        """
+        targets = await build_targets(self._session)
+        if not targets:
+            self._model.on_notice("当前会话还没有可回退的用户提问")
+            return
+        if not args.strip():
+            for target in targets:
+                self._model.on_notice(target.describe())
+            self._model.on_notice("用 /rewind <序号> 选择；被放弃的分支仍然留在会话文件里")
+            return
+        tokens = args.split()
+        try:
+            mode = parse_mode_flags(tokens[1:])
+        except ValueError as exc:
+            self._model.on_notice(str(exc), role="err")
+            return
+        if not tokens[0].isdigit():
+            self._model.on_notice(f"回退位置要给序号（1 到 {len(targets)}）", role="err")
+            return
+        index = int(tokens[0])
+        if not 1 <= index <= len(targets):
+            self._model.on_notice(f"序号要在 1 到 {len(targets)} 之间", role="err")
+            return
+        target = targets[index - 1]
+        if mode is None:
+            mode = await self._ask_rewind_mode(target)
+            if mode is None:
+                self._model.on_notice("已取消，什么都没改")
+                return
+        elif mode in ("files", "all") and not target.can_restore_files:
+            self._model.on_notice(
+                f"第 {index} 轮没有文件快照，只能回退对话（--conversation）", role="err"
+            )
+            return
+        try:
+            outcome = await apply_rewind(self._session, target, mode=mode)
+        except (RewindError, CheckpointError, GitError) as exc:
+            self._model.on_notice(f"回退失败：{exc}", role="err")
+            return
+        # 记录区按回退后的转录重画：留着被放弃那几轮的内容，用户会以为它们还在。
+        self._model.replay(self._session.agent.state.messages)
+        self._model.on_notice(outcome.summary())
+        self._model.on_notice("当前对话已按回退后的路径重建；被放弃的内容仍在会话文件里")
+        self._scroll_top = None
+
+    async def _ask_rewind_mode(self, target: RewindTarget) -> RewindMode | None:
+        """问一次回退范围。返回 ``None`` 表示取消。"""
+        self._model.on_notice(f"回退到第 {target.index} 轮提问之前（{target.preview}）")
+        self._model.on_notice(f"放弃 {target.dropped_messages} 条消息")
+        options = [QuestionOption("只回退对话")]
+        if target.can_restore_files:
+            changes = await file_preview(self._session, target)
+            if changes:
+                self._model.on_notice(f"文件：{len(changes)} 个会被改动{change_breakdown(changes)}")
+            options.append(QuestionOption("对话与文件", "工作区恢复到那一轮开始前的快照"))
+        answer = await self.request_question(
+            QuestionRequest(question="回退范围", options=tuple(options), header="回退"),
+            None,
+        )
+        if answer.cancelled or answer.is_empty:
+            return None
+        if answer.selected and answer.selected[0] == "对话与文件":
+            return "all"
+        if answer.selected and answer.selected[0] == "只回退对话":
+            return "conversation"
+        return None
+
     # ------------------------------------------------------------ 选项来源
 
     def _model_options(self) -> list[str]:
@@ -1304,15 +1467,14 @@ class Tui:
         return options
 
     def _session_options(self) -> list[str]:
-        session_dir = self._session.session.get_session_dir()
-        if not session_dir or not os.path.isdir(session_dir):
-            return ["（当前会话）"]
-        try:
-            names: list[str] = os.listdir(session_dir)
-        except OSError:
-            return ["（当前会话）"]
-        files = sorted((name for name in names if name.endswith(".jsonl")), reverse=True)
-        return files[:8] or ["（当前会话）"]
+        if not self._session_choices:
+            return ["（没有列出会话：先用 /sessions 打开列表）"]
+        current = self._session_current_path
+        options: list[str] = []
+        for item in self._session_choices:
+            marker = "●" if current == item.path else " "
+            options.append(f"{marker} {item.describe()}")
+        return options
 
     # ------------------------------------------------------------ 主循环与信号
 

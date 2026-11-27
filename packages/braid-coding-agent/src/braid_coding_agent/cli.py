@@ -334,6 +334,7 @@ from braid_coding_agent.sandbox import (
 )
 from braid_coding_agent.server import ServerConfigError, ServerOptions, serve
 from braid_coding_agent.session import AgentSession, SessionLockedError, SessionManager
+from braid_coding_agent.session.discovery import list_sessions
 from braid_coding_agent.session.manager import default_session_dir
 from braid_coding_agent.skills.loader import SkillsLoader
 from braid_coding_agent.subagents.definitions import DefinitionError, load_definitions
@@ -384,6 +385,7 @@ USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
   --max-retries N          自动重试次数上限（默认 3，0 等于关闭）
   --config PATH            额外配置文件（可重复，按给出顺序后者覆盖前者）
   --session PATH           恢复指定会话文件并继续
+  -c, --continue           续接当前目录最近活动的会话
   --no-session             不写会话文件
   --session-dir DIR        会话存储目录
   --tools LIST             逗号分隔的工具白名单（也可写 mcp__<服务器>__<工具>）
@@ -503,6 +505,7 @@ class CliArgs:
     max_retries: int | None = None
     configs: list[str] = field(default_factory=list[str])
     session: str | None = None
+    continue_session: bool = False
     no_session: bool = False
     session_dir: str | None = None
     tools: str | None = None
@@ -678,6 +681,8 @@ def parse_args(argv: Sequence[str]) -> CliArgs:
                 i += 1
         elif arg == "--no-session":
             args.no_session = True
+        elif arg in ("-c", "--continue"):
+            args.continue_session = True
         elif arg == "--session-dir":
             if i + 1 >= len(values):
                 args.error("--session-dir requires a value")
@@ -1375,6 +1380,22 @@ def session_uses_compaction(args: CliArgs) -> bool:
     return bool(args.tui or args.repl or args.mode == "rpc")
 
 
+def _latest_session_path(args: CliArgs, cwd: str) -> str:
+    """``--continue`` 的目标：当前工作目录会话目录里最近活动的那一份。
+
+    会话目录按工作目录编码，所以"续接"在这个目录里只可能指同一个项目的历史；
+    排序按最后一条条目的时间戳，跨天再回来也拿得到真正在用的那份。
+
+    :raises CliError: 目录里没有任何会话。
+    """
+    session_dir = args.session_dir or default_session_dir(cwd, str(_agent_dir()))
+    listing = list_sessions(session_dir, limit=1)
+    if not listing.sessions:
+        hint = f"（另有 {len(listing.skipped)} 个文件读不出来）" if listing.skipped else ""
+        raise CliError(f"--continue 没有可续接的会话：{session_dir} 下没有会话文件{hint}")
+    return listing.sessions[0].path
+
+
 async def run_cli(argv: Sequence[str]) -> int:
     """解析 → 装配 → 按模式跑。返回进程退出码。"""
     # ``braid serve`` 是独立通道：选项与主命令共用同一套解析器，只有"监听在哪里"
@@ -1408,6 +1429,13 @@ async def run_cli(argv: Sequence[str]) -> int:
         raise CliError(f"交互模式不支持 --mode {args.mode}：交互画面不是协议流")
     if sum(1 for flag in interactive_flags if flag) > 1:
         raise CliError("--repl、--tui、--simple 三者互斥")
+    # 续接与指定文件是同一件事的两种说法，同时给出说明用户没想清楚要哪一份；
+    # 与 --no-session 一起则自相矛盾（续接的对象就是会话文件）。
+    if args.continue_session:
+        if args.session is not None:
+            raise CliError("--continue 与 --session 互斥：一个取最近的会话，一个指定文件")
+        if args.no_session:
+            raise CliError("--continue 需要会话文件，与 --no-session 互斥")
     # serve 是长驻服务：交互画面、单发与 RPC 都与它互斥；它自己的选项也不能
     # 被无声明地忽略。这一段排在 --tui 的终端检查之前，"serve 不接受 --tui"
     # 比"管道里不能用 --tui"更贴近用户真正问的问题。
@@ -1418,6 +1446,8 @@ async def run_cli(argv: Sequence[str]) -> int:
             raise CliError("serve 不接受 --mode：HTTP 是它自己的通道")
         if args.session is not None:
             raise CliError("serve 不接受 --session：会话在服务运行期间按需打开")
+        if args.continue_session:
+            raise CliError("serve 不接受 --continue：会话在服务运行期间按需打开")
         if args.messages or args.file_args:
             raise CliError("serve 不接受位置参数与 @file：请求从 HTTP 进来")
     elif args.serve_option_used:
@@ -1548,14 +1578,19 @@ async def run_cli(argv: Sequence[str]) -> int:
     # 否则"配了个默认模型"会把每个恢复的旧会话悄悄换掉。
     resumed: SessionManager | None = None
     recorded_spec: str | None = None
-    if args.session is not None:
+    resume_path = args.session
+    if args.continue_session:
+        resume_path = _latest_session_path(args, cwd)
+        # stdout 是协议通道（JSON / RPC）：续接了哪一份必须写在 stderr。
+        print(f"{APP_NAME}: 续接会话 {resume_path}", file=sys.stderr)
+    if resume_path is not None:
         try:
-            resumed = SessionManager.open(args.session)
+            resumed = SessionManager.open(resume_path)
         except SessionLockedError as exc:
             # 另一个进程正写着这份会话：并发追加会造出恢复不了的树。
             raise CliError(str(exc)) from exc
         except (OSError, ValueError) as exc:
-            raise CliError(f"无法打开会话 {args.session}: {exc}") from exc
+            raise CliError(f"无法打开会话 {resume_path}: {exc}") from exc
         recorded = resumed.build_context().model
         if recorded is not None:
             recorded_spec = f"{recorded.provider}/{recorded.model_id}"
@@ -1764,12 +1799,10 @@ async def run_cli(argv: Sequence[str]) -> int:
             theme = resolve_theme(args.theme)
             options = TuiOptions(theme=theme, color=color)
 
-            def tui_new_session(current: AgentSession) -> AgentSession:
-                return assembler.new_session(current)
-
             tui = Tui(
                 session=session,
-                build_session=tui_new_session,
+                # 与行式 REPL 同一契约：给一个会话树，还一个装配好的会话。
+                build_session=lambda target: build_session(target, compaction=True),
                 models=models,
                 options=options,
                 clock=clock,

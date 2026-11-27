@@ -49,7 +49,7 @@ def build_tui(
     )
     tui = Tui(
         session=session,
-        build_session=lambda current: current,
+        build_session=lambda target: session,
         models=models,
         keys=pipe,
         output=output,

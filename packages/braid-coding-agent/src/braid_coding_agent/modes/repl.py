@@ -121,6 +121,7 @@ from braid_coding_agent.questions import QuestionAnswer, QuestionOption, Questio
 from braid_coding_agent.render.stream import RenderStyle, StreamRenderer
 from braid_coding_agent.render.theme import LIGHT_THEME, Theme
 from braid_coding_agent.session.agent_session import AgentSession, SessionEvent
+from braid_coding_agent.session.discovery import SessionSummary, list_sessions
 from braid_coding_agent.session.entries import SessionMessageEntry
 from braid_coding_agent.session.lock import SessionLockedError
 from braid_coding_agent.session.manager import SessionManager
@@ -129,6 +130,16 @@ from braid_coding_agent.session.plan_mode import (
     PLAN_APPROVAL_EXIT,
     PLAN_APPROVAL_REVISE,
     plan_command_intent,
+)
+from braid_coding_agent.session.rewind import (
+    RewindError,
+    RewindMode,
+    RewindTarget,
+    apply_rewind,
+    build_targets,
+    change_breakdown,
+    file_preview,
+    parse_mode_flags,
 )
 from braid_coding_agent.session.status import ContextStatus
 from braid_coding_agent.subagents.runtime import SubagentRuntime
@@ -173,6 +184,13 @@ _DIFF_MAX_LINES = 200
 
 #: ``/status`` 里工作区一节的显示上限：状态行与改动明细各留这么多。
 _STATUS_MAX_LINES = 40
+
+#: ``/resume`` 一次最多列几份会话。再长就翻不动，更早的用路径指定。
+_RESUME_LIST_LIMIT = 10
+#: ``/resume`` 里读不出来的文件最多列几个，其余只报数量。
+_RESUME_SKIPPED_LIMIT = 3
+#: ``/rewind`` 确认清单里最多列几个文件。
+_REWIND_FILE_LINES = 12
 
 #: 改动类型的显示符号。``+`` 新增、``~`` 修改、``-`` 删除。
 _CHANGE_SYMBOLS: dict[str, str] = {"added": "+", "modified": "~", "deleted": "-"}
@@ -455,6 +473,8 @@ class Repl:
         self._sigint_installed = False
         #: 已报过冲突的扩展命令名。冲突只提示一次（见 :meth:`_extension_specs`）。
         self._reported_command_conflicts: set[str] = set()
+        #: 上一次 ``/resume`` 列出清单的顺序。序号只在这一次清单里有效。
+        self._resume_choices: list[SessionSummary] = []
         #: 已经问过审批的那一版计划。用"版本号 + 提交时间"标识一版：进入规划模式会把
         #: 版本号归零，单看版本号会让第二轮规划的第一版被当成"已经问过"。
         #: 恢复出来的待批计划不主动再问，用户可以用 ``/plan approve`` 补上。
@@ -727,6 +747,8 @@ class Repl:
                 await self._cmd_clear()
             case "branch":
                 await self._cmd_branch(command.args)
+            case "rewind":
+                await self._cmd_rewind(command.args)
             case "export":
                 self._cmd_export(command.args)
             case "effort":
@@ -1887,13 +1909,36 @@ class Repl:
             return
 
     async def _cmd_resume(self, args: str) -> None:
+        """无参数列清单，给序号或路径就切过去。
+
+        序号只在刚列过清单之后有效：会话目录随时可能多出新的文件，"第 3 个"过一会儿
+        就指到别处去了，静默切错比要求重新列一遍代价大得多。
+        """
+        session = self._session.session
         if not args:
-            self._renderer.write_line(self._session_line())
-            self._renderer.notice("用 /resume <会话文件> 切换到另一个会话")
+            await self._list_sessions(session)
             return
-        path = os.path.expanduser(args)
+        text = args.strip()
+        if text.isdigit():
+            if not self._resume_choices:
+                self._renderer.error("先用 /resume 列出会话，再用序号选择")
+                return
+            index = int(text)
+            if not 1 <= index <= len(self._resume_choices):
+                self._renderer.error(
+                    f"序号要在 1 到 {len(self._resume_choices)} 之间，收到：{text}"
+                )
+                return
+            path = self._resume_choices[index - 1].path
+        else:
+            path = os.path.expanduser(text)
+        if session.get_session_file() is not None and os.path.abspath(path) == os.path.abspath(
+            session.get_session_file() or ""
+        ):
+            self._renderer.notice("已经是当前会话")
+            return
         if not Path(path).exists():
-            self._renderer.error(f"会话文件不存在：{args}")
+            self._renderer.error(f"会话文件不存在：{path}")
             return
         try:
             manager = SessionManager.open(path)
@@ -1902,9 +1947,132 @@ class Repl:
             self._renderer.error(str(exc))
             return
         except (OSError, ValueError) as exc:
-            self._renderer.error(f"无法打开会话 {args}：{exc}")
+            self._renderer.error(f"无法打开会话 {path}：{exc}")
             return
         await self._switch_session(manager)
+        self._resume_choices = []
+
+    async def _list_sessions(self, session: SessionManager) -> None:
+        """打印可续接的会话清单，并记住本次的序号。"""
+        if not session.is_persisted():
+            self._renderer.notice("内存会话没有会话目录，无法列出其他会话")
+            return
+        session_dir = session.get_session_dir()
+        try:
+            listing = await asyncio.to_thread(list_sessions, session_dir, limit=_RESUME_LIST_LIMIT)
+        except OSError as exc:
+            self._renderer.error(f"无法读取会话目录 {session_dir}：{exc}")
+            return
+        if not listing.sessions:
+            self._renderer.notice(f"这个目录里还没有会话：{session_dir}")
+            return
+        current = session.get_session_file()
+        current_path = os.path.abspath(current) if current is not None else None
+        self._resume_choices = list(listing.sessions)
+        self._renderer.section(f"可续接的会话（最近活动的在前，共 {listing.total} 份）：")
+        for index, item in enumerate(listing.sessions, start=1):
+            marker = "  ← 当前" if current_path == item.path else ""
+            self._renderer.notice(f"{index}. {item.describe()}{marker}")
+        if listing.total > len(listing.sessions):
+            self._renderer.notice(
+                f"只显示最近 {len(listing.sessions)} 份；更早的可以用 /resume <会话文件>"
+            )
+        for skipped in listing.skipped[:_RESUME_SKIPPED_LIMIT]:
+            self._renderer.notice(f"读不出来：{skipped.describe()}")
+        if len(listing.skipped) > _RESUME_SKIPPED_LIMIT:
+            rest = len(listing.skipped) - _RESUME_SKIPPED_LIMIT
+            self._renderer.notice(f"另有 {rest} 个文件读不出来")
+        self._renderer.notice("用 /resume <序号> 或 /resume <会话文件> 切换")
+
+    async def _cmd_rewind(self, args: str) -> None:
+        """列出可回退的位置，或回退到其中一个。
+
+        回退分三件事：对话、文件、两者。没给范围时先算一遍文件改动，把"会删掉哪些
+        文件"摆出来再问一次——整树恢复会删掉目标快照之后新增的文件，这是不可逆的。
+        """
+        targets = await build_targets(self._session)
+        if not targets:
+            self._renderer.notice("当前会话还没有可回退的用户提问")
+            return
+        if not args.strip():
+            self._renderer.section("可回退的位置（按时间顺序，回退到该轮提问之前）：")
+            for target in targets:
+                self._renderer.notice(target.describe())
+            self._renderer.notice("用 /rewind <序号> 选择；被放弃的分支仍然留在会话文件里")
+            return
+
+        tokens = args.split()
+        try:
+            mode = parse_mode_flags(tokens[1:])
+        except ValueError as exc:
+            self._renderer.error(str(exc))
+            return
+        if not tokens[0].isdigit():
+            self._renderer.error(f"回退位置要给序号（1 到 {len(targets)}），收到：{tokens[0]}")
+            return
+        index = int(tokens[0])
+        if not 1 <= index <= len(targets):
+            self._renderer.error(f"序号要在 1 到 {len(targets)} 之间，收到：{index}")
+            return
+        target = targets[index - 1]
+
+        if mode is None:
+            mode = await self._ask_rewind_mode(target)
+            if mode is None:
+                self._renderer.notice("已取消，什么都没改")
+                return
+        elif mode in ("files", "all") and not target.can_restore_files:
+            self._renderer.error(f"第 {index} 轮没有文件快照，只能回退对话（--conversation）")
+            return
+
+        try:
+            outcome = await apply_rewind(self._session, target, mode=mode)
+        except RewindError as exc:
+            self._renderer.error(str(exc))
+            return
+        except (CheckpointError, GitError) as exc:
+            self._renderer.error(f"回退失败：{exc}")
+            return
+        self._renderer.notice(outcome.summary())
+        self._renderer.notice("当前对话已按回退后的路径重建；被放弃的内容仍在会话文件里")
+
+    async def _ask_rewind_mode(self, target: RewindTarget) -> RewindMode | None:
+        """摆出回退计划，问一次范围。返回 ``None`` 表示取消。"""
+        self._renderer.section(f"回退到第 {target.index} 轮提问之前（{target.preview}）：")
+        self._renderer.notice(f"放弃 {target.dropped_messages} 条消息")
+        if target.can_restore_files:
+            assert self._session.checkpoints is not None
+            try:
+                changes = await file_preview(self._session, target)
+            except (CheckpointError, GitError) as exc:
+                self._renderer.error(f"无法读取文件快照：{exc}")
+                return None
+            if changes:
+                self._renderer.notice(f"文件：{len(changes)} 个会被改动{change_breakdown(changes)}")
+                for change in changes[:_REWIND_FILE_LINES]:
+                    self._renderer.write_line(
+                        f"  {_CHANGE_SYMBOLS[change.status]} {change.path}", "dim"
+                    )
+                if len(changes) > _REWIND_FILE_LINES:
+                    self._renderer.notice(f"  等 {len(changes)} 个文件")
+            else:
+                self._renderer.notice("文件：与那一轮开始时一致，没有要恢复的内容")
+        else:
+            self._renderer.notice("文件：这一轮没有快照，只能回退对话")
+        options = (
+            "回退方式：[1] 只回退对话 [2] 对话与文件 [q] 取消"
+            if target.can_restore_files
+            else "回退方式：[1] 只回退对话 [q] 取消"
+        )
+        # 走渲染器而不是当作 read_line 的提示符：管道输入时提示符不会回显，
+        # 日志里就只剩一个"什么都没问就退了"的结果。
+        self._renderer.write_line(options)
+        answer = (await self._input.read_line("") or "").strip().lower()
+        if answer in ("1", "c", "conversation"):
+            return "conversation"
+        if answer in ("2", "a", "all") and target.can_restore_files:
+            return "all"
+        return None
 
     async def _cmd_clear(self) -> None:
         current = self._session.session

@@ -41,6 +41,7 @@ from braid_ai.types import (
     ThinkingStartEvent,
     UserMessage,
 )
+from braid_ai.wire import content_text
 from braid_coding_agent.render.theme import LIGHT_THEME, Theme, paint
 from braid_coding_agent.session.agent_session import (
     AgentEndWithRetryEvent,
@@ -135,6 +136,7 @@ _TUI_COMMAND_NAMES = (
     "permission",
     "clear",
     "resume",
+    "rewind",
     "compact",
     "quit",
 )
@@ -171,7 +173,7 @@ _COMPLETION_ITEMS: tuple[CompletionItem, ...] = (
     CompletionItem("help", "/help", "列出可用命令"),
     CompletionItem("model", "/model [provider/id]", "查看或切换模型"),
     CompletionItem("models", "/models", "查看模型目录与当前选中项"),
-    CompletionItem("sessions", "/sessions", "查看会话列表"),
+    CompletionItem("sessions", "/sessions", "查看并切换会话"),
     CompletionItem("diff", "/diff", "查看本次会话的文件改动"),
     CompletionItem("plan", "/plan [目标|show|approve|off]", "进入规划模式或查看、批准、退出"),
     CompletionItem("status", "/status", "查看会话状态与用量"),
@@ -179,6 +181,9 @@ _COMPLETION_ITEMS: tuple[CompletionItem, ...] = (
     CompletionItem("permission", "/permission [子命令]", "查看或管理权限模式与规则"),
     CompletionItem("clear", "/clear", "开始一个新会话"),
     CompletionItem("resume", "/resume [会话文件]", "切换到另一个会话"),
+    CompletionItem(
+        "rewind", "/rewind [序号] [--conversation|--files|--all]", "回退到某一轮提问之前"
+    ),
     CompletionItem("compact", "/compact [要求]", "压缩当前上下文"),
     CompletionItem("quit", "/quit", "退出会话"),
 )
@@ -643,6 +648,24 @@ class TuiModel:
         self._answer = []
         self._answer_open = False
         self._answer_entry_open = False
+        self._bump()
+
+    def replay(self, messages: Sequence[object]) -> None:
+        """把一段转录重放进记录区（``/rewind`` 之后）。
+
+        只重放用户发言与助手正文。思考卡与工具卡属于"当时那一轮的过程"：回退之后
+        它们对应的上下文已经不在了，再画一遍会让人以为那一轮还在跑。
+        """
+        self.on_clear_history()
+        for message in messages:
+            if isinstance(message, UserMessage):
+                self.on_user(content_text(message.content))
+                continue
+            if isinstance(message, AssistantMessage):
+                text = content_text(message.content)
+                if text:
+                    self.on_text(text)
+                    self.on_text_end()
         self._bump()
 
     # ------------------------------------------------------------ 事件入口

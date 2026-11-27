@@ -74,7 +74,7 @@ SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("context", "/context", "查看上下文占用、规则文件与自动压缩阈值"),
     CommandSpec("init", "/init", "扫描仓库并生成 AGENTS.md 草稿"),
     CommandSpec("compact", "/compact [要求]", "压缩当前上下文，可给摘要侧重点", True),
-    CommandSpec("resume", "/resume [会话文件]", "查看当前会话文件，或切换到另一个会话", True),
+    CommandSpec("resume", "/resume [序号|会话文件]", "列出可续接的会话，或切换到其中一个", True),
     CommandSpec("clear", "/clear", "开始一个新会话（旧会话已落盘）"),
     CommandSpec("quit", "/quit", "退出 REPL"),
     CommandSpec("branch", "/branch [序号]", "从当前会话的某条消息开新会话", True),
@@ -99,11 +99,9 @@ SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("hooks", "/hooks", "查看 hook 配置与已装载扩展"),
     CommandSpec(
         "rewind",
-        "/rewind [检查点]",
-        "回退会话与文件到之前的检查点",
+        "/rewind [序号] [--conversation|--files|--all]",
+        "回退会话（可选连同文件）到某一轮提问之前",
         True,
-        "reserved",
-        "会话树回退尚未实现；文件层面用 /undo、/redo、/diff",
     ),
     CommandSpec(
         "memory",

@@ -887,6 +887,27 @@ class SessionManager:
             raise ValueError(f"条目 {entry_id} 不存在")
         self._leaf_id = entry_id
 
+    def rewind(self, entry_id: str | None, summary: str) -> str:
+        """把活动分支拨回 ``entry_id``，并把被放弃路径的摘要写成新条目。
+
+        ``entry_id`` 为 ``None`` 表示回到会话开始（第一条消息之前）。返回新条目的 id。
+
+        与 :meth:`fork` 的分工：``fork`` 把路径复制到**新文件**，原会话不动，适合
+        "我想从这儿另起一条线"；``rewind`` 在**同一棵树上**从早前的位置重新长分支，
+        被放弃的条目原样留在文件里，适合"这段不成立，回去重说"。
+
+        记录摘要而不是只挪指针：叶子指针在内存里，进程重启后由文件顺序恢复，光挪指针
+        等于什么都没发生。摘要条目是树上真实的一行，重启后路径自然从它继续。
+
+        :raises ValueError: 目标条目不存在，或不在活动分支上。
+        """
+        if entry_id is not None:
+            if entry_id not in self._by_id:
+                raise ValueError(f"条目 {entry_id} 不存在")
+            if not any(entry.id == entry_id for entry in self.get_branch()):
+                raise ValueError(f"条目 {entry_id} 不在活动分支上，不能作为回退目标")
+        return self.append_branch_summary(entry_id, summary)
+
     def get_leaf_entry(self) -> SessionEntry | None:
         return self._by_id.get(self._leaf_id) if self._leaf_id is not None else None
 

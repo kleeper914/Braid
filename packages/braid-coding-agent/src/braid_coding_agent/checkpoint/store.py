@@ -174,6 +174,9 @@ class CheckpointTurn:
     status: TurnStatus = "open"
     finished_at: str | None = None
     changes: tuple[FileChange, ...] = ()
+    #: 发起这一回合的用户消息条目 id。会话层在用户消息落盘之后绑定，回退靠它
+    #: 把"树上的一句话"与"那一刻的工作区"对起来。
+    message_entry_id: str | None = None
 
     @property
     def paths(self) -> tuple[str, ...]:
@@ -245,6 +248,8 @@ class _Draft:
     #: ``None`` 表示调用前这个文件不存在。
     files: dict[str, str | None] = field(default_factory=dict[str, str | None])
     shells: int = 0
+    #: 发起这一回合的用户消息条目 id。第一个用户消息落盘时绑定，之后不再改。
+    message_entry_id: str | None = None
 
     def turn(self) -> CheckpointTurn:
         ordered = tuple(self.changes[path] for path in sorted(self.changes))
@@ -257,6 +262,7 @@ class _Draft:
             status=self.status,
             finished_at=self.finished_at,
             changes=ordered,
+            message_entry_id=self.message_entry_id,
         )
 
 
@@ -284,7 +290,8 @@ class CheckpointStore:
         git: Git | None = None,
     ) -> None:
         self._cwd = os.path.abspath(cwd)
-        self._root = os.path.join(os.path.abspath(session_dir), session_id)
+        self._session_root = os.path.abspath(session_dir)
+        self._root = os.path.join(self._session_root, session_id)
         self._repo = os.path.join(self._root, SNAPSHOTS_DIR)
         self._log = os.path.join(self._repo, LOG_NAME)
         self._clock: Clock = clock if clock is not None else SystemClock()
@@ -368,17 +375,29 @@ class CheckpointStore:
             self._append({"type": "baseline", "tree": self._baseline})
         self._close_open_drafts()
 
-    def _exclude_patterns(self) -> tuple[str, ...]:
-        """写进 ``info/exclude`` 的模式：用户配置的，加上"快照目录自己"。
+    def _excluded_prefixes(self) -> tuple[str, ...]:
+        """工作区里不该进快照的两处：影子仓库自己与会话目录。
 
-        会话目录可以落在工作区里（``--session-dir ./.sessions``，或 ``BRAID_AGENT_DIR``
-        指向项目内）。这时影子仓库就在自己的工作树里，不排除它，下一次抓取会把上一次
-        的对象库再抓一遍——快照体积与耗时都按平方增长。
+        两处都可能落在工作区内部（``--session-dir ./.sessions``，或 ``BRAID_AGENT_DIR``
+        指向项目内）。影子仓库不排除，下一次抓取会把上一次的对象库再抓一遍，体积与耗时
+        按平方增长；会话目录不排除，``/rewind`` 的整树恢复会把用户自己的会话文件当成
+        "目标快照之后新增的文件"删掉——回退一次就丢掉一份会话。
+
+        落在工作区外的路径返回空：``relpath`` 以 ``..`` 开头，不是候选。
         """
+        prefixes: list[str] = []
+        for path in (self._repo, self._session_root):
+            relative = os.path.relpath(path, self._cwd)
+            if relative.startswith("..") or os.path.isabs(relative) or relative in (".", ""):
+                continue
+            prefixes.append(relative.replace(os.sep, "/").rstrip("/") + "/")
+        return tuple(prefixes)
+
+    def _exclude_patterns(self) -> tuple[str, ...]:
+        """写进 ``info/exclude`` 的模式：用户配置的，加上 :meth:`_excluded_prefixes`。"""
         patterns = list(self._settings.exclude)
-        relative = os.path.relpath(self._repo, self._cwd)
-        if not relative.startswith("..") and not os.path.isabs(relative):
-            patterns.insert(0, "/" + relative.replace(os.sep, "/") + "/")
+        for prefix in self._excluded_prefixes():
+            patterns.insert(0, "/" + prefix)
         return tuple(patterns)
 
     def _load_log(self) -> None:
@@ -397,6 +416,7 @@ class CheckpointStore:
         lines = path.read_text(encoding="utf-8").splitlines()
         drafts: dict[str, _Draft] = {}
         order: list[str] = []
+        cuts: list[int] = []
         for index, line in enumerate(lines):
             if not line.strip():
                 continue
@@ -426,6 +446,14 @@ class CheckpointStore:
             if kind == "turn_end":
                 self._apply_turn_end(drafts, record)
                 continue
+            if kind == "turn_bind":
+                self._apply_turn_bind(drafts, record)
+                continue
+            if kind == "rewind":
+                cut = record.get("toSequence")
+                if isinstance(cut, int) and not isinstance(cut, bool):
+                    cuts.append(cut)
+                continue
             if kind == "file":
                 self._apply_file(drafts, record)
                 continue
@@ -433,13 +461,16 @@ class CheckpointStore:
                 continue  # 撤销栈在回合都读完之后统一重放
             raise CheckpointError(f"{self._log} 含未知记录类型 {kind!r}")
 
-        for key in order:
-            draft = drafts[key]
-            turn = draft.turn()
-            self._turns.append(turn)
+        turns = [drafts[key].turn() for key in order]
+        for cut in cuts:
+            # 回退记录按出现顺序生效：后写的回退只可能落在更晚的回合上，
+            # 逐条过滤让"先退到第 3 回合、后退到第 5 回合"两条记录同时成立。
+            turns = [turn for turn in turns if turn.sequence < cut]
+        self._turns = turns
+        for turn in turns:
             if turn.status != "open" and turn.changes:
                 self._undo.append(turn)
-        self._replay_undo_records(lines, drafts)
+        self._replay_undo_records(lines, drafts, {turn.id for turn in turns})
 
     def _draft_from_json(self, record: dict[str, JsonValue]) -> _Draft:
         turn_id = record.get("id")
@@ -482,8 +513,23 @@ class CheckpointStore:
             before = record.get("before")
             draft.files.setdefault(path, before if isinstance(before, str) else None)
 
-    def _replay_undo_records(self, lines: Sequence[str], drafts: dict[str, _Draft]) -> None:
-        """按日志顺序重放撤销/重做，恢复两个栈的形状。"""
+    def _apply_turn_bind(self, drafts: dict[str, _Draft], record: dict[str, JsonValue]) -> None:
+        turn_id = record.get("id")
+        draft = drafts.get(turn_id) if isinstance(turn_id, str) else None
+        if draft is None:
+            raise CheckpointError(f"检查点日志里的 turn_bind 找不到对应回合：{turn_id!r}")
+        entry_id = record.get("messageEntryId")
+        if isinstance(entry_id, str):
+            draft.message_entry_id = entry_id
+
+    def _replay_undo_records(
+        self, lines: Sequence[str], drafts: dict[str, _Draft], surviving: set[str]
+    ) -> None:
+        """按日志顺序重放撤销/重做，恢复两个栈的形状。
+
+        ``surviving`` 是被回退丢弃之后仍成立的回合 id。日志是只追加的：被回退掉的回合
+        的撤销记录还躺在文件里，重放时跳过它们；仍在的回合顺序对不上才算真实损坏。
+        """
         for line in lines:
             if not line.strip():
                 continue
@@ -502,6 +548,8 @@ class CheckpointStore:
                 continue
             turn_id = record.get("turn")
             if not isinstance(turn_id, str) or turn_id not in drafts:
+                continue
+            if turn_id not in surviving:
                 continue
             turn = drafts[turn_id].turn()
             if kind == "undo":
@@ -533,6 +581,7 @@ class CheckpointStore:
                 status="broken",
                 finished_at=None,
                 changes=turn.changes,
+                message_entry_id=turn.message_entry_id,
             )
             self._turns[index] = broken
             # 中断的回合没有改动清单，但它的起点的可信的：撤销就是"回到那一刻"。
@@ -624,6 +673,26 @@ class CheckpointStore:
             return turn
 
     # --------------------------------------------------------- 工具前像记录
+
+    async def bind_message(self, entry_id: str) -> None:
+        """把当前打开的回合与发起它的用户消息条目绑定。
+
+        只在第一个用户消息上生效：一次回合里后续还可能有 steering 追加的用户消息，
+        回退要回到的是"这个回合从哪一句开始的"。
+        """
+        async with self._lock:
+            draft = self._draft
+            if draft is None or draft.message_entry_id is not None:
+                return
+            draft.message_entry_id = entry_id
+            self._append({"type": "turn_bind", "id": draft.id, "messageEntryId": entry_id})
+
+    def turn_for_message(self, entry_id: str) -> CheckpointTurn | None:
+        """发起这个用户消息条目的回合。没有绑定过（或回合被回退丢弃）时返回 ``None``。"""
+        for turn in self._turns:
+            if turn.message_entry_id == entry_id:
+                return turn
+        return None
 
     async def record_file(self, path: str, signal: CancelToken | None = None) -> None:
         """在 ``write`` / ``edit`` 之前记下目标文件的内容。
@@ -823,6 +892,47 @@ class CheckpointStore:
         async with self._lock:
             return await self._capture()
 
+    async def changes_to(self, tree: str) -> tuple[FileChange, ...]:
+        """当前工作区 → ``tree`` 的文件改动。回退前的确认清单用它。
+
+        方向是"恢复到那棵树会做什么"：``added`` 表示这个文件会被创建，``deleted``
+        表示会被删除，``modified`` 表示会被改写。用户看到的清单应当是动作，而不是
+        "这些文件在树里是什么状态"。
+        """
+        await self.ensure_ready()
+        async with self._lock:
+            current = await self._capture()
+            if current == tree:
+                return ()
+            return await self._diff_trees(current, tree)
+
+    async def restore_to(self, tree: str) -> tuple[FileChange, ...]:
+        """把整个工作区恢复成 ``tree``，返回被改动的文件。
+
+        与 :meth:`undo` 的差别是范围：``undo`` 只碰那一个回合改过的路径，``restore_to``
+        做整树恢复，会删掉这棵树之后新增的文件。那是"回到过去"的语义，因此调用方必须
+        先把 :meth:`changes_to` 的结果给用户看过。
+        """
+        await self.ensure_ready()
+        async with self._lock:
+            return await self._restore_tree(tree)
+
+    async def truncate_from(self, sequence: int) -> None:
+        """丢弃 ``sequence`` 及之后的回合，并把这次截断写进日志。
+
+        回退之后这些回合的起点与终点都不再是工作区的事实。留着它们，下一次
+        ``/undo`` 会把用户刚退回去的改动又"撤销"一遍，方向正好相反。
+
+        :raises CheckpointError: 当前还开着一个回合（运行中不能截断历史）。
+        """
+        if self._draft is not None:
+            raise CheckpointError(f"回合 {self._draft.id} 还没结束，不能截断回合记录")
+        async with self._lock:
+            self._turns = [turn for turn in self._turns if turn.sequence < sequence]
+            self._undo = [turn for turn in self._undo if turn.sequence < sequence]
+            self._redo.clear()
+            self._append({"type": "rewind", "toSequence": sequence, "at": self._now()})
+
     async def list_tree(self, tree: str) -> tuple[str, ...]:
         """一棵树里的全部路径（相对工作目录，posix 写法）。"""
         raw = await self._git.run("ls-tree", "-r", "-z", "--name-only", tree)
@@ -860,9 +970,22 @@ class CheckpointStore:
         """把工作区写进树，返回树哈希。
 
         三步：列出候选（跟随 ``.gitignore`` 与本仓库的 ``info/exclude``）→ 过滤掉
-        符号链接、硬链接与超大文件 → 分两条命令更新索引（删除消失的、加入留下的）。
+        符号链接、硬链接、超大文件与被排除的目录 → 分两条命令更新索引（删除消失的、
+        加入留下的）。
+
+        被排除的目录（影子仓库自己、会话目录）里的路径要从索引里摘掉，而不只是跳过：
+        ``info/exclude`` 只管未跟踪的文件，上一版实现抓进去的路径仍然留在索引里，
+        只跳过不删除的话它们照样会出现在树上。
         """
         candidates = await self._list_candidates()
+        prefixes = self._excluded_prefixes()
+        excluded = [
+            path for path in candidates if any(path.startswith(prefix) for prefix in prefixes)
+        ]
+        if excluded:
+            await self._remove_from_index(excluded)
+            excluded_set = set(excluded)
+            candidates = [path for path in candidates if path not in excluded_set]
         keep: list[str] = []
         stale: list[str] = []
         skipped: list[SkippedFile] = []

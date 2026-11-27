@@ -185,6 +185,11 @@ class PlanStore:
     def state(self) -> PlanState:
         return self._state
 
+    def reload(self) -> PlanState:
+        """从当前分支重算计划（``/rewind`` 之后）。返回重算后的状态。"""
+        self._load()
+        return self._state
+
     def update(self, steps: tuple[PlanStep, ...]) -> bool:
         """写入一份新计划，返回是否真的变了。
 

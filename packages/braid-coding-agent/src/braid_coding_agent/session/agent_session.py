@@ -1210,6 +1210,37 @@ class AgentSession:
         """等到当前 run 与它的 ``agent_end`` 订阅者全部完成。"""
         await self._agent.wait_for_idle()
 
+    # ------------------------------------------------------------ 会话回退
+
+    def rewind_conversation(self, target_entry_id: str | None, *, summary: str) -> str:
+        """把对话拨回 ``target_entry_id`` 之后，返回新的叶子条目 id。
+
+        ``target_entry_id`` 为 ``None`` 表示回到会话开始。做法是在树上追加一条
+        branch_summary 条目（``parent_id`` 指向目标，``from_id`` 记下被放弃的叶子），
+        再把 Agent 的转录按新路径重算一遍。
+
+        三样进程内状态必须一起清掉：条目 id 映射（指向已放弃的消息）、上一条助手消息
+        （自动重试与压缩拿它当判断依据）、计划与规划模式的状态（它们从树上算出来，
+        树上那几条已经被放弃了）。漏掉任何一样，下一次请求都会带着一个不存在的过去。
+
+        :raises RuntimeError: 会话已释放，或正在跑一次 run。
+        :raises ValueError: 目标条目不在活动分支上。
+        """
+        self._require_active()
+        self._require_idle_for_mode_change()
+        entry_id = self._session.rewind(target_entry_id, summary)
+        self._entry_ids.clear()
+        self._last_assistant_message = None
+        self._overflow_recovery_attempted = False
+        if self._plan is not None:
+            self._plan.reload()
+        if self._plan_mode is not None:
+            self._plan_mode.reload()
+            self._apply_plan_section()
+            self._refresh_tools()
+        self._refresh_finalized_context()
+        return entry_id
+
     # ------------------------------------------------------------ 模型选择
 
     async def set_model(self, provider: str, model_id: str) -> None:
@@ -1463,6 +1494,10 @@ class AgentSession:
             entry_id = self._recorder.record(event.message)
             if entry_id is not None:
                 self._entry_ids[id(event.message)] = entry_id
+                if isinstance(event.message, UserMessage) and self._checkpoints is not None:
+                    # 把这一回合与发起它的用户消息绑起来：``/rewind`` 要按"树上的一句话"
+                    # 找到那一刻的工作区快照，光有时间戳对不准同一毫秒里的两次事件。
+                    await self._checkpoints.bind_message(entry_id)
             if isinstance(event.message, AssistantMessage):
                 self._last_assistant_message = event.message
                 if event.message.stop_reason not in ("error", "length"):

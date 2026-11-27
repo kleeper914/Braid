@@ -17,6 +17,7 @@ import pytest
 from braid_ai.types import AssistantMessage, SystemMessage, TextContent, Usage, UserMessage
 from braid_ai.utils.clock import FakeClock
 from braid_coding_agent.session.entries import (
+    BranchSummaryEntry,
     CompactionEntry,
     ContextReplacement,
     CustomMessage,
@@ -248,6 +249,80 @@ def test_move_to_none_starts_another_root() -> None:
     entry = manager.get_entry(new_root)
     assert entry is not None
     assert entry.parent_id is None
+
+
+# ------------------------------------------------------------------ 回退
+
+
+def test_rewind_appends_a_branch_summary_at_the_target() -> None:
+    manager = make_manager()
+    _q1, a1 = append_exchange(manager, "q1", "a1")
+    append_exchange(manager, "q2", "a2")
+    append_exchange(manager, "q3", "a3")
+
+    entry_id = manager.rewind(a1, "放弃了第 2、3 轮")
+    entry = manager.get_entry(entry_id)
+    assert isinstance(entry, BranchSummaryEntry)
+    assert entry.parent_id == a1
+    # 被放弃路径的叶子记在 from_id 上：恢复与导出要能看出"从哪儿回来的"。
+    assert entry.from_id is not None
+    assert manager.leaf_id == entry_id
+
+    # 上下文：q1 → a1 → 摘要，之后的问题接在摘要后面
+    assert roles_of(manager) == ["user", "assistant", "branchSummary"]
+    follow_up = manager.append_message(user_msg("换个说法"))
+    assert manager.get_entry(follow_up) is not None
+    assert roles_of(manager) == ["user", "assistant", "branchSummary", "user"]
+
+    # 被放弃的条目一个都没少
+    assert len(manager.get_entries()) == 6 + 1 + 1
+
+
+def test_rewind_to_start_drops_everything_from_the_path() -> None:
+    manager = make_manager()
+    append_exchange(manager, "q1", "a1")
+    entry_id = manager.rewind(None, "重新开始")
+    entry = manager.get_branch()
+    assert [item.id for item in entry] == [entry_id]
+    assert entry[0].parent_id is None
+    assert manager.build_context().messages[0].role == "branchSummary"
+
+
+def test_rewind_rejects_a_target_outside_the_active_branch() -> None:
+    manager = make_manager()
+    _, a1 = append_exchange(manager, "q1", "a1")
+    manager.move_to(a1)
+    abandoned = manager.append_message(user_msg("另一条线"))
+    manager.move_to(a1)
+    append_exchange(manager, "q2", "a2")
+
+    with pytest.raises(ValueError) as excinfo:
+        manager.rewind(abandoned, "不该成功")
+    assert "不在活动分支上" in str(excinfo.value)
+
+    with pytest.raises(ValueError):
+        manager.rewind("missing0", "不该成功")
+
+
+def test_rewind_survives_a_reload() -> None:
+    """重启后叶子由文件顺序恢复：摘要条目是最后写下的一行，路径自然从它继续。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        session_dir = os.path.join(tmp, "sessions")
+        manager = SessionManager.create(
+            "/proj", session_dir, clock=FakeClock(now=MS_0), entry_id_factory=counter_ids()
+        )
+        q1, a1 = append_exchange(manager, "q1", "a1")
+        append_exchange(manager, "q2", "a2")
+        session_file = manager.get_session_file()
+        assert session_file is not None
+        manager.rewind(a1, "回退到第一轮之后")
+        manager.append_message(user_msg("回头再问"))
+        manager.release_lock()
+
+        reopened = SessionManager.open(session_file)
+        assert roles_of(reopened) == ["user", "assistant", "branchSummary", "user"]
+        assert reopened.get_entry(q1) is not None
+        reopened.release_lock()
 
 
 # ------------------------------------------------------------------ 压缩
