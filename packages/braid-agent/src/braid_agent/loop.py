@@ -566,45 +566,50 @@ async def _stream_assistant_response(
     # 插进转录，按"最后一条"替换就会改错对象。
     partial_index: int | None = None
 
-    async for event in response:
-        match event:
-            case StartEvent():
-                context.messages.append(event.partial)
-                partial_index = len(context.messages) - 1
-                await _emit(emit, MessageStartEvent(message=_snapshot(event.partial)))
-            case (
-                TextStartEvent()
-                | TextDeltaEvent()
-                | TextEndEvent()
-                | ThinkingStartEvent()
-                | ThinkingDeltaEvent()
-                | ThinkingEndEvent()
-                | ToolCallStartEvent()
-                | ToolCallDeltaEvent()
-                | ToolCallEndEvent()
-            ):
-                # Provider 违约：没有 start 就发增量。忽略增量，让最终消息兜底，
-                # 而不是把半个消息塞进转录。
-                if partial_index is None:
-                    continue
-                context.messages[partial_index] = event.partial
-                await _emit(
-                    emit,
-                    MessageUpdateEvent(
-                        message=_snapshot(event.partial), assistant_message_event=event
-                    ),
-                )
-            case DoneEvent():
-                final = _with_thinking_level(event.message, config)
-                break
-            case ErrorEvent():
-                final = _with_thinking_level(event.error, config)
-                break
+    try:
+        async for event in response:
+            match event:
+                case StartEvent():
+                    context.messages.append(event.partial)
+                    partial_index = len(context.messages) - 1
+                    await _emit(emit, MessageStartEvent(message=_snapshot(event.partial)))
+                case (
+                    TextStartEvent()
+                    | TextDeltaEvent()
+                    | TextEndEvent()
+                    | ThinkingStartEvent()
+                    | ThinkingDeltaEvent()
+                    | ThinkingEndEvent()
+                    | ToolCallStartEvent()
+                    | ToolCallDeltaEvent()
+                    | ToolCallEndEvent()
+                ):
+                    # Provider 违约：没有 start 就发增量。忽略增量，让最终消息兜底，
+                    # 而不是把半个消息塞进转录。
+                    if partial_index is None:
+                        continue
+                    context.messages[partial_index] = event.partial
+                    await _emit(
+                        emit,
+                        MessageUpdateEvent(
+                            message=_snapshot(event.partial), assistant_message_event=event
+                        ),
+                    )
+                case DoneEvent():
+                    final = _with_thinking_level(event.message, config)
+                    break
+                case ErrorEvent():
+                    final = _with_thinking_level(event.error, config)
+                    break
 
-    if final is None:
-        # 流关闭却没有终态事件：Provider 违约。能拿到结果就用结果（有些实现只调
-        # `end(message)`），拿不到就让 `result()` 大声失败，由上层编码成失败消息。
-        final = _with_thinking_level(await response.result(), config)
+        if final is None:
+            # 流关闭却没有终态事件：Provider 违约。能拿到结果就用结果（有些实现只调
+            # `end(message)`），拿不到就让 `result()` 大声失败，由上层编码成失败消息。
+            final = _with_thinking_level(await response.result(), config)
+    finally:
+        # 消费者在这里结束（正常、异常、被取消三种都可能）。不关闭的话，还在跑的
+        # 生产者会继续把整个响应读完，事件堆在没人取的缓冲区里。
+        await response.aclose()
 
     if partial_index is not None:
         context.messages[partial_index] = final

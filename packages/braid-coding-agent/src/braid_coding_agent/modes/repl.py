@@ -141,7 +141,7 @@ from braid_coding_agent.session.rewind import (
     file_preview,
     parse_mode_flags,
 )
-from braid_coding_agent.session.status import ContextStatus
+from braid_coding_agent.session.status import ContextStatus, SessionTotals
 from braid_coding_agent.subagents.runtime import SubagentRuntime
 
 from .lifecycle import TerminationHandler, exit_code_for, exit_process, shutdown_session
@@ -1702,6 +1702,7 @@ class Repl:
                         f"缓存读 {totals.cache_read} · 缓存写 {totals.cache_write} · "
                         f"合计 {totals.total_tokens} tokens",
                     ),
+                    ("缓存命中", _cache_hit_line(totals)),
                     ("累计费用", f"${totals.cost_total:.4f}"),
                     ("工具", f"{status.tool_count} 个（{names}）"),
                     ("模式", _plan_mode_label(status)),
@@ -1724,6 +1725,7 @@ class Repl:
             f"缓存读 {totals.cache_read} · 缓存写 {totals.cache_write} · "
             f"合计 {totals.total_tokens} tokens"
         )
+        self._renderer.notice(f"缓存命中：{_cache_hit_line(totals)}")
         self._renderer.notice(f"累计费用：${totals.cost_total:.4f}")
         names = "、".join(status.tool_names) or "无"
         self._renderer.notice(f"工具：{status.tool_count} 个（{names}）")
@@ -2208,6 +2210,18 @@ class Repl:
         path = manager.get_session_file()
         where = path if path is not None else "内存（不落盘）"
         return f"会话：{where} · cwd {manager.get_cwd()}"
+
+
+def _cache_hit_line(totals: SessionTotals) -> str:
+    """缓存命中率那一行。分母是输入侧三类 token，输出不计入。
+
+    没有任何输入 token 时（还没发过请求）写"暂无"，而不是 0%——"一次都没读"与
+    "读了但全没命中"是两种不同的状态。
+    """
+    prompt = totals.input + totals.cache_read + totals.cache_write
+    if not prompt:
+        return "暂无（还没有产生输入 token）"
+    return f"{totals.cache_hit_rate:.1%}（读 {totals.cache_read} / 输入 {prompt} tokens）"
 
 
 def _context_lines(status: ContextStatus) -> list[str]:

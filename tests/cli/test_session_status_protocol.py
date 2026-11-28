@@ -49,8 +49,20 @@ def assert_shape(state: dict[str, Any]) -> None:
     assert {"usage", "context", "cost", "tools"}.issubset(state)
 
     usage = state["usage"]
-    assert set(usage) == {"input", "output", "cacheRead", "cacheWrite", "totalTokens"}
-    assert all(type(value) is int for value in usage.values())
+    assert set(usage) == {
+        "input",
+        "output",
+        "cacheRead",
+        "cacheWrite",
+        "cacheHitRate",
+        "totalTokens",
+    }
+    assert all(
+        type(usage[key]) is int
+        for key in ("input", "output", "cacheRead", "cacheWrite", "totalTokens")
+    )
+    # 派生值：0–1 的命中率，客户端不必自己按公式算一遍。
+    assert type(usage["cacheHitRate"]) is float
 
     context = state["context"]
     assert set(context) == {

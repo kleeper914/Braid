@@ -230,6 +230,16 @@ async def test_effort_rejects_unknown_level(workdir: Path) -> None:
     assert repl.session.thinking_level == "off"
 
 
+async def test_status_reports_the_cache_hit_rate(workdir: Path) -> None:
+    """缓存用量在 ``/status`` 里有一行：命中率 + 分子分母，别只剩两个绝对数字。"""
+    repl, out = build_repl(workdir, ["你好", "/status", "/quit"], ["你好，我在。"])
+
+    assert await repl.run() == 0
+    output = out.getvalue()
+    assert "缓存命中" in output
+    assert "读 0 / 输入" in output
+
+
 async def test_export_writes_transcript_to_markdown(workdir: Path) -> None:
     target = workdir / "对话.md"
     repl, out = build_repl(workdir, ["你好", f"/export {target}", "/quit"], ["你好，我在。"])

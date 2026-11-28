@@ -347,6 +347,20 @@ type Message = SystemMessage | UserMessage | AssistantMessage | ToolResultMessag
 
 # ------------------------------------------------------------------ 请求上下文
 
+#: 提示词缓存断点的位置。一个断点缓存"从请求开头到它所在位置"的全部内容，
+#: 所以三处按 ``tools`` → ``system`` → ``messages`` 的顺序是同一个前缀的三个截断点。
+#:
+#: - ``tools``：最后一个工具声明之后；
+#: - ``system``：系统提示词之后；
+#: - ``messages``：最后一条消息的最后一个内容块之后（每次请求都往后挪一格）。
+#:
+#: 只有需要显式标记的协议会用它（Anthropic 的 ``cache_control``）。OpenAI 兼容端点
+#: 由服务端自动命中前缀，这个字段被忽略。
+type CacheAnchor = Literal["tools", "system", "messages"]
+
+#: 全部断点位置，按请求里的先后排列。配置校验与文档都用这一份，不另抄一遍。
+CACHE_ANCHORS: tuple[CacheAnchor, ...] = ("tools", "system", "messages")
+
 
 @dataclass(slots=True)
 class TranscriptContext:
@@ -389,6 +403,9 @@ class StreamOptions:
     tool_choice: JsonValue = None
     #: OpenAI 风格的思考强度（``minimal``…``max``）。不支持的模型上 Provider 应忽略。
     reasoning_effort: str | None = None
+    #: 提示词缓存断点。``None`` 表示"用 Provider 配置的默认值"，``()`` 表示显式不要
+    #: 断点。标记位置见 :data:`CacheAnchor`；协议不需要显式标记时这个字段没有作用。
+    cache_breakpoints: tuple[CacheAnchor, ...] | None = None
 
 
 @dataclass(slots=True, kw_only=True)
@@ -559,8 +576,10 @@ type AssistantMessageEvent = (
 )
 
 __all__ = [
+    "CACHE_ANCHORS",
     "AssistantMessage",
     "AssistantMessageEvent",
+    "CacheAnchor",
     "ContentBlock",
     "Cost",
     "DoneEvent",

@@ -1,11 +1,12 @@
 """契约测试：事件流本身。
 
-四组断言，对应 :class:`braid_ai.event_stream.EventStream` 的四条硬要求：
+五组断言，对应 :class:`braid_ai.event_stream.EventStream` 的五条硬要求：
 
 1. **投递顺序**：缓冲 + 等待者两条路径合起来仍是一个 FIFO，且关闭后的事件被丢弃。
 2. **关闭语义**：``end()`` 唤醒**全部**等待者；``result()`` 在关闭前挂起、关闭后返回。
-3. **计时**：``duration_ms`` 只写在最终消息上，且只在"这个流看着它开始"时写。
-4. **协作式取消**：消费者被取消不能把流带坏，慢消费者不能丢事件。
+3. **消费者提前退出**：``aclose()`` 关掉流、叫醒等待者、丢掉缓冲，并停掉生产者。
+4. **计时**：``duration_ms`` 只写在最终消息上，且只在"这个流看着它开始"时写。
+5. **协作式取消**：消费者被取消不能把流带坏，慢消费者不能丢事件。
 
 时序相关的测试全部用 :class:`FakeClock`：拿真实时钟断言 ``>= 15`` 毫秒既慢又会在
 CI 上随机失败，而这里要固定的是**规则**，不是毫秒数。
@@ -14,6 +15,7 @@ CI 上随机失败，而这里要固定的是**规则**，不是毫秒数。
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 
 import pytest
 
@@ -25,6 +27,7 @@ from braid_ai import (
     EventStream,
     FakeClock,
     StreamEndedWithoutResult,
+    cancel_and_wait,
 )
 
 
@@ -224,7 +227,107 @@ async def test_cancelled_consumer_does_not_break_the_stream() -> None:
     assert await anext(stream) == 1
 
 
-# ------------------------------------------------------------------ 3. 计时规则
+# ------------------------------------------------------- 3. 消费者提前退出
+
+
+async def test_aclose_wakes_waiters_and_drops_the_buffered_events() -> None:
+    """消费者走了：挂起的等待者要收到哨兵，缓冲区里没人要的事件要丢掉。"""
+    stream = number_stream()
+    stream.push(1)
+    stream.push(2)
+    waiter = asyncio.create_task(anext(stream))
+    await asyncio.sleep(0)
+
+    await stream.aclose()
+
+    assert await asyncio.wait_for(waiter, timeout=0.1) == 1  # 先交付已排队的
+    assert stream.closed
+    with pytest.raises(StopAsyncIteration):
+        await anext(stream)
+    assert stream._events == deque()  # type: ignore[attr-defined]
+
+
+async def test_aclose_leaves_no_result_so_result_raises() -> None:
+    """关闭等于"这次请求没有结果"：``result()`` 大声失败，不永久挂起。"""
+    stream = number_stream()
+    pending = asyncio.create_task(stream.result())
+    await asyncio.sleep(0)
+
+    await stream.aclose()
+
+    with pytest.raises(StreamEndedWithoutResult):
+        await asyncio.wait_for(pending, timeout=0.1)
+
+
+async def test_aclose_calls_the_close_hook_once() -> None:
+    """关闭回调只触发一次：重复调用不重复取消生产者。"""
+    stream = number_stream()
+    calls: list[str] = []
+
+    async def hook() -> None:
+        calls.append("closed")
+
+    stream.set_close_hook(hook)
+
+    await stream.aclose()
+    await stream.aclose()
+
+    assert calls == ["closed"]
+
+
+async def test_aclose_after_a_terminal_event_does_not_disturb_the_producer() -> None:
+    """终态已到：生产者正在收尾（关连接、写日志），这时再取消会把收尾打断。"""
+    stream = number_stream()
+    calls: list[str] = []
+    stream.set_close_hook(lambda: _record(calls))
+    stream.push(3)
+
+    await stream.aclose()
+
+    assert calls == []
+
+
+async def _record(calls: list[str]) -> None:
+    calls.append("closed")
+
+
+async def test_close_with_cancels_the_producer_task() -> None:
+    """``close_with`` 把"关闭流"与"停止生产者任务"绑在一起。"""
+    stream = EventStream[int, None](lambda _event: False, lambda _event: None)
+    cancelled = asyncio.Event()
+
+    async def producer() -> None:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    task = asyncio.create_task(producer())
+    await asyncio.sleep(0)
+    stream.close_with(task)
+
+    await stream.aclose()
+
+    assert task.cancelled()
+    await asyncio.wait_for(cancelled.wait(), timeout=0.1)
+
+
+async def test_cancel_and_wait_returns_after_the_task_stops() -> None:
+    """等任务真的结束再返回：只 ``cancel()`` 不等，连接可能还没关。"""
+
+    async def slow() -> None:
+        await asyncio.sleep(30)
+
+    task = asyncio.create_task(slow())
+    await asyncio.sleep(0)
+
+    await asyncio.wait_for(cancel_and_wait(task), timeout=0.5)
+
+    assert task.cancelled()
+
+
+# ------------------------------------------------------------------ 4. 计时规则
 
 
 async def test_done_event_times_the_final_message() -> None:

@@ -230,6 +230,39 @@ def test_totals_fall_back_to_components_when_total_tokens_is_zero() -> None:
     assert totals.total_tokens == 13
 
 
+def test_cache_hit_rate_counts_only_the_input_side() -> None:
+    """命中率的分母是输入侧三类 token：输出再多也不该让缓存看起来更差。"""
+    totals = SessionTotals.from_entries(
+        [
+            SessionMessageEntry(
+                id="e1",
+                parent_id=None,
+                timestamp=iso_from_ms(T0),
+                message=_assistant(
+                    usage=Usage(input=30, output=1000, cache_read=60, cache_write=10)
+                ),
+            )
+        ]
+    )
+
+    assert totals.cache_hit_rate == pytest.approx(0.6)
+    assert usage_wire(totals)["cacheHitRate"] == 0.6
+
+
+def test_cache_hit_rate_is_zero_without_any_input_tokens() -> None:
+    assert SessionTotals().cache_hit_rate == 0.0
+    assert usage_wire(SessionTotals())["cacheHitRate"] == 0.0
+
+
+def test_cache_hit_rate_counts_cache_writes_as_input() -> None:
+    """写入缓存的那部分也是"这次按输入价付过的 token"，第一轮写入时命中率就是 0。"""
+    totals = SessionTotals(cache_write=100)
+    assert totals.cache_hit_rate == 0.0
+
+    mixed = SessionTotals(input=50, cache_read=50)
+    assert mixed.cache_hit_rate == pytest.approx(0.5)
+
+
 # ------------------------------------------------------------------ 状态快照
 
 
@@ -387,8 +420,20 @@ def test_status_wire_parts_have_stable_types() -> None:
 
     usage = parts["usage"]
     assert isinstance(usage, dict)
-    assert set(usage) == {"input", "output", "cacheRead", "cacheWrite", "totalTokens"}
-    assert all(isinstance(value, int) for value in usage.values())
+    assert set(usage) == {
+        "input",
+        "output",
+        "cacheRead",
+        "cacheWrite",
+        "cacheHitRate",
+        "totalTokens",
+    }
+    assert all(
+        isinstance(usage[key], int)
+        for key in ("input", "output", "cacheRead", "cacheWrite", "totalTokens")
+    )
+    # 派生值：0–1 的比例，客户端不必自己按公式算一遍。
+    assert isinstance(usage["cacheHitRate"], float)
 
     context = parts["context"]
     assert isinstance(context, dict)
@@ -446,6 +491,7 @@ def test_agent_settled_wire_carries_the_usage_snapshot() -> None:
             "output": 30,
             "cacheRead": 0,
             "cacheWrite": 0,
+            "cacheHitRate": 0.0,
             "totalTokens": 150,
         },
     }

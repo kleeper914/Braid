@@ -21,6 +21,11 @@ Provider 流拖住。
 **⑤ 终值通道与事件通道同时定稿。**
 Python 侧用 ``asyncio.Event`` 承担终值通道，因此**解析终值时必须一并置真**——
 ``_settled`` 的语义是"终值已定稿（有结果或确定没有结果）"，不是"迭代已关闭"。
+
+**⑥ 消费者提前退出要通知生产者。**
+``async for`` 里 ``break`` 不会关闭迭代器，生产者会继续把整个响应跑完，事件堆在
+缓冲区里没人取。:meth:`EventStream.aclose` 是这条路径的出口：关闭流并调用生产者
+登记的回调（通常是"取消后台任务"），HTTP 连接随之释放。
 """
 
 from __future__ import annotations
@@ -28,7 +33,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Final, cast
 
 from braid_ai.types import (
@@ -46,9 +51,21 @@ _END: Final[object] = object()
 class StreamEndedWithoutResult(RuntimeError):
     """流已关闭，但没有产生最终结果。
 
-    典型来源：生产者任务被外部取消、或调用方只调了 ``end()`` 忘了给结果。
-    这种情况下选择大声失败，而不是让 ``result()`` 永久挂起。
+    典型来源：生产者任务被外部取消、调用方只调了 ``end()`` 忘了给结果，或消费者
+    调了 :meth:`EventStream.aclose`。这种情况下选择大声失败，而不是让 ``result()``
+    永久挂起。
     """
+
+
+async def cancel_and_wait(task: asyncio.Task[object]) -> None:
+    """取消一个后台任务并等它真的结束。
+
+    只 ``cancel()`` 不等的话，``aclose()`` 返回时连接可能还没关；用 ``asyncio.wait``
+    而不是 ``await task``，是因为后者会把 ``CancelledError`` 抛给**当前**协程，
+    在"正被取消"的路径上会掩盖外层的取消。
+    """
+    task.cancel()
+    await asyncio.wait({task})
 
 
 class EventStream[T, R]:
@@ -66,6 +83,9 @@ class EventStream[T, R]:
 
     多个消费者会**分摊**事件（等待者队列里的下一个拿到下一个事件），不是广播。
     需要广播时应当由调用方各自订阅同一个生产者，而不是共享一个流。
+
+    消费者在 ``async for`` 里提前 ``break`` 时必须调 ``await stream.aclose()``：
+    ``break`` 不会关闭迭代器，生产者否则会继续把整个响应跑完。
     """
 
     def __init__(
@@ -78,6 +98,8 @@ class EventStream[T, R]:
         self._events: deque[T] = deque()
         self._waiters: deque[asyncio.Future[T | object]] = deque()
         self._done = False
+        self._closed = False
+        self._close_hook: Callable[[], Awaitable[None]] | None = None
         self._result: R | None = None
         self._has_result = False
         # 终值定稿的广播器：有结果或确定没有结果时置真，唤醒全部 result() 等待者。
@@ -88,7 +110,7 @@ class EventStream[T, R]:
 
     @property
     def closed(self) -> bool:
-        """是否已经关闭（``push`` 到终止事件或调用了 ``end()``）。"""
+        """是否已经关闭（``push`` 到终止事件、``end()`` 或 ``aclose()``）。"""
         return self._done
 
     def push(self, event: T) -> None:
@@ -118,6 +140,21 @@ class EventStream[T, R]:
         # 没有结果也要置真：否则挂起的 result() 会一直等到进程结束。
         self._settled.set()
         self._wake_waiters()
+
+    def set_close_hook(self, hook: Callable[[], Awaitable[None]] | None) -> None:
+        """登记"关闭流时通知生产者"的回调。
+
+        回调由 :meth:`aclose` 调用，只在生产**还没到终态**时触发：终态已到说明生产者
+        正在收尾（关连接、写日志），这时再取消它会把收尾打断。
+        """
+        self._close_hook = hook
+
+    def close_with(self, task: asyncio.Task[object]) -> None:
+        """把"关闭这个流"与"停止那个生产者任务"绑在一起。
+
+        生产者建流的顺序是"先有流，再有跑请求的任务"，所以两者只能事后绑定。
+        """
+        self.set_close_hook(lambda: cancel_and_wait(task))
 
     # ------------------------------------------------------------------ 消费侧
 
@@ -159,6 +196,30 @@ class EventStream[T, R]:
         if not self._has_result:
             raise StreamEndedWithoutResult("流已关闭但没有最终结果")
         return cast("R", self._result)
+
+    async def aclose(self) -> None:
+        """关闭流并通知生产者停止。消费者提前退出时必须调用。
+
+        做四件事，顺序有讲究：
+
+        1. 标记关闭，之后 ``push`` 变成空操作——晚到的事件不该再占用缓冲区；
+        2. 丢弃缓冲区里没人要的事件（消费者已经走了）；
+        3. 给挂起的等待者放哨兵、给 ``result()`` 定稿（无结果），否则它们会等到进程结束；
+        4. 生产还没到终态时调用生产者登记的回调（取消后台任务、释放连接）。
+
+        已到终态的流只做前两步：生产者正在收尾，这时取消它会把关连接打断。
+        幂等，重复调用不重复触发回调。
+        """
+        if self._closed:
+            return
+        self._closed = True
+        interrupted = not self._done
+        self._done = True
+        self._events.clear()
+        self._settled.set()
+        self._wake_waiters()
+        if interrupted and self._close_hook is not None:
+            await self._close_hook()
 
     # -------------------------------------------------------------------- 内部
 
@@ -246,4 +307,5 @@ __all__ = [
     "AssistantMessageEventStream",
     "EventStream",
     "StreamEndedWithoutResult",
+    "cancel_and_wait",
 ]

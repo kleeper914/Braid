@@ -1254,6 +1254,7 @@ class Tui:
             ("模型", f"`{model}`"),
             ("上下文", f"{status.percent:.1f}%"),
             ("费用", f"${status.totals.cost_total:.4f}"),
+            ("缓存命中", f"{status.totals.cache_hit_rate:.1%}"),
             ("工具调用", str(status.tool_count)),
             ("权限模式", self._permission_mode()),
             ("会话", f"`{session_dir}`"),

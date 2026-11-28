@@ -58,6 +58,16 @@ class SessionTotals:
     cost_cache_write: float = 0.0
     cost_total: float = 0.0
 
+    @property
+    def cache_hit_rate(self) -> float:
+        """缓存读在全部输入 token 里的占比。分母只含输入侧三类。
+
+        口径与 :attr:`SessionUsage.cache_hit_rate` 相同：缓存命中的意义是"这段前缀
+        不用按输入价再付一次"，输出 token 与它无关。
+        """
+        prompt = self.input + self.cache_read + self.cache_write
+        return self.cache_read / prompt if prompt else 0.0
+
     @classmethod
     def from_entries(cls, entries: Sequence[SessionEntry]) -> SessionTotals:
         """汇总会话树里全部计费条目。
@@ -144,12 +154,17 @@ class ContextStatus:
 
 
 def usage_wire(totals: SessionTotals) -> dict[str, JsonValue]:
-    """累计用量 → wire。字段名与 ``message_end.message.usage`` 的计数键一致。"""
+    """累计用量 → wire。字段名与 ``message_end.message.usage`` 的计数键一致。
+
+    ``cacheHitRate`` 是派生值（0–1），客户端不必自己按公式算一遍；口径见
+    :attr:`SessionTotals.cache_hit_rate`。
+    """
     return {
         "input": totals.input,
         "output": totals.output,
         "cacheRead": totals.cache_read,
         "cacheWrite": totals.cache_write,
+        "cacheHitRate": round(totals.cache_hit_rate, 4),
         "totalTokens": totals.total_tokens,
     }
 

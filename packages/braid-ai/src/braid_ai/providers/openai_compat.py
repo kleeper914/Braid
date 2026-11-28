@@ -62,7 +62,7 @@ from typing import Literal, cast
 
 import httpx
 
-from braid_ai.cancel import CancelToken
+from braid_ai.cancel import CancelToken, RequestAborted, iter_until_cancelled
 from braid_ai.event_stream import AssistantMessageEventStream
 from braid_ai.sse import iter_sse_payloads
 from braid_ai.streaming_json import ToolCallArgumentsStream
@@ -149,12 +149,13 @@ class ProviderError(RuntimeError):
         self.status = status
 
 
-class _Aborted(Exception):
+class _Aborted(RequestAborted):
     """内部信号：观察到取消。
 
-    用私有异常而不是 ``raise asyncio.CancelledError``：后者在语义上是"任务被外部取消"，
-    会跳过普通 ``except Exception``（它是 ``BaseException``），而这里的取消只是
-    "用户不想再要这次响应了"，属于一次可预期的终止，必须走"发 aborted 事件"的路径。
+    取消是"用户不想再要这次响应了"这类可预期的终止，必须走"发 aborted 事件"的路径，
+    不能用 ``asyncio.CancelledError``（那是 ``BaseException``，会跳过普通 ``except``）。
+    继承 :class:`braid_ai.cancel.RequestAborted` 是为了让"等待期间取消"（
+    ``iter_until_cancelled`` 抛出）与"检查点取消"落到同一个 ``except`` 分支上。
     """
 
 
@@ -316,6 +317,8 @@ class OpenAICompatProvider:
         task = loop.create_task(self._run(stream, model, context, options))
         self._background.add(task)
         task.add_done_callback(self._background.discard)
+        # 消费者提前退出时停掉请求，连接随之关闭（见 EventStream.aclose）。
+        stream.close_with(task)
         return stream
 
     def stream_simple(
@@ -352,7 +355,7 @@ class OpenAICompatProvider:
         )
         try:
             await self._pump(stream, output, model, context, options)
-        except _Aborted:
+        except RequestAborted:
             output.stop_reason = "aborted"
             output.error_message = "Request was aborted"
             stream.push(ErrorEvent(reason="aborted", error=output))
@@ -422,94 +425,100 @@ class OpenAICompatProvider:
         tool_calls = _ToolCallStreams()
         saw_finish_reason = False
 
-        async for payload in iter_sse_payloads(chunks):
-            if _cancelled(signal):
-                raise _Aborted
-            if payload.strip() == "[DONE]":
-                break
-            chunk = _decode_chunk(payload)
+        # 显式关闭：``break``（读到 ``[DONE]``）与异常退出都不会自动收尾这个生成器，
+        # 它内部的读取任务留在后台，稍后的异常会变成一条没人取的警告。
+        payloads = iter_until_cancelled(iter_sse_payloads(chunks), signal)
+        try:
+            async for payload in payloads:
+                if _cancelled(signal):
+                    raise _Aborted
+                if payload.strip() == "[DONE]":
+                    break
+                chunk = _decode_chunk(payload)
 
-            chunk_id = chunk.get("id")
-            if isinstance(chunk_id, str) and chunk_id and output.response_id is None:
-                output.response_id = chunk_id
-            chunk_model = chunk.get("model")
-            if (
-                isinstance(chunk_model, str)
-                and chunk_model
-                and chunk_model != model.id
-                and output.response_model is None
-            ):
-                output.response_model = chunk_model
+                chunk_id = chunk.get("id")
+                if isinstance(chunk_id, str) and chunk_id and output.response_id is None:
+                    output.response_id = chunk_id
+                chunk_model = chunk.get("model")
+                if (
+                    isinstance(chunk_model, str)
+                    and chunk_model
+                    and chunk_model != model.id
+                    and output.response_model is None
+                ):
+                    output.response_model = chunk_model
 
-            raw_usage = chunk.get("usage")
-            if isinstance(raw_usage, dict):
-                output.usage = _parse_usage(raw_usage, model)
+                raw_usage = chunk.get("usage")
+                if isinstance(raw_usage, dict):
+                    output.usage = _parse_usage(raw_usage, model)
 
-            choice = _first_choice(chunk)
-            if choice is None:
-                continue
-            # 少数服务（Moonshot 等）把 usage 放在 choice 里而不是 chunk 顶层。
-            choice_usage = choice.get("usage")
-            if not isinstance(raw_usage, dict) and isinstance(choice_usage, dict):
-                output.usage = _parse_usage(choice_usage, model)
+                choice = _first_choice(chunk)
+                if choice is None:
+                    continue
+                # 少数服务（Moonshot 等）把 usage 放在 choice 里而不是 chunk 顶层。
+                choice_usage = choice.get("usage")
+                if not isinstance(raw_usage, dict) and isinstance(choice_usage, dict):
+                    output.usage = _parse_usage(choice_usage, model)
 
-            finish_reason = choice.get("finish_reason")
-            if isinstance(finish_reason, str):
-                output.raw_stop_reason = finish_reason
-                stop_reason, error_message = _map_finish_reason(finish_reason)
-                output.stop_reason = stop_reason
-                if error_message is not None:
-                    output.error_message = error_message
-                saw_finish_reason = True
+                finish_reason = choice.get("finish_reason")
+                if isinstance(finish_reason, str):
+                    output.raw_stop_reason = finish_reason
+                    stop_reason, error_message = _map_finish_reason(finish_reason)
+                    output.stop_reason = stop_reason
+                    if error_message is not None:
+                        output.error_message = error_message
+                    saw_finish_reason = True
 
-            delta = choice.get("delta")
-            if not isinstance(delta, dict):
-                continue
+                delta = choice.get("delta")
+                if not isinstance(delta, dict):
+                    continue
 
-            reasoning = _first_reasoning(delta)
-            if reasoning is not None:
-                field_name, text = reasoning
-                if thinking_block is None:
-                    # 下标在创建时定格：块的顺序就是 content_index 的顺序，之后再有
-                    # 别的块插进来也不影响已发出的下标（交错的流里这是唯一的正确做法）。
-                    thinking_index = len(blocks)
-                    thinking_block = ThinkingContent(thinking_signature=field_name)
-                    blocks.append(thinking_block)
+                reasoning = _first_reasoning(delta)
+                if reasoning is not None:
+                    field_name, text = reasoning
+                    if thinking_block is None:
+                        # 下标在创建时定格：块的顺序就是 content_index 的顺序，之后再有
+                        # 别的块插进来也不影响已发出的下标（交错的流里这是唯一的正确做法）。
+                        thinking_index = len(blocks)
+                        thinking_block = ThinkingContent(thinking_signature=field_name)
+                        blocks.append(thinking_block)
+                        stream.push(
+                            ThinkingStartEvent(
+                                content_index=thinking_index, partial=copy.deepcopy(output)
+                            )
+                        )
+                    thinking_block.thinking += text
                     stream.push(
-                        ThinkingStartEvent(
-                            content_index=thinking_index, partial=copy.deepcopy(output)
+                        ThinkingDeltaEvent(
+                            content_index=cast("int", thinking_index),
+                            delta=text,
+                            partial=copy.deepcopy(output),
                         )
                     )
-                thinking_block.thinking += text
-                stream.push(
-                    ThinkingDeltaEvent(
-                        content_index=cast("int", thinking_index),
-                        delta=text,
-                        partial=copy.deepcopy(output),
-                    )
-                )
 
-            content = delta.get("content")
-            if isinstance(content, str) and content:
-                if text_block is None:
-                    text_index = len(blocks)
-                    text_block = TextContent()
-                    blocks.append(text_block)
+                content = delta.get("content")
+                if isinstance(content, str) and content:
+                    if text_block is None:
+                        text_index = len(blocks)
+                        text_block = TextContent()
+                        blocks.append(text_block)
+                        stream.push(
+                            TextStartEvent(content_index=text_index, partial=copy.deepcopy(output))
+                        )
+                    text_block.text += content
                     stream.push(
-                        TextStartEvent(content_index=text_index, partial=copy.deepcopy(output))
+                        TextDeltaEvent(
+                            content_index=cast("int", text_index),
+                            delta=content,
+                            partial=copy.deepcopy(output),
+                        )
                     )
-                text_block.text += content
-                stream.push(
-                    TextDeltaEvent(
-                        content_index=cast("int", text_index),
-                        delta=content,
-                        partial=copy.deepcopy(output),
-                    )
-                )
 
-            raw_calls = delta.get("tool_calls")
-            if isinstance(raw_calls, list):
-                self._consume_tool_calls(stream, output, raw_calls, tool_calls)
+                raw_calls = delta.get("tool_calls")
+                if isinstance(raw_calls, list):
+                    self._consume_tool_calls(stream, output, raw_calls, tool_calls)
+        finally:
+            await payloads.aclose()
 
         self._finish_blocks(stream, output, tool_calls)
 

@@ -14,11 +14,12 @@ from braid_ai.auth import (
     EnvAuthResolver,
     HasEnvKeys,
 )
-from braid_ai.cancel import CancelToken
+from braid_ai.cancel import CancelToken, RequestAborted, iter_until_cancelled
 from braid_ai.event_stream import (
     AssistantMessageEventStream,
     EventStream,
     StreamEndedWithoutResult,
+    cancel_and_wait,
 )
 from braid_ai.models import (
     EXTENDED_THINKING_LEVELS,
@@ -33,6 +34,13 @@ from braid_ai.overflow import (
     get_overflow_patterns,
     is_context_overflow,
     is_recoverable_length,
+)
+from braid_ai.providers.anthropic import (
+    AnthropicConfig,
+    AnthropicProvider,
+    build_anthropic_request,
+    convert_anthropic_messages,
+    convert_anthropic_tools,
 )
 from braid_ai.providers.faux import (
     FauxProvider,
@@ -84,8 +92,10 @@ from braid_ai.transcript import (
     to_tool_declaration,
 )
 from braid_ai.types import (
+    CACHE_ANCHORS,
     AssistantMessage,
     AssistantMessageEvent,
+    CacheAnchor,
     ContentBlock,
     Cost,
     DoneEvent,
@@ -135,12 +145,16 @@ from braid_ai.wire import (
 __version__: Final[str] = "0.1.0"
 
 __all__ = [
+    "CACHE_ANCHORS",
     "DEFAULT_MAX_AGENT_RETRY_DELAY_MS",
     "EXTENDED_THINKING_LEVELS",
+    "AnthropicConfig",
+    "AnthropicProvider",
     "AssistantMessage",
     "AssistantMessageEvent",
     "AssistantMessageEventStream",
     "AuthResolver",
+    "CacheAnchor",
     "CancelToken",
     "ChainedAuthResolver",
     "Clock",
@@ -173,6 +187,7 @@ __all__ = [
     "OpenAIResponsesProvider",
     "Provider",
     "ProviderError",
+    "RequestAborted",
     "RetryBackoffCancelled",
     "RetryCallbacks",
     "RetryPolicy",
@@ -210,11 +225,15 @@ __all__ = [
     "WireError",
     "__version__",
     "backoff_sleep",
+    "build_anthropic_request",
     "build_chat_completions_request",
     "build_responses_request",
+    "cancel_and_wait",
     "clamp_thinking_level",
     "collapse_system_messages",
     "content_text",
+    "convert_anthropic_messages",
+    "convert_anthropic_tools",
     "convert_messages",
     "convert_responses_input",
     "convert_responses_tools",
@@ -235,6 +254,7 @@ __all__ = [
     "is_recoverable_length",
     "is_retryable_assistant_error",
     "iter_sse_payloads",
+    "iter_until_cancelled",
     "json_text",
     "message_from_wire",
     "message_to_wire",

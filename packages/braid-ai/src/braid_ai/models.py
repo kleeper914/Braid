@@ -286,6 +286,9 @@ class Models:
         task = loop.create_task(self._forward(stream, model, context, options))
         self._background.add(task)
         task.add_done_callback(self._background.discard)
+        # 外层流被关闭时停掉转发任务；转发任务的 finally 再把内层流关掉，
+        # 这样"消费者走了"能一路传到 Provider 的 HTTP 连接。
+        stream.close_with(task)
         return stream
 
     def stream_simple(
@@ -375,7 +378,11 @@ class Models:
         内层流的终止事件（``done``/``error``）携带最终消息，转发完以它结束外层
         流——不依赖 ``inner.result()``：外层自己的 ``result()`` 语义由终止事件
         决定，两次写入是幂等的（``EventStream`` 已保证）。
+
+        ``finally`` 里关闭内层流：外层被 ``aclose()`` 时这个任务会被取消，
+        ``async for`` 随之中断，内层流不关的话生产者会继续跑完整个请求。
         """
+        inner: AssistantMessageEventStream | None = None
         try:
             provider = self._require_provider(model)
             _assert_input_supported(model, context)
@@ -405,6 +412,9 @@ class Models:
             error = _setup_error_message(model, exc, self._clock)
             stream.push(ErrorEvent(reason="error", error=error))
             stream.end(error)
+        finally:
+            if inner is not None:
+                await inner.aclose()
 
 
 def _apply_reasoning(model: Model, options: StreamOptions) -> StreamOptions:

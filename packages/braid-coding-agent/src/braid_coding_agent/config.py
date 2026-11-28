@@ -213,6 +213,8 @@ from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from braid_ai import (
+    AnthropicConfig,
+    AnthropicProvider,
     Model,
     ModelCost,
     Models,
@@ -222,7 +224,7 @@ from braid_ai import (
 )
 from braid_ai.auth import AuthResolver, EnvAuthResolver
 from braid_ai.models import EXTENDED_THINKING_LEVELS
-from braid_ai.types import JsonValue, ModelInput, ModelThinkingLevel
+from braid_ai.types import CACHE_ANCHORS, CacheAnchor, JsonValue, ModelInput, ModelThinkingLevel
 from braid_ai.utils.clock import Clock
 from braid_coding_agent.checkpoint import CheckpointSettings
 from braid_coding_agent.compaction.prepare import CompactionSettings
@@ -300,9 +302,13 @@ from braid_coding_agent.verify.settings import (
 
 # 全局配置文件名与项目配置目录由 :mod:`braid_coding_agent.config_files` 定义，
 # 它们与配置模板、版本迁移放在一起。
-#: 本仓库内置的两种 OpenAI 协议适配器。``Model.api`` 决定运行时走哪一个。
+#: 本仓库内置的三种协议适配器。``Model.api`` 决定运行时走哪一个。
 MODEL_API = "openai-completions"
 MODEL_API_RESPONSES = "openai-responses"
+MODEL_API_ANTHROPIC = "anthropic-messages"
+#: 默认缓存断点。只有需要显式标记的协议（Anthropic）读它，其余协议忽略。
+#: 三个位置覆盖"工具 + 系统提示词 + 到本轮为止的对话"，是增量缓存的自然形态。
+DEFAULT_CACHE_BREAKPOINTS: tuple[CacheAnchor, ...] = ("tools", "system", "messages")
 #: 内置条目的来源标签，出现在错误消息与 ``/models`` 里。
 BUILTIN_SOURCE = "内置默认值"
 #: 本机端点的主机名。写静态 ``api_key`` 时只认这三个。
@@ -341,13 +347,18 @@ ENV_VARS: tuple[str, ...] = (
 )
 
 type MaxTokensField = Literal["max_tokens", "max_completion_tokens"]
-type ModelApi = Literal["openai-completions", "openai-responses"]
+type ModelApi = Literal["openai-completions", "openai-responses", "anthropic-messages"]
 
 #: 字符串到协议字面量的查表。
 _MODEL_API_BY_NAME: Mapping[str, ModelApi] = {
     MODEL_API: MODEL_API,
     MODEL_API_RESPONSES: MODEL_API_RESPONSES,
+    MODEL_API_ANTHROPIC: MODEL_API_ANTHROPIC,
 }
+
+#: 缓存断点的合法位置，按"请求里出现的先后"排列。
+_ANCHORS: tuple[CacheAnchor, ...] = CACHE_ANCHORS
+_ANCHOR_BY_NAME: Mapping[str, CacheAnchor] = {anchor: anchor for anchor in _ANCHORS}
 
 #: 最大输出 token 的请求字段名。OpenAI 的新推理模型只认后一个。
 _MAX_TOKENS_FIELDS: tuple[MaxTokensField, ...] = ("max_tokens", "max_completion_tokens")
@@ -403,6 +414,7 @@ _PROVIDER_KEYS = frozenset(
         "discover",
         "discover_context_window",
         "discover_max_tokens",
+        "cache_breakpoints",
     }
 )
 _MODEL_KEYS = frozenset(
@@ -513,8 +525,10 @@ class ProviderEntry:
     api_key: str | None = None
     #: 静态密钥来自哪个文件。settings.json 的密钥允许用于远端端点。
     api_key_source: str | None = None
-    #: 这个 provider 的模型走哪一套 OpenAI 协议。
+    #: 这个 provider 的模型走哪一套协议。
     api: ModelApi = MODEL_API
+    #: 提示词缓存断点。只有 Anthropic 协议读它，其余协议忽略。
+    cache_breakpoints: tuple[CacheAnchor, ...] = DEFAULT_CACHE_BREAKPOINTS
     #: 是否允许 ``--refresh-models`` 拉这个端点的 ``GET /models``。
     discover: bool = False
     #: 端点只回 id 清单时用这两个数补齐（端点自己给了元数据就不看它们）。
@@ -638,6 +652,7 @@ class _ProviderDraft:
     api_key: str | None = None
     api_key_source: str | None = None
     api: ModelApi = MODEL_API
+    cache_breakpoints: tuple[CacheAnchor, ...] = DEFAULT_CACHE_BREAKPOINTS
     max_tokens_field: MaxTokensField = "max_tokens"
     discover: bool = False
     discover_context_window: int | None = None
@@ -856,6 +871,8 @@ def _merge_settings(
             raw["env_key"] = entry.env_key
         if entry.api_key is not None:
             raw["api_key"] = entry.api_key
+        if entry.cache_breakpoints is not None:
+            raw["cache_breakpoints"] = list(entry.cache_breakpoints)
         _merge_provider(entry.id, raw, where=where, providers=providers)
         draft = providers[entry.id]
         draft.api_key_source = SETTINGS_FILE_NAME if entry.api_key is not None else None
@@ -1752,6 +1769,10 @@ def _merge_provider(
         draft.max_tokens_field = _as_max_tokens_field(
             raw["max_tokens_field"], where=f"{spot}.max_tokens_field"
         )
+    if "cache_breakpoints" in raw:
+        draft.cache_breakpoints = _as_cache_breakpoints(
+            raw["cache_breakpoints"], where=f"{spot}.cache_breakpoints"
+        )
     if "discover" in raw:
         draft.discover = _as_bool(raw["discover"], where=f"{spot}.discover")
     if "discover_context_window" in raw:
@@ -2107,6 +2128,21 @@ def _as_max_tokens_field(value: JsonValue, *, where: str) -> MaxTokensField:
     return field_name
 
 
+def _as_cache_breakpoints(value: JsonValue, *, where: str) -> tuple[CacheAnchor, ...]:
+    """缓存断点清单。空数组表示"这次不要断点"，比默认值少几个位置就用几个。"""
+    if not isinstance(value, list):
+        raise ConfigError(f'{where}: 必须是数组，例如 ["tools", "system"]')
+    anchors: list[CacheAnchor] = []
+    for item in value:
+        anchor = _ANCHOR_BY_NAME.get(item) if isinstance(item, str) else None
+        if anchor is None:
+            raise ConfigError(f"{where}: 只支持 {'、'.join(_ANCHORS)}，收到 {item!r}")
+        if anchor in anchors:
+            raise ConfigError(f"{where}: {anchor} 重复了")
+        anchors.append(anchor)
+    return tuple(anchors)
+
+
 def _as_thinking_level(value: JsonValue, *, where: str) -> ModelThinkingLevel:
     level = _THINKING_LEVEL_BY_NAME.get(value) if isinstance(value, str) else None
     if level is None:
@@ -2292,6 +2328,11 @@ def _build_config(
         )
         if not provider_models:
             raise ConfigError(f'{where}: 至少要声明一个模型（[models."{provider_id}/<模型 id>"]）')
+        if draft.discover and draft.api == MODEL_API_ANTHROPIC:
+            raise ConfigError(
+                f"{where}.discover: 模型发现只接 OpenAI 的两种协议；"
+                f'anthropic-messages 的模型请写在 [models."{provider_id}/<模型 id>"] 里'
+            )
         entries.append(
             ProviderEntry(
                 id=provider_id,
@@ -2302,6 +2343,7 @@ def _build_config(
                 api_key=draft.api_key,
                 api_key_source=draft.api_key_source,
                 api=draft.api,
+                cache_breakpoints=draft.cache_breakpoints,
                 discover=draft.discover,
                 discover_context_window=draft.discover_context_window,
                 discover_max_tokens=draft.discover_max_tokens,
@@ -2441,20 +2483,29 @@ def is_local_endpoint(base_url: str) -> bool:
 def create_models(config: AgentConfig, *, clock: Clock, auth: AuthResolver | None = None) -> Models:
     """把目录变成运行时注册表：按 ``ProviderEntry.api`` 分派适配器。
 
-    ``openai-completions`` 打 ``/chat/completions``，``openai-responses`` 打 ``/responses``；
-    两者对外吐同一套事件，所以上层装配不需要知道端点说的是哪一种协议。``faux`` 不在这里：
-    它由 CLI 按 ``--script`` 注册，属于测试入口。``auth`` 缺省只读环境变量；产品装配传入
+    ``openai-completions`` 打 ``/chat/completions``，``openai-responses`` 打 ``/responses``，
+    ``anthropic-messages`` 打 ``/v1/messages``；三者对外吐同一套事件，所以上层装配不需要
+    知道端点说的是哪一种协议。``faux`` 不在这里：它由 CLI 按 ``--script`` 注册，属于测试
+    入口。``auth`` 缺省只读环境变量；产品装配传入
     :class:`~braid_coding_agent.credentials.Credentials` 的解析链，钥匙串与配置里的静态值
     才会参与。
     """
     models = Models(auth=auth if auth is not None else EnvAuthResolver(), clock=clock)
     for entry in config.providers:
-        connection = OpenAICompatConfig(
-            base_url=entry.base_url, max_tokens_field=entry.max_tokens_field
-        )
-        if entry.api == MODEL_API_RESPONSES:
-            provider: OpenAICompatProvider | OpenAIResponsesProvider = OpenAIResponsesProvider(
-                connection,
+        provider: OpenAICompatProvider | OpenAIResponsesProvider | AnthropicProvider
+        if entry.api == MODEL_API_ANTHROPIC:
+            provider = AnthropicProvider(
+                AnthropicConfig(base_url=entry.base_url, cache_breakpoints=entry.cache_breakpoints),
+                provider_id=entry.id,
+                env_keys=entry.credential_names or ("ANTHROPIC_API_KEY",),
+                models=entry.models,
+                clock=clock,
+            )
+        elif entry.api == MODEL_API_RESPONSES:
+            provider = OpenAIResponsesProvider(
+                OpenAICompatConfig(
+                    base_url=entry.base_url, max_tokens_field=entry.max_tokens_field
+                ),
                 provider_id=entry.id,
                 env_keys=entry.credential_names,
                 models=entry.models,
@@ -2462,7 +2513,9 @@ def create_models(config: AgentConfig, *, clock: Clock, auth: AuthResolver | Non
             )
         else:
             provider = OpenAICompatProvider(
-                connection,
+                OpenAICompatConfig(
+                    base_url=entry.base_url, max_tokens_field=entry.max_tokens_field
+                ),
                 provider_id=entry.id,
                 env_keys=entry.credential_names,
                 models=entry.models,
@@ -2475,6 +2528,7 @@ def create_models(config: AgentConfig, *, clock: Clock, auth: AuthResolver | Non
 __all__ = [
     "BUILTIN_SOURCE",
     "CONFIG_FILE_NAME",
+    "DEFAULT_CACHE_BREAKPOINTS",
     "DEFAULT_RETRY_BASE_DELAY_MS",
     "DEFAULT_RETRY_ENABLED",
     "DEFAULT_RETRY_MAX_AGENT_DELAY_MS",
@@ -2482,6 +2536,7 @@ __all__ = [
     "ENV_VARS",
     "LOCAL_ENDPOINT_HOSTS",
     "MODEL_API",
+    "MODEL_API_ANTHROPIC",
     "MODEL_API_RESPONSES",
     "PROJECT_CONFIG_DIR",
     "SETTINGS_FILE_NAME",

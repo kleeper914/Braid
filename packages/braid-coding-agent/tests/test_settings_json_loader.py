@@ -237,12 +237,51 @@ def test_unknown_api_is_rejected(tmp_path: Path) -> None:
           "base_url": "https://gateway.example.com/v1",
           "apikey": "sk-flat",
           "model": "flash-1",
-          "api": "anthropic-messages"
+          "api": "gemini-generate"
         }
         """,
     )
 
-    with pytest.raises(ConfigError, match="openai-responses"):
+    with pytest.raises(ConfigError, match="anthropic-messages"):
+        load(tmp_path)
+
+
+def test_anthropic_messages_api_is_accepted(tmp_path: Path) -> None:
+    write_settings(
+        tmp_path,
+        """
+        {
+          "base_url": "https://api.anthropic.com",
+          "apikey": "sk-ant",
+          "model": "claude-sonnet-4-6",
+          "api": "anthropic-messages",
+          "cache_breakpoints": ["system", "messages"]
+        }
+        """,
+    )
+    config = load(tmp_path)
+
+    entry = config.provider("custom")
+    assert entry is not None
+    assert entry.api == "anthropic-messages"
+    assert entry.cache_breakpoints == ("system", "messages")
+
+
+def test_unknown_cache_anchor_in_settings_is_rejected(tmp_path: Path) -> None:
+    write_settings(
+        tmp_path,
+        """
+        {
+          "base_url": "https://api.anthropic.com",
+          "apikey": "sk-ant",
+          "model": "claude-sonnet-4-6",
+          "api": "anthropic-messages",
+          "cache_breakpoints": "system"
+        }
+        """,
+    )
+
+    with pytest.raises(ConfigError, match="cache_breakpoints"):
         load(tmp_path)
 
 

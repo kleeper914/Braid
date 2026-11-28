@@ -170,6 +170,17 @@ class SessionUsage:
     total_tokens: int = 0
     cost: Cost = field(default_factory=Cost)
 
+    @property
+    def cache_hit_rate(self) -> float:
+        """缓存读在全部输入 token 里的占比。
+
+        分母是"要付输入价的部分"：新读的输入、从缓存读的、写进缓存的。三者是一份
+        请求前缀的三种归宿，命中率才有意义；把输出算进来会让长回答的会话看起来缓存
+        更差。
+        """
+        prompt = self.input + self.cache_read + self.cache_write
+        return self.cache_read / prompt if prompt else 0.0
+
     def add(self, usage: Usage) -> None:
         """累加一条助手消息的用量。"""
         self.input += usage.input

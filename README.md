@@ -8,14 +8,15 @@
 
 | 能力 | 说明 |
 |---|---|
-| 流式对话 | OpenAI 兼容端点（DeepSeek / OpenAI / Qwen / Moonshot / vLLM 等）的 SSE 流式响应，text / thinking / toolCall 三类内容统一事件协议 |
+| 流式对话 | 三套协议统一成一套事件：OpenAI 兼容端点（DeepSeek / OpenAI / Qwen / Moonshot / vLLM 等）的 `/chat/completions`、OpenAI `/responses`、Anthropic `/v1/messages`；text / thinking / toolCall 三类内容走同一条流，思考签名原样回传 |
+| 提示词缓存 | 前缀稳定（补丁以追加消息进转录），OpenAI 兼容端点由服务端自动命中；Anthropic 用 `cache_breakpoints` 在工具、系统提示词与最后一条消息上放 `cache_control`，一次性请求（摘要、`braid init` 草稿）显式关断点；`/status` 显示缓存读/写与命中率 |
 | 工具闭环 | 助手发起工具调用 → 参数校验 → 执行（可并发）→ 结果消息回传 → 下一回合；失败一律变 `is_error` 结果，不把异常抛穿循环 |
 | 内建编码工具 | `read` / `write` / `edit`（diff/patch）/ `bash`（进程组）/ `grep` / `find` / `ls`，遵守 `.gitignore`，同路径修改串行；`edit` 严格按 UTF-8 解码、可传 `encoding` 改写 GBK 等文件，非 UTF-8 与含 NUL 的文件拒绝写入；大输出的完整内容按会话落盘（每会话留 20 个、7 天后清扫） |
 | 计划与提问 | `update_plan` 把多步骤任务变成步骤表（存会话树、活过压缩、不占模型上下文），`plan_update` 事件驱动界面进度；`/plan` 进入会话级规划模式（只读探索 → `submit_plan` 提交计划 → 用户批准后开始实施），状态写会话树、`plan_mode` 事件驱动界面；`question` 在歧义处向用户发起结构化提问（选项 / 多选 / 补充文本），取消按 `is_error` 收尾并提示模型采用默认假设 |
 | 有状态 Agent | 长期持有转录，支持 `steer`（运行中插入）、`follow_up`（停下接着跑）、`abort`、订阅事件 |
 | 会话树 | 追加式 JSONL 树：分支、fork/clone、context_edit、跨版本迁移、按路径恢复；每个会话文件由 `<文件>.lock` 独占锁保护，第二个写入者直接报错 |
 | 上下文压缩 | token 预算、安全切点（不落 toolResult）、LLM 摘要、压缩后重建转录 |
-| 状态呈现 | `/status` 与 `/context` 给出上下文占用、压缩触发线、剩余空间、累计用量与费用；TTY 状态行、`get_state` 四组字段、`agent_settled.usage`、接近阈值时的 `context_warning` 事件 |
+| 状态呈现 | `/status` 与 `/context` 给出上下文占用、压缩触发线、剩余空间、累计用量、费用与缓存命中率；TTY 状态行、`get_state` 四组字段、`agent_settled.usage`、接近阈值时的 `context_warning` 事件 |
 | 失败恢复 | CLI 默认对瞬时错误自动退避重试（3 次、2 秒起、60 秒封顶），`--no-retry` / `--max-retries N` 与 `[retry]` 配置可调整；配额、账单与认证错误快速失败，上下文溢出自动触发压缩 |
 | 长任务护栏 | 回合上限（默认 200）、请求预算、连续相同工具调用拦截；三者都发 `loop_guard_triggered` 说明卡在哪一步 |
 | 完成证据 | 改了文件却没跑验证命令时追问模型一次；最终回答随 `completion_evidence` 事件标记「未验证」 |
@@ -375,7 +376,7 @@ flowchart LR
 
 | 包 | 职责 | 依赖 |
 |---|---|---|
-| `braid-ai` | 模型边界：消息协议与 wire 映射、事件流、faux / OpenAI 兼容 Provider、模型注册与凭证解析链、重试与溢出分类、工具参数校验 | 无内部依赖 |
+| `braid-ai` | 模型边界：消息协议与 wire 映射、事件流（含消费者退出时的关闭）、faux / OpenAI 兼容 / OpenAI Responses / Anthropic Messages 四个 Provider、模型注册与凭证解析链、重试与溢出分类、工具参数校验 | 无内部依赖 |
 | `braid-agent` | Agent 内核：回合状态机、工具闭环（预检 / 并发 / 钩子）、有状态 Agent（订阅、steer / follow_up / abort / wait_for_idle） | braid-ai |
 | `braid-coding-agent` | 产品组装：JSONL 会话树、七个编码工具、两个网络工具、`lsp` / `verify` / `format`、系统提示词分节、AgentSession、命令行四模式、上下文压缩、扩展运行时、MCP 接入 | braid-ai, braid-agent, braid-mcp |
 | `braid-mcp` | MCP 客户端：JSON-RPC 2.0、握手、工具发现与调用、stdio 与 Streamable HTTP 传输、OAuth 令牌链、结果到 LLM 内容块的映射 | braid-ai |

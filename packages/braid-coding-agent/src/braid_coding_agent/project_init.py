@@ -270,7 +270,8 @@ async def request_rules_draft(
             UserMessage(timestamp=now, content=[TextContent(text=instruction)]),
         ]
     )
-    options = SimpleStreamOptions(signal=signal, max_tokens=INIT_MAX_TOKENS)
+    # 一次性请求：不留下缓存断点，否则要按缓存写的价格多付一次。
+    options = SimpleStreamOptions(signal=signal, max_tokens=INIT_MAX_TOKENS, cache_breakpoints=())
     response: AssistantMessage = await stream_fn(model, context, options).result()
     if response.stop_reason == "error":
         raise InitError(f"规则草稿请求失败：{response.error_message or '未知错误'}")

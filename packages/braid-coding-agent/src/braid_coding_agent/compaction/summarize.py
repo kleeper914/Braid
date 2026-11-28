@@ -218,8 +218,14 @@ def _summarization_options(
     thinking_level: str | None,
 ) -> SimpleStreamOptions:
     """摘要请求的选项。不设 ``max_tokens``：摘要用模型自己的输出上限，
-    设小了摘要会被截成废品。"""
-    options = SimpleStreamOptions(signal=signal, api_key=api_key, headers=headers)
+    设小了摘要会被截成废品。
+
+    ``cache_breakpoints=()`` 关掉提示词缓存断点：这是一次性请求，写进缓存只会多付
+    一笔缓存写费用，而它写的那段前缀（系统提示词 + 单条摘要指令）以后不会再被读到。
+    """
+    options = SimpleStreamOptions(
+        signal=signal, api_key=api_key, headers=headers, cache_breakpoints=()
+    )
     if model.reasoning and thinking_level and thinking_level != "off":
         options.reasoning = thinking_level  # type: ignore[assignment]
     return options

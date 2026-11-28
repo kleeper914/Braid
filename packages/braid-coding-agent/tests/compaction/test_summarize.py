@@ -197,6 +197,19 @@ async def test_summary_request_carries_conversation_previous_summary_and_focus()
     assert "Use this EXACT format" in body  # 重复压缩走更新版提示词
 
 
+async def test_summarization_request_leaves_no_cache_breakpoints() -> None:
+    """一次性请求关掉缓存断点：写进缓存要按写的价格多付一次，而那段前缀不再被读。"""
+    fake = FakeModel(responses=[faux_message("## Goal\n继续压缩")])
+    await generate_summary_with_usage(
+        [UserMessage(timestamp=0, content="第一问"), faux_message("第一答")],
+        model_stub(),
+        stream_fn=fake.stream_fn,  # type: ignore[arg-type]
+        clock=CLOCK,
+    )
+
+    assert fake.calls[0].options.cache_breakpoints == ()
+
+
 async def test_summary_of_a_tool_calling_response_is_rejected() -> None:
     fake = FakeModel(
         responses=[

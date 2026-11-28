@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from braid_ai import FakeClock
+from braid_ai import AnthropicProvider, FakeClock
 from braid_ai.providers.openai_compat import OpenAICompatProvider
 from braid_coding_agent.config import (
     BUILTIN_SOURCE,
@@ -465,6 +465,134 @@ def test_builtin_deepseek_is_discoverable_but_openai_is_not(tmp_path: Path) -> N
 
     assert provider_of(config, "deepseek").discover is True
     assert provider_of(config, "openai").discover is False
+
+
+def test_anthropic_provider_is_registered_with_its_adapter(tmp_path: Path) -> None:
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        """
+        [providers.claude]
+        base_url = "https://api.anthropic.com"
+        api = "anthropic-messages"
+        env_key = "CLAUDE_KEY"
+
+        [models."claude/claude-sonnet-4-6"]
+        context_window = 200000
+        max_tokens = 8192
+        reasoning = true
+        """,
+    )
+    config = load(tmp_path)
+
+    entry = provider_of(config, "claude")
+    assert entry.api == "anthropic-messages"
+    assert [model.api for model in entry.models] == ["anthropic-messages"]
+
+    models = create_models(config, clock=FakeClock(now=1_760_000_000_000, monotonic=0))
+    provider = models.get_provider("claude")
+    assert isinstance(provider, AnthropicProvider)
+    assert provider.env_keys == ("CLAUDE_KEY",)
+    # 默认断点跟着配置走进适配器，不需要再写一行配置就能命中缓存。
+    assert provider.config.cache_breakpoints == ("tools", "system", "messages")
+
+
+def test_cache_breakpoints_are_read_from_the_provider_block(tmp_path: Path) -> None:
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        """
+        [providers.claude]
+        base_url = "https://api.anthropic.com"
+        api = "anthropic-messages"
+        cache_breakpoints = ["system", "messages"]
+
+        [models."claude/claude-sonnet-4-6"]
+        context_window = 200000
+        max_tokens = 8192
+        """,
+    )
+    config = load(tmp_path)
+
+    assert provider_of(config, "claude").cache_breakpoints == ("system", "messages")
+
+    models = create_models(config, clock=FakeClock(now=1_760_000_000_000, monotonic=0))
+    provider = models.get_provider("claude")
+    assert isinstance(provider, AnthropicProvider)
+    assert provider.config.cache_breakpoints == ("system", "messages")
+
+
+def test_disabled_cache_breakpoints_are_kept_as_an_empty_tuple(tmp_path: Path) -> None:
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        """
+        [providers.claude]
+        base_url = "https://api.anthropic.com"
+        api = "anthropic-messages"
+        cache_breakpoints = []
+
+        [models."claude/claude-sonnet-4-6"]
+        context_window = 200000
+        max_tokens = 8192
+        """,
+    )
+
+    assert provider_of(load(tmp_path), "claude").cache_breakpoints == ()
+
+
+def test_unknown_cache_anchor_is_rejected(tmp_path: Path) -> None:
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        """
+        [providers.claude]
+        base_url = "https://api.anthropic.com"
+        api = "anthropic-messages"
+        cache_breakpoints = ["history"]
+
+        [models."claude/claude-sonnet-4-6"]
+        context_window = 200000
+        max_tokens = 8192
+        """,
+    )
+
+    with pytest.raises(ConfigError, match="cache_breakpoints"):
+        load(tmp_path)
+
+
+def test_unknown_api_is_rejected(tmp_path: Path) -> None:
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        """
+        [providers.custom]
+        base_url = "https://example.test/v1"
+        api = "gemini-generate"
+
+        [models."custom/one"]
+        context_window = 8000
+        max_tokens = 1000
+        """,
+    )
+
+    with pytest.raises(ConfigError, match="api"):
+        load(tmp_path)
+
+
+def test_anthropic_provider_cannot_discover_models(tmp_path: Path) -> None:
+    """发现那条路只认 OpenAI 的模型清单；写错了要在配置期报出来。"""
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        """
+        [providers.claude]
+        base_url = "https://api.anthropic.com"
+        api = "anthropic-messages"
+        discover = true
+
+        [models."claude/claude-sonnet-4-6"]
+        context_window = 200000
+        max_tokens = 8192
+        """,
+    )
+
+    with pytest.raises(ConfigError, match="discover"):
+        load(tmp_path)
 
 
 def test_provider_without_base_url_is_rejected(tmp_path: Path) -> None:

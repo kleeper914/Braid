@@ -28,7 +28,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from braid_ai.types import JsonValue
+from braid_ai.types import CACHE_ANCHORS, CacheAnchor, JsonValue
 
 #: 文件名。位置是 ``agent_dir / SETTINGS_FILE_NAME``（默认 ``~/.braid/settings.json``）。
 SETTINGS_FILE_NAME = "settings.json"
@@ -38,8 +38,8 @@ CUSTOM_PROVIDER_ID = "custom"
 DEFAULT_CONTEXT_WINDOW = 128_000
 DEFAULT_MAX_TOKENS = 16_384
 
-#: 这一阶段只支持两种 OpenAI 协议。Anthropic 后续再加，先写错会被明确拒绝。
-SUPPORTED_APIS = ("openai-completions", "openai-responses")
+#: 三种协议。``anthropic-messages`` 打 ``/v1/messages``，缓存断点与思考预算的字段都不一样。
+SUPPORTED_APIS = ("openai-completions", "openai-responses", "anthropic-messages")
 MAX_TOKENS_FIELDS = ("max_tokens", "max_completion_tokens")
 
 _TOP_LEVEL_KEYS = frozenset(
@@ -54,6 +54,7 @@ _TOP_LEVEL_KEYS = frozenset(
         "context_window",
         "max_tokens",
         "max_tokens_field",
+        "cache_breakpoints",
         "providers",
         "default_model",
         "default_thinking",
@@ -69,6 +70,7 @@ _PROVIDER_KEYS = frozenset(
         "context_window",
         "max_tokens",
         "max_tokens_field",
+        "cache_breakpoints",
     }
 )
 _FLAT_KEYS = _PROVIDER_KEYS - {"models"} | {"model"}
@@ -91,6 +93,8 @@ class SettingsProvider:
     context_window: int
     max_tokens: int
     models: tuple[str, ...]
+    #: 没写时为 ``None``，表示"用配置层的默认断点"；空数组表示明确不要断点。
+    cache_breakpoints: tuple[CacheAnchor, ...] | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -210,6 +214,11 @@ def _parse_provider(
     max_tokens = DEFAULT_MAX_TOKENS
     if "max_tokens" in raw:
         max_tokens = _positive_int(raw["max_tokens"], f"{where}.max_tokens")
+    cache_breakpoints = None
+    if "cache_breakpoints" in raw:
+        cache_breakpoints = _cache_breakpoints(
+            raw["cache_breakpoints"], f"{where}.cache_breakpoints"
+        )
 
     if flat:
         if "model" in raw and "models" in raw:
@@ -231,7 +240,23 @@ def _parse_provider(
         context_window=context_window,
         max_tokens=max_tokens,
         models=model_ids,
+        cache_breakpoints=cache_breakpoints,
     )
+
+
+def _cache_breakpoints(value: JsonValue, where: str) -> tuple[CacheAnchor, ...]:
+    """断点清单。空数组是"这次不要断点"，与"没写这一项"是两种意思。"""
+    if not isinstance(value, list):
+        raise SettingsError(f'{where}: 必须是数组，例如 ["tools", "system"]')
+    anchors: list[CacheAnchor] = []
+    for item in value:
+        if not isinstance(item, str) or item not in CACHE_ANCHORS:
+            raise SettingsError(f"{where}: 只支持 {'、'.join(CACHE_ANCHORS)}，收到 {item!r}")
+        anchor: CacheAnchor = item
+        if anchor in anchors:
+            raise SettingsError(f"{where}: {anchor} 重复了")
+        anchors.append(anchor)
+    return tuple(anchors)
 
 
 def _model_list(value: JsonValue | None, where: str) -> tuple[str, ...]:

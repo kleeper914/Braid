@@ -25,7 +25,7 @@ from typing import cast
 
 import httpx
 
-from braid_ai.cancel import CancelToken
+from braid_ai.cancel import CancelToken, iter_until_cancelled
 from braid_ai.event_stream import AssistantMessageEventStream
 from braid_ai.providers.openai_compat import (
     DEFAULT_TIMEOUT,
@@ -135,153 +135,160 @@ class OpenAIResponsesProvider(OpenAICompatProvider):
         completed = False
         hit_output_limit = False
 
-        async for payload in iter_sse_payloads(chunks):
-            if cancelled(signal):
-                raise Aborted
-            frame = decode_chunk(payload)
-            event_type = frame.get("type")
-            if not isinstance(event_type, str):
-                continue
+        # 显式关闭：异常退出不会自动收尾这个生成器，它内部的读取任务留在后台。
+        payloads = iter_until_cancelled(iter_sse_payloads(chunks), signal)
+        try:
+            async for payload in payloads:
+                if cancelled(signal):
+                    raise Aborted
+                frame = decode_chunk(payload)
+                event_type = frame.get("type")
+                if not isinstance(event_type, str):
+                    continue
 
-            if event_type == "response.created" or event_type == "response.in_progress":
-                response = frame.get("response")
-                if isinstance(response, dict):
-                    response_id = response.get("id")
-                    if isinstance(response_id, str) and response_id:
-                        output.response_id = response_id
-                    response_model = response.get("model")
-                    if isinstance(response_model, str) and response_model:
-                        output.response_model = response_model
-                continue
+                if event_type == "response.created" or event_type == "response.in_progress":
+                    response = frame.get("response")
+                    if isinstance(response, dict):
+                        response_id = response.get("id")
+                        if isinstance(response_id, str) and response_id:
+                            output.response_id = response_id
+                        response_model = response.get("model")
+                        if isinstance(response_model, str) and response_model:
+                            output.response_model = response_model
+                    continue
 
-            if event_type == "response.output_item.added":
-                item = frame.get("item")
-                if isinstance(item, dict):
-                    item_type = item.get("type")
-                    if item_type == "function_call":
-                        created = _open_tool_call(item, by_item_id)
-                        created.content_index = len(blocks)
-                        blocks.append(created.block)
-                        tool_calls.register(created, index=None, call_id=created.block.id)
+                if event_type == "response.output_item.added":
+                    item = frame.get("item")
+                    if isinstance(item, dict):
+                        item_type = item.get("type")
+                        if item_type == "function_call":
+                            created = _open_tool_call(item, by_item_id)
+                            created.content_index = len(blocks)
+                            blocks.append(created.block)
+                            tool_calls.register(created, index=None, call_id=created.block.id)
+                            stream.push(
+                                ToolCallStartEvent(
+                                    content_index=created.content_index,
+                                    partial=copy.deepcopy(output),
+                                )
+                            )
+                        elif item_type == "reasoning" and thinking_block is None:
+                            thinking_index = len(blocks)
+                            thinking_block = ThinkingContent(thinking_signature="responses")
+                            blocks.append(thinking_block)
+                            stream.push(
+                                ThinkingStartEvent(
+                                    content_index=thinking_index, partial=copy.deepcopy(output)
+                                )
+                            )
+                    continue
+
+                if event_type == "response.reasoning_summary_text.delta":
+                    delta = frame.get("delta")
+                    if isinstance(delta, str) and delta:
+                        if thinking_block is None:
+                            thinking_index = len(blocks)
+                            thinking_block = ThinkingContent(thinking_signature="responses")
+                            blocks.append(thinking_block)
+                            stream.push(
+                                ThinkingStartEvent(
+                                    content_index=thinking_index, partial=copy.deepcopy(output)
+                                )
+                            )
+                        thinking_block.thinking += delta
                         stream.push(
-                            ToolCallStartEvent(
-                                content_index=created.content_index,
+                            ThinkingDeltaEvent(
+                                content_index=cast("int", thinking_index),
+                                delta=delta,
                                 partial=copy.deepcopy(output),
                             )
                         )
-                    elif item_type == "reasoning" and thinking_block is None:
-                        thinking_index = len(blocks)
-                        thinking_block = ThinkingContent(thinking_signature="responses")
-                        blocks.append(thinking_block)
-                        stream.push(
-                            ThinkingStartEvent(
-                                content_index=thinking_index, partial=copy.deepcopy(output)
-                            )
-                        )
-                continue
-
-            if event_type == "response.reasoning_summary_text.delta":
-                delta = frame.get("delta")
-                if isinstance(delta, str) and delta:
-                    if thinking_block is None:
-                        thinking_index = len(blocks)
-                        thinking_block = ThinkingContent(thinking_signature="responses")
-                        blocks.append(thinking_block)
-                        stream.push(
-                            ThinkingStartEvent(
-                                content_index=thinking_index, partial=copy.deepcopy(output)
-                            )
-                        )
-                    thinking_block.thinking += delta
-                    stream.push(
-                        ThinkingDeltaEvent(
-                            content_index=cast("int", thinking_index),
-                            delta=delta,
-                            partial=copy.deepcopy(output),
-                        )
-                    )
-                continue
-
-            if event_type == "response.output_text.delta":
-                delta = frame.get("delta")
-                if isinstance(delta, str) and delta:
-                    if text_block is None:
-                        text_index = len(blocks)
-                        text_block = TextContent()
-                        blocks.append(text_block)
-                        stream.push(
-                            TextStartEvent(content_index=text_index, partial=copy.deepcopy(output))
-                        )
-                    text_block.text += delta
-                    stream.push(
-                        TextDeltaEvent(
-                            content_index=cast("int", text_index),
-                            delta=delta,
-                            partial=copy.deepcopy(output),
-                        )
-                    )
-                continue
-
-            if event_type == "response.output_text.done":
-                text = frame.get("text")
-                if isinstance(text, str) and text_block is not None:
-                    text_block.text = text
-                continue
-
-            if event_type == "response.function_call_arguments.delta":
-                item_id = frame.get("item_id")
-                delta = frame.get("delta")
-                state = by_item_id.get(item_id) if isinstance(item_id, str) else None
-                if state is not None and isinstance(delta, str):
-                    state.block.arguments = state.arguments.append(delta)
-                    stream.push(
-                        ToolCallDeltaEvent(
-                            content_index=state.content_index,
-                            delta=delta,
-                            partial=copy.deepcopy(output),
-                        )
-                    )
-                continue
-
-            if event_type == "response.output_item.done":
-                item = frame.get("item")
-                if isinstance(item, dict) and item.get("type") == "function_call":
-                    item_id = item.get("id")
-                    state = by_item_id.get(item_id) if isinstance(item_id, str) else None
-                    if state is not None:
-                        raw_arguments = item.get("arguments")
-                        if isinstance(raw_arguments, str) and not state.arguments.text:
-                            # 有的端点不发逐字 delta，只在 item.done 里给完整参数。
-                            state.arguments.append(raw_arguments)
-                continue
-
-            if event_type == "response.completed" or event_type == "response.incomplete":
-                response = frame.get("response")
-                if not isinstance(response, dict):
                     continue
-                response_id = response.get("id")
-                if isinstance(response_id, str) and response_id:
-                    output.response_id = response_id
-                raw_usage = response.get("usage")
-                if isinstance(raw_usage, dict):
-                    output.usage = _parse_responses_usage(raw_usage, model)
-                status = response.get("status")
-                if status == "incomplete" or event_type == "response.incomplete":
-                    # 截断不等于失败。``max_output_tokens`` 是"输出预算用完了"，
-                    # 会话层按 ``length`` 决定要不要让模型接着说完。
-                    truncated_reason = _incomplete_reason(response)
-                    if truncated_reason != "max_output_tokens":
-                        raise ProviderError(f"Responses API incomplete: {truncated_reason}")
-                    completed = True
-                    hit_output_limit = True
-                elif status == "completed":
-                    completed = True
-                else:
-                    raise ProviderError(f"Responses API status: {status}")
-                continue
 
-            if event_type in ("response.failed", "response.error", "error"):
-                raise ProviderError(_error_message(frame))
+                if event_type == "response.output_text.delta":
+                    delta = frame.get("delta")
+                    if isinstance(delta, str) and delta:
+                        if text_block is None:
+                            text_index = len(blocks)
+                            text_block = TextContent()
+                            blocks.append(text_block)
+                            stream.push(
+                                TextStartEvent(
+                                    content_index=text_index, partial=copy.deepcopy(output)
+                                )
+                            )
+                        text_block.text += delta
+                        stream.push(
+                            TextDeltaEvent(
+                                content_index=cast("int", text_index),
+                                delta=delta,
+                                partial=copy.deepcopy(output),
+                            )
+                        )
+                    continue
+
+                if event_type == "response.output_text.done":
+                    text = frame.get("text")
+                    if isinstance(text, str) and text_block is not None:
+                        text_block.text = text
+                    continue
+
+                if event_type == "response.function_call_arguments.delta":
+                    item_id = frame.get("item_id")
+                    delta = frame.get("delta")
+                    state = by_item_id.get(item_id) if isinstance(item_id, str) else None
+                    if state is not None and isinstance(delta, str):
+                        state.block.arguments = state.arguments.append(delta)
+                        stream.push(
+                            ToolCallDeltaEvent(
+                                content_index=state.content_index,
+                                delta=delta,
+                                partial=copy.deepcopy(output),
+                            )
+                        )
+                    continue
+
+                if event_type == "response.output_item.done":
+                    item = frame.get("item")
+                    if isinstance(item, dict) and item.get("type") == "function_call":
+                        item_id = item.get("id")
+                        state = by_item_id.get(item_id) if isinstance(item_id, str) else None
+                        if state is not None:
+                            raw_arguments = item.get("arguments")
+                            if isinstance(raw_arguments, str) and not state.arguments.text:
+                                # 有的端点不发逐字 delta，只在 item.done 里给完整参数。
+                                state.arguments.append(raw_arguments)
+                    continue
+
+                if event_type == "response.completed" or event_type == "response.incomplete":
+                    response = frame.get("response")
+                    if not isinstance(response, dict):
+                        continue
+                    response_id = response.get("id")
+                    if isinstance(response_id, str) and response_id:
+                        output.response_id = response_id
+                    raw_usage = response.get("usage")
+                    if isinstance(raw_usage, dict):
+                        output.usage = _parse_responses_usage(raw_usage, model)
+                    status = response.get("status")
+                    if status == "incomplete" or event_type == "response.incomplete":
+                        # 截断不等于失败。``max_output_tokens`` 是"输出预算用完了"，
+                        # 会话层按 ``length`` 决定要不要让模型接着说完。
+                        truncated_reason = _incomplete_reason(response)
+                        if truncated_reason != "max_output_tokens":
+                            raise ProviderError(f"Responses API incomplete: {truncated_reason}")
+                        completed = True
+                        hit_output_limit = True
+                    elif status == "completed":
+                        completed = True
+                    else:
+                        raise ProviderError(f"Responses API status: {status}")
+                    continue
+
+                if event_type in ("response.failed", "response.error", "error"):
+                    raise ProviderError(_error_message(frame))
+        finally:
+            await payloads.aclose()
 
         self._finish_blocks(stream, output, tool_calls)
         if cancelled(signal):
