@@ -26,6 +26,7 @@ from braid_coding_agent.compaction.tokens import (
     estimate_context_tokens,
     estimate_tokens,
 )
+from braid_coding_agent.compaction.tool_results import ToolResultCleanupSettings
 from braid_coding_agent.compaction.utils import (
     FileOperations,
     create_file_ops,
@@ -65,8 +66,8 @@ __all__ = [
 class CompactionSettings:
     """压缩设置。
 
-    ``enabled`` 只关自动触发（阈值检查与溢出恢复）；手动 ``/compact`` 不受它
-    约束——用户明确要求压缩时，"配置里关了自动压缩"不构成拒绝理由。
+    ``enabled`` 关掉整个自动上下文处理：阈值检查、溢出恢复与工具结果清理。手动
+    ``/compact`` 不受它约束——用户明确要求压缩时，"配置里关了自动压缩"不构成拒绝理由。
     """
 
     enabled: bool = True
@@ -74,6 +75,8 @@ class CompactionSettings:
     reserve_tokens: int = 16_384
     #: 压缩时从尾部保留的最近 token 数。
     keep_recent_tokens: int = 20_000
+    #: 工具结果清理：替换更早的大块结果，不动对话。见 :mod:`.tool_results`。
+    tool_results: ToolResultCleanupSettings = field(default_factory=ToolResultCleanupSettings)
 
 
 #: 默认压缩设置：

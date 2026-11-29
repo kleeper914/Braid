@@ -404,6 +404,8 @@ make verify      # ruff check / ruff format --check / pyright (strict) / pytest
 uv run pytest -q # 只跑测试（默认离线）
 ```
 
+`.github/workflows/ci.yml` 在推送到 `main` 与每个 pull request 上跑同一条 `make verify`，`ubuntu-latest` 与 `macos-latest` 并行。流水线里没有任何密钥：真实端点用例带 `network` 标记，默认被排除。
+
 测试金字塔从单元（解析 / 截断 / diff）、契约（golden fixture）、集成（faux 驱动 AgentSession）到端到端（子进程跑命令行与 RPC）。真实端点测试带 `@pytest.mark.network`，默认跳过；显式运行：
 
 ```bash

@@ -186,11 +186,11 @@ def test_max_retries_must_be_a_non_negative_integer(tmp_path: Path) -> None:
         result = run_cli("-p", "在吗", "--max-retries", value, tmp_path=tmp_path)
         assert result.returncode == 1, value
         assert result.stdout == "", value
-        assert "--max-retries requires a non-negative integer" in result.stderr, value
+        assert "argument --max-retries: expected a non-negative integer" in result.stderr, value
 
     missing = run_cli("-p", "在吗", "--max-retries", tmp_path=tmp_path)
     assert missing.returncode == 1
-    assert "--max-retries requires a value" in missing.stderr
+    assert "argument --max-retries: expected one argument" in missing.stderr
 
 
 def test_help_lists_the_retry_flags(tmp_path: Path) -> None:

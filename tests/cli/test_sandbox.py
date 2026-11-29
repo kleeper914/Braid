@@ -143,7 +143,7 @@ def test_invalid_flag_value_is_rejected(workspace: Workspace) -> None:
         "-p", "你好", *workspace.base_args(HELLO), "--sandbox", "bogus", home=workspace.home
     )
     assert result.returncode == 1
-    assert "Invalid sandbox mode" in result.stderr
+    assert "argument --sandbox: invalid choice: 'bogus'" in result.stderr
 
 
 def test_invalid_config_value_names_the_key(workspace: Workspace) -> None:

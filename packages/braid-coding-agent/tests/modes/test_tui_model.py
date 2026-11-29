@@ -43,6 +43,7 @@ from braid_coding_agent.session.agent_session import (
     SummarizationRetryFinishedEvent,
     SummarizationRetryScheduledEvent,
     ThinkingLevelChangedEvent,
+    ToolResultCleanupEvent,
 )
 from braid_coding_agent.session.plan import PlanState, PlanStep
 from braid_coding_agent.session.plan_mode import PlanModeState
@@ -487,6 +488,19 @@ def test_thinking_level_and_summarization_retry_are_visible() -> None:
     text = "\n".join(m.snapshot().history_lines)
     assert "思考" in text
     assert "摘要" in text or "重试" in text
+
+
+def test_tool_result_cleanup_is_visible() -> None:
+    """清理旧工具结果是一次上下文变化：界面上要有一行，用户才知道上下文为什么缩小了。"""
+    m = make_model()
+    m.handle_event(
+        ToolResultCleanupEvent(
+            cleared=3, chars_before=12_000, chars_after=180, tokens=90_000, context_window=128_000
+        )
+    )
+
+    text = "\n".join(m.snapshot().history_lines)
+    assert "清理 3 条" in text
 
 
 def test_transcript_orders_user_thinking_tools_answer() -> None:

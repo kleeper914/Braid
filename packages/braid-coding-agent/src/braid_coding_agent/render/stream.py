@@ -93,6 +93,7 @@ from braid_coding_agent.session.agent_session import (
     PlanUpdateEvent,
     QueueUpdateEvent,
     SessionEvent,
+    ToolResultCleanupEvent,
 )
 from braid_coding_agent.tools.truncate import format_size
 
@@ -450,6 +451,12 @@ class StreamRenderer:
                 f"上下文接近自动压缩：已用 {event.tokens}/{event.context_window} tokens，"
                 f"距触发线 {event.threshold} 还剩 {event.remaining_tokens} tokens"
                 f"（{event.remaining_percent:.1f}%）"
+            )
+            return
+        if isinstance(event, ToolResultCleanupEvent):
+            self.notice(
+                f"已清理 {event.cleared} 条旧工具结果"
+                f"（{event.chars_before}→{event.chars_after} 字符）"
             )
             return
         if isinstance(event, PlanUpdateEvent):

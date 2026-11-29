@@ -66,14 +66,14 @@ def test_budget_must_be_a_positive_integer() -> None:
         result = run_cli("-p", "hello", *BASE_ARGS, "--max-tokens", value)
         assert result.returncode == 1, value
         assert result.stdout == "", value
-        assert "--max-tokens requires a positive integer" in result.stderr, value
+        assert "argument --max-tokens: expected a positive integer" in result.stderr, value
 
 
 def test_budget_without_a_value_is_a_cli_error() -> None:
     result = run_cli("-p", "hello", *BASE_ARGS, "--max-tokens")
     assert result.returncode == 1
     assert result.stdout == ""
-    assert "--max-tokens requires a value" in result.stderr
+    assert "argument --max-tokens: expected one argument" in result.stderr
 
 
 def test_help_lists_the_budget_flag() -> None:

@@ -12,48 +12,23 @@ braid doctor                     检查安装、配置、凭证、沙箱后端�
 braid upgrade [--check]          检查（并询问后执行）版本升级
 braid config path|init|migrate   查看、创建与迁移配置文件
 braid [options] [--] [@files...] [message...]
-  -p, --print                  非交互式单发：处理完提示就退出
-  --repl                       行式交互 REPL（显式指定）
-  --tui                        全屏 TUI：历史区 + 思考/工具卡 + 底部输入框
-  --simple                     强制行式 REPL（即使有真实终端）
-  --mode text|json|rpc         输出模式（text 默认；json 输出事件流；rpc 长驻协议）
-  --model provider/model       模型（"provider/id" 或裸 id）
-  --provider NAME              提供商（与 --model 裸 id 搭配）
-  --thinking LEVEL             思考级别：off/minimal/low/medium/high/xhigh/max
-  --max-tokens N               单次回答的输出 token 上限（默认取模型目录值）
-  --no-retry                   关闭自动重试（默认开启，最多 3 次）
-  --max-retries N              自动重试次数上限（默认 3，0 等于关闭）
-  --config PATH                额外配置文件（可重复，后者覆盖前者）
-  --session PATH               恢复指定会话文件
-  --no-session                 不落盘（内存会话）
-  --session-dir DIR            会话目录（默认 ~/.braid/sessions/--cwd编码--）
-  --tools LIST                 逗号分隔的工具白名单（默认全部内建工具）
-  --permission-mode MODE       运行模式：read-only/plan/accept-edits/full（默认取配置）
-  --sandbox MODE               沙箱：off/network-only/workspace-write/read-only（默认取配置）
-  --sandbox-allow-domain HOST  额外放行的出站域名（可重复；模型 API 域名自动放行）
-  --no-checkpoint              不记录文件快照（/undo、/redo 与会话 diff 不可用）
-  --extension PATH             加载一个扩展文件（Python，模块级 activate(api)），可重复
-  --mcp NAME                   只启用指定的 MCP 服务器（配置文件里定义），可重复
-  --no-mcp                     不连接任何 MCP 服务器
-  --trust-mcp                  信任全部 MCP 服务器，跳过首次连接的风险确认
-  --trust-project              信任当前项目的权限配置（写入项目信任记录）
-  --refresh-models             拉取 discover 端点的最新模型清单并写入缓存
-  --theme auto|light|dark  界面主题（默认 auto：按终端背景探测；NO_COLOR 或非 TTY 输出纯文本）
-  --log-format text|json       结构化日志格式（默认 text；日志走 stderr）
-  --log-level LEVEL            日志级别 DEBUG/INFO/WARNING/ERROR/CRITICAL（默认 WARNING）
-  --cwd PATH                   工作目录（工具与 @file 的基准）
-  --no-context-files           不加载 AGENTS.md / CLAUDE.md
-  --append-system-prompt TEXT  追加系统提示词（存在的文件读正文），可重复
-  --script PATH                testing-only：faux 响应脚本（非 faux 模型报错）
 ```
 
-## 参数解析为什么不用 argparse
+全部选项、分组与示例由 :func:`build_parser` 生成，``braid --help`` 打印的就是那份文本。
 
-手写单遍扫描，有三条 argparse 给不了的行为：
+## 参数解析
 
-- ``-p`` 后面的位置参数直接吞作提示（``-p "hello"`` 一条搞定）；
-- ``--`` 之后全部按位置参数处理，支持以 ``-`` 开头的提示文本；
-- ``@`` 前缀收集文件参数，其余按提示。
+用标准库 ``argparse``。三处额外处理集中在 :func:`parse_args` 里：
+
+- **解析失败不退出进程**：错误进 ``CliArgs.diagnostics``，由入口统一打印到 stderr、
+  退出码 1；库调用方拿到的也是同一条消息，不需要捕获 ``SystemExit``；
+- **位置参数与选项可以交错**：``parse_known_intermixed_args`` 让
+  ``braid "任务" --model x`` 与 ``braid --model x "任务"`` 走同一条路径；
+- **``--`` 与 ``@``**：``--`` 之后一律按位置参数处理，``@`` 前缀的条目归入
+  ``file_args``，其余归入 ``messages``。
+
+``-p "hello"`` 里 "hello" 本来就是位置参数，不需要"紧跟的词归给 -p"这条特例。
+帮助文本由解析器自己生成，新增选项只改一处。
 
 ## 五种通道的关系
 
@@ -212,6 +187,7 @@ provider；默认模型是 faux 且没有 ``--script`` 时得到一条指引用�
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 import contextlib
@@ -225,7 +201,7 @@ import threading
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TextIO, cast
+from typing import Any, NoReturn, TextIO, cast
 from urllib.parse import urlsplit
 
 from braid_ai import (
@@ -350,122 +326,362 @@ from braid_coding_agent.tools import (
 )
 
 APP_NAME = "braid"
-USAGE = f"""{APP_NAME} - 基于 Python 的 Agent Harness 客户端
-  支持交互会话、非交互式单发、JSON 事件流与 RPC
 
-启动:
-  braid                    开启交互会话
-  braid "任务"             开启交互会话，启动时先执行任务
-  braid -p                 非交互式启动，任务从 stdin 读取
-  braid -p "任务"          非交互式执行任务，输出后退出
+#: 明确"这次运行走哪条通道"的选项。给过其中任何一个，就不再默认进交互界面。
+_CHANNEL_OPTIONS: tuple[str, ...] = ("-p", "--print", "--repl", "--tui", "--simple", "--mode")
+
+#: serve 专属选项。与主命令一起给出时报错，而不是静默忽略。
+_SERVE_OPTIONS: tuple[str, ...] = ("--host", "--port", "--token", "--cors-origin")
+
+#: 帮助文本的尾部：子命令、通道与常见用法。选项表由解析器自己生成。
+_EPILOG = """\
+子命令:
   braid models             列出模型目录、价格与凭证来源
-  braid serve              启动 HTTP 服务（默认 127.0.0.1:4096，OpenAPI 见 /openapi.json）
   braid auth status        查看每个 provider 的凭证来源（login / logout 见 braid auth -h）
   braid mcp status         查看 MCP 服务器的传输、信任与令牌（login / logout 见 braid mcp -h）
   braid doctor             检查本机安装：Python、配置、凭证、沙箱、MCP 与终端
   braid upgrade            检查最新版本，询问后升级（--check 只检查）
   braid config init        写一份带注释的默认配置模板（path / migrate 见 braid config -h）
+  braid serve              启动 HTTP 服务（默认 127.0.0.1:4096，OpenAPI 见 /openapi.json）
 
-用法:
-  braid [options] [--] [@files...] [message...]
-
-选项:
-  -p, --print              非交互式单发：处理完提示后退出；不给提示时读 stdin
-  --repl                   行式交互 REPL：连续对话 + slash 命令（/help 查看）
-  --tui                    全屏 TUI：历史区 + 思考/工具卡 + 底部输入框（需真实终端）
-  --simple                 强制行式 REPL（即使有真实终端）
-  --mode text|json|rpc     显式输出模式：text 单发最终回答；json 输出事件流；
-                           rpc 长驻，用 stdin/stdout 的 JSONL 协议驱动
-  --model provider/model   模型；裸 id 在整份目录里查找，也可搭配 --provider
-  --provider NAME          提供商名（配合裸模型 id）
-  --thinking LEVEL         思考级别: off, minimal, low, medium, high, xhigh, max
-  --max-tokens N           单次回答的输出 token 上限（默认取模型目录值）
-  --max-turns N            单次 run 的回合上限（默认 200，超限以错误结束）
-  --no-retry               关闭自动重试（默认开启，最多 3 次）
-  --max-retries N          自动重试次数上限（默认 3，0 等于关闭）
-  --config PATH            额外配置文件（可重复，按给出顺序后者覆盖前者）
-  --session PATH           恢复指定会话文件并继续
-  -c, --continue           续接当前目录最近活动的会话
-  --no-session             不写会话文件
-  --session-dir DIR        会话存储目录
-  --tools LIST             逗号分隔的工具白名单（也可写 mcp__<服务器>__<工具>）
-  --permission-mode MODE   运行模式: read-only, plan, accept-edits, full（默认取配置）
-  --sandbox MODE           沙箱: off, network-only, workspace-write, read-only（默认取配置）
-  --sandbox-allow-domain H 额外放行的出站域名（可重复；模型 API 域名自动放行）
-  --keep-tool-output       保留全部完整命令输出（默认每会话留最近 20 个、7 天后清扫）
-  --no-checkpoint          不记录文件快照（/undo、/redo 与会话 diff 不可用）
-  --extension PATH         加载一个扩展文件（Python 模块，需定义 activate(api)），可重复
-  --mcp NAME               只启用指定的 MCP 服务器（配置文件里定义），可重复
-  --no-mcp                 不连接任何 MCP 服务器
-  --trust-mcp              信任全部 MCP 服务器，跳过首次连接的风险确认
-  --trust-project          信任当前项目的权限配置（写入项目信任记录）
-  --refresh-models         拉取 discover 端点的最新模型清单并写入缓存
-  --cwd PATH               工作目录（默认当前目录）
-  --no-context-files       不加载 AGENTS.md / CLAUDE.md（别名 -nc、--no-project-context）
-  --no-instructions        不加载配置里的 instructions 额外指令文件
-  --append-system-prompt T 追加一段系统提示词；T 是已存在的文件时读它的正文，可重复
-  --script PATH            testing-only: faux 响应脚本，只对 faux/* 模型有效
-  --theme auto|light|dark  界面主题（默认 auto：按终端背景探测；NO_COLOR 或非 TTY 输出纯文本）
-  --host ADDR               serve 监听地址（默认 127.0.0.1）
-  --port N                 serve 监听端口（默认 4096，0 由系统分配）
-  --token TOKEN            serve 的 Bearer Token（也可用 BRAID_SERVER_TOKEN）
-  --cors-origin ORIGIN     允许的浏览器来源（可重复；* 表示任意来源）
-  --help, -h               显示本帮助
-  --version, -v            显示版本
+通道:
+  不给 -p/--repl/--tui/--mode 时进入交互会话：有终端走全屏界面，stdin 是管道时走
+  行式 REPL。带位置参数就是"启动时先执行这个任务"，之后继续接受输入。
 
 示例:
-  # 默认交互会话（管道 stdin 时逐行驱动）
-  python -m braid_coding_agent.cli --model faux/faux-1 \\
-      --script fixtures/scripts/hello.json --no-session
-
-  # 开启会话时先执行一个任务，之后继续交互
-  python -m braid_coding_agent.cli "你好" --model faux/faux-1 \\
-      --script fixtures/scripts/hello.json --no-session
-
-  # 离线（faux）单发
-  python -m braid_coding_agent.cli -p "hello" --model faux/faux-1 \\
-      --script fixtures/scripts/hello.json --no-session
-
-  # 离线 JSON 事件流
-  python -m braid_coding_agent.cli --mode json "hello" --model faux/faux-1 \\
-      --script fixtures/scripts/hello.json --no-session
-
-  # 真实端点（需要 DEEPSEEK_API_KEY，或先跑 braid auth login deepseek）
-  python -m braid_coding_agent.cli -p "用一句话介绍会话树。" \\
-      --model deepseek/deepseek-flash
-
-  # 带扩展（扩展可以加工具、改提示词、拦工具调用）
-  python -m braid_coding_agent.cli -p "现在几点？" --model deepseek/deepseek-flash \\
-      --extension examples/extensions/clock_tool.py
-
-  # 接 MCP 服务器（配置写在 ~/.braid/mcp.json 或 .braid/mcp.json）
-  python -m braid_coding_agent.cli -p "用 add 算一下 3+4" --model deepseek/deepseek-flash \\
-      --mcp fake
-
-  # 交互式 REPL（离线 faux；stdin 是管道时逐行驱动）
-  python -m braid_coding_agent.cli --repl --model faux/faux-1 \\
-      --script fixtures/scripts/repl.json
-
-  # 沙箱（写入限工作区、网络按代理策略）
-  python -m braid_coding_agent.cli -p "跑一下测试" --model deepseek/deepseek-flash \\
-      --sandbox workspace-write --sandbox-allow-domain pypi.org
-
-  # 只做出口过滤（内核沙箱不可用时的中间档）
-  python -m braid_coding_agent.cli -p "curl 一下这个接口" --model deepseek/deepseek-flash \\
-      --sandbox network-only
-
-  # 交互式 REPL（真实端点）
-  python -m braid_coding_agent.cli --repl --model deepseek/deepseek-flash
-
-  # RPC（长驻；每条命令一行 JSON）
-  printf '%s\\n' '{{"id":"1","type":"get_state"}}' | \\
-      python -m braid_coding_agent.cli --mode rpc --model faux/faux-1 \\
-      --script fixtures/scripts/hello.json --no-session
-
-  # HTTP 服务（另开一个终端用 curl 或 SDK 访问；/openapi.json 是接口文档）
-  python -m braid_coding_agent.cli serve --port 4096 --token local-dev \\
-      --model deepseek/deepseek-flash
+  braid                                     交互会话
+  braid "把 tests 里的失败修掉"              交互会话，先跑这个任务
+  braid -p "用一句话介绍会话树"              非交互单发
+  braid -p                                  从 stdin 读提示，非交互单发
+  braid --mode json "你好"                  事件流，每行一条 JSON
+  braid -c --model deepseek/deepseek-flash  续接当前目录最近的会话
+  braid serve --port 4096 --token local-dev HTTP 服务，/openapi.json 是接口文档
+  braid -p "你好" --model faux/faux-1 --script fixtures/scripts/hello.json
+                                            离线回归：faux 端点 + 响应脚本
 """
+
+
+class _ParseFailure(Exception):
+    """参数解析失败。消息进 ``CliArgs.diagnostics``，由入口打印到 stderr。"""
+
+
+class _CliParser(argparse.ArgumentParser):
+    """不打印、不退出：解析错误变成异常，帮助文本由调用方自己输出。
+
+    argparse 的默认行为是 ``error()`` 里打印用法并以 2 退出。库调用方（测试、
+    嵌入式用法）不应该收到 ``SystemExit``，进程边界上的退出码也由 :func:`main` 统一决定。
+    """
+
+    def error(self, message: str) -> NoReturn:
+        raise _ParseFailure(message)
+
+    def exit(self, status: int = 0, message: str | None = None) -> NoReturn:
+        raise _ParseFailure(message or "参数解析中止")
+
+
+def _port_value(raw: str) -> int:
+    """端口：0 到 65535。0 表示由系统分配。"""
+    if not raw.isdigit() or int(raw) > 65_535:
+        raise argparse.ArgumentTypeError(f"expected an integer between 0 and 65535, got {raw!r}")
+    return int(raw)
+
+
+def _positive_int_value(raw: str) -> int:
+    if not raw.isdigit() or int(raw) <= 0:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {raw!r}")
+    return int(raw)
+
+
+def _non_negative_int_value(raw: str) -> int:
+    """重试次数允许 0：0 等于关闭。"""
+    if not raw.isdigit():
+        raise argparse.ArgumentTypeError(f"expected a non-negative integer, got {raw!r}")
+    return int(raw)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """主命令的解析器。选项、默认值与帮助文本只有这一处定义。"""
+    parser = _CliParser(
+        prog=APP_NAME,
+        description=(
+            "基于 Python 的 Agent Harness 客户端：交互会话、非交互单发、JSON 事件流与 RPC。"
+        ),
+        epilog=_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        add_help=False,
+        allow_abbrev=False,
+    )
+
+    general = parser.add_argument_group("通用")
+    general.add_argument("-h", "--help", dest="help", action="store_true", help="显示本帮助并退出")
+    general.add_argument(
+        "-v", "--version", dest="version", action="store_true", help="显示版本并退出"
+    )
+    general.add_argument("--cwd", dest="cwd", metavar="PATH", help="工作目录（默认当前目录）")
+
+    channel = parser.add_argument_group("通道")
+    channel.add_argument(
+        "-p",
+        "--print",
+        dest="print_mode",
+        action="store_true",
+        help="非交互式单发：处理完提示后退出；不给提示时读 stdin",
+    )
+    channel.add_argument(
+        "--repl", dest="repl", action="store_true", help="行式交互 REPL：连续对话 + slash 命令"
+    )
+    channel.add_argument(
+        "--tui", dest="tui", action="store_true", help="全屏 TUI：历史区 + 卡片 + 底部输入框"
+    )
+    channel.add_argument(
+        "--simple", dest="simple", action="store_true", help="强制行式 REPL（即使有真实终端）"
+    )
+    channel.add_argument(
+        "--mode",
+        dest="mode",
+        choices=("text", "json", "rpc"),
+        default="text",
+        help="显式输出模式：text 单发最终回答；json 输出事件流；rpc 长驻，用 JSONL 协议驱动",
+    )
+
+    model = parser.add_argument_group("模型与生成")
+    model.add_argument(
+        "--model",
+        dest="model",
+        metavar="provider/model",
+        help="模型；裸 id 在整份目录里查找，也可搭配 --provider",
+    )
+    model.add_argument(
+        "--provider", dest="provider", metavar="NAME", help="提供商名（配合裸模型 id）"
+    )
+    model.add_argument(
+        "--thinking",
+        dest="thinking",
+        choices=THINKING_LEVELS,
+        metavar="LEVEL",
+        help=f"思考级别：{', '.join(THINKING_LEVELS)}",
+    )
+    model.add_argument(
+        "--max-tokens",
+        dest="max_tokens",
+        type=_positive_int_value,
+        metavar="N",
+        help="单次回答的输出 token 上限（默认取模型目录值）",
+    )
+    model.add_argument(
+        "--max-turns",
+        dest="max_turns",
+        type=_positive_int_value,
+        metavar="N",
+        help="单次 run 的回合上限（默认 200，超限以错误结束）",
+    )
+    model.add_argument(
+        "--no-retry", dest="no_retry", action="store_true", help="关闭自动重试（默认开启）"
+    )
+    model.add_argument(
+        "--max-retries",
+        dest="max_retries",
+        type=_non_negative_int_value,
+        metavar="N",
+        help="自动重试次数上限（默认 3，0 等于关闭）",
+    )
+
+    session = parser.add_argument_group("会话与配置")
+    session.add_argument("--session", dest="session", metavar="PATH", help="恢复指定会话文件并继续")
+    session.add_argument(
+        "-c",
+        "--continue",
+        dest="continue_session",
+        action="store_true",
+        help="续接当前目录最近活动的会话",
+    )
+    session.add_argument(
+        "--no-session", dest="no_session", action="store_true", help="不写会话文件"
+    )
+    session.add_argument("--session-dir", dest="session_dir", metavar="DIR", help="会话存储目录")
+    session.add_argument(
+        "--config",
+        dest="configs",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="额外配置文件（可重复，按给出顺序后者覆盖前者）",
+    )
+    session.add_argument(
+        "--no-checkpoint",
+        dest="no_checkpoint",
+        action="store_true",
+        help="不记录文件快照（/undo、/redo 与会话 diff 不可用）",
+    )
+
+    tools = parser.add_argument_group("工具与安全")
+    tools.add_argument(
+        "--tools",
+        dest="tools",
+        metavar="LIST",
+        help="逗号分隔的工具白名单（也可写 mcp__<服务器>__<工具>）",
+    )
+    tools.add_argument(
+        "--permission-mode",
+        dest="permission_mode",
+        choices=PERMISSION_MODES,
+        metavar="MODE",
+        help=f"运行模式：{', '.join(PERMISSION_MODES)}（默认取配置）",
+    )
+    tools.add_argument(
+        "--sandbox",
+        dest="sandbox",
+        choices=SANDBOX_MODES,
+        metavar="MODE",
+        help=f"沙箱：{', '.join(SANDBOX_MODES)}（默认取配置）",
+    )
+    tools.add_argument(
+        "--sandbox-allow-domain",
+        dest="sandbox_allow_domains",
+        action="append",
+        default=[],
+        metavar="HOST",
+        help="额外放行的出站域名（可重复；模型 API 域名自动放行）",
+    )
+    tools.add_argument(
+        "--keep-tool-output",
+        dest="keep_tool_output",
+        action="store_true",
+        help="保留全部完整命令输出（默认每会话留最近 20 个、7 天后清扫）",
+    )
+    tools.add_argument(
+        "--trust-project",
+        dest="trust_project",
+        action="store_true",
+        help="信任当前项目的权限配置（写入项目信任记录）",
+    )
+    tools.add_argument(
+        "--no-context-files",
+        "-nc",
+        "--no-project-context",
+        dest="no_context_files",
+        action="store_true",
+        help="不加载 AGENTS.md / CLAUDE.md",
+    )
+    tools.add_argument(
+        "--no-instructions",
+        dest="no_instructions",
+        action="store_true",
+        help="不加载配置里的 instructions 额外指令文件",
+    )
+    tools.add_argument(
+        "--append-system-prompt",
+        dest="append_system_prompt",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="追加一段系统提示词；TEXT 是已存在的文件时读它的正文，可重复",
+    )
+
+    integration = parser.add_argument_group("集成")
+    integration.add_argument(
+        "--extension",
+        dest="extensions",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="加载一个扩展文件（Python 模块，需定义 activate(api)），可重复",
+    )
+    integration.add_argument(
+        "--mcp",
+        dest="mcp",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="只启用指定的 MCP 服务器（配置文件里定义），可重复",
+    )
+    integration.add_argument(
+        "--no-mcp", dest="no_mcp", action="store_true", help="不连接任何 MCP 服务器"
+    )
+    integration.add_argument(
+        "--trust-mcp",
+        dest="trust_mcp",
+        action="store_true",
+        help="信任全部 MCP 服务器，跳过首次连接的风险确认",
+    )
+    integration.add_argument(
+        "--refresh-models",
+        dest="refresh_models",
+        action="store_true",
+        help="拉取 discover 端点的最新模型清单并写入缓存",
+    )
+    integration.add_argument(
+        "--script",
+        dest="script",
+        metavar="PATH",
+        help="testing-only：faux 响应脚本，只对 faux/* 模型有效",
+    )
+
+    server = parser.add_argument_group("服务（braid serve）")
+    server.add_argument(
+        "--host",
+        dest="host",
+        default="127.0.0.1",
+        metavar="ADDR",
+        help="监听地址（默认 127.0.0.1）",
+    )
+    server.add_argument(
+        "--port",
+        dest="port",
+        type=_port_value,
+        default=4096,
+        metavar="N",
+        help="监听端口（默认 4096，0 由系统分配）",
+    )
+    server.add_argument(
+        "--token",
+        dest="token",
+        metavar="TOKEN",
+        help="Bearer Token（也可用环境变量 BRAID_SERVER_TOKEN）",
+    )
+    server.add_argument(
+        "--cors-origin",
+        dest="cors_origins",
+        action="append",
+        default=[],
+        metavar="ORIGIN",
+        help="允许的浏览器来源（可重复；* 表示任意来源）",
+    )
+
+    interface = parser.add_argument_group("界面与日志")
+    interface.add_argument(
+        "--theme",
+        dest="theme",
+        choices=THEME_NAMES,
+        default="auto",
+        metavar="NAME",
+        help=f"界面主题（默认 auto 按终端背景探测）：{', '.join(THEME_NAMES)}",
+    )
+    interface.add_argument(
+        "--log-format",
+        dest="log_format",
+        choices=LOG_FORMATS,
+        metavar="FORMAT",
+        help=f"结构化日志格式（日志走 stderr）：{', '.join(LOG_FORMATS)}",
+    )
+    interface.add_argument(
+        "--log-level",
+        dest="log_level",
+        type=str.upper,
+        choices=LOG_LEVELS,
+        metavar="LEVEL",
+        help=f"日志级别：{', '.join(LOG_LEVELS)}（默认 WARNING）",
+    )
+
+    positional = parser.add_argument_group("位置参数")
+    positional.add_argument(
+        "items",
+        nargs="*",
+        metavar="PROMPT",
+        help="@ 开头的是文件（图片作为附件），其余按顺序拼成提示；``--`` 之后一律按提示处理",
+    )
+    return parser
+
 
 THINKING_LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
@@ -539,261 +755,45 @@ class CliArgs:
 
 
 def parse_args(argv: Sequence[str]) -> CliArgs:
-    """单遍扫描：``-p`` 吞提示、``--`` 停解析、``@`` 收文件。"""
-    args = CliArgs()
+    """解析命令行。失败收集进 ``diagnostics``，不抛 ``SystemExit``。
+
+    位置参数与选项可以交错（``braid "任务" --model x``）；``--`` 之后的 token 一律
+    按位置参数处理；``@`` 开头的归入 ``file_args``，其余按顺序进 ``messages``。
+    """
     values = list(argv)
-    i = 0
-    while i < len(values):
-        arg = values[i]
-        if arg == "--":
-            for rest in values[i + 1 :]:
-                if rest.startswith("@"):
-                    args.file_args.append(rest[1:])
-                else:
-                    args.messages.append(rest)
-            break
-        if arg in ("-h", "--help"):
-            args.help = True
-        elif arg in ("-v", "--version"):
-            args.version = True
-        elif arg in ("-p", "--print"):
-            args.print_mode = True
-            args.mode_explicit = True
-            nxt = values[i + 1] if i + 1 < len(values) else None
-            if (
-                nxt is not None
-                and not nxt.startswith("@")
-                and (not nxt.startswith("-") or nxt.startswith("---"))
-            ):
-                args.messages.append(nxt)
-                i += 1
-        elif arg == "--repl":
-            args.repl = True
-            args.mode_explicit = True
-        elif arg == "--tui":
-            args.tui = True
-            args.mode_explicit = True
-        elif arg == "--simple":
-            args.simple = True
-            args.mode_explicit = True
-        elif arg == "--mode":
-            args.mode_explicit = True
-            mode = values[i + 1] if i + 1 < len(values) else None
-            if mode is None or mode.startswith("-"):
-                args.error("--mode requires text, json or rpc")
-            elif mode not in ("text", "json", "rpc"):
-                args.error(f'Invalid mode "{mode}". Valid values: text, json, rpc')
-            else:
-                args.mode = mode
-                i += 1
-        elif arg == "--host":
-            if i + 1 >= len(values):
-                args.error("--host requires an address")
-            else:
-                args.host = values[i + 1]
-                args.serve_option_used = True
-                i += 1
-        elif arg == "--port":
-            raw = values[i + 1] if i + 1 < len(values) else None
-            if raw is None:
-                args.error("--port requires a value")
-            elif not raw.isdigit() or int(raw) > 65535:
-                args.error(f'--port requires an integer between 0 and 65535 (got "{raw}")')
-            else:
-                args.port = int(raw)
-                args.serve_option_used = True
-                i += 1
-        elif arg == "--token":
-            if i + 1 >= len(values):
-                args.error("--token requires a value")
-            else:
-                args.token = values[i + 1]
-                args.serve_option_used = True
-                i += 1
-        elif arg == "--cors-origin":
-            if i + 1 >= len(values):
-                args.error("--cors-origin requires an origin")
-            else:
-                args.cors_origins.append(values[i + 1])
-                args.serve_option_used = True
-                i += 1
-        elif arg == "--model":
-            if i + 1 >= len(values):
-                args.error("--model requires a value")
-            else:
-                args.model = values[i + 1]
-                i += 1
-        elif arg == "--provider":
-            if i + 1 >= len(values):
-                args.error("--provider requires a value")
-            else:
-                args.provider = values[i + 1]
-                i += 1
-        elif arg == "--thinking":
-            level = values[i + 1] if i + 1 < len(values) else ""
-            if level in THINKING_LEVELS:
-                args.thinking = level  # type: ignore[assignment]
-                i += 1
-            else:
-                args.error(
-                    f'Invalid thinking level "{level}". Valid values: {", ".join(THINKING_LEVELS)}'
-                )
-        elif arg == "--max-tokens":
-            raw = values[i + 1] if i + 1 < len(values) else None
-            if raw is None:
-                args.error("--max-tokens requires a value")
-            elif not raw.isdigit() or int(raw) <= 0:
-                args.error(f'--max-tokens requires a positive integer (got "{raw}")')
-            else:
-                args.max_tokens = int(raw)
-                i += 1
-        elif arg == "--max-turns":
-            raw = values[i + 1] if i + 1 < len(values) else None
-            if raw is None:
-                args.error("--max-turns requires a value")
-            elif not raw.isdigit() or int(raw) <= 0:
-                args.error(f'--max-turns requires a positive integer (got "{raw}")')
-            else:
-                args.max_turns = int(raw)
-                i += 1
-        elif arg == "--no-retry":
-            args.no_retry = True
-        elif arg == "--max-retries":
-            raw = values[i + 1] if i + 1 < len(values) else None
-            if raw is None:
-                args.error("--max-retries requires a value")
-            elif not raw.isdigit():
-                args.error(f'--max-retries requires a non-negative integer (got "{raw}")')
-            else:
-                args.max_retries = int(raw)
-                i += 1
-        elif arg == "--config":
-            if i + 1 >= len(values):
-                args.error("--config requires a path")
-            else:
-                args.configs.append(values[i + 1])
-                i += 1
-        elif arg == "--session":
-            if i + 1 >= len(values):
-                args.error("--session requires a value")
-            else:
-                args.session = values[i + 1]
-                i += 1
-        elif arg == "--no-session":
-            args.no_session = True
-        elif arg in ("-c", "--continue"):
-            args.continue_session = True
-        elif arg == "--session-dir":
-            if i + 1 >= len(values):
-                args.error("--session-dir requires a value")
-            else:
-                args.session_dir = values[i + 1]
-                i += 1
-        elif arg == "--tools":
-            if i + 1 >= len(values):
-                args.error("--tools requires a value")
-            else:
-                args.tools = values[i + 1]
-                i += 1
-        elif arg == "--permission-mode":
-            name = values[i + 1] if i + 1 < len(values) else ""
-            if name in PERMISSION_MODES:
-                args.permission_mode = name  # type: ignore[assignment]
-                i += 1
-            else:
-                args.error(
-                    f'Invalid permission mode "{name}". Valid values: {", ".join(PERMISSION_MODES)}'
-                )
-        elif arg == "--sandbox":
-            name = values[i + 1] if i + 1 < len(values) else ""
-            if name in SANDBOX_MODES:
-                args.sandbox = name  # type: ignore[assignment]
-                i += 1
-            else:
-                args.error(
-                    f'Invalid sandbox mode "{name}". Valid values: {", ".join(SANDBOX_MODES)}'
-                )
-        elif arg == "--sandbox-allow-domain":
-            if i + 1 >= len(values):
-                args.error("--sandbox-allow-domain requires a host")
-            else:
-                args.sandbox_allow_domains.append(values[i + 1])
-                i += 1
-        elif arg == "--keep-tool-output":
-            args.keep_tool_output = True
-        elif arg == "--no-checkpoint":
-            args.no_checkpoint = True
-        elif arg == "--extension":
-            if i + 1 >= len(values):
-                args.error("--extension requires a path")
-            else:
-                args.extensions.append(values[i + 1])
-                i += 1
-        elif arg == "--mcp":
-            if i + 1 >= len(values):
-                args.error("--mcp requires a server name")
-            else:
-                args.mcp.append(values[i + 1])
-                i += 1
-        elif arg == "--no-mcp":
-            args.no_mcp = True
-        elif arg == "--trust-mcp":
-            args.trust_mcp = True
-        elif arg == "--trust-project":
-            args.trust_project = True
-        elif arg == "--refresh-models":
-            args.refresh_models = True
-        elif arg == "--cwd":
-            if i + 1 >= len(values):
-                args.error("--cwd requires a value")
-            else:
-                args.cwd = values[i + 1]
-                i += 1
-        elif arg in ("--no-context-files", "-nc", "--no-project-context"):
-            args.no_context_files = True
-        elif arg == "--no-instructions":
-            args.no_instructions = True
-        elif arg == "--append-system-prompt":
-            if i + 1 >= len(values):
-                args.error("--append-system-prompt requires a value")
-            else:
-                args.append_system_prompt.append(values[i + 1])
-                i += 1
-        elif arg == "--script":
-            if i + 1 >= len(values):
-                args.error("--script requires a value")
-            else:
-                args.script = values[i + 1]
-                i += 1
-        elif arg == "--theme":
-            name = values[i + 1] if i + 1 < len(values) else ""
-            if name in THEME_NAMES:
-                args.theme = name
-                i += 1
-            else:
-                args.error(f'Invalid theme "{name}". Valid values: {", ".join(THEME_NAMES)}')
-        elif arg == "--log-format":
-            name = values[i + 1] if i + 1 < len(values) else ""
-            if name in LOG_FORMATS:
-                args.log_format = name
-                i += 1
-            else:
-                args.error(f'Invalid --log-format "{name}". Valid values: {", ".join(LOG_FORMATS)}')
-        elif arg == "--log-level":
-            name = values[i + 1] if i + 1 < len(values) else ""
-            if name.upper() in LOG_LEVELS:
-                args.log_level = name.upper()
-                i += 1
-            else:
-                args.error(f'Invalid --log-level "{name}". Valid values: {", ".join(LOG_LEVELS)}')
-        elif arg.startswith("@"):
-            args.file_args.append(arg[1:])
-        elif arg.startswith("-"):
-            args.error(f"Unknown option: {arg}")
+    try:
+        namespace, extras = build_parser().parse_known_intermixed_args(values)
+    except _ParseFailure as failure:
+        args = CliArgs()
+        args.error(str(failure))
+        return args
+    data = vars(namespace)
+    items: list[str] = data.pop("items")
+    args = CliArgs(**data)
+    for item in items:
+        if item.startswith("@"):
+            args.file_args.append(item[1:])
         else:
-            args.messages.append(arg)
-        i += 1
+            args.messages.append(item)
+    for extra in extras:
+        args.error(f"Unknown option: {extra}")
+    # 这两个"出现过没有"的判定要看原始 argv：argparse 只保留最后一次赋值，
+    # 而"给过 --mode"与"mode 的值是 text"是两件事。
+    args.mode_explicit = _used(values, _CHANNEL_OPTIONS)
+    args.serve_option_used = _used(values, _SERVE_OPTIONS)
     return args
+
+
+def _used(values: Sequence[str], names: Sequence[str]) -> bool:
+    """argv 里是否出现过这些选项（含 ``--name=value``）。``--`` 之后的不算。"""
+    for token in values:
+        if token == "--":
+            return False
+        if token in names:
+            return True
+        if any(token.startswith(f"{name}=") for name in names):
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------- 装配
@@ -1411,7 +1411,7 @@ async def run_cli(argv: Sequence[str]) -> int:
     else:
         args = parse_args(argv)
     if args.help:
-        print(USAGE)
+        print(build_parser().format_help(), end="")
         return 0
     if args.version:
         from braid_coding_agent import __version__

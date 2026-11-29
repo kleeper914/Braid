@@ -252,13 +252,13 @@ def test_max_turns_must_be_a_positive_integer(value: str) -> None:
     )
     assert result.returncode == 1, value
     assert result.stdout == ""
-    assert "--max-turns requires a positive integer" in result.stderr
+    assert "argument --max-turns: expected a positive integer" in result.stderr
 
 
 def test_max_turns_without_a_value_is_a_cli_error() -> None:
     result = run_cli("-p", "hi", "--model", "faux/faux-1", "--max-turns")
     assert result.returncode == 1
-    assert "--max-turns requires a value" in result.stderr
+    assert "argument --max-turns: expected one argument" in result.stderr
 
 
 def test_help_lists_the_turn_limit_flag() -> None:

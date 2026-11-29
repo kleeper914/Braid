@@ -120,6 +120,7 @@ if TYPE_CHECKING:
         SummarizationRetryFinishedEvent,
         SummarizationRetryScheduledEvent,
         ThinkingLevelChangedEvent,
+        ToolResultCleanupEvent,
     )
 
 #: 惰性名字 → 所在模块。首次访问时才导入 ``agent_session``。
@@ -154,6 +155,7 @@ _LAZY_AGENT_SESSION: dict[str, str] = {
         "SummarizationRetryFinishedEvent",
         "SummarizationRetryScheduledEvent",
         "ThinkingLevelChangedEvent",
+        "ToolResultCleanupEvent",
     )
 }
 
@@ -239,6 +241,7 @@ __all__ = [
     "SummarizationRetryScheduledEvent",
     "ThinkingLevelChangeEntry",
     "ThinkingLevelChangedEvent",
+    "ToolResultCleanupEvent",
     "UnknownEntry",
     "UsageEntry",
     "agent_message_from_wire",

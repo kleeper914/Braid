@@ -62,6 +62,7 @@ from braid_coding_agent.session.agent_session import (
     SummarizationRetryFinishedEvent,
     SummarizationRetryScheduledEvent,
     ThinkingLevelChangedEvent,
+    ToolResultCleanupEvent,
 )
 from braid_coding_agent.session.plan import PlanState
 from braid_coding_agent.session.plan_mode import PlanModeReason, PlanModeState
@@ -790,6 +791,10 @@ class TuiModel:
                 f"上下文接近上限：已用 {event.tokens}/{event.context_window} tokens",
                 role="warn",
             )
+            return
+        if isinstance(event, ToolResultCleanupEvent):
+            saved = event.chars_before - event.chars_after
+            self.on_notice(f"已清理 {event.cleared} 条旧工具结果（省下 {saved} 字符）", role="warn")
             return
         if isinstance(event, ExtensionErrorEvent):
             self.on_notice(f"扩展 {event.extension} 失败：{event.error}", role="err")

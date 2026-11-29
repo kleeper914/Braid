@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from braid_coding_agent.compaction.prepare import CompactionSettings
+from braid_coding_agent.compaction.tool_results import ToolResultCleanupSettings
 from braid_coding_agent.config import (
     CONFIG_FILE_NAME,
     AgentConfig,
@@ -245,6 +246,101 @@ def test_unknown_compaction_field_names_the_file(tmp_path: Path) -> None:
     )
 
     with pytest.raises(ConfigError, match=re.escape(f"{path}: compaction 里的未知字段 threshold")):
+        load(tmp_path)
+
+
+def test_tool_result_cleanup_defaults_follow_the_builtin_settings(tmp_path: Path) -> None:
+    config = load(tmp_path)
+
+    assert config.compaction.tool_results == ToolResultCleanupSettings()
+    assert config.compaction.tool_results.enabled is True
+    assert config.compaction.tool_results.keep_recent == 8
+    assert config.compaction.tool_results.min_chars == 1_000
+    assert config.compaction.tool_results.trigger_ratio == 0.6
+
+
+def test_tool_result_cleanup_section_overrides_every_field(tmp_path: Path) -> None:
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        """
+        [compaction.tool_results]
+        enabled = false
+        keep_recent = 2
+        min_chars = 0
+        trigger_ratio = 0.25
+        """,
+    )
+
+    config = load(tmp_path)
+
+    assert config.compaction.tool_results == ToolResultCleanupSettings(
+        enabled=False, keep_recent=2, min_chars=0, trigger_ratio=0.25
+    )
+    # 上层压缩设置保持默认：子表只改自己的字段。
+    assert config.compaction.enabled is True
+    assert config.compaction.reserve_tokens == 16_384
+
+
+@pytest.mark.parametrize("value", ["0", "1.5", "-0.2", '"0.5"', "true"])
+def test_tool_result_cleanup_rejects_a_bad_ratio(tmp_path: Path, value: str) -> None:
+    path = write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        f"""
+        [compaction.tool_results]
+        trigger_ratio = {value}
+        """,
+    )
+
+    with pytest.raises(
+        ConfigError, match=re.escape(f"{path}: compaction.tool_results.trigger_ratio")
+    ):
+        load(tmp_path)
+
+
+@pytest.mark.parametrize("field_name", ["keep_recent", "min_chars"])
+def test_tool_result_cleanup_rejects_a_negative_count(tmp_path: Path, field_name: str) -> None:
+    path = write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        f"""
+        [compaction.tool_results]
+        {field_name} = -1
+        """,
+    )
+
+    with pytest.raises(
+        ConfigError, match=re.escape(f"{path}: compaction.tool_results.{field_name}")
+    ):
+        load(tmp_path)
+
+
+def test_unknown_field_in_the_tool_result_cleanup_section_names_the_file(tmp_path: Path) -> None:
+    path = write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        """
+        [compaction.tool_results]
+        threshold = 3
+        """,
+    )
+
+    with pytest.raises(
+        ConfigError,
+        match=re.escape(f"{path}: compaction.tool_results: 未知字段 threshold"),
+    ):
+        load(tmp_path)
+
+
+def test_tool_result_cleanup_must_be_a_table(tmp_path: Path) -> None:
+    path = write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        """
+        [compaction]
+        tool_results = 1
+        """,
+    )
+
+    with pytest.raises(
+        ConfigError, match=re.escape(f"{path}: compaction.tool_results: 必须是一个表")
+    ):
         load(tmp_path)
 
 

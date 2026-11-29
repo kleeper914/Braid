@@ -50,6 +50,12 @@ enabled = true
 reserve_tokens = 16384
 keep_recent_tokens = 20000
 
+[compaction.tool_results]      # 整段摘要之外的轻量层：替换更早的大块工具结果
+enabled = true
+keep_recent = 8               # 最近多少条结果保留原文
+min_chars = 1000              # 单条低于这个字符数不动
+trigger_ratio = 0.6           # 上下文占用超过窗口的这个比例才开始清理
+
 [agents]
 max_depth = 1               # 1 或 2
 max_background = 2          # 同时在跑的后台子代理
@@ -228,6 +234,10 @@ from braid_ai.types import CACHE_ANCHORS, CacheAnchor, JsonValue, ModelInput, Mo
 from braid_ai.utils.clock import Clock
 from braid_coding_agent.checkpoint import CheckpointSettings
 from braid_coding_agent.compaction.prepare import CompactionSettings
+from braid_coding_agent.compaction.tool_results import (
+    DEFAULT_TOOL_RESULT_CLEANUP,
+    ToolResultCleanupSettings,
+)
 from braid_coding_agent.config_files import (
     CONFIG_FILE_NAME,
     CURRENT_CONFIG_VERSION,
@@ -429,7 +439,9 @@ _MODEL_KEYS = frozenset(
     }
 )
 _RETRY_KEYS = frozenset({"enabled", "max_retries", "base_delay_ms", "max_agent_delay_ms"})
-_COMPACTION_KEYS = frozenset({"enabled", "reserve_tokens", "keep_recent_tokens"})
+_COMPACTION_KEYS = frozenset({"enabled", "reserve_tokens", "keep_recent_tokens", "tool_results"})
+#: ``[compaction.tool_results]``：整段摘要之外那一层按条清理的开关与阈值。
+_TOOL_RESULT_KEYS = frozenset({"enabled", "keep_recent", "min_chars", "trigger_ratio"})
 _CHECKPOINT_KEYS = frozenset({"enabled", "max_file_bytes", "exclude"})
 _AGENTS_KEYS = frozenset({"max_depth", "max_background", "max_concurrent", "timeout_seconds"})
 _WEB_KEYS = frozenset(
@@ -1709,6 +1721,7 @@ def _merge_compaction(
     enabled = compaction.enabled
     reserve_tokens = compaction.reserve_tokens
     keep_recent_tokens = compaction.keep_recent_tokens
+    tool_results = compaction.tool_results
     if "enabled" in raw:
         enabled = _as_bool(raw["enabled"], where=f"{pool}.enabled")
     if "reserve_tokens" in raw:
@@ -1717,8 +1730,43 @@ def _merge_compaction(
         keep_recent_tokens = _positive_int(
             raw["keep_recent_tokens"], where=f"{pool}.keep_recent_tokens"
         )
+    if "tool_results" in raw:
+        tool_results = _merge_tool_result_cleanup(raw["tool_results"], where=f"{pool}.tool_results")
     return CompactionSettings(
-        enabled=enabled, reserve_tokens=reserve_tokens, keep_recent_tokens=keep_recent_tokens
+        enabled=enabled,
+        reserve_tokens=reserve_tokens,
+        keep_recent_tokens=keep_recent_tokens,
+        tool_results=tool_results,
+    )
+
+
+def _merge_tool_result_cleanup(raw: JsonValue, *, where: str) -> ToolResultCleanupSettings:
+    """``[compaction.tool_results]`` 逐字段覆盖。"""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: 必须是一个表")
+    unknown = sorted(set(raw) - _TOOL_RESULT_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"{where}: 未知字段 {', '.join(unknown)}"
+            f"（可用: {', '.join(sorted(_TOOL_RESULT_KEYS))}）"
+        )
+    enabled = DEFAULT_TOOL_RESULT_CLEANUP.enabled
+    keep_recent = DEFAULT_TOOL_RESULT_CLEANUP.keep_recent
+    min_chars = DEFAULT_TOOL_RESULT_CLEANUP.min_chars
+    trigger_ratio = DEFAULT_TOOL_RESULT_CLEANUP.trigger_ratio
+    if "enabled" in raw:
+        enabled = _as_bool(raw["enabled"], where=f"{where}.enabled")
+    if "keep_recent" in raw:
+        keep_recent = _non_negative_int(raw["keep_recent"], where=f"{where}.keep_recent")
+    if "min_chars" in raw:
+        min_chars = _non_negative_int(raw["min_chars"], where=f"{where}.min_chars")
+    if "trigger_ratio" in raw:
+        trigger_ratio = _as_ratio(raw["trigger_ratio"], where=f"{where}.trigger_ratio")
+    return ToolResultCleanupSettings(
+        enabled=enabled,
+        keep_recent=keep_recent,
+        min_chars=min_chars,
+        trigger_ratio=trigger_ratio,
     )
 
 
@@ -1993,6 +2041,7 @@ def replace_compaction(
     enabled: bool | None = None,
     reserve_tokens: int | None = None,
     keep_recent_tokens: int | None = None,
+    tool_results: ToolResultCleanupSettings | None = None,
 ) -> CompactionSettings:
     """按字段替换压缩设置；``None`` 表示保留原值。"""
     return CompactionSettings(
@@ -2001,6 +2050,7 @@ def replace_compaction(
         keep_recent_tokens=(
             settings.keep_recent_tokens if keep_recent_tokens is None else keep_recent_tokens
         ),
+        tool_results=settings.tool_results if tool_results is None else tool_results,
     )
 
 
@@ -2107,6 +2157,16 @@ def _as_env_bool(raw: str, *, where: str) -> bool:
     if lowered in ("0", "false", "no", "off"):
         return False
     raise ConfigError(f"{where}: 只接受 true/false（或 1/0、yes/no、on/off），收到 {raw!r}")
+
+
+def _as_ratio(value: JsonValue, *, where: str) -> float:
+    """``(0, 1]`` 的比例。布尔值不算数字：``true`` 会被读成 1。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{where}: 必须是 0 到 1 之间的小数，收到 {value!r}")
+    ratio = float(value)
+    if not 0 < ratio <= 1:
+        raise ConfigError(f"{where}: 必须大于 0 且不超过 1，收到 {value!r}")
+    return ratio
 
 
 def _as_modalities(value: JsonValue, *, where: str) -> list[ModelInput]:

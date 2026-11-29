@@ -89,6 +89,7 @@ from braid_coding_agent.compaction.tokens import (
     estimate_tokens,
     should_compact,
 )
+from braid_coding_agent.compaction.tool_results import plan_tool_result_cleanup
 from braid_coding_agent.extensions import (
     BeforeAgentStartEvent,
     ExtensionError,
@@ -110,6 +111,7 @@ from braid_coding_agent.prompt.system_prompt import (
 from braid_coding_agent.session.entries import (
     CompactionEntry,
     ContextEditEntry,
+    ContextReplacement,
     CustomMessage,
     ProjectedMessage,
     SessionMessageEntry,
@@ -124,7 +126,7 @@ from braid_coding_agent.session.plan_mode import (
     PlanModeReason,
     PlanModeState,
 )
-from braid_coding_agent.session.projection import ModelRef
+from braid_coding_agent.session.projection import ModelRef, SessionProjection
 from braid_coding_agent.session.status import (
     CONTEXT_WARNING_RATIO,
     ContextStatus,
@@ -495,6 +497,24 @@ class CompactionEndEvent:
 
 
 @dataclass(slots=True, kw_only=True)
+class ToolResultCleanupEvent:
+    """更早的大块工具结果被替换成一行摘要。
+
+    ``chars_before`` 与 ``chars_after`` 是这一轮被替换条目的原文字符数合计与替换文本
+    的字符数合计；``tokens`` 与 ``context_window`` 是触发时的上下文占用与窗口，界面
+    据此说明"为什么现在清理"。它只在真的写了条目时发出。
+    """
+
+    cleared: int
+    chars_before: int
+    chars_after: int
+    tokens: int
+    context_window: int
+
+    type: ClassVar[Literal["tool_result_cleanup"]] = "tool_result_cleanup"
+
+
+@dataclass(slots=True, kw_only=True)
 class SummarizationRetryScheduledEvent:
     """摘要请求将被重试（瞬时错误 + 退避中）。"""
 
@@ -640,6 +660,7 @@ type SessionEvent = (
     | SummarizationRetryFinishedEvent
     | SummarizationRetryScheduledEvent
     | ThinkingLevelChangedEvent
+    | ToolResultCleanupEvent
 )
 
 #: 会话订阅者。同步/异步均可，按注册顺序逐个 ``await``。
@@ -2120,7 +2141,7 @@ class AgentSession:
         self._agent.transform_context = transform
 
     async def _canonical_request_messages(self) -> list[AgentMessage]:
-        """当前请求应看到的消息：会话投影，必要时先压缩。"""
+        """当前请求应看到的消息：会话投影，必要时先清理工具结果再压缩。"""
         assert self._compaction_settings is not None
         projection = self._session.build_projection()
         model = self.model
@@ -2128,10 +2149,53 @@ class AgentSession:
             tokens = estimate_projected_context_tokens(
                 projection, self._session.get_branch()
             ).tokens
+            # 清理由轻到重的顺序：先按条替换（不动对话），仍然超标才摘要整段。
+            if await self._clean_tool_results(projection, tokens, model.context_window):
+                projection = self._session.build_projection()
+                tokens = estimate_projected_context_tokens(
+                    projection, self._session.get_branch()
+                ).tokens
             if should_compact(tokens, model.context_window, self._compaction_settings):
                 await self._run_auto_compaction("threshold", False)
                 projection = self._session.build_projection()
         return _as_agent_messages(projection.messages)
+
+    async def _clean_tool_results(
+        self, projection: SessionProjection, tokens: int, context_window: int
+    ) -> bool:
+        """把更早的大块工具结果换成一行摘要；返回是否写了条目。
+
+        只在请求之前做：上下文体积只在请求时有代价，别处清理只是无谓的信息丢失。
+        计划由 :func:`~braid_coding_agent.compaction.tool_results.plan_tool_result_cleanup`
+        给出，这里只落成 ``context_edit`` 条目并发事件——原始条目一个都不动，
+        会话文件因此仍能还原清理之前的完整记录。
+        """
+        settings = self._compaction_settings
+        if settings is None or not settings.enabled:
+            return False
+        plan = plan_tool_result_cleanup(
+            projection,
+            self._session.get_branch(),
+            tokens=tokens,
+            context_window=context_window,
+            settings=settings.tool_results,
+        )
+        if not plan.targets:
+            return False
+        for target in plan.targets:
+            self._session.append_context_edit(
+                target.entry_id, ContextReplacement(content=target.replacement)
+            )
+        await self._dispatch(
+            ToolResultCleanupEvent(
+                cleared=len(plan.targets),
+                chars_before=plan.chars_before,
+                chars_after=plan.chars_after,
+                tokens=tokens,
+                context_window=context_window,
+            )
+        )
+        return True
 
     # --------------------------------------------------------- 规划模式
 

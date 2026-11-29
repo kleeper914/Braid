@@ -84,6 +84,7 @@ from braid_coding_agent.session.agent_session import (
     SummarizationRetryFinishedEvent,
     SummarizationRetryScheduledEvent,
     ThinkingLevelChangedEvent,
+    ToolResultCleanupEvent,
 )
 from braid_coding_agent.session.entries import agent_message_to_wire
 from braid_coding_agent.session.plan import plan_to_wire
@@ -234,6 +235,15 @@ def session_event_to_wire(event: SessionEvent) -> dict[str, Any]:
                 "threshold": event.threshold,
                 "remainingTokens": event.remaining_tokens,
                 "remainingPercent": round(event.remaining_percent, 2),
+            }
+        case ToolResultCleanupEvent():
+            return {
+                "type": "tool_result_cleanup",
+                "cleared": event.cleared,
+                "charsBefore": event.chars_before,
+                "charsAfter": event.chars_after,
+                "tokens": event.tokens,
+                "contextWindow": event.context_window,
             }
         case TurnStartEvent():
             return {"type": "turn_start"}

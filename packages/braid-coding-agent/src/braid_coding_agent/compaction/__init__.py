@@ -55,6 +55,13 @@ from braid_coding_agent.compaction.tokens import (
     estimate_tokens,
     should_compact,
 )
+from braid_coding_agent.compaction.tool_results import (
+    DEFAULT_TOOL_RESULT_CLEANUP,
+    CleanupTarget,
+    ToolResultCleanupPlan,
+    ToolResultCleanupSettings,
+    plan_tool_result_cleanup,
+)
 from braid_coding_agent.compaction.utils import (
     SUMMARIZATION_SYSTEM_PROMPT,
     TOOL_RESULT_MAX_CHARS,
@@ -69,11 +76,13 @@ from braid_coding_agent.compaction.utils import (
 
 __all__ = [
     "DEFAULT_COMPACTION_SETTINGS",
+    "DEFAULT_TOOL_RESULT_CLEANUP",
     "SUMMARIZATION_PROMPT",
     "SUMMARIZATION_SYSTEM_PROMPT",
     "TOOL_RESULT_MAX_CHARS",
     "TURN_PREFIX_SUMMARIZATION_PROMPT",
     "UPDATE_SUMMARIZATION_PROMPT",
+    "CleanupTarget",
     "CompactionPreparation",
     "CompactionResult",
     "CompactionSettings",
@@ -82,6 +91,8 @@ __all__ = [
     "FileOperations",
     "SummarizationError",
     "SummaryWithUsage",
+    "ToolResultCleanupPlan",
+    "ToolResultCleanupSettings",
     "calculate_context_tokens",
     "compact",
     "complete_summarization",
@@ -98,6 +109,7 @@ __all__ = [
     "generate_summary",
     "generate_summary_with_usage",
     "get_summarization_failure",
+    "plan_tool_result_cleanup",
     "prepare_compaction",
     "serialize_conversation",
     "should_compact",

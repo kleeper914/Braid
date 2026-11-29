@@ -255,6 +255,7 @@ base_delay_ms = 2000
 enabled = true
 reserve_tokens = 16384
 keep_recent_tokens = 20000
+# 更早的大块工具结果会先被换成一行摘要，字段见 [compaction.tool_results]（默认开启）。
 
 [permission]
 # full：按规则放行；accept-edits：改文件不问、执行命令要问；
