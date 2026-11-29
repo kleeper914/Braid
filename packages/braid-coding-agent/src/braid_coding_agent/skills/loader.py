@@ -77,7 +77,12 @@ class SkillDiagnostic:
 
 @dataclass(slots=True, frozen=True)
 class SkillDocument:
-    """一份解析成功的技能：元数据给清单用，正文按需加载。"""
+    """一份解析成功的技能：元数据给清单用，正文按需加载。
+
+    ``user_invocable`` 与 ``disable_model_invocation`` 是两个方向的开关：前者关掉
+    用户侧的 ``/名字`` 与 ``/skill``，后者关掉模型侧的 ``skill`` 工具。两个都关掉
+    的技能没有入口，解析阶段直接丢弃并附诊断。
+    """
 
     name: str
     description: str
@@ -88,6 +93,8 @@ class SkillDocument:
     allowed_tools: tuple[str, ...]
     permission: PermissionMode | None
     body: str
+    user_invocable: bool = True
+    argument_hint: str | None = None
 
     def to_prompt_skill(self) -> Skill:
         """折成系统提示词里的一条清单项。"""
@@ -171,6 +178,36 @@ def parse_skill_document(
     if not isinstance(raw_disabled, bool):
         return None, (SkillDiagnostic("warning", "disable-model-invocation 必须是布尔值", path),)
 
+    raw_user_invocable = frontmatter.get("user-invocable", True)
+    if not isinstance(raw_user_invocable, bool):
+        return None, (SkillDiagnostic("warning", "user-invocable 必须是布尔值", path),)
+    if raw_disabled and not raw_user_invocable:
+        return None, (
+            SkillDiagnostic(
+                "warning",
+                "disable-model-invocation 与 user-invocable: false 同时生效，"
+                "模型与用户都无法调用这份技能",
+                path,
+            ),
+        )
+
+    # ``argument-hint: [pr-number]`` 在 YAML 里是一个列表，作者的本意是显示方括号提示；
+    # 两种写法都接受，列表按原样拼回 ``[a, b]``。
+    raw_hint = frontmatter.get("argument-hint")
+    argument_hint: str | None = None
+    if isinstance(raw_hint, str):
+        argument_hint = raw_hint.strip() or None
+    elif isinstance(raw_hint, list):
+        hint_items = [item for item in raw_hint if isinstance(item, str)]
+        if len(hint_items) != len(raw_hint):
+            return None, (
+                SkillDiagnostic("warning", "argument-hint 必须是字符串或字符串数组", path),
+            )
+        cleaned = [item.strip() for item in hint_items if item.strip()]
+        argument_hint = f"[{', '.join(cleaned)}]" if cleaned else None
+    elif raw_hint is not None:
+        return None, (SkillDiagnostic("warning", "argument-hint 必须是字符串或字符串数组", path),)
+
     raw_tools: JsonValue | None = frontmatter.get("allowed-tools")
     tool_names: list[str] = []
     if isinstance(raw_tools, str):
@@ -212,14 +249,31 @@ def parse_skill_document(
         allowed_tools=allowed_tools,
         permission=permission,
         body=body,
+        user_invocable=raw_user_invocable,
+        argument_hint=argument_hint,
     )
     return doc, ()
 
 
 def _digest(entries: Sequence[SkillDocument]) -> str:
-    """按路径与正文算哈希：文件新增、删除、改名或改内容都会变。"""
+    """按路径、正文与影响清单的元数据算哈希。
+
+    两个调用方向开关与参数提示都会改变用户看到的清单或补全，因此必须进哈希：
+    只改 ``disable-model-invocation`` 而不改正文，清单内容同样变了。
+    """
     payload = [
-        [doc.file_path, doc.body, doc.description, doc.source]
+        [
+            doc.file_path,
+            doc.body,
+            doc.description,
+            doc.source,
+            doc.name,
+            doc.disable_model_invocation,
+            doc.user_invocable,
+            doc.argument_hint,
+            list(doc.allowed_tools),
+            doc.permission,
+        ]
         for doc in sorted(entries, key=lambda item: item.file_path)
     ]
     blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -437,9 +491,16 @@ def create_skill_tool(
         truncation = truncate_head(
             doc.body, max_lines=DEFAULT_MAX_LINES, max_bytes=DEFAULT_MAX_BYTES
         )
-        text = truncation.content
+        # 技能目录必须进结果正文：正文里的相对路径要以它为基准，details 只有界面看得到。
+        header = (
+            f"Skill: {doc.name}\n"
+            f"Base directory: {doc.base_dir}\n"
+            "Relative paths in this skill resolve against that directory; read the files a "
+            "step tells you to read when you reach it.\n\n"
+        )
+        text = header + truncation.content
         if truncation.truncated:
-            text += "\n\n[Skill body truncated; read the SKILL.md file for the full text.]"
+            text += f"\n\n[Skill body truncated; read {doc.file_path} for the full text.]"
         return AgentToolResult(
             content=[TextContent(text=text)],
             details={
@@ -454,8 +515,9 @@ def create_skill_tool(
         name="skill",
         label="skill",
         description=(
-            "Load the full instructions of a named skill into context. Use /skills to see "
-            "which skills are available and when each applies."
+            "Load the full instructions of a named skill into context, together with the "
+            "skill's base directory so its bundled files can be read on demand. Use "
+            "/skills to see which skills are available and when each applies."
         ),
         parameters=SKILL_PARAMETERS,
         execute=execute,

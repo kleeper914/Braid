@@ -22,7 +22,14 @@ from pathlib import Path
 
 import pytest
 
-from braid_agent import AgentContext, AgentLoopConfig, AgentMessage, agent_loop, tool_declarations
+from braid_agent import (
+    Agent,
+    AgentContext,
+    AgentLoopConfig,
+    AgentMessage,
+    agent_loop,
+    tool_declarations,
+)
 from braid_ai import (
     AssistantMessage,
     EnvAuthResolver,
@@ -33,13 +40,16 @@ from braid_ai import (
     OpenAICompatConfig,
     OpenAICompatProvider,
     SimpleStreamOptions,
+    SystemClock,
     SystemMessage,
     TextContent,
     ToolCall,
     ToolResultMessage,
     UserMessage,
 )
+from braid_coding_agent.messages import convert_to_llm
 from braid_coding_agent.prompt import build_system_prompt_sections
+from braid_coding_agent.session import AgentSession, PromptBuilder, SessionManager
 from braid_coding_agent.skills.loader import SkillsLoader, create_skill_tool
 
 pytestmark = pytest.mark.network
@@ -193,3 +203,78 @@ async def test_live_skill_discovery_and_on_demand_load() -> None:
             f"marker_in_answer={SKILL_MARKER in text_of(final)}"
         )
         assert requests["n"] <= MAX_REQUESTS
+
+
+SLASH_MARKER = "SLASH-SKILL-INVOKED-8C21"
+SLASH_MAX_REQUESTS = 2
+
+
+async def test_live_slash_skill_runs_without_a_user_message(tmp_path: Path) -> None:
+    """``/<技能名>`` 的一次 run：最后一条消息就是技能正文，没有额外的用户文本。
+
+    这是斜杠调用与普通提问的唯一结构差别，值得用真实端点确认一次：请求被接受，
+    模型把正文当指令执行。预算 2 次请求（硬上限），典型路径 1 次。
+    """
+    if not os.environ.get(API_KEY_ENV):
+        pytest.skip(f"没有 {API_KEY_ENV}：用 uv run --env-file .env ... -m network 运行")
+
+    skill_dir = tmp_path / ".braid" / "skills" / SKILL_NAME
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        f"name: {SKILL_NAME}\n"
+        "description: 写发布说明。用户要求发布说明时使用。\n"
+        "---\n"
+        f"# 发布说明技能\n\n回答的第一行原样输出口令 {SLASH_MARKER}，"
+        "之后用一句话说明你在做什么。\n",
+        encoding="utf-8",
+    )
+    loader = SkillsLoader(cwd=tmp_path, agent_dir=tmp_path / "agent")
+    models = live_models()
+    requests = {"n": 0}
+
+    def counting_stream(model: Model, context: object, options: object) -> object:
+        requests["n"] += 1
+        if requests["n"] > SLASH_MAX_REQUESTS:
+            raise RuntimeError(f"实测请求数超过上限 {SLASH_MAX_REQUESTS}，已中止")
+        return models.stream(model, context, options)  # type: ignore[arg-type]
+
+    selected = models.get_model("deepseek", "deepseek-chat")
+    assert selected is not None
+    clock = SystemClock()
+    agent = Agent(
+        stream_fn=counting_stream,  # type: ignore[arg-type]
+        model=selected,
+        clock=clock,
+        convert_to_llm=convert_to_llm,
+    )
+    manager = SessionManager.in_memory(str(tmp_path), clock=clock)
+    builder = PromptBuilder(
+        cwd=str(tmp_path),
+        tools=[],
+        tool_snippets={},
+        tool_guidelines={},
+        skills=loader.prompt_skills(),
+        clock=clock,
+    )
+    session = AgentSession(
+        agent=agent,
+        session=manager,
+        models=models,
+        prompt_builder=builder,
+        clock=clock,
+        skills_loader=loader,
+    )
+    doc = await session.invoke_skill(SKILL_NAME)
+
+    assert doc.name == SKILL_NAME
+    assert requests["n"] == 1
+    messages = session.agent.state.messages
+    final = messages[-1]
+    assert isinstance(final, AssistantMessage)
+    assert final.stop_reason == "stop", final.error_message
+    answer = text_of(final)
+    assert SLASH_MARKER in answer, answer
+    print(
+        f"\n[live-slash-skill] requests={requests['n']} marker_in_answer={SLASH_MARKER in answer}"
+    )

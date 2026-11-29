@@ -103,3 +103,33 @@ def test_skill_tool_truncates_large_body(workspace: Path) -> None:
     loader = SkillsLoader(cwd=workspace, agent_dir=workspace / "agent")
     tool = create_skill_tool(loader, None, cwd=str(workspace))
     assert tool.name == "skill"
+
+
+async def test_skill_tool_reports_base_directory(workspace: Path) -> None:
+    """结果里要给出技能目录：正文引用的相对路径以它为基准。"""
+    path = write_skill(workspace / ".braid" / "skills", "with-assets", body="BODY")
+    loader = SkillsLoader(cwd=workspace, agent_dir=workspace / "agent")
+    tool = create_skill_tool(loader, None, cwd=str(workspace))
+    result = await _run(tool, {"name": "with-assets"})
+    text = "".join(
+        block.text
+        for block in result.content
+        if isinstance(block, TextContent)  # type: ignore[attr-defined]
+    )
+    assert str(path.parent.resolve()) in text
+    assert "BODY" in text
+
+
+async def test_truncation_points_at_the_full_file(workspace: Path) -> None:
+    body = "\n".join(f"line {i}" for i in range(DEFAULT_MAX_LINES + 50))
+    path = write_skill(workspace / ".braid" / "skills", "huge-byte", body=body)
+    loader = SkillsLoader(cwd=workspace, agent_dir=workspace / "agent")
+    tool = create_skill_tool(loader, None, cwd=str(workspace))
+    result = await _run(tool, {"name": "huge-byte"})
+    text = "".join(
+        block.text
+        for block in result.content
+        if isinstance(block, TextContent)  # type: ignore[attr-defined]
+    )
+    assert str(path.resolve()) in text
+    assert "truncated" in text

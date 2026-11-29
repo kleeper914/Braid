@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterator
+from pathlib import Path
 
+from skill_files import write_skill
 from tui_helpers import build_tui
 
 from braid_ai import TextContent, faux_message
@@ -331,3 +333,62 @@ async def test_letters_reach_input_buffer() -> None:
         app.create_background_task(drive())
         pipe.send_text("e\x04")
         await app.run_async()
+
+
+async def test_skills_command_lists_loaded_skills(tmp_path: Path) -> None:
+    """``/skills`` 在 TUI 里也要能看到技能：默认模式不是行式 REPL。"""
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    from braid_coding_agent.skills.loader import SkillsLoader
+
+    loader = SkillsLoader(cwd=tmp_path, agent_dir=tmp_path / "agent")
+    write_skill(tmp_path / ".braid" / "skills", "deploy", description="部署到生产")
+    loader.refresh()
+    with create_pipe_input() as pipe:
+        tui = build_tui(DummyOutput(), pipe=pipe, skills=loader)
+        runner = asyncio.create_task(tui.run())
+        await asyncio.sleep(0.05)
+        pipe.send_text("/skills\r")
+        text = ""
+        for _ in range(300):
+            await asyncio.sleep(0.01)
+            text = "\n".join(entry.text for entry in tui.model.snapshot().transcript)
+            if "deploy" in text:
+                break
+        pipe.send_text("\x04")
+        assert await runner == 0
+    assert "deploy" in text
+    assert "部署到生产" in text
+
+
+async def test_slash_skill_invokes_skill_and_starts_turn(tmp_path: Path) -> None:
+    """``/<技能名>`` 走完整输入链路：正文进上下文并立刻跑一轮。"""
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    from braid_coding_agent.skills.loader import SkillsLoader
+
+    write_skill(
+        tmp_path / ".braid" / "skills",
+        "deploy",
+        description="部署到生产",
+        body="DEPLOY_BODY_MARKER",
+    )
+    loader = SkillsLoader(cwd=tmp_path, agent_dir=tmp_path / "agent")
+    with create_pipe_input() as pipe:
+        tui = build_tui(DummyOutput(), pipe=pipe, skills=loader)
+        tui._faux.set_responses([faux_message([TextContent(text="按技能完成")])])
+        runner = asyncio.create_task(tui.run())
+        await asyncio.sleep(0.05)
+        pipe.send_text("/deploy 生产\r")
+        text = ""
+        for _ in range(300):
+            await asyncio.sleep(0.01)
+            text = "\n".join(entry.text for entry in tui.model.snapshot().transcript)
+            if "按技能完成" in text:
+                break
+        pipe.send_text("\x04")
+        assert await runner == 0
+    assert "按技能完成" in text
+    assert tui._faux.state.call_count == 1

@@ -1066,6 +1066,24 @@ class AgentSession:
 
         :raises RuntimeError: 会话已释放，已有一次 run 在进行（要插话请用
             :meth:`steer` / :meth:`follow_up`），或压缩正在进行。
+        :raises ValueError: 文本为空。空文本不产生一条空用户消息——那会让模型收到
+            一个没有内容的请求；要"只有技能正文"的一轮，走 :meth:`invoke_skill`。
+        """
+        if not text.strip() and not images:
+            raise ValueError("prompt 需要非空文本")
+        await self._start_run(text, images)
+
+    async def _start_run(
+        self,
+        text: str,
+        images: Sequence[ImageContent] | None,
+        *,
+        leading: Sequence[AgentMessage] = (),
+    ) -> None:
+        """一次 run 的公共前置：前置检查、计数重置、观测边界与消息准备。
+
+        :param leading: 排在扩展消息之后、用户消息之前的消息。技能调用把正文放在
+            这里，于是同一个请求里"系统提示词补丁 → 技能正文 → 用户参数"顺序成立。
         """
         self._require_active()
         if self._compaction_token is not None:
@@ -1104,7 +1122,7 @@ class AgentSession:
                 session_id=self._session.get_session_id(),
                 model=f"{current.provider}/{current.id}",
             )
-        await self._run(await self._prepare_prompts(text, images))
+        await self._run(await self._prepare_prompts(text, images, leading=leading))
 
     async def enter_plan_mode(self, goal: str = "") -> PlanModeState:
         """进入规划模式：切只读、装规划指引、暴露 ``submit_plan``。
@@ -1179,29 +1197,59 @@ class AgentSession:
         与 ``skill`` 工具的区别在触发方：工具由模型主动调用，这里由用户用 ``/skill``
         显式加载——因此 ``disable-model-invocation`` 的技能也能进来。权限检查与工具
         共用 :func:`check_skill_access`，用户显式加载同样不能越过权限规则。
+
+        只准备上下文，不发起 run：用户接着说自己要做什么。要"加载即执行"用
+        :meth:`invoke_skill`，``/<技能名>`` 走的是那条路径。
         """
+        doc = self._require_user_skill(name)
+        # CustomMessage.role 是 ClassVar，结构上不满足 AgentMessage 的可变属性要求；
+        # 循环只读 role，convert_to_llm 按类型分派，收窄是安全的（见 extensions/runner.py）。
+        agent_message = cast("AgentMessage", self._skill_message(doc))
+        self._agent.state.messages.append(agent_message)
+        self._recorder.record(agent_message)
+        return doc
+
+    async def invoke_skill(self, name: str, args: str = "") -> SkillDocument:
+        """用户以 ``/<技能名>`` 调用技能：正文进转录，并立刻跑一次 run。
+
+        正文排在用户参数之前，因此同一个请求里模型先读到流程、再读到这次调用的具体
+        要求。没有参数时这一轮的指令就是正文本身——这正是斜杠命令与 ``/skill``
+        的差别：``/skill`` 只准备上下文，``/<技能名>`` 是一条命令。
+
+        :raises RuntimeError: 会话已释放、已有一次 run 在进行，或没有装配 Skills。
+        :raises ValueError: 技能不存在，或被 ``user-invocable: false`` 排除在用户侧之外。
+        :raises PermissionError: 技能声明的工具或权限不满足当前模式。
+        """
+        doc = self._require_user_skill(name)
+        # 收窄理由见 load_skill：CustomMessage 的 role 是 ClassVar。
+        message = cast("AgentMessage", self._skill_message(doc))
+        await self._start_run(args, None, leading=[message])
+        return doc
+
+    def _require_user_skill(self, name: str) -> SkillDocument:
+        """解析用户侧可调用的技能：存在、允许用户调用、权限预检通过。"""
         loader = self._skills_loader
         if loader is None:
             raise RuntimeError("本次运行没有装配 Skills，无法加载技能")
         doc = loader.find(name)
         if doc is None:
             raise ValueError(f"没有名为 {name!r} 的技能（用 /skills 查看可用技能）")
+        if not doc.user_invocable:
+            raise ValueError(f"技能 {name!r} 标记了 user-invocable: false，只能由模型加载")
         access = check_skill_access(doc, self._permission_engine, cwd=str(self._prompt.cwd))
         if not access.allowed:
             raise PermissionError(access.reason)
-        message = CustomMessage(
+        return doc
+
+    def _skill_message(self, doc: SkillDocument) -> CustomMessage:
+        """技能正文的消息形状：外层标签给出名字，正文原样。"""
+        return CustomMessage(
             custom_type="skill",
             timestamp=self._clock.now_ms(),
             content=(f'<skill name="{doc.name}">\n{doc.body}\n</skill>'),
             display=True,
             details={"path": doc.file_path},
         )
-        # CustomMessage.role 是 ClassVar，结构上不满足 AgentMessage 的可变属性要求；
-        # 循环只读 role，convert_to_llm 按类型分派，收窄是安全的（见 extensions/runner.py）。
-        agent_message = cast("AgentMessage", message)
-        self._agent.state.messages.append(agent_message)
-        self._recorder.record(agent_message)
-        return doc
 
     async def follow_up(
         self, text: str, images: Sequence[ImageContent] | None = None
@@ -2366,12 +2414,17 @@ class AgentSession:
         self._prompt = replace(self._prompt, skills=skills)
 
     async def _prepare_prompts(
-        self, text: str, images: Sequence[ImageContent] | None
+        self,
+        text: str,
+        images: Sequence[ImageContent] | None,
+        *,
+        leading: Sequence[AgentMessage] = (),
     ) -> list[AgentMessage]:
-        """一次 run 的待发消息：刷工具 → 扩展改提示词 → 提示词补丁 → 扩展消息 → 用户消息。
+        """一次 run 的待发消息：刷新工具 → 提示词补丁 → 扩展消息 → 前置消息 → 用户消息。
 
         顺序是契约：补丁必须先于用户消息（模型要先知道新规则），扩展追加的消息排在
-        用户消息之前（它们是"这次 run 的背景"，不是"用户说的话"）。
+        用户消息之前（它们是"这次 run 的背景"，不是"用户说的话"）。技能正文属于这次
+        调用的指令，排在扩展消息之后、用户参数之前。
         """
         self._refresh_tools()
         self._refresh_project_context()
@@ -2394,7 +2447,9 @@ class AgentSession:
         if patch is not None:
             prompts.append(patch)
         prompts.extend(extra)
-        prompts.append(self._user_message(text, images))
+        prompts.extend(leading)
+        if text.strip() or images:
+            prompts.append(self._user_message(text, images))
         return prompts
 
     async def _on_extension_error(self, error: ExtensionError) -> None:

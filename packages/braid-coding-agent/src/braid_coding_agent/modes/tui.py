@@ -82,8 +82,11 @@ from braid_coding_agent.session.rewind import (
 )
 
 from .lifecycle import TerminationHandler, shutdown_session
+from .repl_commands import CommandSpec
+from .skill_commands import conflicting_skill_names, skill_completions, skill_specs
 from .tui_control import RichControl
 from .tui_model import (
+    TUI_COMMAND_NAMES,
     CompletionItem,
     TuiCommand,
     TuiKeyMap,
@@ -138,6 +141,9 @@ _HELP_MARKDOWN = """\
 | `/plan [目标]` | 进入规划模式；`/plan show` 看计划，`/plan approve` 批准，`/plan off` 退出 |
 | `/status` | 模型、上下文、费用与权限 |
 | `/permission [子命令]` | 查看或管理权限模式、规则与项目信任 |
+| `/skills [关键词]` | 列出可用技能、来源与调用方式 |
+| `/skill <名字>` | 只加载技能正文，不立即执行 |
+| `/<技能名> [参数]` | 直接调用技能：正文进上下文并立刻开始一轮 |
 | `/clear` | 开始一个新会话 |
 | `/quit` | 退出 |
 
@@ -288,6 +294,8 @@ class Tui:
         #: 回退选择框里的位置与它的显示文本，序号与 ``/rewind <序号>`` 一致。
         #: 显示文本随清单一次算好：每帧重建会和流式输出抢同一段时间。
         self._rewind_menu: tuple[tuple[RewindTarget, str], ...] = ()
+        #: 已报过同名冲突的技能名。冲突只提示一次，避免每次敲命令都刷屏。
+        self._reported_skill_conflicts: set[str] = set()
 
         self._model = TuiModel(
             model=session.model,
@@ -324,7 +332,7 @@ class Tui:
         )
 
         self._buffer = Buffer(
-            completer=_CommandCompleter(command_completions),
+            completer=_CommandCompleter(self._completions_for),
             complete_while_typing=False,
             multiline=False,
             on_text_changed=self._on_input_changed,
@@ -697,7 +705,7 @@ class Tui:
                 buffer.text = ""
                 self._resolve_approval(spec)
                 return
-        items = command_completions(buffer.text)
+        items = self._completions_for(buffer.text)
         if items == self._completion:
             return
         self._completion = items
@@ -936,14 +944,17 @@ class Tui:
         # 用户消息只由 session 派发的 MessageStartEvent(UserMessage) 写入历史。
         await self._turn(text)
 
-    async def _turn(self, text: str) -> None:
+    async def _turn(self, text: str, *, skill: tuple[str, str] | None = None) -> None:
         task = asyncio.current_task()
         self._turn_task = task
         self._turn_started_at = time.monotonic()
         self._spinner_index = 0
         self._invalidate()
         try:
-            await self._session.prompt(text)
+            if skill is None:
+                await self._session.prompt(text)
+            else:
+                await self._session.invoke_skill(*skill)
             await self._ask_plan_decision()
         except asyncio.CancelledError:
             raise
@@ -954,6 +965,26 @@ class Tui:
             self._turn_task = None
             self._turn_started_at = None
             self._invalidate()
+
+    def _load_skill_command(self, name: str) -> None:
+        """``/skill <名字>``：只把正文装进上下文，不立即执行。"""
+        if not name:
+            self._model.on_notice("用法：/skill <名字>，或 /<名字> 直接调用", role="err")
+            return
+        try:
+            doc = self._session.load_skill(name)
+        except (RuntimeError, ValueError, PermissionError) as exc:
+            self._model.on_notice(str(exc), role="err")
+            return
+        self._model.on_notice(f"已加载技能 {doc.name}，下一回合模型可见")
+
+    async def _invoke_skill(self, name: str, args: str) -> None:
+        """``/<技能名>``：加载正文并立刻跑一次 run。"""
+        if not name:
+            self._model.on_notice("用法：/<技能名> [参数]；/skills 查看清单", role="err")
+            return
+        self._model.on_notice(f"调用技能 {name}" + (f"（{args}）" if args else ""))
+        await self._turn(args, skill=(name, args))
 
     # ------------------------------------------------------------ 规划模式
 
@@ -1244,9 +1275,84 @@ class Tui:
             await self._handle_rewind(command.args)
         elif name == "compact":
             self._model.on_notice("压缩请在 --simple 模式下使用")
+        elif name == "skills":
+            self._show_skills(command.args)
+        elif name == "skill":
+            self._load_skill_command(command.args.strip())
+        elif name in self._skill_specs():
+            await self._invoke_skill(name, command.args)
         else:
             self._model.on_notice(f"未知命令：/{name}")
         self._invalidate()
+
+    def _completions_for(self, text: str) -> tuple[CompletionItem, ...]:
+        """输入行 → 补全候选：内建命令加上当前会话可见的技能。"""
+        return command_completions(text, self._skill_items())
+
+    def _skill_items(self) -> tuple[CompletionItem, ...]:
+        """技能的补全候选。技能名与 TUI 命令同名时不暴露成 ``/名字``。"""
+        reserved = set(TUI_COMMAND_NAMES)
+        return tuple(
+            CompletionItem(candidate.insert.removeprefix("/"), candidate.hint, candidate.summary)
+            for candidate in skill_completions(self._session.skills_loader, reserved)
+        )
+
+    def _skill_specs(self) -> dict[str, CommandSpec]:
+        reserved = set(TUI_COMMAND_NAMES)
+        loader = self._session.skills_loader
+        for name in conflicting_skill_names(loader, reserved):
+            if name not in self._reported_skill_conflicts:
+                self._reported_skill_conflicts.add(name)
+                self._model.on_notice(
+                    f"技能 {name!r} 与已有命令同名，不能作为 /{name} 调用；改用 /skill {name}",
+                    role="err",
+                )
+        return skill_specs(loader, reserved)
+
+    def _show_skills(self, args: str) -> None:
+        """``/skills``：把技能清单渲染成表格，来源、调用方式与约束各占一列。"""
+        loader = self._session.skills_loader
+        if loader is None:
+            self._model.on_notice("本次运行没有装配 Skills", role="warn")
+            return
+        loader.refresh()
+        docs = loader.documents
+        if not docs:
+            self._model.on_notice(
+                "没有发现技能：在 ~/.braid/skills/<名字>/SKILL.md 或 "
+                "<项目>/.braid/skills/<名字>/SKILL.md 放一份即可"
+            )
+            return
+        keyword = args.strip().lower()
+        reserved = set(TUI_COMMAND_NAMES)
+        shown = [
+            doc
+            for doc in docs
+            if not keyword or keyword in doc.name or keyword in doc.description.lower()
+        ]
+        if not shown:
+            self._model.on_notice(f"没有匹配 {args.strip()!r} 的技能")
+            return
+        lines = ["| 技能 | 来源 | 调用 | 说明 |", "|---|---|---|---|"]
+        for doc in shown:
+            if not doc.user_invocable:
+                how = "仅模型"
+            elif doc.disable_model_invocation:
+                how = "仅显式"
+            elif doc.name in reserved:
+                how = "`/skill`"
+            else:
+                how = f"`/{doc.name}`"
+            description = doc.description.replace("|", "\\|")
+            lines.append(f"| `{doc.name}` | {doc.source} | {how} | {description} |")
+        self._model.on_markdown("\n".join(lines))
+        if not keyword:
+            self._model.on_notice(
+                f"共 {len(docs)} 个技能：/名字 直接调用，/skill <名字> 只加载正文"
+            )
+        for warning in loader.diagnostics:
+            role = "err" if warning.kind == "collision" else "warn"
+            self._model.on_notice(f"{warning.kind}: {warning.message}", role=role)
 
     def _run_permission_command(self, args: str) -> None:
         engine = self._session.permission_engine

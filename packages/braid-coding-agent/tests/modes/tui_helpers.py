@@ -9,6 +9,7 @@ from braid_coding_agent.messages import convert_to_llm
 from braid_coding_agent.modes.tui import Tui, TuiOptions
 from braid_coding_agent.render.theme import LIGHT_THEME
 from braid_coding_agent.session import AgentSession, PlanStore, PromptBuilder, SessionManager
+from braid_coding_agent.skills.loader import SkillsLoader
 
 T0 = 1_760_000_000_000
 CWD = "/virtual/workspace"
@@ -22,6 +23,7 @@ def build_tui(
     columns: int = 80,
     model_catalog: Sequence[Model] | None = None,
     chunk_delay_ms: float = 0,
+    skills: SkillsLoader | None = None,
 ) -> Tui:
     clock = FakeClock(now=T0, monotonic=0)
     faux = FauxProvider(
@@ -45,6 +47,7 @@ def build_tui(
         models=models,
         prompt_builder=builder,
         clock=clock,
+        skills_loader=skills,
         plan=PlanStore(session=manager),
     )
     tui = Tui(

@@ -55,6 +55,56 @@ def test_parse_toml_frontmatter_for_project_convention() -> None:
     assert doc.allowed_tools == ("read", "bash")
 
 
+def test_argument_hint_and_user_invocable_are_parsed() -> None:
+    text = (
+        "---\n"
+        "name: review\n"
+        "description: 审查代码\n"
+        "argument-hint: [pr-number]\n"
+        "user-invocable: false\n"
+        "---\n"
+        "正文"
+    )
+    doc, diagnostics = parse_skill_document(text, source="project", path="/x/SKILL.md")
+    assert doc is not None
+    assert doc.argument_hint == "[pr-number]"
+    assert doc.user_invocable is False
+    assert diagnostics == ()
+
+
+def test_invocation_flags_default_to_both_sides_allowed() -> None:
+    doc, _ = parse_skill_document(
+        "---\ndescription: 默认\n---\n正文", source="project", path="/x/SKILL.md"
+    )
+    assert doc is not None
+    assert doc.user_invocable is True
+    assert doc.argument_hint is None
+
+
+def test_both_directions_closed_is_rejected_with_diagnostic() -> None:
+    """两个开关同时关上，模型与用户都拿不到这份技能，等于写错了。"""
+    text = (
+        "---\n"
+        "description: 谁都调不到\n"
+        "disable-model-invocation: true\n"
+        "user-invocable: false\n"
+        "---\n正文"
+    )
+    doc, diagnostics = parse_skill_document(text, source="project", path="/x/SKILL.md")
+    assert doc is None
+    assert any("无法" in str(item.message) for item in diagnostics)
+
+
+def test_argument_hint_must_be_a_string() -> None:
+    doc, diagnostics = parse_skill_document(
+        "---\ndescription: 坏提示\nargument-hint: [1, 2]\n---\n正文",
+        source="project",
+        path="/x/SKILL.md",
+    )
+    assert doc is None
+    assert any("argument-hint" in item.message for item in diagnostics)
+
+
 def test_name_defaults_to_parent_directory() -> None:
     text = "---\ndescription: 没有名字\n---\n正文"
     doc, _ = parse_skill_document(text, source="project", path="/skills/my-skill/SKILL.md")
@@ -166,6 +216,22 @@ def test_refresh_detects_file_change(workspace: Path) -> None:
     assert loader.digest != digest_before
     docs = [doc for doc in loader.documents if doc.name == "evolving"]
     assert docs[0].description == "新说明"
+
+
+def test_refresh_detects_flag_change_only(workspace: Path) -> None:
+    """只改调用开关也要刷新：清单内容变了，正文与说明没变。"""
+    write_skill(workspace / PROJECT_SKILLS_DIRNAME, "flags", description="开关")
+    loader = SkillsLoader(cwd=workspace, agent_dir=workspace / "agent")
+    digest_before = loader.digest
+    write_skill(
+        workspace / PROJECT_SKILLS_DIRNAME,
+        "flags",
+        description="开关",
+        extra="disable-model-invocation: true\n",
+    )
+    assert loader.refresh() is True
+    assert loader.digest != digest_before
+    assert loader.prompt_skills() == ()
 
 
 def test_find_by_name(workspace: Path) -> None:

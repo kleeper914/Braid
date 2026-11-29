@@ -278,7 +278,6 @@ from braid_coding_agent.modes.repl import (
     ReplOptions,
     StdinInput,
 )
-from braid_coding_agent.modes.repl_commands import SPECS
 from braid_coding_agent.observability.exporter import (
     JsonFileSpanExporter,
     NoopSpanExporter,
@@ -1823,13 +1822,9 @@ async def run_cli(argv: Sequence[str]) -> int:
             renderer = StreamRenderer(style=style, live=style.color)
             repl_input: ReplInput
             if sys.stdin.isatty():
-                command_names = [spec.name for spec in SPECS]
-                if extension_runner is not None:
-                    command_names.extend(extension_runner.commands())
-                repl_input = PromptToolkitInput(
-                    commands=[f"/{name}" for name in command_names],
-                    history_path=_history_path(),
-                )
+                # 补全候选由 Repl 在构造时绑定：内建命令、扩展命令与技能要在同一处
+                # 聚合，而技能清单随会话刷新，静态列表跟不上。
+                repl_input = PromptToolkitInput(history_path=_history_path())
             else:
                 repl_input = StdinInput(sys.stdin, renderer)
             repl = Repl(

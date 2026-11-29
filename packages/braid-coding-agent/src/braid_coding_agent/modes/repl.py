@@ -65,7 +65,7 @@ import os
 import re
 import signal
 import sys
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -143,6 +143,7 @@ from braid_coding_agent.session.rewind import (
     parse_mode_flags,
 )
 from braid_coding_agent.session.status import ContextStatus, SessionTotals
+from braid_coding_agent.skills.loader import SkillDocument
 from braid_coding_agent.subagents.runtime import SubagentRuntime
 
 from .lifecycle import TerminationHandler, exit_code_for, exit_process, shutdown_session
@@ -151,10 +152,12 @@ from .repl_commands import (
     SPECS,
     CommandError,
     CommandSpec,
+    CompletionCandidate,
     SlashCommand,
     parse_slash_command,
     reserved_spec,
 )
+from .skill_commands import conflicting_skill_names, skill_completions, skill_specs
 
 __all__ = [
     "InterruptAction",
@@ -304,24 +307,55 @@ class StdinInput:
 
 
 class _CommandCompleter(Completer):
-    """只在**行首**补全 slash 命令。
+    """只在**行首**补全 slash 命令与技能名。
 
     用 ``WordCompleter`` 的话，提示词正文里随便一个 "/" 都会弹出命令菜单
     （"读一下 src/main.py 这行" 会立刻弹补全）。这里的规则更简单：整行以 ``/``
-    开头且还没出现空格时，才把命令名作为候选。
+    开头且还没出现空格时，才把候选名作为补全项。
+
+    候选每次按键现取：技能目录可能在会话进行中新增或删除文件，缓存一份列表会让
+    "刚写好的技能不出现在补全里"。
     """
 
-    def __init__(self, commands: Sequence[str]) -> None:
-        self._commands = list(commands)
+    def __init__(self, source: Callable[[], Sequence[CompletionCandidate]]) -> None:
+        self._source = source
 
     def get_completions(self, document: Document, complete_event: object) -> Iterator[Completion]:
         del complete_event
         text = document.text_before_cursor
         if not text.startswith("/") or " " in text:
             return
-        for name in self._commands:
-            if name.startswith(text):
-                yield Completion(name, start_position=-len(text))
+        for candidate in self._source():
+            if candidate.insert.startswith(text):
+                yield Completion(
+                    candidate.insert,
+                    start_position=-len(text),
+                    display=candidate.insert,
+                    display_meta=candidate.summary,
+                )
+
+
+def _as_candidate(item: CompletionCandidate | str) -> CompletionCandidate:
+    """兼容只给命令名的调用方：补全列表的最基本信息就是那一行文本。"""
+    return item if isinstance(item, CompletionCandidate) else CompletionCandidate(insert=item)
+
+
+def _skill_access_label(doc: SkillDocument, reserved: Collection[str]) -> str:
+    """``/skills`` 一行里的调用方式：谁能触发、能不能斜杠调用、声明的工具与模式。"""
+    if not doc.user_invocable:
+        who = "仅模型"
+    elif doc.disable_model_invocation:
+        who = "仅显式"
+    else:
+        who = "模型可调用"
+    parts = [who]
+    if doc.user_invocable and doc.name in reserved:
+        parts.append("与命令同名，用 /skill")
+    if doc.allowed_tools or doc.permission:
+        tools = ", ".join(doc.allowed_tools) or "无"
+        mode = doc.permission or "未声明"
+        parts.append(f"需工具 [{tools}] 需模式 {mode}")
+    return " · ".join(parts)
 
 
 def _command_completion_bindings() -> KeyBindings:
@@ -359,27 +393,44 @@ class PromptToolkitInput:
     ``input`` 与 ``output`` 允许传入 ``prompt_toolkit`` 的无头输入输出实现，
     组合根不传时使用真实终端。
 
-    :param commands: 补全候选（slash 命令）。只在**行首**补全，提示词里的 ``/``
-        不该被当成命令。
+    :param commands: 补全候选，可以是一份静态列表，也可以是一个每次按键都调用的
+        取值函数。函数形态用于跟随会话变化：``/clear`` 换会话、技能文件新增或删除
+        之后，候选要立刻跟着变。
     :param history_path: 历史文件路径。``None`` 表示只在内存里记（测试用）。
     """
 
     def __init__(
         self,
         *,
-        commands: Sequence[str],
+        commands: Sequence[CompletionCandidate | str]
+        | Callable[[], Sequence[CompletionCandidate]] = (),
         history_path: Path | None = None,
         input: Input | None = None,
         output: Output | None = None,
     ) -> None:
+        self._static: tuple[CompletionCandidate, ...] = (
+            () if callable(commands) else tuple(_as_candidate(item) for item in commands)
+        )
+        self._source: Callable[[], Sequence[CompletionCandidate]] | None = (
+            commands if callable(commands) else None
+        )
         history = FileHistory(str(history_path)) if history_path is not None else InMemoryHistory()
         self._session: PromptSession[str] = PromptSession(
             history=history,
-            completer=_CommandCompleter(commands),
+            completer=_CommandCompleter(self._candidates),
             key_bindings=_command_completion_bindings(),
             input=input,
             output=output,
         )
+
+    def bind_source(self, source: Callable[[], Sequence[CompletionCandidate]]) -> None:
+        """换成动态取值：组合根在建好 ``Repl`` 之后把候选来源绑回来。"""
+        self._source = source
+
+    def _candidates(self) -> Sequence[CompletionCandidate]:
+        if self._source is not None:
+            return self._source()
+        return self._static
 
     async def read_line(self, prompt: str) -> str | None:
         try:
@@ -468,6 +519,9 @@ class Repl:
         )
         self._clock: Clock = clock if clock is not None else SystemClock()
         self._router = InterruptRouter()
+        # 交互输入自己不知道有哪些技能：候选来源绑回 REPL，``/clear`` 换会话后自动跟随。
+        if isinstance(self._input, PromptToolkitInput):
+            self._input.bind_source(self.completion_candidates)
         self._unsubscribe = session.subscribe(self._on_event)
         self._abort_tasks: list[asyncio.Task[None]] = []
         self._exit_requested = False
@@ -527,6 +581,9 @@ class Repl:
                 await self._turn(initial)
             while not self._exit_requested:
                 self._renderer.end_footer()
+                # 每次读输入前刷新一次技能快照：用户常常是"刚写好一份 SKILL.md，
+                # 回来敲 / 看补全里有没有"。一次目录扫描，不是每次按键。
+                self._refresh_skill_snapshot()
                 try:
                     line = await self._input.read_line(self._options.prompt)
                 except KeyboardInterrupt:
@@ -540,7 +597,7 @@ class Repl:
                     continue
                 if text.startswith("/"):
                     try:
-                        command = parse_slash_command(text, self._extension_specs())
+                        command = parse_slash_command(text, self._command_specs())
                     except CommandError as exc:
                         # 认不出的命令不能退化成"把 /xxx 当提问发给模型"。
                         self._renderer.error(str(exc))
@@ -574,17 +631,23 @@ class Repl:
         await self._shutdown()
         exit_process(exit_code_for(signum))
 
-    async def _turn(self, text: str) -> None:
+    async def _turn(self, text: str, *, skill: tuple[str, str] | None = None) -> None:
         """跑一次 prompt。异常在这里收口，绝不让 traceback 冲出 REPL。
 
         回合结束后如果规划模式里刚提交了一份待批计划，紧接着问用户批不批：
         审批要切权限模式，只能发生在两次 run 之间。
+
+        :param skill: 非 ``None`` 时这一轮由 ``/<技能名>`` 发起：正文由会话层装进
+            待发消息，走同一套中断、状态行与收尾逻辑。
         """
         self._router.begin()
         self._install_interrupt()
         ticker = self._start_status_ticker()
         try:
-            await self._session.prompt(text)
+            if skill is None:
+                await self._session.prompt(text)
+            else:
+                await self._session.invoke_skill(*skill)
             await self._ask_plan_decision()
         except BrokenPipeError:
             # 输出没人读了：这不是"这一轮失败"，继续跑只会白花模型请求。
@@ -787,9 +850,12 @@ class Repl:
                 self._renderer.notice("再见")
                 return False
             case _:
-                # 内建命令是白名单，其余只可能是扩展注册的命令。命令表在解析时
+                # 内建命令是白名单，其余只可能是扩展命令或技能命令。命令表在解析时
                 # 已经确认过存在，这里查不到说明扩展在解析与分发之间被卸载了。
-                await self._run_extension_command(command)
+                if command.name in self._skill_specs():
+                    await self._invoke_skill(command.name, command.args)
+                else:
+                    await self._run_extension_command(command)
         return True
 
     def _cmd_reserved(self, spec: CommandSpec) -> None:
@@ -1065,29 +1131,43 @@ class Repl:
         await self._switch_session(manager)
 
     def _cmd_skills(self, args: str = "") -> None:
-        """列出已发现的技能：名字、来源、说明与是否只能显式加载。"""
-        sub = args.strip()
-        if sub and sub != "list":
-            self._renderer.error(f"/skills 只接受 list，收到：{sub}")
-            return
+        """列出已发现的技能：名字、来源、调用方式、说明与文件路径。
+
+        可选参数按名字或说明做子串过滤，技能多了以后不用翻整页。读取前先刷新一次
+        快照：用户常常是"刚写好一份 SKILL.md，回来看看有没有认出来"。
+        """
         loader = self._session.skills_loader
         self._renderer.section("技能")
         if loader is None:
             self._renderer.notice("本次运行没有装配 Skills")
             return
+        loader.refresh()
         docs = loader.documents
         if not docs:
-            self._renderer.notice("没有发现技能：在 .braid/skills/<名字>/SKILL.md 放一份即可")
-        for doc in docs:
-            visible = "仅显式" if doc.disable_model_invocation else "模型可调用"
-            requirement = ""
-            if doc.allowed_tools or doc.permission:
-                tools = ", ".join(doc.allowed_tools) or "无"
-                mode = doc.permission or "未声明"
-                requirement = f" · 需工具 [{tools}] · 需模式 {mode}"
-            self._renderer.write_line(f"{doc.name} [{doc.source}] {visible}{requirement}", "user")
+            self._renderer.notice(
+                "没有发现技能：在 ~/.braid/skills/<名字>/SKILL.md 或 "
+                "<项目>/.braid/skills/<名字>/SKILL.md 放一份即可"
+            )
+            return
+        keyword = args.strip().lower()
+        shown = [
+            doc
+            for doc in docs
+            if not keyword or keyword in doc.name or keyword in doc.description.lower()
+        ]
+        reserved = self._reserved_command_names()
+        for doc in shown:
+            self._renderer.write_line(
+                f"{doc.name} [{doc.source}] {_skill_access_label(doc, reserved)}", "user"
+            )
             self._renderer.write_line(f"  {doc.description}", "dim")
             self._renderer.write_line(f"  {doc.file_path}", "dim")
+        if shown and not keyword:
+            self._renderer.notice(
+                f"共 {len(docs)} 个技能：用 /<名字> 直接调用，或 /skill <名字> 只加载正文"
+            )
+        elif not shown:
+            self._renderer.notice(f"没有匹配 {args.strip()!r} 的技能")
         for warning in loader.diagnostics:
             role = "err" if warning.kind == "collision" else "warn"
             self._renderer.write_line(f"{warning.kind}: {warning.message}", role)
@@ -1104,6 +1184,11 @@ class Repl:
             self._renderer.error(str(exc))
             return
         self._renderer.notice(f"已加载技能 {doc.name}（{doc.file_path}），下一回合模型可见")
+
+    async def _invoke_skill(self, name: str, args: str) -> None:
+        """``/<技能名>``：加载正文并立刻跑一次 run，参数作为这次调用的要求。"""
+        self._renderer.notice(f"调用技能 {name}" + (f"（{args}）" if args else ""))
+        await self._turn(args, skill=(name, args))
 
     def _cmd_permissions(self, args: str) -> None:
         """``/permission``：查看状态、切换模式、管理规则与项目信任。"""
@@ -1197,6 +1282,50 @@ class Repl:
             )
         return specs
 
+    def _refresh_skill_snapshot(self) -> None:
+        """读输入前对齐一次磁盘：补全与 ``/<名字>`` 用的是同一份快照。"""
+        loader = self._session.skills_loader
+        if loader is not None:
+            loader.refresh()
+
+    def _reserved_command_names(self) -> set[str]:
+        """内建命令、别名与扩展命令占用的名字。技能不能占用它们。"""
+        taken = {spec.name for spec in SPECS} | set(ALIASES)
+        extensions = self._session.extensions
+        if extensions is not None:
+            taken |= set(extensions.commands())
+        return taken
+
+    def _skill_specs(self) -> dict[str, CommandSpec]:
+        """技能注册成的斜杠命令。同名冲突报一次，技能本身仍可用 ``skill`` 工具加载。"""
+        loader = self._session.skills_loader
+        reserved = self._reserved_command_names()
+        for name in conflicting_skill_names(loader, reserved):
+            if name not in self._reported_command_conflicts:
+                self._reported_command_conflicts.add(name)
+                self._renderer.error(
+                    f"技能 {name!r} 与已有命令同名，不能作为 /{name} 调用；改用 /skill {name}"
+                )
+        return skill_specs(loader, reserved)
+
+    def _command_specs(self) -> dict[str, CommandSpec]:
+        """解析用的扩展表：扩展命令与技能命令。两者不可能同名（技能已排除占用名）。"""
+        return {**self._extension_specs(), **self._skill_specs()}
+
+    def completion_candidates(self) -> tuple[CompletionCandidate, ...]:
+        """行首 ``/`` 之后的补全候选：内建命令、扩展命令与技能。"""
+        reserved = self._reserved_command_names()
+        candidates = [
+            CompletionCandidate(insert=f"/{spec.name}", summary=spec.summary, hint=spec.usage)
+            for spec in SPECS
+        ]
+        for spec in self._extension_specs().values():
+            candidates.append(
+                CompletionCandidate(insert=f"/{spec.name}", summary=spec.summary, hint=spec.usage)
+            )
+        candidates.extend(skill_completions(self._session.skills_loader, reserved))
+        return tuple(candidates)
+
     def _cmd_help(self) -> None:
         ready = [spec for spec in SPECS if spec.status == "ready"]
         reserved = [spec for spec in SPECS if spec.status == "reserved"]
@@ -1208,6 +1337,10 @@ class Repl:
         if extras:
             self._renderer.section("扩展命令：")
             self._show_specs(extras)
+        if self._session.skills_loader is not None:
+            self._renderer.notice(
+                "技能：/skills 看清单；/<名字> [参数] 直接调用；/skill <名字> 只加载正文"
+            )
 
     def _show_specs(self, specs: Sequence[CommandSpec]) -> None:
         for spec in specs:

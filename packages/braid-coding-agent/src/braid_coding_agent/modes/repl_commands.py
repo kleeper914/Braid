@@ -39,9 +39,11 @@ from typing import Literal
 
 __all__ = [
     "ALIASES",
+    "BUILTIN_COMMAND_NAMES",
     "SPECS",
     "CommandError",
     "CommandSpec",
+    "CompletionCandidate",
     "SlashCommand",
     "parse_slash_command",
     "reserved_spec",
@@ -62,6 +64,19 @@ class CommandSpec:
     takes_args: bool = False
     status: Literal["ready", "reserved"] = "ready"
     note: str = ""
+
+
+@dataclass(slots=True, frozen=True)
+class CompletionCandidate:
+    """一条补全候选：接受后写进输入行的文本、列表里显示的用法与一句话说明。
+
+    技能与内建命令共用这个形状：两者的差别只在注册表，补全列表因此只有一份。
+    ``hint`` 是带参数占位的用法，``summary`` 是弹出列表右侧的说明。
+    """
+
+    insert: str
+    summary: str = ""
+    hint: str = ""
 
 
 #: 命令表。``/help`` 按 ready / reserved 分组，组内顺序即这里的顺序。
@@ -145,7 +160,7 @@ SPECS: tuple[CommandSpec, ...] = (
         "查看后台子代理任务状态",
         False,
     ),
-    CommandSpec("skills", "/skills [list]", "列出已发现的技能、来源与加载方式", True),
+    CommandSpec("skills", "/skills [关键词]", "列出已发现的技能、来源与调用方式", True),
     CommandSpec("skill", "/skill <name>", "显式加载一个技能的正文到上下文", True),
     CommandSpec(
         "plugin",
@@ -183,6 +198,9 @@ ALIASES: dict[str, str] = {
     "ctx": "context",
     "permissions": "permission",
 }
+
+#: 内建命令名与别名。技能名不能占用这些名字：``/help`` 这类入口被遮住就没法自救。
+BUILTIN_COMMAND_NAMES: frozenset[str] = frozenset(_SPEC_BY_NAME) | frozenset(ALIASES)
 
 
 @dataclass(slots=True, frozen=True)

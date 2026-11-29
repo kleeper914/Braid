@@ -68,6 +68,7 @@ from braid_coding_agent.session.plan import PlanState
 from braid_coding_agent.session.plan_mode import PlanModeReason, PlanModeState
 
 __all__ = [
+    "TUI_COMMAND_NAMES",
     "ActivityEntry",
     "CompletionItem",
     "PlanView",
@@ -125,7 +126,8 @@ class TuiCommand:
     args: str = ""
 
 
-_TUI_COMMAND_NAMES = (
+#: TUI 认识的命令名。技能名不能占用这些名字，否则会被解析成命令分词。
+TUI_COMMAND_NAMES = (
     "help",
     "model",
     "models",
@@ -139,6 +141,8 @@ _TUI_COMMAND_NAMES = (
     "resume",
     "rewind",
     "compact",
+    "skills",
+    "skill",
     "quit",
 )
 
@@ -152,7 +156,7 @@ def parse_tui_command(text: str) -> TuiCommand | None:
         return TuiCommand(name="help")
     name, _, args = body.partition(" ")
     name = name.lower()
-    if name not in _TUI_COMMAND_NAMES:
+    if name not in TUI_COMMAND_NAMES:
         return TuiCommand(name=name, args=args.strip())
     return TuiCommand(name=name, args=args.strip())
 
@@ -177,7 +181,7 @@ class CompletionItem:
         return f"/{self.name}"
 
 
-#: 补全候选。顺序即弹出列表顺序，与 :data:`_TUI_COMMAND_NAMES` 对齐。
+#: 补全候选。顺序即弹出列表顺序，与 :data:`TUI_COMMAND_NAMES` 对齐。
 _COMPLETION_ITEMS: tuple[CompletionItem, ...] = (
     CompletionItem("help", "/help", "列出可用命令"),
     CompletionItem("model", "/model [provider/id]", "查看或切换模型"),
@@ -194,16 +198,22 @@ _COMPLETION_ITEMS: tuple[CompletionItem, ...] = (
         "rewind", "/rewind [序号] [--conversation|--files|--all]", "选择一轮历史提问回退过去"
     ),
     CompletionItem("compact", "/compact [要求]", "压缩当前上下文"),
+    CompletionItem("skills", "/skills [关键词]", "列出可用技能与调用方式"),
+    CompletionItem("skill", "/skill <名字>", "只加载技能正文，不立即执行"),
     CompletionItem("quit", "/quit", "退出会话"),
 )
 
 
-def command_completions(value: str) -> tuple[CompletionItem, ...]:
+def command_completions(
+    value: str, extra: Sequence[CompletionItem] = ()
+) -> tuple[CompletionItem, ...]:
     """当前输入行对应的命令候选。
 
     只在输入以 ``/`` 开头、且命令名还没带空格参数时给出候选；普通文本与
     已经在写参数的命令行（`"/model faux/..."`）都不弹补全，免得挡住输入。
     命令名大小写不敏感，匹配按补全表顺序。
+
+    :param extra: 调用方追加的候选（技能）。排在命令之后，前缀匹配规则相同。
     """
     if not value.startswith("/"):
         return ()
@@ -211,7 +221,7 @@ def command_completions(value: str) -> tuple[CompletionItem, ...]:
     if " " in token or "\t" in token:
         return ()
     prefix = token.lower()
-    return tuple(item for item in _COMPLETION_ITEMS if item.name.startswith(prefix))
+    return tuple(item for item in (*_COMPLETION_ITEMS, *extra) if item.name.startswith(prefix))
 
 
 # ------------------------------------------------------------------ 视图值

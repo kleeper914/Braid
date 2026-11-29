@@ -29,6 +29,7 @@ from braid_ai.types import (
     UserMessage,
 )
 from braid_coding_agent.modes.tui_model import (
+    CompletionItem,
     TuiKeyMap,
     TuiModel,
     TuiSnapshot,
@@ -147,6 +148,15 @@ def test_completion_item_carries_usage_hint() -> None:
     assert models["models"].usage == "/models"
     assert models["model"].usage == "/model [provider/id]"
     assert "模型" in models["models"].summary
+
+
+def test_command_completions_include_skill_candidates() -> None:
+    """技能以扩展候选的形式进弹出列表：用法行带参数提示，说明来自 description。"""
+    skill = CompletionItem("deploy", "/deploy [环境]", "部署到生产")
+    assert command_completions("/dep", (skill,)) == (skill,)
+    assert [item.name for item in command_completions("/mo", (skill,))] == ["model", "models"]
+    # 已有参数时不再弹候选
+    assert command_completions("/deploy 生产", (skill,)) == ()
 
 
 # ------------------------------------------------------------- 思考滚动卡
