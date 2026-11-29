@@ -473,7 +473,7 @@ def _block_renderable(block: RenderBlock, theme: Theme, width: int) -> Renderabl
             if block.detail:
                 body.append(f" · {block.detail}", style=muted)
             return body
-        case "completion":
+        case "completion" | "rewind":
             body = Text()
             body.append(block.label, style=f"bold {accent}")
             body.append(f"  {block.detail}", style=muted)

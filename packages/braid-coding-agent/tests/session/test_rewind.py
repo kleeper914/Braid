@@ -180,6 +180,18 @@ async def test_targets_follow_user_turns(tmp_path: Path) -> None:
     assert "无文件快照" in targets[1].describe()
 
 
+async def test_menu_label_puts_the_consequence_before_the_preview(tmp_path: Path) -> None:
+    """选择框里的一行：序号、时间、后果、摘要。摘要放最后，窄终端先截断它。"""
+    harness = Harness(str(tmp_path), checkpoints=False)
+    await two_turns(harness)
+
+    label = (await build_targets(harness.session))[1].menu_label()
+    assert label.startswith("2. ")
+    assert "之后 2 条" in label
+    assert "无快照" in label
+    assert label.endswith("第二问")
+
+
 async def test_no_targets_for_a_session_without_user_turns(tmp_path: Path) -> None:
     harness = Harness(str(tmp_path), checkpoints=False)
     harness.respond_text("不该被用到的回答。")

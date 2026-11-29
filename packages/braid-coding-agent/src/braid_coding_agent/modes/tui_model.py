@@ -168,6 +168,14 @@ class CompletionItem:
     usage: str
     summary: str
 
+    @property
+    def insert(self) -> str:
+        """接受补全时写进输入行的文本：只有命令名。
+
+        ``usage`` 里的参数是占位说明，插进输入行之后按回车会被当成真的参数。
+        """
+        return f"/{self.name}"
+
 
 #: 补全候选。顺序即弹出列表顺序，与 :data:`_TUI_COMMAND_NAMES` 对齐。
 _COMPLETION_ITEMS: tuple[CompletionItem, ...] = (
@@ -183,7 +191,7 @@ _COMPLETION_ITEMS: tuple[CompletionItem, ...] = (
     CompletionItem("clear", "/clear", "开始一个新会话"),
     CompletionItem("resume", "/resume [会话文件]", "切换到另一个会话"),
     CompletionItem(
-        "rewind", "/rewind [序号] [--conversation|--files|--all]", "回退到某一轮提问之前"
+        "rewind", "/rewind [序号] [--conversation|--files|--all]", "选择一轮历史提问回退过去"
     ),
     CompletionItem("compact", "/compact [要求]", "压缩当前上下文"),
     CompletionItem("quit", "/quit", "退出会话"),

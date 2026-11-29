@@ -121,6 +121,8 @@ ACTIVITY_TICK_SECONDS = 0.1
 
 #: ``/sessions`` 浮层最多列几份会话。选择框放不下更多，更早的用行式 REPL 的路径形式。
 _SESSION_LIST_LIMIT = 8
+#: ``/rewind`` 清单一次显示几轮。窗口跟着选中项滚动，序号仍是完整清单里的序号。
+_REWIND_LIST_LIMIT = 8
 
 _HELP_MARKDOWN = """\
 | 命令 | 说明 |
@@ -129,7 +131,7 @@ _HELP_MARKDOWN = """\
 | `/models` | 打开模型选择框（↑↓ 选择，Enter 确认） |
 | `/model <provider/id>` | 直接切换模型 |
 | `/sessions` | 查看会话列表并切换 |
-| `/rewind` | 回退到某一轮提问之前（可连同文件） |
+| `/rewind` | 从历史提问里选一轮回退过去（可连同文件） |
 | `/diff` | 本次会话的文件改动（带语法高亮） |
 | `/plan [目标]` | 进入规划模式；`/plan show` 看计划，`/plan approve` 批准，`/plan off` 退出 |
 | `/status` | 模型、上下文、费用与权限 |
@@ -192,7 +194,7 @@ class _CommandCompleter(Completer):
         del complete_event
         for item in self._source(document.text):
             yield Completion(
-                item.usage,
+                item.insert,
                 start_position=-len(document.text),
                 display=item.usage,
                 display_meta=item.summary,
@@ -281,6 +283,9 @@ class Tui:
         self._session_choices: list[SessionSummary] = []
         #: 当前会话文件的绝对路径，用于在清单里标出"哪一份是现在这份"。
         self._session_current_path: str | None = None
+        #: 回退选择框里的位置与它的显示文本，序号与 ``/rewind <序号>`` 一致。
+        #: 显示文本随清单一次算好：每帧重建会和流式输出抢同一段时间。
+        self._rewind_menu: tuple[tuple[RewindTarget, str], ...] = ()
 
         self._model = TuiModel(
             model=session.model,
@@ -540,6 +545,8 @@ class Tui:
             completion_capacity=max(1, self._options.activity_height - 1),
             model_options=tuple(self._model_options()),
             session_options=tuple(self._session_options()),
+            rewind_options=tuple(self._rewind_options()),
+            rewind_capacity=_REWIND_LIST_LIMIT,
             selection_selected=self._selected_model_index,
             selection_current=(
                 f"{self._session.model.provider}/{self._session.model.id}"
@@ -803,6 +810,7 @@ class Tui:
                 return
             self._overlay = None
             self._selected_model_index = 0
+            self._rewind_menu = ()
             self._completion = ()
             self._completion_selected = 0
             self._invalidate()
@@ -828,11 +836,13 @@ class Tui:
     # ------------------------------------------------------------ 选择浮层
 
     def _overlay_selecting(self) -> bool:
-        return self._overlay in ("models", "sessions")
+        return self._overlay in ("models", "sessions", "rewind")
 
     def _overlay_options(self) -> tuple[str, ...]:
         if self._overlay == "sessions":
             return tuple(self._session_options())
+        if self._overlay == "rewind":
+            return tuple(self._rewind_options())
         return tuple(self._model_options())
 
     def _overlay_move(self, delta: int) -> None:
@@ -844,7 +854,7 @@ class Tui:
         self._invalidate()
 
     async def _overlay_confirm(self) -> None:
-        """Enter：确认高亮项。模型框切模型，会话框切会话。"""
+        """Enter：确认高亮项。模型框切模型，会话框切会话，回退框问范围再回退。"""
         options = self._overlay_options()
         if self._overlay == "models" and options:
             index = min(self._selected_model_index, len(options) - 1)
@@ -855,13 +865,22 @@ class Tui:
             self._selected_model_index = 0
             await self._resume_session(index + 1)
             return
+        elif self._overlay == "rewind" and self._rewind_menu:
+            index = min(self._selected_model_index, len(self._rewind_menu) - 1)
+            target = self._rewind_menu[index][0]
+            self._overlay = None
+            self._selected_model_index = 0
+            self._rewind_menu = ()
+            self._invalidate()
+            await self._rewind_to(target)
+            return
         self._overlay = None
         self._selected_model_index = 0
         self._invalidate()
 
     def _overlay_confirm_sync(self) -> None:
         """Tab：与 Enter 同义的确认。"""
-        if self._overlay in ("models", "sessions"):
+        if self._overlay in ("models", "sessions", "rewind"):
             self.application.create_background_task(self._overlay_confirm())
         else:
             self._overlay = None
@@ -882,7 +901,7 @@ class Tui:
         if not self._completion:
             return
         chosen = self._completion[self._completion_selected]
-        self._buffer.text = chosen.usage
+        self._buffer.text = chosen.insert
         self._buffer.cursor_position = len(self._buffer.text)
         self._completion = ()
         self._completion_selected = 0
@@ -1321,6 +1340,8 @@ class Tui:
         self._unsubscribe = new.subscribe(self._on_event)
         self._model.on_clear_history()
         self._model.on_model_changed(new.model)
+        # 回退清单属于旧会话的轮次，换会话之后就失效了。
+        self._rewind_menu = ()
         # 新会话有自己的规划模式状态：审批记录跟着会话走。
         state = new.plan_mode.state if new.plan_mode is not None else None
         self._plan_prompted = (
@@ -1386,20 +1407,27 @@ class Tui:
     # ------------------------------------------------------------ 回退
 
     async def _handle_rewind(self, args: str) -> None:
-        """``/rewind``：列清单，或回退到某一轮提问之前。
+        """``/rewind``：不带参数弹出可选择的轮次清单，带序号则直接回退到那一轮之前。
 
-        范围要问一次：整树恢复会删掉目标快照之后新增的文件，不能替用户默认。
+        清单与 ``/sessions`` 同一套按键：↑↓ 选、Enter 确认、Esc 取消。回退范围仍然
+        要问一次：整树恢复会删掉目标快照之后新增的文件，不能替用户默认。
         """
+        if self._turn_task is not None and not self._turn_task.done():
+            self._model.on_notice("正在运行，等这一轮结束再回退", role="warn")
+            return
         targets = await build_targets(self._session)
         if not targets:
             self._model.on_notice("当前会话还没有可回退的用户提问")
             return
-        if not args.strip():
-            for target in targets:
-                self._model.on_notice(target.describe())
-            self._model.on_notice("用 /rewind <序号> 选择；被放弃的分支仍然留在会话文件里")
+        text = args.strip()
+        if not text:
+            self._rewind_menu = tuple((target, target.menu_label()) for target in targets)
+            self._overlay = "rewind"
+            # 默认停在最近一轮：用户想撤掉的通常是他刚说完的那句。
+            self._selected_model_index = len(targets) - 1
+            self._invalidate()
             return
-        tokens = args.split()
+        tokens = text.split()
         try:
             mode = parse_mode_flags(tokens[1:])
         except ValueError as exc:
@@ -1412,7 +1440,10 @@ class Tui:
         if not 1 <= index <= len(targets):
             self._model.on_notice(f"序号要在 1 到 {len(targets)} 之间", role="err")
             return
-        target = targets[index - 1]
+        await self._rewind_to(targets[index - 1], mode)
+
+    async def _rewind_to(self, target: RewindTarget, mode: RewindMode | None = None) -> None:
+        """对选中的位置执行回退。没给范围时先问一次。"""
         if mode is None:
             mode = await self._ask_rewind_mode(target)
             if mode is None:
@@ -1420,7 +1451,7 @@ class Tui:
                 return
         elif mode in ("files", "all") and not target.can_restore_files:
             self._model.on_notice(
-                f"第 {index} 轮没有文件快照，只能回退对话（--conversation）", role="err"
+                f"第 {target.index} 轮没有文件快照，只能回退对话（--conversation）", role="err"
             )
             return
         try:
@@ -1433,6 +1464,7 @@ class Tui:
         self._model.on_notice(outcome.summary())
         self._model.on_notice("当前对话已按回退后的路径重建；被放弃的内容仍在会话文件里")
         self._scroll_top = None
+        self._invalidate()
 
     async def _ask_rewind_mode(self, target: RewindTarget) -> RewindMode | None:
         """问一次回退范围。返回 ``None`` 表示取消。"""
@@ -1476,6 +1508,9 @@ class Tui:
             marker = "●" if current == item.path else " "
             options.append(f"{marker} {item.describe()}")
         return options
+
+    def _rewind_options(self) -> list[str]:
+        return [label for _, label in self._rewind_menu]
 
     # ------------------------------------------------------------ 主循环与信号
 

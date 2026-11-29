@@ -1,4 +1,4 @@
-"""TUI 的会话体验：``/sessions`` 的清单与切换，``/rewind`` 的范围提问与记录区重画。
+"""TUI 的会话体验：``/sessions`` 的清单与切换，``/rewind`` 的选择框、范围提问与记录区重画。
 
 无头驱动：命令处理器直接 await，提问浮层用 ``_resolve_question`` 作答。真实终端里的
 按键路径由 ``tests/cli/test_tui_pty_e2e.py`` 覆盖，这里只验状态迁移与提示文本。
@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from prompt_toolkit.output import DummyOutput
@@ -70,7 +70,11 @@ def seed_session(root: Path, session_dir: Path, now_ms: int, name: str, question
 
 
 def build_tui(
-    root: Path, *, seeded: Sequence[tuple[str, str]] = (), memory: bool = False
+    root: Path,
+    *,
+    seeded: Sequence[tuple[str, str]] = (),
+    memory: bool = False,
+    pipe: object = None,
 ) -> tuple[Tui, FauxProvider]:
     clock = FakeClock(now=T0, monotonic=0)
     faux = FauxProvider(chunk_size=(4, 4), clock=clock, models=(catalog_model(),))
@@ -102,6 +106,7 @@ def build_tui(
         session=make(manager),
         build_session=make,
         models=models,
+        keys=pipe,
         output=DummyOutput(),
         options=TuiOptions(theme=LIGHT_THEME, color=False),
         clock=clock,
@@ -151,7 +156,8 @@ async def test_confirming_a_session_switches_to_it(tmp_path: Path) -> None:
     assert any("已切换到" in line for line in notices(tui))
 
 
-async def test_rewind_lists_positions(tmp_path: Path) -> None:
+async def test_rewind_opens_the_picker_with_every_turn(tmp_path: Path) -> None:
+    """不带参数的 /rewind 直接弹出清单，光标停在最近一轮。"""
     tui, faux = build_tui(tmp_path)
     faux.set_responses([faux_message([TextContent(text="回答一。")])])
     await tui._session.prompt("第一问")
@@ -159,9 +165,71 @@ async def test_rewind_lists_positions(tmp_path: Path) -> None:
     await tui._session.prompt("第二问")
 
     await tui._handle_rewind("")
-    lines = notices(tui)
-    assert any("第一问" in line for line in lines)
-    assert any("第二问" in line for line in lines)
+
+    assert tui._overlay == "rewind"
+    options = tui._overlay_options()
+    assert len(options) == 2
+    assert "第一问" in options[0]
+    assert "第二问" in options[1]
+    assert tui._selected_model_index == 1, "默认高亮最近一轮"
+    assert tui._overlay_selecting() is True, "浮层打开时 Enter 归选择框"
+
+
+async def test_picking_a_position_asks_scope_then_rewinds(tmp_path: Path) -> None:
+    """↑↓ 选一轮，Enter 确认后问范围，答完就回退。"""
+    tui, faux = build_tui(tmp_path)
+    faux.set_responses([faux_message([TextContent(text="回答一。")])])
+    await tui._session.prompt("第一问")
+    faux.set_responses([faux_message([TextContent(text="回答二。")])])
+    await tui._session.prompt("第二问")
+
+    await tui._handle_rewind("")
+    tui._overlay_move(-1)
+    task = asyncio.create_task(tui._overlay_confirm())
+    for _ in range(100):
+        if tui._question is not None:
+            break
+        await asyncio.sleep(0.01)
+    assert tui._question is not None
+    tui._resolve_question("1")
+    await task
+
+    assert tui._overlay is None
+    assert tui._rewind_menu == ()
+    assert any("已回退到第 1 轮提问之前" in line for line in notices(tui))
+    text = transcript_text(tui)
+    assert "第二问" not in text
+    assert "回答二。" not in text
+
+
+async def test_escape_closes_the_picker_without_rewinding(tmp_path: Path) -> None:
+    """Esc 是逃逸通道：浮层关掉，对话与文件都不动。"""
+    from prompt_toolkit.input import create_pipe_input
+
+    with create_pipe_input() as pipe:
+        tui, faux = build_tui(tmp_path, pipe=pipe)
+        faux.set_responses([faux_message([TextContent(text="回答一。")])])
+        await tui._session.prompt("第一问")
+        before = len(tui._session.agent.state.messages)
+        app = tui.build_application()
+
+        async def drive() -> None:
+            await tui._handle_rewind("")
+            assert tui._overlay == "rewind"
+            pipe.send_text("\x1b")
+            for _ in range(100):
+                if tui._overlay is None:
+                    break
+                await asyncio.sleep(0.01)
+            assert tui._overlay is None
+            assert tui._rewind_menu == ()
+            assert not any("已回退" in line for line in notices(tui))
+            assert len(tui._session.agent.state.messages) == before
+            app.exit(result=0)
+
+        app.create_background_task(drive())
+        pipe.send_text("\x04")
+        assert await app.run_async() == 0
 
 
 async def test_rewind_asks_scope_through_the_question_overlay(tmp_path: Path) -> None:
@@ -188,6 +256,48 @@ async def test_rewind_asks_scope_through_the_question_overlay(tmp_path: Path) ->
     assert "第二问" not in text
     assert "回答二。" not in text
     assert "已回退到第 1 轮提问之前" in text
+
+
+async def test_rewind_picker_accepts_keys_end_to_end(tmp_path: Path) -> None:
+    """真实按键路径：↑ 移动、Enter 确认、再 Enter 选中范围，全程不敲序号。"""
+    from prompt_toolkit.input import create_pipe_input
+
+    async def wait_for(predicate: Callable[[], bool]) -> None:
+        for _ in range(200):
+            if predicate():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("等待界面状态超时")
+
+    with create_pipe_input() as pipe:
+        tui, faux = build_tui(tmp_path, pipe=pipe)
+        faux.set_responses([faux_message([TextContent(text="回答一。")])])
+        await tui._session.prompt("第一问")
+        faux.set_responses([faux_message([TextContent(text="回答二。")])])
+        await tui._session.prompt("第二问")
+        app = tui.build_application()
+
+        async def drive() -> None:
+            await tui._submit("/rewind")
+            await wait_for(lambda: tui._overlay == "rewind")
+            assert tui._selected_model_index == 1, "刚打开时高亮最近一轮"
+
+            pipe.send_text("\x1b[A")
+            await wait_for(lambda: tui._selected_model_index == 0)
+
+            pipe.send_text("\r")
+            await wait_for(lambda: tui._question is not None)
+            assert "回退到第 1 轮提问之前" in "".join(notices(tui))
+
+            pipe.send_text("\r")
+            await wait_for(lambda: any("已回退" in line for line in notices(tui)))
+            assert tui._overlay is None
+            assert "第二问" not in transcript_text(tui)
+            app.exit(result=0)
+
+        app.create_background_task(drive())
+        pipe.send_text("\x04")
+        assert await app.run_async() == 0
 
 
 async def test_rewind_with_explicit_scope_skips_the_question(tmp_path: Path) -> None:

@@ -40,6 +40,7 @@ type BlockKind = Literal[
     "activity",
     "completion",
     "select",
+    "rewind",
     "prompt",
 ]
 
@@ -133,6 +134,9 @@ class TuiRenderState:
     completion_capacity: int = 6
     model_options: tuple[str, ...] = ()
     session_options: tuple[str, ...] = ()
+    #: 回退清单的候选行与窗口容量。选中项居中，超过容量时只显示附近几条。
+    rewind_options: tuple[str, ...] = ()
+    rewind_capacity: int = 8
     #: 选择浮层（模型 / 会话）的高亮项与当前值。
     selection_selected: int = 0
     selection_current: str = ""
@@ -232,7 +236,7 @@ def activity_block(view: ActivityView) -> RenderBlock:
 
 
 def overlay_blocks(state: TuiRenderState) -> tuple[RenderBlock, ...]:
-    """浮层内容：审批 / 提问优先，其次是选择框与命令补全。"""
+    """浮层内容：审批 / 提问优先，其次是模型、会话、回退三个清单与命令补全。"""
     if state.prompt is not None:
         prompt = state.prompt
         return (
@@ -267,6 +271,21 @@ def overlay_blocks(state: TuiRenderState) -> tuple[RenderBlock, ...]:
                 lines=state.session_options,
                 selected=state.selection_selected,
                 current=state.selection_current,
+            ),
+        )
+    if state.overlay == "rewind":
+        capacity = max(1, state.rewind_capacity)
+        total = len(state.rewind_options)
+        start = state.selection_selected - capacity // 2
+        start = max(0, min(start, max(0, total - capacity)))
+        window = state.rewind_options[start : start + capacity]
+        return (
+            RenderBlock(
+                kind="rewind",
+                label="回退到哪一轮提问",
+                detail=f"↑↓ 选择 · Enter 确认 · Esc 取消 · 共 {total} 轮",
+                lines=window,
+                selected=state.selection_selected - start,
             ),
         )
     if state.completion:

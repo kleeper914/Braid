@@ -188,6 +188,21 @@ def test_tui_transcript_is_readable_and_scrollable() -> None:
     assert code == 0
 
 
+def test_tui_rewind_opens_history_picker() -> None:
+    """/rewind 回车弹出对话历史选择框，而不是把占位符填进输入行。"""
+    code, output = _run_tui_in_pty(
+        first_keys="你好\r".encode(),
+        steps=(("faux 模型".encode(), b"/rewind\r"),),
+        hold_seconds=0.8,
+    )
+    assert "回退到哪一轮提问".encode() in output, "应弹出回退清单"
+    assert "共 1 轮".encode() in output, "清单应列出可回退的轮次"
+    assert "Enter 确认".encode() in output, "框内应给出操作键提示"
+    assert "之后 2 条".encode() in output, "每一项应写明回退的代价"
+    assert b"\x1b[?1049h" in output
+    assert code == 0
+
+
 def test_tui_shows_input_prompt_and_submit_with_enter() -> None:
     """输入框必须有可见提示，Enter 必须把消息交给会话。"""
     code, output = _run_tui_in_pty(first_keys="你好\r".encode(), exit_after="faux 模型".encode())

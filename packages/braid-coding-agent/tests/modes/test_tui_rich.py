@@ -83,6 +83,38 @@ def test_overlay_line_count_matches_rendered_rows() -> None:
         assert overlay_line_count(state, width=width, theme=LIGHT_THEME) == len(rendered)
 
 
+def test_rewind_picker_renders_a_window_around_the_selection() -> None:
+    """回退清单超过窗口高度时，选中项居中，标题里写明总轮数。"""
+    from braid_coding_agent.modes.tui_render import overlay_blocks
+
+    options = tuple(
+        f"{index}. 14:0{index % 10} · 第 {index} 问 · 之后 2 条 · 无快照" for index in range(1, 13)
+    )
+    state = TuiRenderState(
+        overlay="rewind",
+        rewind_options=options,
+        rewind_capacity=8,
+        selection_selected=8,
+    )
+    blocks = overlay_blocks(state)
+    assert len(blocks) == 1
+    block = blocks[0]
+    assert block.kind == "rewind"
+    assert block.label == "回退到哪一轮提问"
+    assert len(block.lines) == 8
+    assert block.lines[0].startswith("5. ")
+    assert block.lines[4].startswith("9. "), "选中项落在窗口中间"
+    assert block.selected == 4
+    assert "共 12 轮" in block.detail
+
+    rendered = render_blocks(blocks, width=80, theme=LIGHT_THEME, color=False)
+    text = "".join(part for line in rendered for _, part in line)
+    assert "回退到哪一轮提问" in text
+    assert "Enter 确认" in text
+    assert "▸" in text
+    assert overlay_line_count(state, width=80, theme=LIGHT_THEME) == len(rendered)
+
+
 def test_block_render_cache_survives_repaint() -> None:
     """同一块在同一宽度下复用渲染结果：按键重绘不应重新跑 Rich。"""
     block = RenderBlock(kind="notice", text="缓存命中")

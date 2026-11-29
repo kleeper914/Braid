@@ -84,9 +84,19 @@ class RewindTarget:
         """清单里的一行：序号、时间、提问摘要、放弃的消息数、文件快照是否可用。"""
         snapshot = "文件快照可用" if self.can_restore_files else "无文件快照"
         return (
-            f"{self.index}. {_local_minute(self.timestamp)} · {self.preview}"
-            f" · 之后 {self.dropped_messages} 条消息 · {snapshot}"
+            f"{self._stamp()} · {self.preview} · 之后 {self.dropped_messages} 条消息 · {snapshot}"
         )
+
+    def menu_label(self) -> str:
+        """选择框里的一行：序号、时间、代价、提问摘要。
+
+        摘要放在末尾：终端宽度不够时截断的是它，序号与"放弃多少条消息"必须留住。
+        """
+        snapshot = "快照可用" if self.can_restore_files else "无快照"
+        return f"{self._stamp()} · 之后 {self.dropped_messages} 条 · {snapshot} · {self.preview}"
+
+    def _stamp(self) -> str:
+        return f"{self.index}. {_local_minute(self.timestamp)}"
 
 
 @dataclass(frozen=True, slots=True)

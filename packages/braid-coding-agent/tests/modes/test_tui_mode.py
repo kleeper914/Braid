@@ -143,8 +143,11 @@ async def test_completion_uses_buffer_completer() -> None:
     tui._buffer.text = "/mod"
     completions = list(tui._buffer.completer.get_completions(tui._buffer.document, None))
     names = {completion.text for completion in completions}
-    assert "/model [provider/id]" in names
-    assert "/models" in names
+    assert names == {"/model", "/models"}, "补全只插入命令名"
+    assert {completion.display_text for completion in completions} == {
+        "/model [provider/id]",
+        "/models",
+    }
     assert app is tui.application
 
 
@@ -185,6 +188,20 @@ def test_completion_navigation_and_tab_accept() -> None:
     assert tui._buffer.text == "/models"
     assert tui._buffer.cursor_position == len("/models")
     assert tui.completion.active is False
+
+
+def test_accepting_a_completion_inserts_the_command_name_only() -> None:
+    """Tab 只填命令名：占位符进输入行会让回车变成参数错误。"""
+    from prompt_toolkit.output import DummyOutput
+
+    tui = build_tui(DummyOutput())
+    tui.build_application()
+    tui._buffer.text = "/rew"
+    assert [item.name for item in tui.completion.items] == ["rewind"]
+
+    tui._complete_accept()
+    assert tui._buffer.text == "/rewind"
+    assert parse_tui_command(tui._buffer.text) is not None
 
 
 def test_completion_wrap_and_escape_keeps_input() -> None:
