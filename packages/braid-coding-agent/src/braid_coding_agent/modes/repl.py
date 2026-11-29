@@ -118,6 +118,7 @@ from braid_coding_agent.project_init import (
     scan_repository,
 )
 from braid_coding_agent.questions import QuestionAnswer, QuestionOption, QuestionRequest
+from braid_coding_agent.render.history import HistoryEntry, history_entries
 from braid_coding_agent.render.stream import RenderStyle, StreamRenderer
 from braid_coding_agent.render.theme import LIGHT_THEME, Theme
 from braid_coding_agent.session.agent_session import AgentSession, SessionEvent
@@ -520,6 +521,7 @@ class Repl:
             else None
         )
         self._show_banner()
+        self._print_history()
         try:
             if initial:
                 await self._turn(initial)
@@ -2088,7 +2090,7 @@ class Repl:
         await self._switch_session(manager)
 
     async def _switch_session(self, manager: SessionManager) -> None:
-        """换掉当前会话：退订 → 释放旧的 → 造新的 → 重新订阅。"""
+        """换掉当前会话：退订 → 释放旧的 → 造新的 → 重新订阅 → 重印记录。"""
         self._unsubscribe()
         await self._session.dispose()
         self._session = self._build_session(manager)
@@ -2100,6 +2102,48 @@ class Repl:
         )
         self._renderer.write_line(self._session_line())
         self._renderer.notice(f"当前模型：{_model_label(self._session.model)}")
+        self._print_history()
+
+    def _print_history(self) -> None:
+        """把当前会话已有的记录重印一遍（恢复会话与切换会话之后）。
+
+        只报"会话：路径"不够：用户看不见上一轮说到哪，接着说话就变成对着空气说。
+        条目由 :func:`~braid_coding_agent.render.history.history_entries` 统一切分，
+        符号与实时渲染一致，恢复出来的屏幕读起来和当时一样。
+        """
+        entries = history_entries(self._session.agent.state.messages)
+        if not entries:
+            return
+        self._renderer.section(f"会话记录（{len(entries)} 条，末尾可以直接接着问）：")
+        for entry in entries:
+            self._print_history_entry(entry)
+        self._renderer.rule()
+
+    def _print_history_entry(self, entry: HistoryEntry) -> None:
+        renderer = self._renderer
+        if entry.kind == "user":
+            renderer.write_user(entry.text)
+            return
+        if entry.kind == "answer":
+            renderer.write_line(entry.text)
+            return
+        if entry.kind == "thinking":
+            renderer.notice(f"思考 {len(entry.text)} 字（已折叠）")
+            return
+        if entry.kind == "tool":
+            renderer.write_line(f"● {entry.text}", "accent")
+            return
+        if entry.kind == "result":
+            mark = "✗" if entry.level == "err" else "✓"
+            role = "red" if entry.level == "err" else "green"
+            renderer.write_line(f"  ⎿ {mark} {entry.text}", role)
+            return
+        # 摘要这类 notice 可能是多行的：首行带前缀，其余缩进对齐、不加前缀。
+        for index, line in enumerate(entry.text.splitlines() or [""]):
+            if index == 0:
+                renderer.notice(line)
+            else:
+                renderer.write_line(f"  {line}")
 
     # -------------------------------------------------------------- 生命周期
 

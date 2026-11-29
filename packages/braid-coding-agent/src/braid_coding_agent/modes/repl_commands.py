@@ -74,7 +74,7 @@ SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("context", "/context", "查看上下文占用、规则文件与自动压缩阈值"),
     CommandSpec("init", "/init", "扫描仓库并生成 AGENTS.md 草稿"),
     CommandSpec("compact", "/compact [要求]", "压缩当前上下文，可给摘要侧重点", True),
-    CommandSpec("resume", "/resume [序号|会话文件]", "列出可续接的会话，或切换到其中一个", True),
+    CommandSpec("resume", "/resume [序号|会话文件]", "续接一份会话，并显示它的记录", True),
     CommandSpec("clear", "/clear", "开始一个新会话（旧会话已落盘）"),
     CommandSpec("quit", "/quit", "退出 REPL"),
     CommandSpec("branch", "/branch [序号]", "从当前会话的某条消息开新会话", True),

@@ -22,7 +22,15 @@ from braid_ai import (
     Models,
     faux_message,
 )
-from braid_ai.types import AssistantMessage, TextContent, Usage, UserMessage
+from braid_ai.types import (
+    AssistantMessage,
+    TextContent,
+    ThinkingContent,
+    ToolCall,
+    ToolResultMessage,
+    Usage,
+    UserMessage,
+)
 from braid_coding_agent.messages import convert_to_llm
 from braid_coding_agent.modes.tui import Tui, TuiOptions
 from braid_coding_agent.render.theme import LIGHT_THEME
@@ -69,12 +77,61 @@ def seed_session(root: Path, session_dir: Path, now_ms: int, name: str, question
     return Path(path)
 
 
+def seed_session_with_tools(
+    root: Path, session_dir: Path, now_ms: int, name: str, question: str
+) -> Path:
+    """造一份带工具调用的会话：恢复时工具行与结果行都要回到记录区。"""
+    manager = SessionManager.create(
+        str(root), str(session_dir), clock=FakeClock(now=now_ms), session_id=name
+    )
+    manager.append_message(UserMessage(timestamp=now_ms, content=question))
+    manager.append_message(
+        AssistantMessage(
+            timestamp=now_ms + 1,
+            content=[
+                ThinkingContent(thinking="先看看文件"),
+                ToolCall(id="call_1", name="read", arguments={"path": "a.txt"}),
+            ],
+            api="faux",
+            provider="faux",
+            model="faux-1",
+            usage=Usage(input=1, output=1, total_tokens=2),
+            stop_reason="toolUse",
+        )
+    )
+    manager.append_message(
+        ToolResultMessage(
+            tool_call_id="call_1",
+            tool_name="read",
+            timestamp=now_ms + 2,
+            content=[TextContent(text="hello\n")],
+            duration_ms=12,
+        )
+    )
+    manager.append_message(
+        AssistantMessage(
+            timestamp=now_ms + 3,
+            content=[TextContent(text="文件里是 hello。")],
+            api="faux",
+            provider="faux",
+            model="faux-1",
+            usage=Usage(input=1, output=1, total_tokens=2),
+            stop_reason="stop",
+        )
+    )
+    path = manager.get_session_file()
+    assert path is not None
+    manager.release_lock()
+    return Path(path)
+
+
 def build_tui(
     root: Path,
     *,
     seeded: Sequence[tuple[str, str]] = (),
     memory: bool = False,
     pipe: object = None,
+    restored: Path | None = None,
 ) -> tuple[Tui, FauxProvider]:
     clock = FakeClock(now=T0, monotonic=0)
     faux = FauxProvider(chunk_size=(4, 4), clock=clock, models=(catalog_model(),))
@@ -83,11 +140,12 @@ def build_tui(
     session_dir = root / "sessions"
     for index, (name, question) in enumerate(seeded):
         seed_session(root, session_dir, T0 + index * 1000, name, question)
-    manager = (
-        SessionManager.in_memory(str(root), clock=clock)
-        if memory
-        else SessionManager.create(str(root), str(session_dir), clock=clock)
-    )
+    if restored is not None:
+        manager = SessionManager.open(str(restored))
+    elif memory:
+        manager = SessionManager.in_memory(str(root), clock=clock)
+    else:
+        manager = SessionManager.create(str(root), str(session_dir), clock=clock)
     builder = PromptBuilder(
         cwd=str(root), tools=[], tool_snippets={}, tool_guidelines={}, clock=clock
     )
@@ -154,6 +212,77 @@ async def test_confirming_a_session_switches_to_it(tmp_path: Path) -> None:
     assert current is not None
     assert Path(current).resolve() == target.resolve()
     assert any("已切换到" in line for line in notices(tui))
+
+
+async def test_resume_opens_the_session_picker(tmp_path: Path) -> None:
+    """``/resume`` 在全屏界面里也要能选，不能只指向 ``--simple``。"""
+    tui, _ = build_tui(tmp_path, seeded=[("older", "早一点的会话")])
+    await tui._submit("/resume")
+
+    assert tui._overlay == "sessions"
+    assert "早一点的会话" in tui._overlay_options()[0]
+
+
+async def test_switching_a_session_repaints_its_conversation(tmp_path: Path) -> None:
+    seed_session(tmp_path, tmp_path / "sessions", T0 + 5000, "target", "要切过去的会话")
+    tui, _ = build_tui(tmp_path)
+    await tui._submit("/resume")
+    await tui._overlay_confirm()
+
+    text = transcript_text(tui)
+    assert "要切过去的会话" in text
+    assert "旧回答" in text
+
+
+async def test_repainting_a_session_keeps_tool_calls_and_results(tmp_path: Path) -> None:
+    seed_session_with_tools(tmp_path, tmp_path / "sessions", T0 + 5000, "target", "读一下 a.txt")
+    tui, _ = build_tui(tmp_path)
+    await tui._submit("/resume")
+    await tui._overlay_confirm()
+
+    entries = tui._model.snapshot().transcript
+    kinds = [entry.kind for entry in entries]
+    assert kinds[:4] == ["user", "thinking", "tool", "result"]
+    assert "read a.txt" in transcript_text(tui)
+    assert "文件里是 hello。" in transcript_text(tui)
+
+
+async def test_resume_by_path_switches_without_a_listing(tmp_path: Path) -> None:
+    target = seed_session(tmp_path, tmp_path / "sessions", T0 + 5000, "target", "按路径切过去")
+    tui, _ = build_tui(tmp_path)
+    await tui._submit(f"/resume {target}")
+
+    current = tui._session.session.get_session_file()
+    assert current is not None
+    assert Path(current).resolve() == target.resolve()
+    assert "按路径切过去" in transcript_text(tui)
+
+
+async def test_resume_by_index_needs_a_listing_first(tmp_path: Path) -> None:
+    seed_session(tmp_path, tmp_path / "sessions", T0 + 5000, "target", "别的会话")
+    tui, _ = build_tui(tmp_path)
+    await tui._submit("/resume 1")
+
+    assert any("先用 /resume 列出会话" in line for line in notices(tui))
+
+
+async def test_resume_index_out_of_range_is_rejected(tmp_path: Path) -> None:
+    seed_session(tmp_path, tmp_path / "sessions", T0 + 5000, "target", "别的会话")
+    tui, _ = build_tui(tmp_path)
+    await tui._submit("/resume")
+    await tui._submit("/resume 9")
+
+    assert any("序号要在 1 到 1 之间" in line for line in notices(tui))
+
+
+async def test_starting_on_a_restored_session_shows_its_history(tmp_path: Path) -> None:
+    """``braid -c`` 进全屏界面时，记录区应该已经在上一轮对话的末尾。"""
+    target = seed_session(tmp_path, tmp_path / "sessions", T0 + 5000, "target", "上次的问题")
+    tui, _ = build_tui(tmp_path, restored=target)
+
+    text = transcript_text(tui)
+    assert "上次的问题" in text
+    assert "旧回答" in text
 
 
 async def test_rewind_opens_the_picker_with_every_turn(tmp_path: Path) -> None:

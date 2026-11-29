@@ -41,7 +41,7 @@ from braid_ai.types import (
     ThinkingStartEvent,
     UserMessage,
 )
-from braid_ai.wire import content_text
+from braid_coding_agent.render.history import history_entries
 from braid_coding_agent.render.theme import LIGHT_THEME, Theme, paint
 from braid_coding_agent.session.agent_session import (
     AgentEndWithRetryEvent,
@@ -189,7 +189,7 @@ _COMPLETION_ITEMS: tuple[CompletionItem, ...] = (
     CompletionItem("context", "/context", "查看上下文占用与压缩阈值"),
     CompletionItem("permission", "/permission [子命令]", "查看或管理权限模式与规则"),
     CompletionItem("clear", "/clear", "开始一个新会话"),
-    CompletionItem("resume", "/resume [会话文件]", "切换到另一个会话"),
+    CompletionItem("resume", "/resume [序号|会话文件]", "选择要恢复的会话并显示它的记录"),
     CompletionItem(
         "rewind", "/rewind [序号] [--conversation|--files|--all]", "选择一轮历史提问回退过去"
     ),
@@ -437,6 +437,14 @@ class TuiModel:
             if self._thinking_entry < 0:
                 self._thinking_entry = None
 
+    def _transcript_whole(self, kind: Literal["thinking", "answer"], text: str) -> None:
+        """整段追加一条记录，不按换行拆分。
+
+        思考与正文都以整段原文存放：拆行会让 Markdown 段落各自成块，折叠也失去意义。
+        """
+        self._transcript.append(TranscriptEntry(kind, _clean_text(text)))
+        self._trim_transcript()
+
     # ------------------------------------------------------------ 语义入口
 
     def on_user(self, text: str) -> None:
@@ -660,21 +668,23 @@ class TuiModel:
         self._bump()
 
     def replay(self, messages: Sequence[object]) -> None:
-        """把一段转录重放进记录区（``/rewind`` 之后）。
+        """把一段历史转录重画到记录区（切换会话、回退之后）。
 
-        只重放用户发言与助手正文。思考卡与工具卡属于"当时那一轮的过程"：回退之后
-        它们对应的上下文已经不在了，再画一遍会让人以为那一轮还在跑。
+        条目由 :func:`~braid_coding_agent.render.history.history_entries` 统一切分，
+        因此恢复出来的记录与当时那一轮的形状一致：用户发言、思考卡、工具调用行、
+        工具结果行、正文都在。思考与正文保持整段原文（Markdown 与折叠由渲染层处理），
+        其余条目按行拆分。
         """
         self.on_clear_history()
-        for message in messages:
-            if isinstance(message, UserMessage):
-                self.on_user(content_text(message.content))
-                continue
-            if isinstance(message, AssistantMessage):
-                text = content_text(message.content)
-                if text:
-                    self.on_text(text)
-                    self.on_text_end()
+        for entry in history_entries(messages):
+            if entry.kind == "user":
+                self.on_user(entry.text)
+            elif entry.kind == "thinking":
+                self._transcript_whole("thinking", entry.text)
+            elif entry.kind == "answer":
+                self._transcript_whole("answer", entry.text)
+            else:
+                self._transcript_append(entry.kind, entry.text, level=entry.level)
         self._bump()
 
     # ------------------------------------------------------------ 事件入口

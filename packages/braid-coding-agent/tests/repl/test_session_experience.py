@@ -187,6 +187,41 @@ async def test_resume_by_index_switches_session(workdir: Path) -> None:
     assert Path(current).resolve() == Path(target).resolve()
 
 
+async def test_resuming_prints_the_conversation_it_restored(workdir: Path) -> None:
+    """切过去之后要把那份会话的问答重新画出来，否则屏幕上只剩一句"已切换"。"""
+    write_other_session(workdir, 1000, "要切过去的会话")
+    harness = Harness.build(workdir)
+    repl, _, out = harness.build_repl(["/resume", "/resume 1", "/quit"])
+
+    assert await repl.run() == 0
+    output = out.getvalue()
+    assert "会话记录" in output
+    assert "braid> 要切过去的会话" in output
+    assert "旧回答" in output
+
+
+async def test_a_restored_startup_session_prints_its_history(workdir: Path) -> None:
+    """``--session`` / ``-c`` 启动时同样要看见历史，而不只是"模型与工作目录"。"""
+    target = write_other_session(workdir, 1000, "上一次的问题")
+    harness = Harness.build(workdir)
+    harness.session = harness.new_session(SessionManager.open(target))
+    repl, _, out = harness.build_repl(["/quit"])
+
+    assert await repl.run() == 0
+    output = out.getvalue()
+    assert "braid> 上一次的问题" in output
+    assert "旧回答" in output
+
+
+async def test_a_fresh_session_prints_no_history_header(workdir: Path) -> None:
+    """新会话没有历史，标题不能凭空出现。"""
+    harness = Harness.build(workdir)
+    repl, _, out = harness.build_repl(["/quit"])
+
+    assert await repl.run() == 0
+    assert "会话记录" not in out.getvalue()
+
+
 async def test_resume_by_index_without_a_listing_is_rejected(workdir: Path) -> None:
     write_other_session(workdir, 1000, "别的会话")
     harness = Harness.build(workdir)

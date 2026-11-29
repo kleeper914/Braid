@@ -19,6 +19,7 @@ import time
 from collections.abc import Callable, Hashable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from prompt_toolkit.application import Application, get_app
@@ -130,7 +131,8 @@ _HELP_MARKDOWN = """\
 | `/help` | 列出命令与按键 |
 | `/models` | 打开模型选择框（↑↓ 选择，Enter 确认） |
 | `/model <provider/id>` | 直接切换模型 |
-| `/sessions` | 查看会话列表并切换 |
+| `/resume [序号]` | 选择要恢复的会话；切换后显示那份会话的记录 |
+| `/sessions` | `/resume` 的别名 |
 | `/rewind` | 从历史提问里选一轮回退过去（可连同文件） |
 | `/diff` | 本次会话的文件改动（带语法高亮） |
 | `/plan [目标]` | 进入规划模式；`/plan show` 看计划，`/plan approve` 批准，`/plan off` 退出 |
@@ -293,6 +295,8 @@ class Tui:
             color=self._options.color,
             permission_mode=self._permission_mode(),
         )
+        # 带着旧会话启动时（``-c`` / ``--session``），记录区一建立就是上一轮的末尾。
+        self._model.replay(session.agent.state.messages)
         self._termination = TerminationHandler()
         self._unsubscribe: Callable[[], None] | None = None
         self._turn_task: asyncio.Task[None] | None = None
@@ -1223,8 +1227,8 @@ class Tui:
             else:
                 self._overlay = "models"
                 self._selected_model_index = 0
-        elif name == "sessions":
-            await self._open_session_list()
+        elif name in ("sessions", "resume"):
+            await self._handle_resume(command.args)
         elif name == "diff":
             await self._show_diff(command.args)
         elif name == "plan":
@@ -1236,8 +1240,6 @@ class Tui:
             self._run_permission_command(command.args)
         elif name == "clear":
             await self._clear_session()
-        elif name == "resume":
-            self._model.on_notice("/resume 请在 --simple 模式下使用；/sessions 可以切换会话")
         elif name == "rewind":
             await self._handle_rewind(command.args)
         elif name == "compact":
@@ -1338,7 +1340,9 @@ class Tui:
         await old.dispose()
         self._session = new
         self._unsubscribe = new.subscribe(self._on_event)
-        self._model.on_clear_history()
+        # 记录区按新会话的转录重画：切到一份旧会话之后，屏幕上要是那份会话的内容，
+        # 新会话（``/clear``）的转录里只有基线系统消息，画出来就是空的。
+        self._model.replay(new.agent.state.messages)
         self._model.on_model_changed(new.model)
         # 回退清单属于旧会话的轮次，换会话之后就失效了。
         self._rewind_menu = ()
@@ -1357,8 +1361,32 @@ class Tui:
 
     # ------------------------------------------------------------ 会话列表
 
+    async def _handle_resume(self, args: str) -> None:
+        """``/resume [序号|会话文件]``：不带参数弹出清单，带参数直接切过去。
+
+        序号只在刚列过清单之后有效：会话目录随时可能多出新的文件，"第 3 个"过一会儿
+        就指到别处去了，静默切错比要求重新列一遍代价大得多。
+        """
+        text = args.strip()
+        if not text:
+            await self._open_session_list()
+            return
+        if text.isdigit():
+            if not self._session_choices:
+                self._model.on_notice("先用 /resume 列出会话，再用序号选择", role="warn")
+                return
+            index = int(text)
+            if not 1 <= index <= len(self._session_choices):
+                self._model.on_notice(
+                    f"序号要在 1 到 {len(self._session_choices)} 之间", role="err"
+                )
+                return
+            await self._resume_session(index)
+            return
+        await self._resume_path(os.path.expanduser(text))
+
     async def _open_session_list(self) -> None:
-        """``/sessions``：列出会话目录里的会话，Enter 切过去。"""
+        """``/resume`` 不带参数：列出会话目录里的会话，Enter 切过去。"""
         if not self._session.session.is_persisted():
             self._model.on_notice("内存会话没有会话目录，无法列出其他会话", role="warn")
             return
@@ -1402,6 +1430,28 @@ class Tui:
             return
         await self._switch_session(manager)
         self._model.on_notice(f"已切换到 {choice.title()}")
+        self._session_choices = []
+
+    async def _resume_path(self, path: str) -> None:
+        """按文件路径切到另一份会话。"""
+        if not Path(path).exists():
+            self._model.on_notice(f"会话文件不存在：{path}", role="err")
+            return
+        current = self._session.session.get_session_file()
+        if current is not None and os.path.abspath(path) == os.path.abspath(current):
+            self._model.on_notice("已经是当前会话")
+            return
+        try:
+            manager = SessionManager.open(path)
+        except SessionLockedError as exc:
+            self._model.on_notice(str(exc), role="err")
+            return
+        except (OSError, ValueError) as exc:
+            self._model.on_notice(f"无法打开会话 {path}：{exc}", role="err")
+            return
+        await self._switch_session(manager)
+        self._model.on_notice(f"已切换到 {Path(path).name}")
+        # 序号属于上一份清单，换了会话之后不再成立。
         self._session_choices = []
 
     # ------------------------------------------------------------ 回退

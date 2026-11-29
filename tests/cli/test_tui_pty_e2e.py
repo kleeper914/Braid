@@ -10,6 +10,7 @@ import fcntl
 import os
 import pty
 import select
+import shutil
 import struct
 import subprocess
 import sys
@@ -18,6 +19,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+FIXTURES = ROOT / "fixtures"
 STARTED = b"\x1b[?1049h"
 #: 伪终端默认 0 行 0 列，程序会退回 80x24；显式给高一点的窗口，
 #: 让会话记录里的工具行与回答同时可见。
@@ -35,11 +37,13 @@ def _run_tui_in_pty(
     exit_keys: bytes = b"\x04",
     timeout: float = 15.0,
     permission_mode: str | None = None,
+    resume_path: str | None = None,
 ) -> tuple[int, bytes]:
     """进入 alternate screen 后发 first_keys。
 
     steps 是 (出现标记, 要发的键) 序列：标记在输出里出现后发对应键，用于驱动
     多段交互（例如打开选择框 → ↓ → Enter）。最后按 Ctrl+D 退出。
+    resume_path 给了就用 ``--session`` 续接那份会话，否则 ``--no-session``。
     """
     master, slave = pty.openpty()
     try:
@@ -57,8 +61,11 @@ def _run_tui_in_pty(
             "faux/faux-1",
             "--script",
             script,
-            "--no-session",
         ]
+        if resume_path is None:
+            command.append("--no-session")
+        else:
+            command.extend(["--session", resume_path])
         if permission_mode is not None:
             command.extend(["--permission-mode", permission_mode])
         process = subprocess.Popen(
@@ -256,4 +263,41 @@ def test_tui_shows_activity_line_while_turn_runs() -> None:
     assert "Ctrl+C 中断".encode() in output, "执行行应提示中断键"
     assert "执行 bash".encode() in output, "工具运行时应显示阶段与工具名"
     assert b"slow-done" in output, "工具执行完仍应展示结果"
+    assert code == 0
+
+
+def test_tui_starting_on_a_session_shows_its_history(tmp_path: Path) -> None:
+    """``--session`` 启动时，记录区一开始就是那份会话的内容。"""
+    target = tmp_path / "old.jsonl"
+    shutil.copy(FIXTURES / "sessions" / "basic.jsonl", target)
+
+    code, output = _run_tui_in_pty(
+        first_keys=b"",
+        resume_path=str(target),
+        exit_after="换个思路".encode(),
+        hold_seconds=0.5,
+    )
+
+    assert "帮我看看 README 的章节结构。".encode() in output, "应显示历史里的提问"
+    assert "README 一共四章".encode() in output, "应显示历史里的回答"
+    assert "放弃的那条分支概括如下".encode() in output, "回退留下的分支摘要应有标记"
+    assert code == 0
+
+
+def test_tui_resume_switches_and_shows_the_other_conversation(tmp_path: Path) -> None:
+    """/resume 选出另一份会话后，屏幕上换成那份会话的完整记录。"""
+    shutil.copy(FIXTURES / "sessions" / "basic.jsonl", tmp_path / "old.jsonl")
+    shutil.copy(FIXTURES / "sessions" / "notes.jsonl", tmp_path / "notes.jsonl")
+
+    code, output = _run_tui_in_pty(
+        first_keys=b"/resume\r",
+        resume_path=str(tmp_path / "old.jsonl"),
+        steps=(("选择会话".encode(), b"\r"),),
+        exit_after="还剩三条".encode(),
+        hold_seconds=0.6,
+    )
+
+    assert "选择会话".encode() in output, "应弹出会话选择框"
+    assert "查一下 TODOS 里还剩什么。".encode() in output, "应显示选中的那份会话的提问"
+    assert "还剩三条：写测试、补文档、加示例。".encode() in output, "应显示那份会话的回答"
     assert code == 0
