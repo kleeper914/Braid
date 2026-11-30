@@ -10,7 +10,9 @@ inline 形式（``fg:#rrggbb bold``），不依赖预定义的样式类。
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import lru_cache
+from itertools import pairwise
 from typing import IO, ClassVar, cast
 
 from prompt_toolkit.formatted_text import FormattedText
@@ -27,6 +29,7 @@ from rich.theme import Theme as RichTheme
 from wcwidth import wcswidth
 
 from braid_coding_agent.render.theme import LIGHT_THEME, THEMES, Theme
+from braid_coding_agent.statusline import StatusLineValues, render_status_line
 
 from .tui_model import StatusView, TuiSnapshot
 from .tui_render import (
@@ -288,6 +291,33 @@ def _fit(text: str, max_width: int) -> str:
     return out
 
 
+@dataclass(slots=True)
+class _StatusEntry:
+    """状态栏里的一个字段：键名、显示文本、颜色、加粗与占位宽度。"""
+
+    key: str
+    text: str
+    style: str
+    bold: bool = False
+    width: int = 0
+
+
+def _separator_width(previous: _StatusEntry, current: _StatusEntry) -> int:
+    """字段之间的分隔：模型与进度条之间只留一个空格，其余用 `` · ``。"""
+    if previous.key == "model" and current.key == "context-used":
+        return 1
+    return 3
+
+
+def _entries_width(entries: list[_StatusEntry]) -> int:
+    """整行宽度：字段宽度之和加上字段之间的分隔符。"""
+    if not entries:
+        return 0
+    width = sum(entry.width for entry in entries)
+    width += sum(_separator_width(previous, current) for previous, current in pairwise(entries))
+    return width
+
+
 class _StatusLine:
     """状态栏的一行。
 
@@ -297,84 +327,157 @@ class _StatusLine:
 
     def __init__(
         self,
-        view: StatusView,
         theme: Theme,
         *,
         bar_width: int,
-        fields: tuple[tuple[str, str], ...],
-        model: str,
+        percent: float,
+        entries: tuple[_StatusEntry, ...],
     ) -> None:
-        self.view = view
         self.theme = theme
         self.bar_width = bar_width
-        self.fields = fields
-        self.model = model
+        self.percent = percent
+        self.entries = entries
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         del options
         theme = self.theme
-        percent = max(0.0, min(100.0, self.view.context_percent))
-        yield Segment(self.model, RichStyle(color=theme.color("fg"), bold=True))
-        if self.bar_width:
-            bar = ProgressBar(
-                total=100,
-                completed=percent,
-                width=self.bar_width,
-                style=theme.color("border"),
-                complete_style=theme.color("accent"),
-                finished_style=theme.color("accent"),
-            )
-            for line in console.render_lines(
-                bar,
-                console.options.update(width=self.bar_width, height=1),
-                pad=False,
-            ):
-                yield from line
-            yield Segment(" ", RichStyle())
-        yield Segment(
-            f"{percent:.1f}%",
-            RichStyle(color=theme.color("accent")),
-        )
-        for text, style in self.fields:
-            yield Segment(f" · {text}", RichStyle(color=style))
+        for index, entry in enumerate(self.entries):
+            if index:
+                separator = " " if _separator_width(self.entries[index - 1], entry) == 1 else " · "
+                yield Segment(separator, RichStyle(color=theme.color("muted")))
+            if entry.key == "context-used" and self.bar_width:
+                bar = ProgressBar(
+                    total=100,
+                    completed=self.percent,
+                    width=self.bar_width,
+                    style=theme.color("border"),
+                    complete_style=theme.color("accent"),
+                    finished_style=theme.color("accent"),
+                )
+                for line in console.render_lines(
+                    bar,
+                    console.options.update(width=self.bar_width, height=1),
+                    pad=False,
+                ):
+                    yield from line
+                yield Segment(" ", RichStyle())
+            yield Segment(entry.text, RichStyle(color=entry.style, bold=entry.bold))
 
 
 def _status_renderable(view: StatusView, width: int, theme: Theme) -> RenderableType:
-    """单行状态栏：按宽度保留优先级高的字段，剩余空间给进度条。"""
+    """单行状态栏：按字段清单拼接，宽度不足时从后往前丢弃字段。"""
     fg = theme.color("fg")
     muted = theme.color("muted")
-    model = view.model
-    if width < 24:
-        return Text(_fit(model, width), style=f"bold {fg}")
-
+    values = StatusLineValues(
+        model=view.model,
+        context_percent=view.context_percent,
+        cost=view.cost,
+        tool_count=view.tool_count,
+        permission=view.permission,
+        plan=view.plan,
+        background=view.background,
+        used_tokens=view.used_tokens,
+        context_remaining=view.context_remaining,
+        context_window=view.context_window,
+        cache_hit=view.cache_hit,
+    )
+    limit = max(width - 1, 0)
     percent = max(0.0, min(100.0, view.context_percent))
     percent_text = f"{percent:.1f}%"
-    tail: list[tuple[str, str, str]] = [
-        ("cost", f"${view.cost:.4f}", muted),
-        ("tools", f"工具 {view.tool_count}", muted),
-        ("permission", f"权限 {view.permission}", muted),
-    ]
-    if view.plan:
-        tail.append(("plan", view.plan, theme.color("ok")))
-    if view.background:
-        tail.append(("background", f"后台 {view.background}", theme.color("warn")))
-
     bar_width = 8 if width >= 72 else 0
-    kept: list[tuple[str, str]] = []
-    # 先留出模型、进度条与百分比的宽度，再按优先级追加字段。
-    used = wcswidth(model) + 1 + wcswidth(percent_text) + (bar_width + 1 if bar_width else 0)
-    for _, text, style in tail:
-        extra = wcswidth(text) + 3
-        if used + extra > width - 1:
+    styles = {
+        "cost": muted,
+        "tools": muted,
+        "permission": muted,
+        "plan": theme.color("ok"),
+        "background": theme.color("warn"),
+        "used-tokens": muted,
+        "context-remaining": muted,
+        "context-window": muted,
+        "cache-hit": muted,
+    }
+    entries: list[_StatusEntry] = []
+    for key in view.fields:
+        match key:
+            case "model":
+                if not view.model:
+                    continue
+                entries.append(
+                    _StatusEntry(
+                        key=key,
+                        text=view.model,
+                        style=fg,
+                        bold=True,
+                        width=wcswidth(view.model),
+                    )
+                )
+            case "context-used":
+                extra = bar_width + 1 if bar_width else 0
+                entries.append(
+                    _StatusEntry(
+                        key=key,
+                        text=percent_text,
+                        style=theme.color("accent"),
+                        width=wcswidth(percent_text) + extra,
+                    )
+                )
+            case _:
+                text = render_status_line(values, (key,))
+                if not text:
+                    continue
+                entries.append(
+                    _StatusEntry(
+                        key=key,
+                        text=text,
+                        style=styles.get(key, muted),
+                        width=wcswidth(text),
+                    )
+                )
+    if not entries:
+        return Text("")
+    if width < 24:
+        first = entries[0]
+        style = f"bold {fg}" if first.bold else first.style
+        return Text(_fit(first.text, width), style=style)
+    while _entries_width(entries) > limit:
+        model_index = next(
+            (index for index, entry in enumerate(entries) if entry.key == "model"), None
+        )
+        if len(entries) > 1 and entries[-1].key not in ("model", "context-used"):
+            entries.pop()
             continue
-        kept.append((text, style))
-        used += extra
-    if used > width - 1:
-        # 模型本身过长：压缩它，保留进度与百分比。留一列余量，
-        # 避免行宽正好等于终端宽度时被终端裁掉末列。
-        overflow = used - (width - 1)
-        model = _fit(model, max(0, wcswidth(model) - overflow))
-    return _StatusLine(view, theme, bar_width=bar_width, fields=tuple(kept), model=f"{model} ")
+        if model_index is not None and entries[model_index].width > 0:
+            # 其他字段已经放不下时再压缩模型名，避免一上来就丢掉模型。
+            entry = entries[model_index]
+            overflow = _entries_width(entries) - limit
+            new_width = max(0, entry.width - overflow)
+            if new_width == 0:
+                entries.pop(model_index)
+                continue
+            fitted = _fit(entry.text, new_width)
+            entries[model_index] = _StatusEntry(
+                key=entry.key,
+                text=fitted,
+                style=entry.style,
+                bold=entry.bold,
+                width=wcswidth(fitted),
+            )
+            continue
+        if len(entries) > 1:
+            entries.pop()
+            continue
+        entry = entries[0]
+        fitted = _fit(entry.text, limit)
+        entries[0] = _StatusEntry(
+            key=entry.key,
+            text=fitted,
+            style=entry.style,
+            bold=entry.bold,
+            width=wcswidth(fitted),
+        )
+        break
+    active_bar = 8 if width >= 72 and any(entry.key == "context-used" for entry in entries) else 0
+    return _StatusLine(theme, bar_width=active_bar, percent=percent, entries=tuple(entries))
 
 
 def _block_renderable(block: RenderBlock, theme: Theme, width: int) -> RenderableType | None:

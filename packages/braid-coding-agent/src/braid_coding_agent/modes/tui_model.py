@@ -66,6 +66,12 @@ from braid_coding_agent.session.agent_session import (
 )
 from braid_coding_agent.session.plan import PlanState
 from braid_coding_agent.session.plan_mode import PlanModeReason, PlanModeState
+from braid_coding_agent.statusline import (
+    DEFAULT_STATUS_FIELDS,
+    STATUS_FIELD_KEYS,
+    StatusLineValues,
+    render_status_line,
+)
 
 __all__ = [
     "TUI_COMMAND_NAMES",
@@ -136,6 +142,7 @@ TUI_COMMAND_NAMES = (
     "plan",
     "status",
     "context",
+    "statusline",
     "permission",
     "clear",
     "resume",
@@ -191,6 +198,7 @@ _COMPLETION_ITEMS: tuple[CompletionItem, ...] = (
     CompletionItem("plan", "/plan [目标|show|approve|off]", "进入规划模式或查看、批准、退出"),
     CompletionItem("status", "/status", "查看会话状态与用量"),
     CompletionItem("context", "/context", "查看上下文占用与压缩阈值"),
+    CompletionItem("statusline", "/statusline [字段,...|reset]", "查看或修改底部状态栏字段"),
     CompletionItem("permission", "/permission [子命令]", "查看或管理权限模式与规则"),
     CompletionItem("clear", "/clear", "开始一个新会话"),
     CompletionItem("resume", "/resume [序号|会话文件]", "选择要恢复的会话并显示它的记录"),
@@ -313,21 +321,28 @@ class StatusView:
     permission: str
     plan: str = ""
     background: int = 0
+    used_tokens: int | None = None
+    context_remaining: int | None = None
+    context_window: int | None = None
+    cache_hit: float | None = None
+    fields: tuple[str, ...] = DEFAULT_STATUS_FIELDS
 
     @property
     def summary(self) -> str:
-        parts = [
-            self.model,
-            f"上下文 {self.context_percent:.1f}%",
-            f"${self.cost:.4f}",
-            f"工具 {self.tool_count}",
-            f"权限 {self.permission}",
-        ]
-        if self.plan:
-            parts.append(self.plan)
-        if self.background:
-            parts.append(f"后台 {self.background}")
-        return " · ".join(parts)
+        values = StatusLineValues(
+            model=self.model,
+            context_percent=self.context_percent,
+            cost=self.cost,
+            tool_count=self.tool_count,
+            permission=self.permission,
+            plan=self.plan,
+            background=self.background,
+            used_tokens=self.used_tokens,
+            context_remaining=self.context_remaining,
+            context_window=self.context_window,
+            cache_hit=self.cache_hit,
+        )
+        return render_status_line(values, self.fields, context_prefix="上下文 ")
 
 
 @dataclass(slots=True, frozen=True)
@@ -381,11 +396,13 @@ class TuiModel:
         theme: Theme = LIGHT_THEME,
         color: bool = False,
         permission_mode: str = "full",
+        statusline_fields: tuple[str, ...] = DEFAULT_STATUS_FIELDS,
     ) -> None:
         self._model = model
         self._theme = theme
         self._color = color
         self._permission_mode = permission_mode
+        self._statusline_fields = tuple(statusline_fields)
         self._history: list[str] = []
         self._transcript: list[TranscriptEntry] = []
         self._thinking_text: list[str] = []
@@ -403,6 +420,10 @@ class TuiModel:
         self._cost = 0.0
         self._tool_count = 0
         self._background = 0
+        self._used_tokens: int | None = None
+        self._context_remaining: int | None = None
+        self._context_window: int | None = None
+        self._cache_hit: float | None = None
         self._answer: list[str] = []
         self._answer_open = False
         self._answer_entry_open = False
@@ -640,15 +661,38 @@ class TuiModel:
         tool_count: int,
         background: int = 0,
         permission_mode: str | None = None,
+        used_tokens: int | None = None,
+        context_remaining: int | None = None,
+        context_window: int | None = None,
+        cache_hit: float | None = None,
     ) -> None:
         self._context_percent = percent
         self._cost = cost
         self._tool_count = tool_count
         self._background = background
+        self._used_tokens = used_tokens
+        self._context_remaining = context_remaining
+        self._context_window = context_window
+        self._cache_hit = cache_hit
         if permission_mode is not None:
             # 权限模式会在运行中被 /plan 与 /permission mode 改掉，状态栏必须跟着变。
             self._permission_mode = permission_mode
         self._bump()
+
+    def set_statusline_fields(self, fields: tuple[str, ...]) -> None:
+        """换一组状态栏字段。未知字段直接报错，不把错误留到渲染阶段。"""
+        unknown = [name for name in fields if name not in STATUS_FIELD_KEYS]
+        if unknown:
+            raise ValueError(f"未知的状态栏字段：{'、'.join(unknown)}")
+        if not fields:
+            raise ValueError("状态栏至少保留一个字段")
+        self._statusline_fields = tuple(fields)
+        self._bump()
+
+    @property
+    def statusline_fields(self) -> tuple[str, ...]:
+        """当前状态栏字段，按显示顺序。"""
+        return self._statusline_fields
 
     def on_notice(self, text: str, *, role: str = "muted") -> None:
         self._history_append(self._paint(f"· {text}", role))
@@ -929,6 +973,11 @@ class TuiModel:
             permission=self._permission_mode,
             plan=(f"计划 {self._plan.completed}/{self._plan.total}" if self._plan else ""),
             background=self._background,
+            used_tokens=self._used_tokens,
+            context_remaining=self._context_remaining,
+            context_window=self._context_window,
+            cache_hit=self._cache_hit,
+            fields=self._statusline_fields,
         )
 
 

@@ -122,6 +122,7 @@ from braid_coding_agent.render.history import HistoryEntry, history_entries
 from braid_coding_agent.render.stream import RenderStyle, StreamRenderer
 from braid_coding_agent.render.theme import LIGHT_THEME, Theme
 from braid_coding_agent.session.agent_session import AgentSession, SessionEvent
+from braid_coding_agent.session.context_breakdown import ContextBreakdown
 from braid_coding_agent.session.discovery import SessionSummary, list_sessions
 from braid_coding_agent.session.entries import SessionMessageEntry
 from braid_coding_agent.session.lock import SessionLockedError
@@ -144,6 +145,13 @@ from braid_coding_agent.session.rewind import (
 )
 from braid_coding_agent.session.status import ContextStatus, SessionTotals
 from braid_coding_agent.skills.loader import SkillDocument
+from braid_coding_agent.statusline import (
+    DEFAULT_STATUS_FIELDS,
+    STATUS_FIELDS,
+    StatusLineValues,
+    parse_status_fields,
+    render_status_line,
+)
 from braid_coding_agent.subagents.runtime import SubagentRuntime
 
 from .lifecycle import TerminationHandler, exit_code_for, exit_process, shutdown_session
@@ -480,6 +488,7 @@ class Repl:
     :param mcp: MCP 运行时，``/mcp`` 从这里读服务器状态。``None`` 表示这次进程没有
         接任何 MCP 服务器。
     :param subagents: 子代理运行时，``/agents`` 与 ``/tasks`` 从这里读定义与任务状态。
+    :param statusline_fields: 底部状态栏显示哪些字段，顺序即显示顺序。
     """
 
     def __init__(
@@ -495,6 +504,7 @@ class Repl:
         clock: Clock | None = None,
         mcp: McpRuntime | None = None,
         subagents: SubagentRuntime | None = None,
+        statusline_fields: tuple[str, ...] = DEFAULT_STATUS_FIELDS,
     ) -> None:
         self._session = session
         self._build_session = build_session
@@ -502,6 +512,7 @@ class Repl:
         self._input = input
         self._mcp = mcp
         self._subagents = subagents
+        self._statusline_fields = tuple(statusline_fields)
         self._out: TextIO = output if output is not None else sys.stdout
         self._options = options if options is not None else ReplOptions()
         self._renderer = (
@@ -802,6 +813,8 @@ class Repl:
                 await self._cmd_status()
             case "context":
                 self._cmd_context()
+            case "statusline":
+                self._cmd_statusline(command.args)
             case "init":
                 await self._cmd_init()
             case "compact":
@@ -1888,35 +1901,127 @@ class Repl:
             )
 
     def _cmd_context(self) -> None:
-        """显示上下文占用、自动压缩状态与规则文件的加载明细。"""
+        """显示上下文占用、来源明细、自动压缩状态与规则文件的加载明细。"""
         status = self._session.context_status()
+        breakdown = self._session.context_breakdown(
+            subagent_names=self._subagent_names(),
+            mcp_servers=self._mcp_server_names(),
+        )
         self._renderer.section("上下文状态：")
         self._show_project_context()
+        self._renderer.section("上下文明细：")
+        rows = self._breakdown_rows(breakdown)
+        self._renderer.key_value(rows)
+        for line in _context_lines(status):
+            self._renderer.notice(line)
         if self._renderer.visual:
-            self._renderer.key_value(
-                [
-                    ("模型", status.model),
-                    ("窗口", f"{status.context_window} tokens"),
-                    (
-                        "占用",
-                        f"{status.tokens} tokens（usage {status.usage_tokens} + 估算 "
-                        f"{status.trailing_tokens}）",
-                    ),
-                    (
-                        "自动压缩",
-                        f"开 · 预留 {status.reserve_tokens} · 触发线 {status.threshold} tokens"
-                        f" · 剩余 {status.remaining_tokens} tokens"
-                        if status.threshold is not None
-                        else "关（本次进程不设触发线）",
-                    ),
-                ]
-            )
             self._renderer.progress(
                 "占用", status.percent, f"{status.tokens} / {status.context_window} tokens"
             )
+
+    def _breakdown_rows(self, breakdown: ContextBreakdown) -> list[tuple[str, str]]:
+        """把上下文明细翻成两列：分项名与 token、占窗口百分比及出处。"""
+        rows: list[tuple[str, str]] = []
+        if breakdown.part("system") is None:
+            rows.append(("系统提示词", "0 tokens · 0.0%（尚未发送到模型）"))
+        for part in breakdown.parts:
+            detail = f" · {part.detail}" if part.detail else ""
+            percent = breakdown.percent_of_window(part.tokens)
+            rows.append((part.label, f"{part.tokens} tokens · {percent:.1f}%{detail}"))
+        estimated_percent = breakdown.percent_of_window(breakdown.estimated_tokens)
+        rows.append(
+            ("合计", f"{breakdown.estimated_tokens} tokens · {estimated_percent:.1f}%（分项估算）")
+        )
+        residual_percent = breakdown.percent_of_window(breakdown.residual_tokens)
+        residual_share = f"{residual_percent:+.1f}%" if breakdown.residual_tokens else "0.0%"
+        rows.append(("服务端未归因", f"{breakdown.residual_tokens:+d} tokens · {residual_share}"))
+        status = self._session.context_status()
+        rows.append(
+            (
+                "上下文总量",
+                f"{breakdown.total_tokens} tokens · {status.percent:.1f}%"
+                f"（usage {status.usage_tokens} + 估算 {status.trailing_tokens}）",
+            )
+        )
+        return rows
+
+    def _cmd_statusline(self, args: str) -> None:
+        """查看可选字段，或把当前会话的字段改成给定顺序。"""
+        text = args.strip()
+        if not text:
+            self._renderer.section("状态栏字段：")
+            self._renderer.notice(f"当前：{' · '.join(self._statusline_fields)}")
+            self._renderer.key_value([(field.key, field.summary) for field in STATUS_FIELDS])
+            self._renderer.notice(
+                "用法：/statusline model,cost · /statusline reset；"
+                "写入 ~/.braid/config.toml 的 [statusline] fields 可跨会话生效"
+            )
             return
-        for line in _context_lines(status):
-            self._renderer.notice(line)
+        if text.lower() == "reset":
+            self._statusline_fields = DEFAULT_STATUS_FIELDS
+            self._renderer.notice(
+                f"状态栏字段：已恢复默认（{' · '.join(self._statusline_fields)}）"
+            )
+            self._renderer.status_line(self._status_line_text())
+            return
+        try:
+            fields = parse_status_fields(text)
+        except ValueError as exc:
+            self._renderer.error(str(exc))
+            return
+        self._statusline_fields = fields
+        self._renderer.notice(f"状态栏字段：{' · '.join(fields)}")
+        self._renderer.status_line(self._status_line_text())
+
+    def _subagent_names(self) -> tuple[str, ...]:
+        if self._subagents is None:
+            return ()
+        return tuple(spec.name for spec in self._subagents.specs())
+
+    def _mcp_server_names(self) -> tuple[str, ...]:
+        if self._mcp is None:
+            return ()
+        return tuple(status.name for status in self._mcp.statuses())
+
+    def _permission_mode(self) -> str:
+        engine = self._session.permission_engine
+        if engine is None:
+            return "off"
+        return str(getattr(engine.settings, "mode", "off"))
+
+    def _plan_label(self, status: ContextStatus) -> str:
+        parts: list[str] = []
+        mode = status.plan_mode
+        if mode is not None and mode.active:
+            parts.append("规划模式（只读）")
+        if status.plan is not None and not status.plan.is_empty:
+            parts.append(f"计划 {status.plan.progress_text()}")
+        return " · ".join(parts)
+
+    def _status_line_text(self) -> str:
+        """底部状态行：按当前字段清单渲染，末尾保留帮助与取消提示。"""
+        status = self._session.context_status()
+        totals = status.totals
+        prompt_tokens = totals.input + totals.cache_read + totals.cache_write
+        values = StatusLineValues(
+            model=status.model,
+            context_percent=status.percent,
+            cost=totals.cost_total,
+            tool_count=status.tool_count,
+            permission=self._permission_mode(),
+            plan=self._plan_label(status),
+            background=(
+                len(self._subagents.registry.running_background())
+                if self._subagents is not None
+                else 0
+            ),
+            used_tokens=status.tokens,
+            context_remaining=max(status.context_window - status.tokens, 0),
+            context_window=status.context_window,
+            cache_hit=totals.cache_hit_rate if prompt_tokens else None,
+        )
+        body = render_status_line(values, self._statusline_fields, context_prefix="上下文 ")
+        return f"{body} · /help 帮助 · Ctrl+C 取消"
 
     def _show_project_context(self) -> None:
         """规则文件的加载明细：来源开关、逐文件字符数、截断与最近变化时间。"""
@@ -2013,27 +2118,6 @@ class Repl:
         session.session.flush()
         self._renderer.notice(
             f"/init 用量：输入 {draft.usage.input} · 输出 {draft.usage.output} tokens"
-        )
-
-    def _status_line_text(self) -> str:
-        """底部状态行：模型、上下文百分比、费用、工具数、模式、计划进度与快捷键。"""
-        status = self._session.context_status()
-        mode_part = ""
-        plan_mode = status.plan_mode
-        if plan_mode is not None and plan_mode.active:
-            mode_part = " · 规划模式（只读）"
-        plan_part = ""
-        if status.plan is not None and not status.plan.is_empty:
-            plan_part = f" · 计划 {status.plan.progress_text()}"
-        agent_part = ""
-        if self._subagents is not None:
-            running = len(self._subagents.registry.running_background())
-            if running:
-                agent_part = f" · 后台子代理 {running}"
-        return (
-            f"{status.model} · 上下文 {status.percent:.1f}% · "
-            f"${status.totals.cost_total:.4f} · 工具 {status.tool_count} 个"
-            f"{mode_part}{plan_part}{agent_part} · /help 帮助 · Ctrl+C 取消"
         )
 
     async def _cmd_compact(self, args: str) -> None:

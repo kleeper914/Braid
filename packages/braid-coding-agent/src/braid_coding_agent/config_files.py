@@ -257,6 +257,13 @@ reserve_tokens = 16384
 keep_recent_tokens = 20000
 # 更早的大块工具结果会先被换成一行摘要，字段见 [compaction.tool_results]（默认开启）。
 
+[statusline]
+# 状态栏显示哪些字段，顺序即显示顺序。可用字段：
+# model / context-used / cost / tools / permission / plan / background /
+# context-remaining / context-window / used-tokens / cache-hit
+# 项目里的 .braid/config.toml 写了 [statusline] 时整体替换这份清单。
+fields = ["model", "context-used", "cost", "tools", "permission", "plan", "background"]
+
 [permission]
 # full：按规则放行；accept-edits：改文件不问、执行命令要问；
 # plan：只读并允许写计划；read-only：拒绝全部写操作与命令。

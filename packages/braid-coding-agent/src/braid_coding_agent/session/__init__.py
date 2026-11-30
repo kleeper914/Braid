@@ -3,10 +3,10 @@
 :mod:`.agent_session`。对外只暴露稳定面：条目类型、SessionManager、投影类型、
 AgentSession 与它的事件。
 
-``agent_session`` 通过模块级 ``__getattr__``（PEP 562）惰性加载：它依赖
-:mod:`braid_coding_agent.compaction`，而压缩的准备模块又依赖本包的投影模块，
-两侧的模块级引用会在"先导入 compaction"时形成包初始化循环。除它之外的
-子模块都没有这个问题，保持急切导入（导入即完整可用）。
+``agent_session`` 与 ``context_breakdown`` 通过模块级 ``__getattr__``（PEP 562）
+惰性加载：两者都依赖 :mod:`braid_coding_agent.compaction`，而压缩的准备模块又
+依赖本包的投影模块，两侧的模块级引用会在"先导入 compaction"时形成包初始化
+循环。除它们之外的子模块都没有这个问题，保持急切导入（导入即完整可用）。
 """
 
 from __future__ import annotations
@@ -122,9 +122,14 @@ if TYPE_CHECKING:
         ThinkingLevelChangedEvent,
         ToolResultCleanupEvent,
     )
+    from braid_coding_agent.session.context_breakdown import (
+        ContextBreakdown,
+        ContextPart,
+        build_context_breakdown,
+    )
 
-#: 惰性名字 → 所在模块。首次访问时才导入 ``agent_session``。
-_LAZY_AGENT_SESSION: dict[str, str] = {
+#: 惰性名字 → 所在模块。首次访问时才导入对应子模块。
+_LAZY: dict[str, str] = {
     name: "braid_coding_agent.session.agent_session"
     for name in (
         "AgentEndWithRetryEvent",
@@ -158,10 +163,20 @@ _LAZY_AGENT_SESSION: dict[str, str] = {
         "ToolResultCleanupEvent",
     )
 }
+_LAZY.update(
+    {
+        name: "braid_coding_agent.session.context_breakdown"
+        for name in (
+            "ContextBreakdown",
+            "ContextPart",
+            "build_context_breakdown",
+        )
+    }
+)
 
 
 def __getattr__(name: str) -> object:
-    module = _LAZY_AGENT_SESSION.get(name)
+    module = _LAZY.get(name)
     if module is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     import importlib
@@ -191,7 +206,9 @@ __all__ = [
     "CompactionStartEvent",
     "CompactionSummaryMessage",
     "CompletionEvidenceEvent",
+    "ContextBreakdown",
     "ContextEditEntry",
+    "ContextPart",
     "ContextReplacement",
     "ContextStatus",
     "ContextWarningEvent",
@@ -247,6 +264,7 @@ __all__ = [
     "agent_message_from_wire",
     "agent_message_to_wire",
     "assert_valid_session_id",
+    "build_context_breakdown",
     "build_context_entries",
     "build_session_context",
     "build_session_projection",

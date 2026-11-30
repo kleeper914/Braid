@@ -64,6 +64,52 @@ def test_status_bar_truncates_overlong_model() -> None:
     assert text.endswith("1.0%")
 
 
+def test_status_bar_renders_only_the_selected_fields() -> None:
+    view = StatusView(
+        model="deepseek/flash",
+        context_percent=42.5,
+        cost=0.0123,
+        tool_count=16,
+        permission="accept-edits",
+        used_tokens=12_300,
+        context_remaining=53_000,
+        context_window=128_000,
+        cache_hit=0.421,
+        fields=("model", "used-tokens", "context-remaining", "cache-hit"),
+    )
+
+    lines = render_blocks(
+        (RenderBlock(kind="status", view=view),), width=100, theme=LIGHT_THEME, color=False
+    )
+    text = "".join(part for _, part in lines[0])
+
+    assert "已用 12.3k" in text
+    assert "剩余 53.0k" in text
+    assert "缓存 42.1%" in text
+    assert "工具" not in text
+    assert "权限" not in text
+    assert len(lines) == 1
+
+
+def test_status_bar_follows_the_configured_field_order() -> None:
+    view = StatusView(
+        model="deepseek/flash",
+        context_percent=42.5,
+        cost=0.0123,
+        tool_count=16,
+        permission="full",
+        fields=("cost", "model", "context-used"),
+    )
+
+    lines = render_blocks(
+        (RenderBlock(kind="status", view=view),), width=100, theme=LIGHT_THEME, color=False
+    )
+    text = "".join(part for _, part in lines[0])
+
+    assert text.startswith("$0.0123 · deepseek/flash ")
+    assert text.endswith("42.5%")
+
+
 def test_overlay_line_count_matches_rendered_rows() -> None:
     """布局高度取实际渲染行数，浮层不会被截断也不会留白。"""
     from braid_coding_agent.modes.tui_render import overlay_blocks

@@ -292,6 +292,22 @@ async def test_two_prompts_accumulate_usage_and_estimate_context() -> None:
     assert status.queue_length == 0
 
 
+async def test_context_breakdown_uses_the_same_total_as_context_status() -> None:
+    harness = Harness.build(compaction=CompactionSettings())
+    harness.respond(faux_message("答一"))
+    await harness.session.prompt("问一")
+
+    status = harness.session.context_status()
+    breakdown = harness.session.context_breakdown()
+
+    assert breakdown.total_tokens == status.tokens
+    assert breakdown.part("system") is not None
+    assert breakdown.part("conversation") is not None
+    assert sum(part.tokens for part in breakdown.parts) + breakdown.residual_tokens == (
+        breakdown.total_tokens
+    )
+
+
 async def test_60k_context_reports_the_threshold_and_the_remaining_space() -> None:
     """验收 2：构造 60k token 上下文，读出触发线与剩余空间。"""
     harness = Harness.build(compaction=CompactionSettings())

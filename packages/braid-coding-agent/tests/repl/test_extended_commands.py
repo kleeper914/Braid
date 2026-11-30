@@ -28,7 +28,7 @@ from braid_ai import (
 from braid_ai.types import TextContent
 from braid_coding_agent.messages import convert_to_llm
 from braid_coding_agent.modes.repl import Repl, ReplOptions
-from braid_coding_agent.modes.repl_commands import SPECS
+from braid_coding_agent.modes.repl_commands import SPECS, parse_slash_command
 from braid_coding_agent.permissions.engine import PermissionEngine, PermissionSettings
 from braid_coding_agent.render import RenderStyle, StreamRenderer
 from braid_coding_agent.session import AgentSession, PromptBuilder, SessionManager
@@ -136,6 +136,41 @@ def workdir(tmp_path: Path) -> Path:
     path = tmp_path / "project"
     path.mkdir()
     return path
+
+
+async def test_context_lists_the_breakdown_sources(workdir: Path) -> None:
+    repl, out = build_repl(workdir, [])
+
+    repl._cmd_context()
+
+    output = out.getvalue()
+    assert "上下文明细：" in output
+    assert "系统提示词" in output
+    assert "合计" in output
+    system_line = next(line for line in output.splitlines() if "系统提示词" in line)
+    assert "tokens ·" in system_line
+    assert "%" in system_line
+
+
+async def test_statusline_command_updates_and_resets_fields(workdir: Path) -> None:
+    repl, out = build_repl(workdir, [])
+
+    await repl._handle_command(parse_slash_command("/statusline model,cost"))
+    assert "状态栏字段" in out.getvalue()
+    assert repl._status_line_text().startswith("faux/faux-1 · $0.0000")
+
+    await repl._handle_command(parse_slash_command("/statusline reset"))
+    reset_line = repl._status_line_text()
+    assert "上下文 " in reset_line
+    assert "工具 " in reset_line
+
+
+async def test_statusline_command_reports_unknown_fields(workdir: Path) -> None:
+    repl, out = build_repl(workdir, [])
+
+    await repl._handle_command(parse_slash_command("/statusline unknown"))
+
+    assert "未知的状态栏字段" in out.getvalue()
 
 
 def init_git_repo(workdir: Path) -> None:

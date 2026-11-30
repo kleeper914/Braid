@@ -104,6 +104,7 @@ def test_no_default_binding_is_a_printable_character() -> None:
         ("/diff", "diff", ""),
         ("/model faux/faux-1", "model", "faux/faux-1"),
         ("/model", "model", ""),
+        ("/statusline model,cost", "statusline", "model,cost"),
         ("/help", "help", ""),
     ],
 )
@@ -136,6 +137,11 @@ def test_command_completions_filters_by_prefix() -> None:
     assert [item.name for item in command_completions("/MODE")] == names
 
 
+def test_statusline_is_in_command_completions() -> None:
+    names = [item.name for item in command_completions("/status")]
+    assert "statusline" in names
+
+
 def test_command_completions_only_for_leading_slash_token() -> None:
     assert command_completions("你好") == ()
     assert command_completions("路径里有 /models") == ()
@@ -157,6 +163,22 @@ def test_command_completions_include_skill_candidates() -> None:
     assert [item.name for item in command_completions("/mo", (skill,))] == ["model", "models"]
     # 已有参数时不再弹候选
     assert command_completions("/deploy 生产", (skill,)) == ()
+
+
+def test_status_view_uses_configured_fields() -> None:
+    view_model = make_model()
+    view_model.set_statusline_fields(("model", "used-tokens", "cache-hit"))
+    view_model.on_context(
+        percent=12.5,
+        cost=0.1,
+        tool_count=4,
+        used_tokens=1_000,
+        cache_hit=0.5,
+    )
+
+    view = view_model.snapshot().status_view
+    assert view is not None
+    assert view.summary == "faux/faux-1 · 已用 1.0k · 缓存 50.0%"
 
 
 # ------------------------------------------------------------- 思考滚动卡

@@ -302,6 +302,7 @@ from braid_coding_agent.settings import (
     SettingsFile,
     read_settings,
 )
+from braid_coding_agent.statusline import DEFAULT_STATUS_FIELDS, STATUS_FIELD_KEYS
 from braid_coding_agent.subagents.settings import MAX_ALLOWED_DEPTH, SubagentSettings
 from braid_coding_agent.verify.settings import (
     DEFAULT_MAX_CONSECUTIVE_FAILURES,
@@ -401,6 +402,7 @@ _TOP_LEVEL_KEYS = frozenset(
         "instructions",
         "retry",
         "compaction",
+        "statusline",
         "providers",
         "models",
         "permission",
@@ -440,6 +442,7 @@ _MODEL_KEYS = frozenset(
 )
 _RETRY_KEYS = frozenset({"enabled", "max_retries", "base_delay_ms", "max_agent_delay_ms"})
 _COMPACTION_KEYS = frozenset({"enabled", "reserve_tokens", "keep_recent_tokens", "tool_results"})
+_STATUSLINE_KEYS = frozenset({"fields"})
 #: ``[compaction.tool_results]``：整段摘要之外那一层按条清理的开关与阈值。
 _TOOL_RESULT_KEYS = frozenset({"enabled", "keep_recent", "min_chars", "trigger_ratio"})
 _CHECKPOINT_KEYS = frozenset({"enabled", "max_file_bytes", "exclude"})
@@ -524,6 +527,13 @@ class RetrySettings:
 
 
 @dataclass(slots=True, frozen=True)
+class StatuslineSettings:
+    """状态栏显示哪些字段、按什么顺序。项目配置里的 ``fields`` 整体替换全局值。"""
+
+    fields: tuple[str, ...] = DEFAULT_STATUS_FIELDS
+
+
+@dataclass(slots=True, frozen=True)
 class ProviderEntry:
     """一家端点的连接方式与它名下的模型。"""
 
@@ -575,6 +585,7 @@ class AgentConfig:
     default_thinking_source: str = BUILTIN_SOURCE
     retry: RetrySettings = field(default_factory=RetrySettings)
     compaction: CompactionSettings = field(default_factory=CompactionSettings)
+    statusline: StatuslineSettings = field(default_factory=StatuslineSettings)
     #: 真正读到的配置文件路径，按读取顺序。内置默认值不计入。
     sources: tuple[str, ...] = ()
     #: 由端点刷新得来的 ``provider/id``，用来在 ``/models`` 里标出"这个模型不是手写的"。
@@ -745,6 +756,7 @@ def load_config(
     defaults = _Defaults()
     retry = RetrySettings()
     compaction = CompactionSettings()
+    statusline = StatuslineSettings()
     permission = PermissionSettings(project_trusted=project_trusted)
     sandbox = SandboxSettings()
     checkpoint = CheckpointSettings()
@@ -806,6 +818,7 @@ def load_config(
             subagents,
             web,
             observability,
+            statusline,
         ) = _merge_document(
             document,
             where=str(path),
@@ -819,6 +832,7 @@ def load_config(
             checkpoint=checkpoint,
             subagents=subagents,
             web=web,
+            statusline=statusline,
             lsp=lsp,
             verify=verify,
             formatting=formatting,
@@ -842,6 +856,7 @@ def load_config(
         defaults=defaults,
         retry=retry,
         compaction=compaction,
+        statusline=statusline,
         sources=tuple(sources),
         env_overrides=applied,
         instructions=tuple(instructions),
@@ -1096,6 +1111,7 @@ def _merge_document(
     defaults: _Defaults,
     retry: RetrySettings,
     compaction: CompactionSettings,
+    statusline: StatuslineSettings,
     permission: PermissionSettings,
     sandbox: SandboxSettings,
     checkpoint: CheckpointSettings,
@@ -1118,6 +1134,7 @@ def _merge_document(
     SubagentSettings,
     WebSettings,
     ObservabilitySettings,
+    StatuslineSettings,
 ]:
     """把一份文件并进草稿，返回它带来的各项设置。"""
     unknown = sorted(set(document) - _TOP_LEVEL_KEYS)
@@ -1185,6 +1202,7 @@ def _merge_document(
         _merge_subagents(document, where=where, subagents=subagents),
         _merge_web(document, where=where, web=web),
         _merge_observability(document, where=where, settings=observability),
+        _merge_statusline(document, where=where, settings=statusline),
     )
 
 
@@ -1231,6 +1249,44 @@ def _merge_subagents(
         max_concurrent=max_concurrent,
         timeout_seconds=timeout_seconds,
     )
+
+
+def _merge_statusline(
+    document: Mapping[str, JsonValue], *, where: str, settings: StatuslineSettings
+) -> StatuslineSettings:
+    """``[statusline]``：字段清单整体替换，未知字段在启动阶段报错。"""
+    raw = document.get("statusline")
+    if raw is None:
+        return settings
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: statusline 必须是一个表")
+    unknown = sorted(set(raw) - _STATUSLINE_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"{where}: statusline 里的未知字段 {', '.join(unknown)}"
+            f"（可用: {', '.join(sorted(_STATUSLINE_KEYS))}）"
+        )
+    fields = raw.get("fields")
+    if fields is None:
+        return settings
+    if not isinstance(fields, list) or any(not isinstance(name, str) for name in fields):
+        raise ConfigError(f"{where}: statusline.fields 必须是字符串数组")
+    raw_names = cast("list[str]", fields)
+    if any(not name for name in raw_names):
+        raise ConfigError(f"{where}: statusline.fields 里的字段名不能为空")
+    names = tuple(raw_names)
+    if not names:
+        raise ConfigError(f"{where}: statusline.fields 至少要有一个字段")
+    unknown_fields = [name for name in names if name not in STATUS_FIELD_KEYS]
+    if unknown_fields:
+        raise ConfigError(
+            f"{where}: 未知的状态栏字段 {', '.join(unknown_fields)}"
+            f"（可用: {', '.join(sorted(STATUS_FIELD_KEYS))}）"
+        )
+    duplicates = [name for name in dict.fromkeys(names) if names.count(name) > 1]
+    if duplicates:
+        raise ConfigError(f"{where}: 状态栏字段不能重复：{', '.join(duplicates)}")
+    return StatuslineSettings(fields=names)
 
 
 def _merge_web(document: Mapping[str, JsonValue], *, where: str, web: WebSettings) -> WebSettings:
@@ -2342,6 +2398,7 @@ def _build_config(
     defaults: _Defaults,
     retry: RetrySettings,
     compaction: CompactionSettings,
+    statusline: StatuslineSettings,
     sources: tuple[str, ...],
     env_overrides: tuple[str, ...],
     instructions: tuple[str, ...],
@@ -2418,6 +2475,7 @@ def _build_config(
         default_thinking_source=defaults.thinking_source,
         retry=retry,
         compaction=compaction,
+        statusline=statusline,
         sources=sources,
         env_overrides=env_overrides,
         instructions=instructions,

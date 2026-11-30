@@ -102,6 +102,7 @@ def test_specs_cover_every_command_the_repl_dispatches() -> None:
         "mcp",
         "status",
         "context",
+        "statusline",
         "compact",
         "resume",
         "clear",

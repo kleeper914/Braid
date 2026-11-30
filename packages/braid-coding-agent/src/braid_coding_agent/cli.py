@@ -1805,6 +1805,9 @@ async def run_cli(argv: Sequence[str]) -> int:
                 models=models,
                 options=options,
                 clock=clock,
+                mcp=mcp_runtime,
+                subagents=subagent_runtime,
+                statusline_fields=config.statusline.fields,
             )
             # 全屏界面提供审批与提问通道：浮层里裁决，失败关闭的默认值不再生效。
             channels.approval = tui.request_approval
@@ -1837,6 +1840,7 @@ async def run_cli(argv: Sequence[str]) -> int:
                 clock=clock,
                 mcp=mcp_runtime,
                 subagents=subagent_runtime,
+                statusline_fields=config.statusline.fields,
             )
             channels.approval = repl.request_approval
             channels.question = repl.request_question

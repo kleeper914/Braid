@@ -57,6 +57,7 @@ from braid_ai.types import (
     AssistantMessage,
     Cost,
     ImageContent,
+    Message,
     Model,
     ModelThinkingLevel,
     SystemMessage,
@@ -107,6 +108,10 @@ from braid_coding_agent.prompt.system_prompt import (
     Skill,
     build_system_prompt_sections,
     diff_system_prompt_sections,
+)
+from braid_coding_agent.session.context_breakdown import (
+    ContextBreakdown,
+    build_context_breakdown,
 )
 from braid_coding_agent.session.entries import (
     CompactionEntry,
@@ -1023,6 +1028,33 @@ class AgentSession:
             queue_length=len(self._steering_texts) + len(self._follow_up_texts),
             plan=self._plan.state if self._plan is not None else None,
             plan_mode=self._plan_mode.state if self._plan_mode is not None else None,
+        )
+
+    def context_breakdown(
+        self,
+        *,
+        subagent_names: Sequence[str] = (),
+        mcp_servers: Sequence[str] = (),
+    ) -> ContextBreakdown:
+        """当前请求的上下文来源明细。
+
+        总量与 :meth:`context_status` 是同一个数字：有服务端 usage 时它来自服务端，
+        分项来自字符估算，两者之间的差额单独列出。子代理的完整提示词属于另一个
+        会话，这里只计主会话里的 ``task`` 工具声明；名字只作为说明传进来。
+        """
+        projection = self._session.build_projection()
+        system = get_current_system_message(cast("Sequence[Message]", projection.messages))
+        loader = self._skills_loader
+        skill_names = tuple(doc.name for doc in loader.documents) if loader is not None else ()
+        status = self.context_status()
+        return build_context_breakdown(
+            system=system,
+            messages=projection.messages,
+            total_tokens=status.tokens,
+            context_window=status.context_window,
+            subagent_names=subagent_names,
+            skill_names=skill_names,
+            mcp_servers=mcp_servers,
         )
 
     def get_steering_messages(self) -> list[str]:

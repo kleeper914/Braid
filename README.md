@@ -16,7 +16,7 @@
 | 有状态 Agent | 长期持有转录，支持 `steer`（运行中插入）、`follow_up`（停下接着跑）、`abort`、订阅事件 |
 | 会话树 | 追加式 JSONL 树：分支、fork/clone、context_edit、跨版本迁移、按路径恢复；每个会话文件由 `<文件>.lock` 独占锁保护，第二个写入者直接报错 |
 | 上下文压缩 | token 预算、安全切点（不落 toolResult）、LLM 摘要、压缩后重建转录 |
-| 状态呈现 | `/status` 与 `/context` 给出上下文占用、压缩触发线、剩余空间、累计用量、费用与缓存命中率；TTY 状态行、`get_state` 四组字段、`agent_settled.usage`、接近阈值时的 `context_warning` 事件 |
+| 状态呈现 | `/status` 给出上下文占用、压缩触发线、剩余空间、累计用量、费用与缓存命中率；`/context` 把上下文拆成系统提示词、项目规则、工具、技能、MCP、子代理、压缩摘要与对话消息；`/statusline` 选择 TTY 状态行字段；`get_state` 四组字段、`agent_settled.usage`、接近阈值时的 `context_warning` 事件 |
 | 失败恢复 | CLI 默认对瞬时错误自动退避重试（3 次、2 秒起、60 秒封顶），`--no-retry` / `--max-retries N` 与 `[retry]` 配置可调整；配额、账单与认证错误快速失败，上下文溢出自动触发压缩 |
 | 长任务护栏 | 回合上限（默认 200）、请求预算、连续相同工具调用拦截；三者都发 `loop_guard_triggered` 说明卡在哪一步 |
 | 完成证据 | 改了文件却没跑验证命令时追问模型一次；最终回答随 `completion_evidence` 事件标记「未验证」 |
@@ -139,9 +139,13 @@ max_agent_delay_ms = 60000
 enabled = true          # 关掉只影响自动压缩，手动 /compact 仍然可用
 reserve_tokens = 16384  # 触发线 = 上下文窗口 - 这个数
 keep_recent_tokens = 20000
+
+[statusline]
+# 底部状态行显示哪些字段，顺序即显示顺序。项目配置里的这份清单整体替换全局值。
+fields = ["model", "context-used", "cost", "tools", "permission", "plan", "background"]
 ```
 
-全局文件先读，项目文件按字段覆盖，命令行 `--no-retry` 与 `--max-retries N` 最后生效。编程调用方直接构造 `AgentSession` 时默认不重试，需要显式传 `RetryPolicy`。
+全局文件先读，项目文件按字段覆盖，命令行 `--no-retry` 与 `--max-retries N` 最后生效。`[statusline]` 的 `fields` 例外，项目清单整体替换全局清单。编程调用方直接构造 `AgentSession` 时默认不重试，需要显式传 `RetryPolicy`。
 
 同一份 `config.toml` 的 `[permission]` 表描述工具执行前的判定规则。`--permission-mode` 覆盖配置里的 `mode`，命令行优先级仍高于文件。
 
@@ -251,11 +255,11 @@ braid [options] [--] [@files...] [message...]
 
 不给 `-p`、`--repl`、`--mode` 时默认进入交互会话；显式给出 `--mode text` 仍保持单发语义。
 
-REPL 内命令分两组。可用命令：`/help` `/model` `/models` `/mcp` `/status` `/context` `/init` `/compact` `/resume` `/clear` `/quit` `/branch` `/rewind` `/export` `/effort` `/plan` `/diff` `/undo` `/redo` `/commit` `/worktree` `/git` `/hooks` `/permission` `/sandbox`（别名 `?` `h` `q` `exit` `new` `ctx`；`/permissions` 是 `/permission` 的别名）。`/models` 列出目录与每个模型的可用性，`/model <provider/id>` 切换；`/resume` 不带参数列出最近 10 份会话（显示名、最后活动时间与条数），`/resume <序号>` 或 `/resume <路径>` 切换；`/branch` 从当前会话的某条消息开新会话，`/rewind` 回退到某一轮提问之前（`--conversation` 只退对话、`--files` 只恢复文件、`--all` 两个都退，不给范围会先列出影响再问一次），`/export [路径]` 把对话导出为 Markdown，`/effort [级别]` 设置推理强度，`/plan` 进入规划模式（只读探索 → `submit_plan` 提交计划 → 用户批准后开始实施；`/plan show` 看计划与步骤表，`/plan approve` 批准，`/plan off` 退出，状态行显示模式），`/diff` 列出本次会话改过的文件与 diff（`/diff --git` 退回工作树的 `git diff`），`/undo` 与 `/redo` 按用户回合回退与重做文件改动，`/commit` 确认后提交当前仓库，`/worktree` 与 `/git` 管工作树、分支与历史，`/hooks` 列出已装载扩展钩子与支持的事件，`/permission` 查看与管理权限模式、规则与项目信任，`/sandbox` 列出沙箱后端与最近的网络拒绝。在行首输入 `/` 会显示命令候选，按 Tab 把候选的命令名写入输入行；方向键与 Shift+Tab 在候选之间移动。
+REPL 内命令分两组。可用命令：`/help` `/model` `/models` `/mcp` `/status` `/context` `/statusline` `/init` `/compact` `/resume` `/clear` `/quit` `/branch` `/rewind` `/export` `/effort` `/plan` `/diff` `/undo` `/redo` `/commit` `/worktree` `/git` `/hooks` `/permission` `/sandbox`（别名 `?` `h` `q` `exit` `new` `ctx`；`/permissions` 是 `/permission` 的别名）。`/models` 列出目录与每个模型的可用性，`/model <provider/id>` 切换；`/context` 给出上下文明细与压缩余量，`/statusline [字段,...|reset]` 查看或修改底部状态行字段；`/resume` 不带参数列出最近 10 份会话（显示名、最后活动时间与条数），`/resume <序号>` 或 `/resume <路径>` 切换；`/branch` 从当前会话的某条消息开新会话，`/rewind` 回退到某一轮提问之前（`--conversation` 只退对话、`--files` 只恢复文件、`--all` 两个都退，不给范围会先列出影响再问一次），`/export [路径]` 把对话导出为 Markdown，`/effort [级别]` 设置推理强度，`/plan` 进入规划模式（只读探索 → `submit_plan` 提交计划 → 用户批准后开始实施；`/plan show` 看计划与步骤表，`/plan approve` 批准，`/plan off` 退出，状态行显示模式），`/diff` 列出本次会话改过的文件与 diff（`/diff --git` 退回工作树的 `git diff`），`/undo` 与 `/redo` 按用户回合回退与重做文件改动，`/commit` 确认后提交当前仓库，`/worktree` 与 `/git` 管工作树、分支与历史，`/hooks` 列出已装载扩展钩子与支持的事件，`/permission` 查看与管理权限模式、规则与项目信任，`/sandbox` 列出沙箱后端与最近的网络拒绝。在行首输入 `/` 会显示命令候选，按 Tab 把候选的命令名写入输入行；方向键与 Shift+Tab 在候选之间移动。
 
-预留接口（只保留指令入口，未实现执行能力）：`/memory` `/btw` `/review` `/plugin`。执行时给出对应依赖说明，逐条记录见 `docs/refactor/`。全屏 TUI 的 `/sessions` 是会话选择框（↑↓ 选、Enter 切换），`/rewind` 是回退清单（↑↓ 选一轮、Enter 确认、Esc 取消，确认后再用提问浮层选回退范围）。`/status` 显示全部状态（含工作区与检查点计数），`/context` 只显示上下文占用与压缩阈值。进程契约：stdout 永远是协议通道，诊断走 stderr；`SIGINT` 取消当前 run（退出码 130）。
+预留接口（只保留指令入口，未实现执行能力）：`/memory` `/btw` `/review` `/plugin`。执行时给出对应依赖说明，逐条记录见 `docs/refactor/`。全屏 TUI 的 `/sessions` 是会话选择框（↑↓ 选、Enter 切换），`/rewind` 是回退清单（↑↓ 选一轮、Enter 确认、Esc 取消，确认后再用提问浮层选回退范围）。`/status` 显示全部状态（含工作区与检查点计数），`/context` 显示上下文明细与压缩余量，`/statusline` 修改后立即刷新底部状态行。进程契约：stdout 永远是协议通道，诊断走 stderr；`SIGINT` 取消当前 run（退出码 130）。
 
-交互终端用 `--theme light|dark` 切换主题，默认 `light`。TTY 下启动时显示会话卡，`/help` 等命令输出按显示宽度排成两列，底部状态行原地刷新，上下文占用画成进度条；`NO_COLOR` 或非 TTY 时全部退化为纯文本行，事件顺序与管道输出保持不变。实现见 `docs/refactor/2026-11-13-tui-integration.md`。
+交互终端用 `--theme light|dark` 切换主题，默认 `light`。TTY 下启动时显示会话卡，`/help` 等命令输出按显示宽度排成两列，底部状态行原地刷新，字段与顺序由 `[statusline]` 或 `/statusline` 决定，包含 `context-used` 时画进度条；`NO_COLOR` 或非 TTY 时全部退化为纯文本行，事件顺序与管道输出保持不变。实现见 `docs/refactor/2026-11-13-tui-integration.md`。
 
 RPC `get_state` 在原有字段之外返回 `usage`、`context`、`cost`、`tools`、`plan`、`planMode` 六组；`--mode json` 的 `agent_settled` 带整段会话的累计 `usage`，客户端不必自己累加 `message_end`。模型调用 `update_plan` 会发出 `plan_update` 事件，规划模式的变化发出 `plan_mode` 事件（进入 / 提交 / 批准 / 退出）；`{"type":"plan","action":"enter|approve|leave"}` 是客户端侧的显式动作；`question` 工具在 RPC 与 REPL 里走 `question_request` / `question_response` 配对（`--mode json` 下没有交互通道，按取消收尾）。
 

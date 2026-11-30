@@ -48,6 +48,7 @@ from braid_ai.utils.clock import Clock, SystemClock
 from braid_coding_agent import __version__
 from braid_coding_agent.checkpoint.git import GitError
 from braid_coding_agent.checkpoint.store import CheckpointError
+from braid_coding_agent.mcp import McpRuntime
 from braid_coding_agent.permissions.command import (
     PermissionCommandError,
     execute_permission_command,
@@ -61,6 +62,7 @@ from braid_coding_agent.questions import (
 )
 from braid_coding_agent.render.theme import LIGHT_THEME, Theme
 from braid_coding_agent.session.agent_session import AgentSession
+from braid_coding_agent.session.context_breakdown import ContextBreakdown
 from braid_coding_agent.session.discovery import SessionSummary, list_sessions
 from braid_coding_agent.session.lock import SessionLockedError
 from braid_coding_agent.session.manager import SessionManager
@@ -80,6 +82,12 @@ from braid_coding_agent.session.rewind import (
     file_preview,
     parse_mode_flags,
 )
+from braid_coding_agent.statusline import (
+    DEFAULT_STATUS_FIELDS,
+    STATUS_FIELDS,
+    parse_status_fields,
+)
+from braid_coding_agent.subagents.runtime import SubagentRuntime
 
 from .lifecycle import TerminationHandler, shutdown_session
 from .repl_commands import CommandSpec
@@ -128,7 +136,7 @@ _SESSION_LIST_LIMIT = 8
 #: ``/rewind`` 清单一次显示几轮。窗口跟着选中项滚动，序号仍是完整清单里的序号。
 _REWIND_LIST_LIMIT = 8
 
-_HELP_MARKDOWN = """\
+_HELP_MARKDOWN = r"""\
 | 命令 | 说明 |
 |---|---|
 | `/help` | 列出命令与按键 |
@@ -140,6 +148,8 @@ _HELP_MARKDOWN = """\
 | `/diff` | 本次会话的文件改动（带语法高亮） |
 | `/plan [目标]` | 进入规划模式；`/plan show` 看计划，`/plan approve` 批准，`/plan off` 退出 |
 | `/status` | 模型、上下文、费用与权限 |
+| `/context` | 上下文明细：系统提示词、工具、MCP、技能、子代理、对话与压缩摘要 |
+| `/statusline [字段,...\|reset]` | 查看或修改底部状态栏字段；不带参数列出全部可选字段 |
 | `/permission [子命令]` | 查看或管理权限模式、规则与项目信任 |
 | `/skills [关键词]` | 列出可用技能、来源与调用方式 |
 | `/skill <名字>` | 只加载技能正文，不立即执行 |
@@ -279,10 +289,15 @@ class Tui:
         output: PtOutput | None = None,
         options: TuiOptions | None = None,
         clock: Any = None,
+        mcp: McpRuntime | None = None,
+        subagents: SubagentRuntime | None = None,
+        statusline_fields: tuple[str, ...] = DEFAULT_STATUS_FIELDS,
     ) -> None:
         self._session = session
         self._build_session = build_session
         self._models = models
+        self._mcp = mcp
+        self._subagents = subagents
         self._keys = keys
         self._output = output
         self._options = options if options is not None else TuiOptions()
@@ -302,6 +317,7 @@ class Tui:
             theme=self._options.theme,
             color=self._options.color,
             permission_mode=self._permission_mode(),
+            statusline_fields=statusline_fields,
         )
         # 带着旧会话启动时（``-c`` / ``--session``），记录区一建立就是上一轮的末尾。
         self._model.replay(session.agent.state.messages)
@@ -1226,17 +1242,20 @@ class Tui:
     def _refresh_status(self) -> None:
         status = self._session.context_status()
         background = 0
-        runtime = getattr(self._session, "subagents", None)
-        if runtime is not None:
-            registry = getattr(runtime, "registry", None)
-            if registry is not None:
-                background = len(registry.running_background())
+        if self._subagents is not None:
+            background = len(self._subagents.registry.running_background())
+        totals = status.totals
+        prompt_tokens = totals.input + totals.cache_read + totals.cache_write
         self._model.on_context(
             percent=status.percent,
-            cost=status.totals.cost_total,
+            cost=totals.cost_total,
             tool_count=status.tool_count,
             background=background,
             permission_mode=self._permission_mode(),
+            used_tokens=status.tokens,
+            context_remaining=max(status.context_window - status.tokens, 0),
+            context_window=status.context_window,
+            cache_hit=totals.cache_hit_rate if prompt_tokens else None,
         )
 
     # ------------------------------------------------------------ 命令
@@ -1264,9 +1283,14 @@ class Tui:
             await self._show_diff(command.args)
         elif name == "plan":
             await self._handle_plan(command.args)
-        elif name in ("status", "context"):
+        elif name == "status":
             self._refresh_status()
             self._model.on_markdown(self._status_markdown())
+        elif name == "context":
+            self._refresh_status()
+            self._model.on_markdown(self._context_markdown())
+        elif name == "statusline":
+            self._run_statusline_command(command.args)
         elif name == "permission":
             self._run_permission_command(command.args)
         elif name == "clear":
@@ -1389,6 +1413,87 @@ class Tui:
         lines = ["| 项目 | 值 |", "|---|---|"]
         lines.extend(f"| {name} | {value} |" for name, value in rows)
         return "\n".join(lines)
+
+    def _context_markdown(self) -> str:
+        """``/context``：把上下文总量拆成互不重叠的来源，并给出压缩余量。"""
+        status = self._session.context_status()
+        breakdown = self._session.context_breakdown(
+            subagent_names=self._subagent_names(),
+            mcp_servers=self._mcp_server_names(),
+        )
+        rows = self._breakdown_rows(breakdown)
+        rows.append(
+            (
+                "上下文总量",
+                f"{breakdown.total_tokens} tokens · {status.percent:.1f}%"
+                f"（usage {status.usage_tokens} + 估算 {status.trailing_tokens}）",
+            )
+        )
+        rows.append(("上下文窗口", f"{status.context_window} tokens"))
+        if status.threshold is not None and status.remaining_tokens is not None:
+            rows.append(("自动压缩", f"触发线 {status.threshold} · 剩余 {status.remaining_tokens}"))
+        if status.queue_length:
+            rows.append(("待注入消息", str(status.queue_length)))
+        lines = ["| 项目 | 值 |", "|---|---|"]
+        lines.extend(f"| {name} | {value} |" for name, value in rows)
+        return "\n".join(lines)
+
+    @staticmethod
+    def _breakdown_rows(breakdown: ContextBreakdown) -> list[tuple[str, str]]:
+        """把上下文明细翻成两列：分项名与 token、占窗口百分比及出处。"""
+        rows: list[tuple[str, str]] = []
+        if breakdown.part("system") is None:
+            rows.append(("系统提示词", "0 tokens · 0.0%（尚未发送到模型）"))
+        for part in breakdown.parts:
+            detail = f" · {part.detail}" if part.detail else ""
+            percent = breakdown.percent_of_window(part.tokens)
+            rows.append((part.label, f"{part.tokens} tokens · {percent:.1f}%{detail}"))
+        estimated_percent = breakdown.percent_of_window(breakdown.estimated_tokens)
+        rows.append(
+            ("合计", f"{breakdown.estimated_tokens} tokens · {estimated_percent:.1f}%（分项估算）")
+        )
+        residual_percent = breakdown.percent_of_window(breakdown.residual_tokens)
+        residual_share = f"{residual_percent:+.1f}%" if breakdown.residual_tokens else "0.0%"
+        rows.append(("服务端未归因", f"{breakdown.residual_tokens:+d} tokens · {residual_share}"))
+        return rows
+
+    def _run_statusline_command(self, args: str) -> None:
+        """查看可选字段，或把当前会话的状态栏改成给定字段与顺序。"""
+        text = args.strip()
+        if not text:
+            lines = ["| 字段 | 说明 |", "|---|---|"]
+            lines.extend(f"| `{field.key}` | {field.summary} |" for field in STATUS_FIELDS)
+            self._model.on_markdown("\n".join(lines))
+            current = " · ".join(self._model.statusline_fields)
+            self._model.on_notice(f"当前状态栏字段：{current}")
+            self._model.on_notice(
+                "用法：/statusline model,cost · /statusline reset；"
+                "写入 ~/.braid/config.toml 的 [statusline] fields 可跨会话生效"
+            )
+            return
+        if text.lower() == "reset":
+            self._model.set_statusline_fields(DEFAULT_STATUS_FIELDS)
+            self._model.on_notice(f"状态栏字段：已恢复默认（{' · '.join(DEFAULT_STATUS_FIELDS)}）")
+            self._refresh_status()
+            return
+        try:
+            fields = parse_status_fields(text)
+        except ValueError as exc:
+            self._model.on_notice(str(exc), role="err")
+            return
+        self._model.set_statusline_fields(fields)
+        self._model.on_notice(f"状态栏字段：{' · '.join(fields)}")
+        self._refresh_status()
+
+    def _subagent_names(self) -> tuple[str, ...]:
+        if self._subagents is None:
+            return ()
+        return tuple(spec.name for spec in self._subagents.specs())
+
+    def _mcp_server_names(self) -> tuple[str, ...]:
+        if self._mcp is None:
+            return ()
+        return tuple(status.name for status in self._mcp.statuses())
 
     async def _show_diff(self, args: str) -> None:
         """``/diff``：把会话基线到当前工作区的差异放进记录，交给 Rich 高亮。"""

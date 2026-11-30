@@ -87,6 +87,12 @@ SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("mcp", "/mcp", "查看 MCP 服务器状态与工具数量"),
     CommandSpec("status", "/status", "查看会话状态、上下文占用、用量与费用"),
     CommandSpec("context", "/context", "查看上下文占用、规则文件与自动压缩阈值"),
+    CommandSpec(
+        "statusline",
+        "/statusline [字段,...|reset]",
+        "查看或修改底部状态栏显示的字段",
+        True,
+    ),
     CommandSpec("init", "/init", "扫描仓库并生成 AGENTS.md 草稿"),
     CommandSpec("compact", "/compact [要求]", "压缩当前上下文，可给摘要侧重点", True),
     CommandSpec("resume", "/resume [序号|会话文件]", "续接一份会话，并显示它的记录", True),
