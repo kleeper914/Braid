@@ -144,10 +144,128 @@ class TestParseDocument:
         assert len(errors) == 1
         assert "token" in errors[0]
 
-    def test_enabled_false_skips_without_error(self) -> None:
+    def test_enabled_false_keeps_the_entry_for_status(self) -> None:
         servers, errors = parse({"mcpServers": {"off": {"command": "python", "enabled": False}}})
-        assert servers == {}
         assert errors == []
+        assert servers["off"].enabled is False
+
+    def test_enabled_must_be_boolean(self) -> None:
+        _, errors = parse({"mcpServers": {"off": {"command": "python", "enabled": "no"}}})
+        assert len(errors) == 1
+        assert "enabled" in errors[0]
+
+    def test_sse_entry_uses_http_scheme(self) -> None:
+        servers, errors = parse(
+            {"mcpServers": {"legacy": {"type": "sse", "url": "https://example.com/sse"}}}
+        )
+        assert errors == []
+        assert servers["legacy"].transport == "sse"
+        assert servers["legacy"].url == "https://example.com/sse"
+
+    def test_ws_entry_uses_websocket_scheme(self) -> None:
+        servers, errors = parse(
+            {"mcpServers": {"socket": {"type": "ws", "url": "wss://example.com/mcp"}}}
+        )
+        assert errors == []
+        assert servers["socket"].transport == "ws"
+
+    def test_ws_rejects_plain_remote_address(self) -> None:
+        _, errors = parse({"mcpServers": {"socket": {"type": "ws", "url": "ws://example.com/mcp"}}})
+        assert len(errors) == 1
+        assert "wss" in errors[0]
+
+    def test_ws_allows_plain_loopback_address(self) -> None:
+        servers, errors = parse(
+            {"mcpServers": {"socket": {"type": "ws", "url": "ws://127.0.0.1:9000/mcp"}}}
+        )
+        assert errors == []
+        assert servers["socket"].transport == "ws"
+
+    def test_http_transport_rejects_websocket_scheme(self) -> None:
+        _, errors = parse(
+            {"mcpServers": {"docs": {"type": "http", "url": "wss://example.com/mcp"}}}
+        )
+        assert len(errors) == 1
+        assert "http" in errors[0]
+
+    def test_loading_and_connect_timeout_are_parsed(self) -> None:
+        servers, errors = parse(
+            {
+                "mcpServers": {
+                    "docs": {
+                        "type": "http",
+                        "url": "https://example.com/mcp",
+                        "loading": "eager",
+                        "connectTimeout": 3.5,
+                    }
+                }
+            }
+        )
+        assert errors == []
+        assert servers["docs"].loading == "eager"
+        assert servers["docs"].connect_timeout_s == 3.5
+
+    def test_loading_only_accepts_two_modes(self) -> None:
+        _, errors = parse({"mcpServers": {"docs": {"command": "python", "loading": "always"}}})
+        assert len(errors) == 1
+        assert "loading" in errors[0]
+
+    def test_tool_settings_support_boolean_and_object_forms(self) -> None:
+        servers, errors = parse(
+            {
+                "mcpServers": {
+                    "db": {
+                        "command": "python",
+                        "tools": {
+                            "read_query": True,
+                            "delete_table": False,
+                            "list_tables": {"eager": True},
+                        },
+                    }
+                }
+            }
+        )
+        assert errors == []
+        settings = servers["db"].tool_settings
+        assert settings["read_query"].enabled is True
+        assert settings["delete_table"].enabled is False
+        assert settings["list_tables"].eager is True
+
+    def test_tool_settings_reject_unknown_fields(self) -> None:
+        _, errors = parse(
+            {"mcpServers": {"db": {"command": "python", "tools": {"read": {"lazy": True}}}}}
+        )
+        assert len(errors) == 1
+        assert "read" in errors[0]
+
+    def test_permissions_are_parsed_per_server(self) -> None:
+        servers, errors = parse(
+            {
+                "mcpServers": {
+                    "db": {
+                        "command": "python",
+                        "permissions": {
+                            "allow": ["read_*"],
+                            "ask": ["write_*"],
+                            "deny": ["drop_*"],
+                        },
+                    }
+                }
+            }
+        )
+        assert errors == []
+        permissions = servers["db"].permissions
+        assert permissions is not None
+        assert permissions.allow == ("read_*",)
+        assert permissions.ask == ("write_*",)
+        assert permissions.deny == ("drop_*",)
+
+    def test_permissions_reject_unknown_keys(self) -> None:
+        _, errors = parse(
+            {"mcpServers": {"db": {"command": "python", "permissions": {"approve": []}}}}
+        )
+        assert len(errors) == 1
+        assert "approve" in errors[0]
 
     def test_type_must_match_the_fields(self) -> None:
         _, errors = parse({"mcpServers": {"s": {"command": "python", "type": "http"}}})

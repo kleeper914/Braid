@@ -26,15 +26,24 @@
 - **流结束时未以空行结尾的帧也交付**：有些服务在最后一个 chunk 后直接关连接。
   这不算"不完整流"——不完整的判定是"没有 ``finish_reason``"，由 Provider 负责。
 
-**不做**的事：``event:``/``id:``/``retry:`` 字段被丢弃。OpenAI 兼容端点只用匿名
-``data`` 帧，没有任何一家靠 ``event`` 区分语义；为不存在的需求保留分支，只会在
-"到底该读哪个"这件事上制造歧义。
+``id:``/``retry:`` 字段被丢弃。``event:`` 只在 ``feed_events`` 里保留——旧版
+MCP HTTP+SSE 传输用 ``event: endpoint`` 告诉客户端往哪里发消息。OpenAI 兼容端点
+只用匿名 ``data`` 帧，``feed`` 的既有行为不变。
 """
 
 from __future__ import annotations
 
 import codecs
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
+
+
+@dataclass(slots=True, frozen=True)
+class SseEvent:
+    """一帧 SSE。``event`` 未写时为 ``"message"``（SSE 规范的默认事件类型）。"""
+
+    event: str
+    data: str
 
 
 class SseDecoder:
@@ -49,41 +58,53 @@ class SseDecoder:
             handle(payload)
     """
 
-    __slots__ = ("_buffer", "_data", "_decoder")
+    __slots__ = ("_buffer", "_data", "_decoder", "_event")
 
     def __init__(self) -> None:
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._buffer = ""
         self._data: list[str] = []
+        self._event: str = ""
 
     def feed(self, chunk: bytes) -> list[str]:
         """喂一块原始字节，返回这次能完整交付的载荷（可能为空）。"""
+        return [event.data for event in self._consume(self._decoder.decode(chunk))]
+
+    def feed_events(self, chunk: bytes) -> list[SseEvent]:
+        """喂一块原始字节，返回带事件名的完整帧（可能为空）。"""
         return self._consume(self._decoder.decode(chunk))
 
     def flush(self) -> list[str]:
         """连接结束：解出残余字节、收尾最后一帧。可重复调用（第二次返回空）。"""
-        payloads = self._consume(self._decoder.decode(b"", final=True))
+        return [event.data for event in self._flush_events()]
+
+    def flush_events(self) -> list[SseEvent]:
+        """连接结束：收尾最后一帧，返回带事件名的帧。"""
+        return self._flush_events()
+
+    def _flush_events(self) -> list[SseEvent]:
+        events = self._consume(self._decoder.decode(b"", final=True))
         if self._buffer:
             line, self._buffer = self._buffer, ""
-            self._line(line, payloads)
+            self._line(line, events)
         if self._data:
-            self._dispatch(payloads)
-        return payloads
+            events.append(self._dispatch())
+        return events
 
     # --------------------------------------------------------------------- 内部
 
-    def _consume(self, text: str) -> list[str]:
+    def _consume(self, text: str) -> list[SseEvent]:
         if not text:
             return []
         buffer = self._buffer + text
-        payloads: list[str] = []
+        events: list[SseEvent] = []
         start = 0
         index = 0
         length = len(buffer)
         while index < length:
             char = buffer[index]
             if char == "\n":
-                self._line(buffer[start:index], payloads)
+                self._line(buffer[start:index], events)
                 index += 1
                 start = index
                 continue
@@ -91,17 +112,17 @@ class SseDecoder:
                 if index + 1 >= length:
                     # 可能是 CRLF 的前半：留下 "\r" 等下一块，否则会把一个换行当两个。
                     break
-                self._line(buffer[start:index], payloads)
+                self._line(buffer[start:index], events)
                 index += 2 if buffer[index + 1] == "\n" else 1
                 start = index
                 continue
             index += 1
         self._buffer = buffer[start:]
-        return payloads
+        return events
 
-    def _line(self, line: str, payloads: list[str]) -> None:
+    def _line(self, line: str, events: list[SseEvent]) -> None:
         if not line:
-            self._dispatch(payloads)
+            self._dispatch_into(events)
             return
         if line.startswith(":"):
             return
@@ -110,12 +131,18 @@ class SseDecoder:
             value = value[1:]
         if field == "data":
             self._data.append(value)
+        elif field == "event":
+            self._event = value
 
-    def _dispatch(self, payloads: list[str]) -> None:
-        if not self._data:
-            return
-        payloads.append("\n".join(self._data))
+    def _dispatch_into(self, events: list[SseEvent]) -> None:
+        if self._data:
+            events.append(self._dispatch())
+
+    def _dispatch(self) -> SseEvent:
+        event = SseEvent(event=self._event or "message", data="\n".join(self._data))
         self._data = []
+        self._event = ""
+        return event
 
 
 async def iter_sse_payloads(chunks: AsyncIterator[bytes]) -> AsyncIterator[str]:
@@ -128,4 +155,4 @@ async def iter_sse_payloads(chunks: AsyncIterator[bytes]) -> AsyncIterator[str]:
         yield payload
 
 
-__all__ = ["SseDecoder", "iter_sse_payloads"]
+__all__ = ["SseDecoder", "SseEvent", "iter_sse_payloads"]

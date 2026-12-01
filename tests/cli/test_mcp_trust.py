@@ -105,7 +105,7 @@ def tool_error(stdout: str, name: str) -> bool | None:
 
 
 def server_entry() -> dict[str, object]:
-    return {"command": sys.executable, "args": [str(FIXTURE)]}
+    return {"command": sys.executable, "args": [str(FIXTURE)], "loading": "eager"}
 
 
 def fingerprint_of(server: McpServerConfig) -> str:

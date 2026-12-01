@@ -44,14 +44,26 @@ from braid_mcp.transports.base import McpTransport, ProtocolVersionAware, SendOp
 from braid_mcp.types import (
     LATEST_PROTOCOL_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,
+    BlobResourceContents,
     CallToolResult,
     ClientCapabilities,
+    GetPromptResult,
     Implementation,
     InitializeResult,
+    McpPrompt,
+    McpResource,
+    McpResourceTemplate,
     McpTool,
+    ReadResourceResult,
     Root,
+    TextResourceContents,
     initialize_result_from_wire,
     parse_call_tool_result,
+    parse_get_prompt_result,
+    parse_prompt,
+    parse_resource,
+    parse_resource_contents,
+    parse_resource_template,
     parse_tool,
 )
 
@@ -345,6 +357,66 @@ class McpClient:
         if not is_object(value) or ("content" in value and not isinstance(value["content"], list)):
             raise McpError(JSON_RPC_ERROR_CODES["invalid_request"], "Invalid MCP tools/call result")
         return parse_call_tool_result(value)
+
+    async def list_resources(self, options: McpRequestOptions | None = None) -> list[McpResource]:
+        """列出服务端资源，自动跟随分页。须先确认服务端声明了 ``resources`` 能力。"""
+        items = await self._list_all("resources/list", "resources", _is_resource_shape, options)
+        return [parse_resource(item) for item in items]
+
+    async def list_resource_templates(
+        self, options: McpRequestOptions | None = None
+    ) -> list[McpResourceTemplate]:
+        """列出带参数的资源模板。部分服务端不支持该子能力，会回 ``-32601``。"""
+        items = await self._list_all(
+            "resources/templates/list", "resourceTemplates", _is_resource_template_shape, options
+        )
+        return [parse_resource_template(item) for item in items]
+
+    async def read_resource(
+        self, uri: str, options: McpRequestOptions | None = None
+    ) -> ReadResourceResult:
+        """读取一个资源。返回一项或多项文本／二进制内容。"""
+        value = await self.request("resources/read", {"uri": uri}, options)
+        if not is_object(value):
+            raise McpError(
+                JSON_RPC_ERROR_CODES["invalid_request"], "Invalid MCP resources/read result"
+            )
+        entries = value.get("contents")
+        if not isinstance(entries, list):
+            raise McpError(
+                JSON_RPC_ERROR_CODES["invalid_request"], "Invalid MCP resources/read result"
+            )
+        contents: list[TextResourceContents | BlobResourceContents] = []
+        for item in entries:
+            if not is_object(item):
+                raise McpError(
+                    JSON_RPC_ERROR_CODES["invalid_request"],
+                    "Invalid entry in MCP resources/read result",
+                )
+            contents.append(parse_resource_contents(item))
+        return ReadResourceResult(contents=contents)
+
+    async def list_prompts(self, options: McpRequestOptions | None = None) -> list[McpPrompt]:
+        """列出服务端提示词模板，自动跟随分页。"""
+        items = await self._list_all("prompts/list", "prompts", _is_prompt_shape, options)
+        return [parse_prompt(item) for item in items]
+
+    async def get_prompt(
+        self,
+        name: str,
+        arguments: dict[str, JsonValue] | None = None,
+        options: McpRequestOptions | None = None,
+    ) -> GetPromptResult:
+        """取出一条提示词模板的完整消息。参数按服务端声明的 ``arguments`` 传入。"""
+        params: dict[str, JsonValue] = {"name": name}
+        if arguments is not None:
+            params["arguments"] = arguments
+        value = await self.request("prompts/get", params, options)
+        if not is_object(value):
+            raise McpError(
+                JSON_RPC_ERROR_CODES["invalid_request"], "Invalid MCP prompts/get result"
+            )
+        return parse_get_prompt_result(value)
 
     async def close(self) -> None:
         """关闭连接。幂等：等待中的请求收到连接关闭错误，传输随后关闭。"""
@@ -783,6 +855,19 @@ def _root_to_wire(root: Root) -> dict[str, JsonValue]:
 def _is_tool_shape(item: dict[str, JsonValue]) -> bool:
     """工具条目最小校验：name 字符串 + inputSchema 对象。"""
     return isinstance(item.get("name"), str) and is_object(item.get("inputSchema"))
+
+
+def _is_resource_shape(item: dict[str, JsonValue]) -> bool:
+    return isinstance(item.get("uri"), str)
+
+
+def _is_resource_template_shape(item: dict[str, JsonValue]) -> bool:
+    return isinstance(item.get("uriTemplate"), str)
+
+
+def _is_prompt_shape(item: dict[str, JsonValue]) -> bool:
+    arguments = item.get("arguments", [])
+    return isinstance(item.get("name"), str) and isinstance(arguments, list)
 
 
 __all__ = [

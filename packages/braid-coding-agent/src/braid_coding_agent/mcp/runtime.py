@@ -1,48 +1,37 @@
-"""MCP 运行时：把配置里的服务器连起来，做成模型能调用的工具。
+"""MCP 运行时：连接服务器、发现能力，并把它们接进模型可调用的工具集合。
 
-这一层是 ``braid_mcp``（协议客户端）与 ``braid_agent``
-（工具协议）之间的适配者，两个包都不该知道对方的存在。
-
-## 为什么是一个"扩展"
-
-工具注册、``session_shutdown`` 生命周期、工具集变化后通知模型，这三件事
-由 :class:`~braid_coding_agent.extensions.runner.ExtensionRunner` 提供：
-它把工具并进 :class:`~braid_coding_agent.session.agent_session.AgentSession` 的可执行
-集合（下一回合的声明差异由循环自己算），``session_shutdown`` 正是"关掉自己开的
-资源"的挂点。另起一条通路要复制这三份逻辑，还会让"会话释放时关 MCP"变成
-两处实现。
+这一层是 ``braid_mcp``（协议客户端）与 ``braid_agent``（工具协议）之间的适配者，
+两个包都不该知道对方的存在。
 
 ## 状态机
 
 ```text
-idle ──connect()──► connecting ──成功──► connected
-  ▲                     │                  │
-  │                     └──失败──► failed  │
-  └────────close() / 连接断开──────────────┘
+disabled
+disconnected ──connect()──► connecting ──成功──► discovering ──成功──► ready
+      ▲                          │                    │
+      │                          ├──认证失败──► needs_auth
+      │                          └──其它失败──► failed
+      └──────────────close() / 连接断开──────────┘
 ```
 
-``close()`` 之后状态回到 ``idle``：REPL 的 ``/clear`` 会释放旧会话
-（触发 ``session_shutdown`` → ``close``），新会话复用同一批已经注册的工具，
-下一次调用必须能重新连上。
+``connect`` 幂等，失败不抛异常：状态记在连接上，``/mcp`` 能显示原因，下一次调用会
+重试。``enabled: false`` 的服务器直接显示为 ``disabled``。
 
 ## 工具名
 
-``mcp__<server>__<tool>``，非 ``[A-Za-z0-9_]`` 的字符替换成 ``_``，超过 64 字符
-（各家 Provider 的硬上限）时截断并加 8 位哈希后缀。名字一旦定下就不再变化：
-模型可能在下一回合按旧名字调用，改名等于让那条调用凭空失败。
+``mcp__<server>__<tool>``，非 ``[A-Za-z0-9_]`` 的字符替换成 ``_``，超过 64 字符时
+截断并加 8 位哈希后缀。名字一旦定下就不再变化。
 
-## 结果不可信
+## 延迟加载
 
-MCP 服务端是外部代码，它返回的正文用 ``<untrusted-content>`` 包起来（见
-:mod:`braid_coding_agent.untrusted`）。标注不改变内容，只标明来源；真正的边界是
-连接前的信任确认与工具调用时没有额外的放行规则。
+默认只向模型提供搜索与加载工具，完整描述与参数 Schema 留在目录里；
+``mcp_load_tool`` 之后下一回合才出现原生工具声明。``loading: "eager"`` 或单工具的
+``eager: true`` 直接注册。
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
 import hashlib
 import logging
 import os
@@ -52,38 +41,54 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from braid_agent.tools import AgentTool, AgentToolResult
 from braid_ai.cancel import CancelToken
-from braid_ai.types import ImageContent, JsonValue, TextContent
-from braid_coding_agent.extensions import ExtensionAPI
-from braid_coding_agent.mcp.config import McpServerConfig
-from braid_coding_agent.tools.output_store import ToolOutputStore
-from braid_coding_agent.tools.truncate import (
-    DEFAULT_MAX_BYTES,
-    DEFAULT_MAX_LINES,
-    format_size,
-    truncate_middle,
+from braid_ai.types import JsonValue
+from braid_coding_agent.extensions import (
+    BeforeAgentStartEvent,
+    BeforeAgentStartPatch,
+    ExtensionAPI,
 )
-from braid_coding_agent.untrusted import wrap_untrusted
+from braid_coding_agent.mcp.cache import CatalogCache
+from braid_coding_agent.mcp.catalog import ToolCatalog, ToolEntry, estimate_tokens
+from braid_coding_agent.mcp.config import McpServerConfig, load_mcp_config
+from braid_coding_agent.mcp.inspector import CallInspector, CallRecord
+from braid_coding_agent.mcp.tools import (
+    HELPER_TOOL_NAMES,
+    MAX_TOOL_DESCRIPTION_CHARS,
+    build_agent_tool,
+    first_line,
+    helper_tools,
+)
+from braid_coding_agent.mcp.trust import is_trusted, load_trust, server_fingerprint
+from braid_coding_agent.permissions.model import PermissionAction
+from braid_coding_agent.settings import McpSettings
+from braid_coding_agent.tools.output_store import ToolOutputStore
 from braid_mcp import (
-    AudioBlock,
-    BlobResourceContents,
+    JSON_RPC_ERROR_CODES,
     CallToolResult,
-    EmbeddedResourceBlock,
+    GetPromptResult,
+    McpAuthRequiredError,
     McpClient,
     McpClientOptions,
+    McpError,
+    McpPrompt,
     McpRequestOptions,
+    McpResource,
+    McpResourceTemplate,
     McpSessionExpiredError,
     McpTool,
     McpTransport,
     OAuthTokenProvider,
+    ReadResourceResult,
     Root,
+    SseTransport,
+    SseTransportOptions,
     StdioTransport,
     StdioTransportOptions,
     StreamableHttpTransport,
     StreamableHttpTransportOptions,
-    block_to_llm_content,
-    to_llm_content,
+    WebSocketTransport,
+    WebSocketTransportOptions,
     token_store,
 )
 
@@ -95,15 +100,24 @@ MCP_EXTENSION_NAME = "mcp"
 TOOL_NAME_PREFIX = "mcp__"
 #: Provider 侧工具名长度上限（OpenAI 兼容端点与 Anthropic 都是 64）。
 MAX_TOOL_NAME_LENGTH = 64
-#: 工具描述的长度上限。外部服务器可以用一段十万字的描述占满上下文，
-#: 而描述对模型的价值在前两千字之内。
-MAX_TOOL_DESCRIPTION_CHARS = 2_048
 #: 服务端工具列表变化时发的通知方法名。
 TOOLS_LIST_CHANGED = "notifications/tools/list_changed"
+#: 延迟加载目录注入的系统提示词分节名。
+MCP_PROMPT_SECTION = "mcp"
+#: 服务器说明进入提示词时的长度上限。
+MAX_INSTRUCTIONS_CHARS = 512
 
 _SANITIZE = re.compile(r"[^A-Za-z0-9_]")
 
-type McpServerState = Literal["idle", "connecting", "connected", "failed"]
+type McpServerState = Literal[
+    "disabled",
+    "disconnected",
+    "connecting",
+    "discovering",
+    "ready",
+    "needs_auth",
+    "failed",
+]
 
 
 @dataclass(slots=True)
@@ -112,21 +126,20 @@ class McpServerStatus:
 
     name: str
     state: McpServerState
-    #: ``stdio`` 或 ``http``，用于在 ``/mcp`` 里说清这条连接是什么形状。
+    #: ``stdio`` / ``http`` / ``sse`` / ``ws``。
     transport: str = "stdio"
     tool_count: int = 0
     tools: list[str] = field(default_factory=list[str])
-    #: 最近一次错误（连接失败、传输错误、调用失败）。成功连接与成功调用会清掉它。
+    resource_count: int = 0
+    prompt_count: int = 0
+    #: 已经通过 ``mcp_load_tool`` 载入的工具数。
+    loaded_tools: int = 0
+    #: 最近一次错误。成功连接与成功调用会清掉它。
     error: str | None = None
 
 
 def mcp_tool_name(server: str, tool: str, *, is_taken: Callable[[str], bool] | None = None) -> str:
-    """``mcp__<server>__<tool>`` 的规范化形式。
-
-    :param is_taken: 判断候选名是否已被**别的**工具占用。规范化会把 ``a-b`` 与
-        ``a_b`` 映射成同一个名字，两者都要加哈希后缀。只给后来者加会让"谁拿到
-        短名字"取决于工具列表的顺序。
-    """
+    """``mcp__<server>__<tool>`` 的规范化形式。"""
     taken = is_taken if is_taken is not None else _never_taken
     plain = _SANITIZE.sub("_", f"{TOOL_NAME_PREFIX}{server}__{tool}")
     if len(plain) <= MAX_TOOL_NAME_LENGTH and not taken(plain):
@@ -141,24 +154,35 @@ def _never_taken(name: str) -> bool:
 
 
 class McpServerConnection:
-    """一个配置项对应的一条连接。
+    """一个配置项对应的一条连接。"""
 
-    ``connect`` 幂等，失败也不抛异常：状态记成 ``failed`` 并留下原因，``/mcp``
-    能显示它，下一次调用会重试：一个暂时起不来的服务器不该让 CLI 退不出去。
-    """
-
-    def __init__(self, config: McpServerConfig, *, cwd: str, agent_dir: Path) -> None:
+    def __init__(
+        self,
+        config: McpServerConfig,
+        *,
+        cwd: str,
+        agent_dir: Path,
+        connect_timeout_s: float,
+        call_timeout_s: float,
+    ) -> None:
         self.config = config
         self._cwd = cwd
         self._agent_dir = agent_dir
+        self._connect_timeout_s = connect_timeout_s
+        self._call_timeout_s = call_timeout_s
         self._client: McpClient | None = None
-        self._state: McpServerState = "idle"
+        self._state: McpServerState = "disabled" if not config.enabled else "disconnected"
         self._error: str | None = None
+        self._capabilities: frozenset[str] = frozenset()
+        self._server_name: str | None = None
         self._tools: list[McpTool] = []
+        self._resources: list[McpResource] = []
+        self._resource_templates: list[McpResourceTemplate] = []
+        self._prompts: list[McpPrompt] = []
         self._instructions: str | None = None
         self._lock = asyncio.Lock()
         self._refresh_task: asyncio.Task[None] | None = None
-        #: 服务端工具列表变化后的回调，由 :class:`McpRuntime` 挂上。
+        #: 发现完成或工具表变化后的回调，由 :class:`McpRuntime` 挂上。
         self.on_tools_changed: Callable[[McpServerConnection], None] | None = None
 
     # ------------------------------------------------------------- 只读状态
@@ -179,21 +203,54 @@ class McpServerConnection:
         return self._error
 
     @property
+    def capabilities(self) -> frozenset[str]:
+        """服务端声明的能力名。"""
+        return self._capabilities
+
+    @property
+    def server_name(self) -> str | None:
+        """服务端在 ``initialize`` 里报出的名字。"""
+        return self._server_name
+
+    @property
     def tools(self) -> list[McpTool]:
         """服务端上次声明出来的工具。"""
         return list(self._tools)
+
+    @property
+    def resources(self) -> list[McpResource]:
+        """服务端上次声明出来的资源。"""
+        return list(self._resources)
+
+    @property
+    def resource_templates(self) -> list[McpResourceTemplate]:
+        """服务端上次声明出来的资源模板。"""
+        return list(self._resource_templates)
+
+    @property
+    def prompts(self) -> list[McpPrompt]:
+        """服务端上次声明出来的提示词模板。"""
+        return list(self._prompts)
 
     @property
     def instructions(self) -> str | None:
         """握手时服务端给的使用说明。"""
         return self._instructions
 
+    @property
+    def call_timeout_s(self) -> float:
+        """单次调用与单个发现请求使用的超时。"""
+        return self._call_timeout_s
+
     # --------------------------------------------------------------- 连接
 
     async def connect(self) -> None:
-        """建立连接并拉取工具列表。已连接时直接返回。"""
+        """建立连接并发现能力。已连接时直接返回。"""
+        if not self.config.enabled:
+            self._state = "disabled"
+            return
         async with self._lock:
-            if self._state == "connected" and self._client is not None:
+            if self._state == "ready" and self._client is not None:
                 return
             self._state = "connecting"
             self._error = None
@@ -202,33 +259,50 @@ class McpServerConnection:
                 McpClientOptions(
                     name="braid",
                     version=_client_version(),
-                    request_timeout_ms=self.config.timeout_ms,
+                    request_timeout_ms=self._call_timeout_s * 1000,
                     roots=[Root(uri=Path(self._cwd).as_uri(), name=Path(self._cwd).name)],
                 )
             )
             client.on_error(self._record_error)
             try:
-                await client.connect(transport)
+                await asyncio.wait_for(client.connect(transport), self._connect_timeout_s)
+            except TimeoutError:
+                self._state = "failed"
+                self._error = f"连接超时（{self._connect_timeout_s:g} 秒）"
+                await client.close()
+                return
+            except McpAuthRequiredError as exc:
+                self._state = "needs_auth"
+                self._error = f"需要授权：{_describe(exc)}"
+                await client.close()
+                return
             except Exception as exc:
-                # 握手失败时连接已经被客户端自己关掉；stderr 里是"为什么不理我"。
                 self._state = "failed"
                 stderr = transport.stderr.strip() if isinstance(transport, StdioTransport) else ""
                 self._error = _with_stderr(_describe(exc), stderr)
+                await client.close()
                 return
             client.on_close(lambda: self._on_transport_closed(client))
             client.on_notification(TOOLS_LIST_CHANGED, self._on_tools_list_changed)
             self._client = client
             self._instructions = client.instructions
+            self._server_name = client.server_info.name if client.server_info is not None else None
+            self._state = "discovering"
             try:
-                self._tools = await self._list_tools(client)
+                await self._discover(client)
             except Exception as exc:
                 self._client = None
                 self._state = "failed"
-                self._error = f"tools/list 失败：{_describe(exc)}"
+                self._error = f"能力发现失败：{_describe(exc)}"
                 await client.close()
                 return
-            self._state = "connected"
+            if client.connection_state != "connected":
+                self._state = "disconnected"
+                self._error = "连接已断开"
+                return
+            self._state = "ready"
             self._error = None
+            self._notify_changed()
 
     async def call_tool(
         self,
@@ -236,18 +310,13 @@ class McpServerConnection:
         arguments: dict[str, JsonValue],
         signal: CancelToken | None,
     ) -> CallToolResult:
-        """调用一个工具。取消令牌直接交给 MCP 客户端——它按 20ms 轮询。
-
-        连接不在了就先重连：会话刚被 ``/clear`` 换掉、服务端重启过，这两种情况
-        都会让工具仍然注册着但连接已经关闭。服务端不认会话（HTTP 404 + 会话头）时
-        按规范重新握手并重试一次——远端回收会话是正常运维动作，不该变成一次工具失败。
-        """
+        """调用一个工具。取消令牌直接交给 MCP 客户端。"""
         client = await self._require_client()
         try:
             return await client.call_tool(
                 tool,
                 arguments,
-                McpRequestOptions(timeout_ms=self.config.timeout_ms, cancel=signal),
+                McpRequestOptions(timeout_ms=self._call_timeout_s * 1000, cancel=signal),
             )
         except McpSessionExpiredError:
             await self.close()
@@ -255,46 +324,93 @@ class McpServerConnection:
             return await client.call_tool(
                 tool,
                 arguments,
-                McpRequestOptions(timeout_ms=self.config.timeout_ms, cancel=signal),
+                McpRequestOptions(timeout_ms=self._call_timeout_s * 1000, cancel=signal),
+            )
+        except Exception as exc:
+            self._error = _describe(exc)
+            raise
+
+    async def read_resource(
+        self, uri: str, signal: CancelToken | None = None
+    ) -> ReadResourceResult:
+        """读取一个资源。"""
+        client = await self._require_client()
+        try:
+            return await client.read_resource(
+                uri, McpRequestOptions(timeout_ms=self._call_timeout_s * 1000, cancel=signal)
+            )
+        except Exception as exc:
+            self._error = _describe(exc)
+            raise
+
+    async def get_prompt(
+        self,
+        name: str,
+        arguments: dict[str, JsonValue] | None,
+        signal: CancelToken | None = None,
+    ) -> GetPromptResult:
+        """取出一条提示词模板的完整消息。"""
+        client = await self._require_client()
+        try:
+            return await client.get_prompt(
+                name,
+                arguments,
+                McpRequestOptions(timeout_ms=self._call_timeout_s * 1000, cancel=signal),
             )
         except Exception as exc:
             self._error = _describe(exc)
             raise
 
     async def refresh_tools(self) -> None:
-        """重读工具列表，并通知运行时重新注册。"""
+        """重读能力并通知运行时重新注册。"""
+        await self.refresh()
+
+    async def refresh(self) -> None:
+        """重新发现全部能力。连接不在时先连上。"""
+        if not self.config.enabled:
+            return
+        if self._client is None:
+            await self.connect()
+            return
         client = self._client
-        if client is None:
-            return
+        self._state = "discovering"
         try:
-            self._tools = await self._list_tools(client)
+            await self._discover(client)
         except Exception as exc:
-            self._error = f"刷新工具列表失败：{_describe(exc)}"
+            self._state = "failed"
+            self._error = f"刷新能力失败：{_describe(exc)}"
             return
-        if self.on_tools_changed is not None:
-            self.on_tools_changed(self)
+        self._state = "ready"
+        self._error = None
+        self._notify_changed()
 
     async def close(self) -> None:
-        """断开连接。幂等；之后仍可再次 ``connect``。
-
-        工具表与说明一并清空：断开之后这个服务器什么也提供不了，留着旧工具会让
-        ``disable`` 把它们重新注册一遍（运行时按"当前工具表"决定注册与撤下）。
-        """
+        """断开连接。幂等；之后仍可再次 ``connect``。"""
         if self._refresh_task is not None:
             self._refresh_task.cancel()
             self._refresh_task = None
         client, self._client = self._client, None
-        self._state = "idle"
+        self._state = "disabled" if not self.config.enabled else "disconnected"
+        self._capabilities = frozenset()
         self._tools = []
+        self._resources = []
+        self._resource_templates = []
+        self._prompts = []
         self._instructions = None
+        self._server_name = None
         if client is not None:
             await client.close()
+
+    def mark_untrusted(self) -> None:
+        """记成未确认信任。用于配置重载时跳过新出现的服务器。"""
+        self._state = "failed"
+        self._error = '未确认信任：在终端运行 braid mcp list 后确认，或在该条目写 "trusted": true'
 
     # --------------------------------------------------------------- 内部
 
     def _create_transport(self) -> McpTransport:
-        """按配置造一条传输。HTTP 的 OAuth 令牌来源每次请求前重新求值。"""
-        if self.config.transport == "http":
+        """按配置造一条传输。远程传输的 OAuth 令牌每次请求前重新求值。"""
+        if self.config.transport in ("http", "sse", "ws"):
             url = self.config.url
             assert url is not None
             auth = (
@@ -302,11 +418,30 @@ class McpServerConnection:
                 if self.config.oauth is not None
                 else None
             )
-            return StreamableHttpTransport(
-                StreamableHttpTransportOptions(
+            headers = dict(self.config.headers)
+            if self.config.transport == "http":
+                return StreamableHttpTransport(
+                    StreamableHttpTransportOptions(
+                        url=url,
+                        headers=headers,
+                        timeout_ms=self._call_timeout_s * 1000,
+                        auth=auth,
+                    )
+                )
+            if self.config.transport == "sse":
+                return SseTransport(
+                    SseTransportOptions(
+                        url=url,
+                        headers=headers,
+                        timeout_ms=self._call_timeout_s * 1000,
+                        auth=auth,
+                    )
+                )
+            return WebSocketTransport(
+                WebSocketTransportOptions(
                     url=url,
-                    headers=dict(self.config.headers),
-                    timeout_ms=self.config.timeout_ms,
+                    headers=headers,
+                    timeout_ms=self._call_timeout_s * 1000,
                     auth=auth,
                 )
             )
@@ -336,15 +471,34 @@ class McpServerConnection:
             raise RuntimeError(f"MCP 服务器 {self.name} 未连接：{self._error or '原因未知'}")
         return client
 
-    async def _list_tools(self, client: McpClient) -> list[McpTool]:
-        """声明了 tools 能力的服务端才问工具列表。
+    async def _discover(self, client: McpClient) -> None:
+        """按服务端声明的能力分别发现工具、资源与提示词。"""
+        capabilities = frozenset(client.server_capabilities)
+        options = McpRequestOptions(timeout_ms=self._call_timeout_s * 1000)
+        tools = await self._list_tools(client, options) if "tools" in capabilities else []
+        resources: list[McpResource] = []
+        templates: list[McpResourceTemplate] = []
+        prompts: list[McpPrompt] = []
+        if "resources" in capabilities:
+            resources = await client.list_resources(options)
+            templates = await _optional_list(client.list_resource_templates(options))
+        if "prompts" in capabilities:
+            prompts = await client.list_prompts(options)
+        self._capabilities = capabilities
+        self._tools = tools
+        self._resources = resources
+        self._resource_templates = templates
+        self._prompts = prompts
 
-        只有 resources 或 prompts 的服务端不答 ``tools/list``，问了会得到一条
-        ``-32601`` 错误，然后整个服务器被判成连接失败。
-        """
+    async def _list_tools(
+        self, client: McpClient, options: McpRequestOptions | None = None
+    ) -> list[McpTool]:
+        """声明了 tools 能力的服务端才问工具列表。"""
         if "tools" not in client.server_capabilities:
             return []
-        return await client.list_tools(McpRequestOptions(timeout_ms=self.config.timeout_ms))
+        return await client.list_tools(
+            options or McpRequestOptions(timeout_ms=self._call_timeout_s * 1000)
+        )
 
     def _record_error(self, error: Exception) -> None:
         """传输层与协议层的非致命错误（坏行、未知 id）。"""
@@ -355,24 +509,33 @@ class McpServerConnection:
         if self._client is not client:
             return
         self._client = None
-        self._state = "idle"
+        self._state = "disabled" if not self.config.enabled else "disconnected"
         self._error = "连接已断开"
 
     def _on_tools_list_changed(self, params: JsonValue | None) -> None:
         del params
         if self._refresh_task is not None and not self._refresh_task.done():
             return
-        self._refresh_task = asyncio.get_running_loop().create_task(self.refresh_tools())
+        self._refresh_task = asyncio.get_running_loop().create_task(self.refresh())
+
+    def _notify_changed(self) -> None:
+        if self.on_tools_changed is not None:
+            self.on_tools_changed(self)
+
+
+async def _optional_list(value: object) -> list[McpResourceTemplate]:
+    """把 ``-32601`` 当作空列表，其余错误照常抛出。"""
+    try:
+        return await value  # type: ignore[misc]
+    except McpError as exc:
+        if exc.code == JSON_RPC_ERROR_CODES["method_not_found"]:
+            return []
+        raise
 
 
 class McpRuntime:
-    """全部 MCP 服务器的容器，同时是一个扩展。
+    """全部 MCP 服务器的容器，同时是一个扩展。"""
 
-    ``connect`` 与 ``activate`` 分开是有意的：CLI 要先知道"这次到底有哪些工具名"
-    才能校验 ``--tools`` 白名单，而注册发生在扩展装载时。
-    """
-
-    #: 满足 :class:`~braid_coding_agent.extensions.api.Extension` 协议。
     name: str = MCP_EXTENSION_NAME
 
     def __init__(
@@ -383,18 +546,26 @@ class McpRuntime:
         agent_dir: Path,
         close_on_session_shutdown: bool = True,
         output_store: ToolOutputStore | None = None,
+        settings: McpSettings | None = None,
     ) -> None:
-        """
-        :param close_on_session_shutdown: 会话释放时是否关闭全部连接。CLI 一个进程
-            一个主会话，关掉是对的；HTTP 服务一个进程多个会话共用这份运行时，
-            要设成 ``False``，由进程收尾统一关闭。
-        :param output_store: 截断后的全文与二进制资源落在这里。``None`` 表示用
-            ``<agent_dir>/mcp-outputs``：MCP 连接与工具是进程级的（HTTP 服务里多个
-            会话共用同一批），落盘位置因此也跟进程走，不跟会话走。
-        """
+        self._cwd = cwd
+        self._agent_dir = agent_dir
+        self._settings = settings or McpSettings()
         self._connections = [
-            McpServerConnection(config, cwd=cwd, agent_dir=agent_dir) for config in configs
+            McpServerConnection(
+                config,
+                cwd=cwd,
+                agent_dir=agent_dir,
+                connect_timeout_s=config.connect_timeout_s or self._settings.connect_timeout_s,
+                call_timeout_s=(
+                    config.timeout_s if config.timeout_explicit else self._settings.call_timeout_s
+                ),
+            )
+            for config in configs
         ]
+        self._catalog = ToolCatalog()
+        self._cache = CatalogCache(agent_dir) if self._settings.cache else None
+        self._inspector = CallInspector()
         self._api: ExtensionAPI | None = None
         self._close_on_session_shutdown = close_on_session_shutdown
         self._output_store = (
@@ -406,6 +577,9 @@ class McpRuntime:
         self._owners: dict[str, str] = {}
         self._names: dict[str, str] = {}
         self._registered: dict[str, set[str]] = {}
+        self._helper_tools: set[str] = set()
+        #: 通过 ``mcp_load_tool`` 载入的工具（Provider 侧名字）。
+        self._loaded: set[str] = set()
         self._tool_filter: set[str] | None = None
 
     # ------------------------------------------------------------- 只读状态
@@ -420,6 +594,26 @@ class McpRuntime:
         """截断全文与二进制资源的落盘目录。"""
         return self._output_store
 
+    @property
+    def catalog(self) -> ToolCatalog:
+        """发现出来的工具目录。"""
+        return self._catalog
+
+    @property
+    def inspector(self) -> CallInspector:
+        """有界调用历史。"""
+        return self._inspector
+
+    @property
+    def loaded_tools(self) -> frozenset[str]:
+        """已经载入的延迟加载工具名。"""
+        return frozenset(self._loaded)
+
+    @property
+    def settings(self) -> McpSettings:
+        """全局 MCP 设置。"""
+        return self._settings
+
     def statuses(self) -> list[McpServerStatus]:
         """每个服务器的状态快照。"""
         return [
@@ -429,21 +623,31 @@ class McpRuntime:
                 transport=connection.config.transport,
                 tool_count=len(connection.tools),
                 tools=[self.name_for(connection.name, tool.name) for tool in connection.tools],
+                resource_count=len(connection.resources),
+                prompt_count=len(connection.prompts),
+                loaded_tools=sum(
+                    1
+                    for entry in self._catalog.by_server(connection.name)
+                    if entry.provider_name in self._loaded
+                ),
                 error=connection.error,
             )
             for connection in self._connections
         ]
 
+    def status(self, name: str) -> McpServerStatus:
+        """按名字取一个状态快照；不存在时抛 ``KeyError``。"""
+        return self._status_of(name)
+
     def tool_names(self) -> list[str]:
-        """当前会暴露给模型的全部工具名，按服务器与工具声明顺序。"""
-        return [
-            self.name_for(connection.name, tool.name)
-            for connection in self._connections
-            for tool in connection.tools
-        ]
+        """当前配置会暴露给模型的全部工具名，按服务器与工具声明顺序。"""
+        names = [entry.provider_name for entry in self._catalog.entries]
+        if self._connections:
+            names.extend(HELPER_TOOL_NAMES)
+        return names
 
     def name_for(self, server: str, tool: str) -> str:
-        """服务器工具 → Provider 侧工具名。同一个 ``(server, tool)`` 永远得到同一个名字。"""
+        """服务器工具 → Provider 侧工具名。"""
         owner = f"{server}\0{tool}"
         existing = self._names.get(owner)
         if existing is not None:
@@ -457,10 +661,49 @@ class McpRuntime:
         self._owners[name] = owner
         return name
 
+    def connection(self, name: str) -> McpServerConnection:
+        """按名字取一条连接；不存在时抛 ``KeyError``。"""
+        for connection in self._connections:
+            if connection.name == name:
+                return connection
+        known = ", ".join(connection.name for connection in self._connections) or "（没有服务器）"
+        raise KeyError(f"未知 MCP 服务器: {name}（可用: {known}）")
+
+    def history(self, limit: int | None = None) -> list[CallRecord]:
+        """最近的工具调用记录。"""
+        return list(self._inspector.recent(limit))
+
+    def cached_server(self, name: str) -> object | None:
+        """上次发现结果（来自 ``mcp_cache.json``），指纹不匹配时返回 ``None``。"""
+        if self._cache is None:
+            return None
+        return self._cache.get(name, server_fingerprint(self.connection(name).config))
+
+    def permission_rules(self) -> dict[str, PermissionAction]:
+        """服务器级与工具级策略 → 精确到 Provider 工具名的规则。"""
+        rules: dict[str, PermissionAction] = {}
+        for connection in self._connections:
+            permissions = connection.config.permissions
+            if permissions is None:
+                continue
+            action_patterns: tuple[tuple[PermissionAction, tuple[str, ...]], ...] = (
+                ("allow", permissions.allow),
+                ("ask", permissions.ask),
+                ("deny", permissions.deny),
+            )
+            for entry in self._catalog.by_server(connection.name):
+                for action, patterns in action_patterns:
+                    if any(
+                        _matches(entry.tool.name, entry.provider_name, pattern)
+                        for pattern in patterns
+                    ):
+                        rules[entry.provider_name] = action
+        return rules
+
     # --------------------------------------------------------------- 装配
 
     def set_tool_filter(self, allowed: Collection[str] | None) -> None:
-        """限定注册哪些工具。``None`` 表示全部（``--tools`` 没给时的行为）。"""
+        """限定注册哪些工具。``None`` 表示全部。"""
         self._tool_filter = None if allowed is None else set(allowed)
 
     async def connect(self) -> None:
@@ -468,39 +711,89 @@ class McpRuntime:
         if not self._connections:
             return
         await asyncio.gather(*(connection.connect() for connection in self._connections))
+        for connection in self._connections:
+            self._refresh_catalog(connection)
 
     async def activate(self, api: ExtensionAPI) -> None:
-        """扩展激活：注册工具，并接管会话释放。"""
+        """扩展激活：注册工具，并接管会话释放与提示词目录。"""
         self._api = api
         for connection in self._connections:
-            connection.on_tools_changed = self._register_server
-        self._register_all()
+            connection.on_tools_changed = self._refresh_catalog
+        for connection in self._connections:
+            self._refresh_catalog(connection)
+        self._register_helpers()
+        api.on("before_agent_start", self._on_before_agent_start)
         api.on("session_shutdown", self._on_session_shutdown)
 
     async def enable(self, name: str) -> McpServerStatus:
-        """连接一个服务器并把它的工具注册给模型。
-
-        连接失败不抛异常：状态里带 ``state="failed"`` 与 ``error``，调用方按状态
-        显示原因。与启动时的连接行为一致。
-        """
-        connection = self._connection(name)
+        """连接一个服务器并把它的工具注册给模型。"""
+        connection = self.connection(name)
+        connection.config.enabled = True
         await connection.connect()
-        self._register_server(connection)
+        self._register_helpers()
+        self._refresh_catalog(connection)
         return self._status_of(name)
 
     async def disable(self, name: str) -> McpServerStatus:
-        """断开一个服务器并撤下它的工具。下一次 ``prompt`` 起模型就看不到它们。"""
-        connection = self._connection(name)
+        """断开一个服务器并撤下它的工具。"""
+        connection = self.connection(name)
+        connection.config.enabled = False
         await connection.close()
-        self._register_server(connection)
+        self._refresh_catalog(connection)
         return self._status_of(name)
 
-    def _connection(self, name: str) -> McpServerConnection:
+    async def reconnect(self, name: str) -> McpServerStatus:
+        """断开后重新连接一个服务器。"""
+        connection = self.connection(name)
+        connection.config.enabled = True
+        await connection.close()
+        await connection.connect()
+        self._register_helpers()
+        self._refresh_catalog(connection)
+        return self._status_of(name)
+
+    async def refresh(self, name: str) -> McpServerStatus:
+        """重新发现一个服务器的能力。"""
+        connection = self.connection(name)
+        await connection.refresh()
+        self._refresh_catalog(connection)
+        return self._status_of(name)
+
+    async def reload(self) -> None:
+        """重新读取两份配置文件，关闭旧连接并连接仍然受信任的服务器。"""
+        loaded = load_mcp_config(self._agent_dir, self._cwd)
+        records = load_trust(self._agent_dir)
+        await self.close()
+        self._connections = [
+            McpServerConnection(
+                config,
+                cwd=self._cwd,
+                agent_dir=self._agent_dir,
+                connect_timeout_s=config.connect_timeout_s or self._settings.connect_timeout_s,
+                call_timeout_s=(
+                    config.timeout_s if config.timeout_explicit else self._settings.call_timeout_s
+                ),
+            )
+            for config in loaded.servers.values()
+        ]
         for connection in self._connections:
-            if connection.name == name:
-                return connection
-        known = ", ".join(connection.name for connection in self._connections) or "（没有服务器）"
-        raise KeyError(f"未知 MCP 服务器: {name}（可用: {known}）")
+            connection.on_tools_changed = self._refresh_catalog
+            if connection.config.trusted or is_trusted(records, connection.config):
+                await connection.connect()
+            else:
+                connection.mark_untrusted()
+            self._refresh_catalog(connection)
+        self._register_helpers()
+
+    def load_tool(self, provider_name: str) -> ToolEntry:
+        """把一个延迟加载的工具加入原生工具声明。"""
+        entry = self._catalog.get(provider_name)
+        if entry is None:
+            known = ", ".join(item.provider_name for item in self._catalog.entries[:20])
+            raise KeyError(f"未知 MCP 工具: {provider_name}（可用: {known or '（没有工具）'}）")
+        self._loaded.add(provider_name)
+        self._register_server(self.connection(entry.server))
+        return entry
 
     def _status_of(self, name: str) -> McpServerStatus:
         for status in self.statuses():
@@ -517,231 +810,136 @@ class McpRuntime:
     # --------------------------------------------------------------- 内部
 
     async def _on_session_shutdown(self, event: object) -> None:
-        """会话释放：子进程与管道在这里收掉。
-
-        多会话的服务端把这个行为关掉：一个会话结束不该让其他会话的工具消失，
-        进程收尾时由调用方显式 ``close()``。
-        """
+        """会话释放：子进程与管道在这里收掉。"""
         del event
         if not self._close_on_session_shutdown:
             return
         await self.close()
 
-    def _register_all(self) -> None:
+    def _on_before_agent_start(self, event: BeforeAgentStartEvent) -> BeforeAgentStartPatch:
+        """把服务器说明与延迟加载目录注入提示词。"""
+        del event
+        text = self._prompt_section_text()
+        return BeforeAgentStartPatch(sections={MCP_PROMPT_SECTION: text or None})
+
+    def _prompt_section_text(self) -> str:
+        parts: list[str] = []
         for connection in self._connections:
-            self._register_server(connection)
+            instructions = (connection.instructions or "").strip()
+            if not instructions:
+                continue
+            clipped = instructions[:MAX_INSTRUCTIONS_CHARS].rstrip()
+            if len(instructions) > MAX_INSTRUCTIONS_CHARS:
+                clipped += "…"
+            parts.append(f"[{connection.name}] {clipped}")
+
+        budget = self._settings.tool_token_budget
+        lazy = self._catalog.lazy()
+        if lazy and budget > 0:
+            header = (
+                "以下 MCP 工具按需加载：先用 mcp_search_tools 搜索，"
+                "再用 mcp_load_tool 载入完整参数，然后调用。"
+            )
+            lines: list[str] = []
+            used = estimate_tokens(header)
+            for entry in lazy:
+                description = first_line(entry.tool.description)
+                line = (
+                    f"- {entry.provider_name}: {description}"
+                    if description
+                    else f"- {entry.provider_name}"
+                )
+                cost = estimate_tokens(line) + 1
+                if used + cost > budget:
+                    break
+                used += cost
+                lines.append(line)
+            remaining = len(lazy) - len(lines)
+            if remaining > 0:
+                lines.append(f"（另有 {remaining} 个工具，用 mcp_search_tools 搜索）")
+            parts.append("\n".join([header, *lines]))
+        if not parts:
+            return ""
+        return f"<{MCP_PROMPT_SECTION}>\n" + "\n\n".join(parts) + f"\n</{MCP_PROMPT_SECTION}>"
+
+    def _refresh_catalog(self, connection: McpServerConnection) -> None:
+        """从连接当前的能力表重建目录，再按注册策略落成工具。"""
+        entries: list[ToolEntry] = []
+        for tool in connection.tools:
+            setting = connection.config.tool_settings.get(tool.name)
+            if setting is not None and not setting.enabled:
+                continue
+            entries.append(
+                ToolEntry(
+                    server=connection.name,
+                    tool=tool,
+                    provider_name=self.name_for(connection.name, tool.name),
+                    loading=self._resolve_loading(
+                        connection.config, setting.eager if setting else None
+                    ),
+                )
+            )
+        self._catalog.replace_server(connection.name, entries)
+        self._save_cache(connection)
+        self._register_server(connection)
+
+    def _resolve_loading(
+        self, config: McpServerConfig, tool_eager: bool | None
+    ) -> Literal["lazy", "eager"]:
+        if tool_eager is not None:
+            return "eager" if tool_eager else "lazy"
+        if config.loading is not None:
+            return config.loading
+        return self._settings.loading
+
+    def _save_cache(self, connection: McpServerConnection) -> None:
+        if self._cache is None or connection.state != "ready":
+            return
+        self._cache.save(
+            connection.name,
+            server_fingerprint(connection.config),
+            tools=connection.tools,
+            resources=connection.resources,
+            resource_templates=connection.resource_templates,
+            prompts=connection.prompts,
+        )
 
     def _register_server(self, connection: McpServerConnection) -> None:
-        """按服务器当前的工具表注册/撤下工具。"""
+        """按目录里的加载策略注册或撤下工具。"""
         api = self._api
         if api is None:
             return
         previous = self._registered.get(connection.name, set())
         current: set[str] = set()
-        for tool in connection.tools:
-            name = self.name_for(connection.name, tool.name)
-            if self._tool_filter is not None and name not in self._tool_filter:
+        for entry in self._catalog.by_server(connection.name):
+            if self._tool_filter is not None:
+                if entry.provider_name not in self._tool_filter:
+                    continue
+            elif entry.loading == "lazy" and entry.provider_name not in self._loaded:
                 continue
-            api.register_tool(_build_agent_tool(connection, tool, name, self._output_store))
-            current.add(name)
+            api.register_tool(
+                build_agent_tool(
+                    connection,
+                    entry.tool,
+                    entry.provider_name,
+                    self._output_store,
+                    self._inspector,
+                )
+            )
+            current.add(entry.provider_name)
         for name in previous - current:
             api.unregister_tool(name)
         self._registered[connection.name] = current
 
-
-def _build_agent_tool(
-    connection: McpServerConnection,
-    tool: McpTool,
-    name: str,
-    store: ToolOutputStore,
-) -> AgentTool:
-    """一个 MCP 工具 → 一个可执行工具。
-
-    取消令牌原样传下去：丢了它，Ctrl+C 之后用户要等满整条请求超时（默认 60 秒）。
-    """
-
-    async def execute(
-        tool_call_id: str,
-        args: dict[str, JsonValue],
-        signal: CancelToken | None,
-        on_update: object,
-    ) -> AgentToolResult:
-        del tool_call_id, on_update
-        result = await connection.call_tool(tool.name, dict(args), signal)
-        content: list[TextContent | ImageContent] = _result_content(connection, tool, result, store)
-        if result.is_error and not content:
-            content = [TextContent(text=f"MCP 工具 {connection.name}/{tool.name} 返回了错误")]
-        return AgentToolResult(
-            content=content,
-            details={"server": connection.name, "tool": tool.name},
-            structured_content=result.structured_content,
-            is_error=result.is_error,
-        )
-
-    return AgentTool(
-        name=name,
-        label=f"{connection.name}/{tool.name}",
-        description=_tool_description(connection.name, tool),
-        parameters=_tool_parameters(tool.input_schema),
-        execute=execute,
-        # 服务器自己的请求超时（``timeout_s``）是第一条线，客户端到点报错；循环这一层
-        # 只是兜底，防止某条调用在客户端之外的地方卡住。
-        default_timeout_s=connection.config.timeout_s,
-        max_timeout_s=connection.config.timeout_s,
-    )
-
-
-def _result_content(
-    connection: McpServerConnection,
-    tool: McpTool,
-    result: CallToolResult,
-    store: ToolOutputStore,
-) -> list[TextContent | ImageContent]:
-    """一次 ``tools/call`` 的结果 → 模型可见的内容块。
-
-    这里是"外部字节进入转录"的唯一入口，三件事都在这里做：
-
-    1. **文本截中间**。服务端返回几 MB 文本时，整段进转录会把上下文推过窗口，
-       下一回合要么触发压缩（细节丢失），要么被端点拒绝。保头保尾、写全文、
-       在结果里给路径。
-    2. **二进制写盘**。音频与二进制资源没法内联，映射层原本把它们降级成一行占位
-       文本，内容就此消失；这里把它们写成文件，文本里给路径，模型仍能读到。
-    3. **不可信标记**。文本整体包一层 ``<untrusted-content>``：MCP 服务端是外部代码。
-
-    图片块原样保留在文本之后。文本块的先后顺序在拼接时保留，但不再与图片交错——
-    "一段文本 + 若干图片"是模型能处理的形状，"文本、图片、文本"对它的价值没有区别。
-    """
-    if not result.content:
-        # 只有 structuredContent 的结果：映射层负责把它序列化成文本。
-        converted = to_llm_content(result)
-        texts = [block.text for block in converted if isinstance(block, TextContent)]
-        images: list[ImageContent] = [
-            block for block in converted if isinstance(block, ImageContent)
-        ]
-        return _assemble(connection, tool, texts, images, store)
-
-    texts: list[str] = []
-    images: list[ImageContent] = []
-    for block in result.content:
-        if isinstance(block, AudioBlock):
-            # 模型接口不收音频，但"丢掉"与"给个路径"是两回事：写盘之后模型至少知道
-            # 这段音频存在，用户可以按路径取走。
-            data = _decode_blob(block.data, f"音频块（{block.mime_type}）")
-            path = store.write_output(
-                data, prefix=f"{connection.name}-{tool.name}-audio", suffix=".bin"
-            )
-            texts.append(f"[audio {block.mime_type} saved to {path}]")
-            continue
-        if isinstance(block, EmbeddedResourceBlock) and isinstance(
-            block.resource, BlobResourceContents
-        ):
-            resource = block.resource
-            if resource.mime_type is not None and resource.mime_type.startswith("image/"):
-                images.append(ImageContent(data=resource.blob, mime_type=resource.mime_type))
+    def _register_helpers(self) -> None:
+        api = self._api
+        if api is None or not any(connection.state == "ready" for connection in self._connections):
+            return
+        for tool in helper_tools(self):
+            if self._tool_filter is not None and tool.name not in self._tool_filter:
                 continue
-            path = _store_blob(connection, tool, resource, store)
-            texts.append(
-                f"[binary resource {resource.uri} "
-                f"({resource.mime_type or 'unknown type'}) saved to {path}]"
-            )
-            continue
-        converted = block_to_llm_content(block)
-        if isinstance(converted, TextContent):
-            texts.append(converted.text)
-        else:
-            images.append(converted)
-    return _assemble(connection, tool, texts, images, store)
-
-
-def _assemble(
-    connection: McpServerConnection,
-    tool: McpTool,
-    texts: list[str],
-    images: list[ImageContent],
-    store: ToolOutputStore,
-) -> list[TextContent | ImageContent]:
-    """把文本段拼成一段（必要时截断落盘），图片跟在后面。"""
-    body = "\n".join(part for part in texts if part)
-    if not body:
-        return list(images)
-    wrapped = wrap_untrusted(f"mcp:{connection.name}/{tool.name}", body)
-    return [TextContent(text=_bounded_text(connection, tool, wrapped, store)), *images]
-
-
-def _bounded_text(
-    connection: McpServerConnection,
-    tool: McpTool,
-    text: str,
-    store: ToolOutputStore,
-) -> str:
-    """超过展示上限时保留头尾、写全文，并把路径写进结果。
-
-    上限与内建工具一致（2000 行 / 50KB）：模型对"一次工具结果大概多长"的预期不该
-    因为工具来自外部就变。
-    """
-    truncation = truncate_middle(text, max_lines=DEFAULT_MAX_LINES, max_bytes=DEFAULT_MAX_BYTES)
-    if not truncation.truncated:
-        return text
-    path = store.write_output(
-        text.encode("utf-8"),
-        prefix=f"{connection.name}-{tool.name}",
-        suffix=".log",
-    )
-    if truncation.first_line_exceeds_limit:
-        return (
-            f"[MCP 结果共 {format_size(truncation.total_bytes)}，首行就超过单次展示上限"
-            f"（{format_size(DEFAULT_MAX_BYTES)}），因此没有内联。全文：{path}]"
-        )
-    return (
-        f"{truncation.content}\n\n"
-        f"[MCP 结果已截断：共 {truncation.total_lines} 行 / "
-        f"{format_size(truncation.total_bytes)}，中间部分省略。全文：{path}]"
-    )
-
-
-def _store_blob(
-    connection: McpServerConnection,
-    tool: McpTool,
-    resource: BlobResourceContents,
-    store: ToolOutputStore,
-) -> str:
-    """把一个二进制内嵌资源写成文件，返回路径。"""
-    data = _decode_blob(resource.blob, f"MCP 资源 {resource.uri}")
-    return store.write_output(
-        data,
-        prefix=f"{connection.name}-{tool.name}-blob",
-        suffix=".bin",
-    )
-
-
-def _decode_blob(blob: str, label: str) -> bytes:
-    """base64 → 字节。解不开时带上来源再报，不带来源的报错看不出是哪条结果坏的。"""
-    try:
-        return base64.b64decode(blob, validate=True)
-    except binascii.Error as error:
-        raise ValueError(f"{label} 的 base64 不合法：{error}") from error
-
-
-def _tool_description(server: str, tool: McpTool) -> str:
-    """工具描述：服务端原文，截到上限；没有描述时给一句能读懂来历的兜底。"""
-    text = (tool.description or "").strip()
-    if not text:
-        return f"MCP tool {tool.name} from server {server}"
-    if len(text) > MAX_TOOL_DESCRIPTION_CHARS:
-        return text[:MAX_TOOL_DESCRIPTION_CHARS].rstrip() + "…"
-    return text
-
-
-def _tool_parameters(schema: dict[str, JsonValue]) -> dict[str, JsonValue]:
-    """把服务端的 ``inputSchema`` 补成对象型 schema。
-
-    有些服务端省略 ``type``，有些给 ``{"type": "object"}`` 却没有 ``properties``；
-    两者都会被部分 Provider 拒收。声明与校验共用这一份，补在这里只做一次。
-    """
-    parameters = dict(schema)
-    parameters.setdefault("type", "object")
-    parameters.setdefault("properties", {})
-    return parameters
+            api.register_tool(tool)
+            self._helper_tools.add(tool.name)
 
 
 def _client_version() -> str:
@@ -755,14 +953,22 @@ def _describe(error: BaseException) -> str:
 
 
 def _with_stderr(message: str, stderr: str) -> str:
-    """错误文本带上服务端 stderr 尾部：协议层错误往往只说"超时"，原因在 stderr。"""
+    """错误文本带上服务端 stderr 尾部。"""
     return f"{message}\n{stderr}" if stderr else message
 
 
+def _matches(tool_name: str, provider_name: str, pattern: str) -> bool:
+    from fnmatch import fnmatchcase
+
+    return fnmatchcase(tool_name, pattern) or fnmatchcase(provider_name, pattern)
+
+
 __all__ = [
+    "HELPER_TOOL_NAMES",
     "MAX_TOOL_DESCRIPTION_CHARS",
     "MAX_TOOL_NAME_LENGTH",
     "MCP_EXTENSION_NAME",
+    "MCP_PROMPT_SECTION",
     "TOOLS_LIST_CHANGED",
     "TOOL_NAME_PREFIX",
     "McpRuntime",

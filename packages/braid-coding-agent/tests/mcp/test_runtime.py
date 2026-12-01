@@ -51,10 +51,12 @@ from braid_coding_agent.mcp import (
 )
 from braid_coding_agent.messages import convert_to_llm
 from braid_coding_agent.session import AgentSession, PromptBuilder, SessionManager
+from braid_coding_agent.settings import McpSettings
 from braid_coding_agent.tools.truncate import DEFAULT_MAX_BYTES
 
 FIXTURE = Path(__file__).resolve().parents[4] / "fixtures" / "mcp" / "fake_server.py"
 T0 = 1_760_000_000_000
+EAGER = McpSettings(loading="eager")
 FAUX_MODEL = Model(
     id="faux-1",
     name="faux-1",
@@ -84,7 +86,12 @@ async def start_runtime(
     workdir: Path, *configs: McpServerConfig
 ) -> tuple[McpRuntime, ExtensionRunner]:
     """连接并把运行时装进扩展容器——与 CLI 的装配顺序一致。"""
-    runtime = McpRuntime(configs or (server_config(workdir),), cwd=str(workdir), agent_dir=workdir)
+    runtime = McpRuntime(
+        configs or (server_config(workdir),),
+        cwd=str(workdir),
+        agent_dir=workdir,
+        settings=EAGER,
+    )
     await runtime.connect()
     runner = ExtensionRunner()
     await runner.load(runtime)
@@ -179,9 +186,9 @@ class TestConnection:
             statuses = runtime.statuses()
             assert len(statuses) == 1
             status = statuses[0]
-            assert (status.name, status.state, status.tool_count) == ("fake", "connected", 4)
+            assert (status.name, status.state, status.tool_count) == ("fake", "ready", 4)
             assert status.error is None
-            assert runtime.tool_names() == [
+            assert runtime.tool_names()[:4] == [
                 "mcp__fake__echo",
                 "mcp__fake__add",
                 "mcp__fake__fail_tool",
@@ -195,7 +202,7 @@ class TestConnection:
         broken = McpServerConfig(
             name="broken", command=str(workdir / "no-such-binary"), timeout_s=2.0
         )
-        runtime = McpRuntime([broken], cwd=str(workdir), agent_dir=workdir)
+        runtime = McpRuntime([broken], cwd=str(workdir), agent_dir=workdir, settings=EAGER)
         await runtime.connect()
 
         status = runtime.statuses()[0]
@@ -234,7 +241,7 @@ class TestRegisteredTools:
     async def test_all_tools_are_registered_under_the_namespace(self, workdir: Path) -> None:
         runtime, runner = await start_runtime(workdir)
         try:
-            assert [tool.name for tool in runner.tools()] == runtime.tool_names()
+            assert sorted(tool.name for tool in runner.tools()) == sorted(runtime.tool_names())
             add = tool_by_name(runner, "mcp__fake__add")
             assert add.label == "fake/add"
             assert add.description == "两数相加"
@@ -288,7 +295,9 @@ class TestRegisteredTools:
             await runtime.close()
 
     async def test_tool_filter_limits_registration(self, workdir: Path) -> None:
-        runtime = McpRuntime([server_config(workdir)], cwd=str(workdir), agent_dir=workdir)
+        runtime = McpRuntime(
+            [server_config(workdir)], cwd=str(workdir), agent_dir=workdir, settings=EAGER
+        )
         await runtime.connect()
         runtime.set_tool_filter({"mcp__fake__add"})
         runner = ExtensionRunner()
@@ -336,7 +345,9 @@ class TestToolListChanges:
 
             refreshed = await wait_until(lambda: "mcp__fake__echo" not in runtime.tool_names())
             assert refreshed, runtime.tool_names()
-            assert [tool.name for tool in runner.tools()] == [
+            assert [
+                tool.name for tool in runner.tools() if tool.name.startswith("mcp__fake__")
+            ] == [
                 "mcp__fake__add",
                 "mcp__fake__set_tools",
                 "mcp__fake__long_desc",
@@ -413,6 +424,7 @@ class TestStatusShape:
             [McpServerConfig(name="broken", command=str(workdir / "nope"), timeout_s=2.0)],
             cwd=str(workdir),
             agent_dir=workdir,
+            settings=EAGER,
         )
         await runtime.connect()
         status = runtime.statuses()[0]
@@ -429,25 +441,31 @@ class TestDynamicEnableDisable:
         刚启动时一个服务器都没连，``runner.tools()`` 为空；enable 之后工具出现，
         disable 之后又全部撤下。下一次 ``prompt`` 起模型看到的声明因此跟着变。
         """
-        runtime = McpRuntime((server_config(workdir),), cwd=str(workdir), agent_dir=workdir)
+        runtime = McpRuntime(
+            (server_config(workdir),), cwd=str(workdir), agent_dir=workdir, settings=EAGER
+        )
         runner = ExtensionRunner()
         await runner.load(runtime)
         try:
-            assert runner.tools() == []
+            names = [tool.name for tool in runner.tools() if tool.name.startswith("mcp__fake__")]
+            assert names == []
 
             enabled = await runtime.enable("fake")
-            assert enabled.state == "connected"
+            assert enabled.state == "ready"
             names = [tool.name for tool in runner.tools()]
             assert "mcp__fake__add" in names
 
             disabled = await runtime.disable("fake")
-            assert disabled.state == "idle"
-            assert runner.tools() == []
+            assert disabled.state == "disabled"
+            names = [tool.name for tool in runner.tools() if tool.name.startswith("mcp__fake__")]
+            assert names == []
         finally:
             await runtime.close()
 
     async def test_unknown_server_is_a_key_error(self, workdir: Path) -> None:
-        runtime = McpRuntime((server_config(workdir),), cwd=str(workdir), agent_dir=workdir)
+        runtime = McpRuntime(
+            (server_config(workdir),), cwd=str(workdir), agent_dir=workdir, settings=EAGER
+        )
         try:
             with pytest.raises(KeyError):
                 await runtime.enable("nope")
@@ -461,6 +479,7 @@ class TestDynamicEnableDisable:
             cwd=str(workdir),
             agent_dir=workdir,
             close_on_session_shutdown=False,
+            settings=EAGER,
         )
         await runtime.connect()
         runner = ExtensionRunner()
@@ -468,7 +487,7 @@ class TestDynamicEnableDisable:
         session, _faux = build_session(workdir, runner)
         try:
             await session.dispose()
-            assert runtime.statuses()[0].state == "connected"
+            assert runtime.statuses()[0].state == "ready"
             assert [tool.name for tool in runner.tools()]
         finally:
             await runtime.close()

@@ -88,7 +88,7 @@ def first_system_message(workspace: Workspace) -> dict[str, object]:
         for record in records
         if record["type"] == "message" and record["message"]["role"] == "system"
     ]
-    assert len(systems) == 1, systems
+    assert systems, systems
     return systems[0]  # type: ignore[no-any-return]
 
 
@@ -102,7 +102,9 @@ def test_remote_tools_are_declared_and_called_then_session_is_deleted(
     workspace: Workspace,
 ) -> None:
     with McpHttpServer() as server:
-        workspace.config({"remote": {"type": "http", "url": server.url, "trusted": True}})
+        workspace.config(
+            {"remote": {"type": "http", "url": server.url, "trusted": True, "loading": "eager"}}
+        )
         result = run_cli(
             "--mode",
             "json",
@@ -142,7 +144,9 @@ def test_remote_tools_are_declared_and_called_then_session_is_deleted(
 
 def test_repl_mcp_command_shows_the_transport(workspace: Workspace) -> None:
     with McpHttpServer() as server:
-        workspace.config({"remote": {"type": "http", "url": server.url, "trusted": True}})
+        workspace.config(
+            {"remote": {"type": "http", "url": server.url, "trusted": True, "loading": "eager"}}
+        )
         result = run_cli(
             "--repl",
             *workspace.args(HELLO),
@@ -152,10 +156,10 @@ def test_repl_mcp_command_shows_the_transport(workspace: Workspace) -> None:
         )
 
     assert result.returncode == 0, result.stderr
-    assert "MCP 服务器：" in result.stdout
+    assert "MCP 服务器（1 个）" in result.stdout
     assert "remote" in result.stdout
     assert "http" in result.stdout
-    assert "connected" in result.stdout
+    assert "ready" in result.stdout
 
 
 def test_remote_server_requires_trust_confirmation(workspace: Workspace) -> None:
@@ -184,7 +188,9 @@ def test_remote_server_requires_trust_confirmation(workspace: Workspace) -> None
 
 def test_rpc_status_reports_http_transport(workspace: Workspace) -> None:
     with McpHttpServer() as server:
-        workspace.config({"remote": {"type": "http", "url": server.url, "trusted": True}})
+        workspace.config(
+            {"remote": {"type": "http", "url": server.url, "trusted": True, "loading": "eager"}}
+        )
         result = run_cli(
             "--mode",
             "rpc",
@@ -203,4 +209,4 @@ def test_rpc_status_reports_http_transport(workspace: Workspace) -> None:
     assert len(responses) == 1
     servers = responses[0]["data"]["servers"]  # type: ignore[index]
     assert servers[0]["transport"] == "http"
-    assert servers[0]["state"] == "connected"
+    assert servers[0]["state"] == "ready"

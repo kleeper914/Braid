@@ -27,6 +27,15 @@
 - ``binary_blob`` → 返回一个 ``application/octet-stream`` 内嵌资源，用于"二进制写盘
   不内联"；
 - ``audio_blob`` → 返回一个 ``audio/wav`` 音频块，同样写盘。
+
+``FAKE_MCP_FULL=1`` 时额外的能力：
+
+- ``references`` 能力声明 ``resources`` 与 ``prompts``；
+- ``resources/list`` → 一份文本资源与一份二进制资源；
+- ``resources/templates/list`` → 一个文本资源模板；
+- ``resources/read`` → 按 URI 返回文本或二进制内容；
+- ``prompts/list`` → 一个带参数的评审模板；
+- ``prompts/get`` → 把参数拼进消息正文。
 """
 
 from __future__ import annotations
@@ -86,6 +95,7 @@ LONG_DESC = {
 
 DYNAMIC = bool(os.environ.get("FAKE_MCP_DYNAMIC_TOOLS"))
 LARGE_OUTPUT = bool(os.environ.get("FAKE_MCP_LARGE_OUTPUT"))
+FULL = bool(os.environ.get("FAKE_MCP_FULL"))
 
 #: 一次返回几千行的文本：验证客户端截中间、写全文。
 BIG_OUTPUT = {
@@ -127,14 +137,96 @@ def handle(request: dict[str, object]) -> None:
     if request_id is None:
         return  # 通知：不需要响应。
     if method == "initialize":
+        capabilities: dict[str, object] = {"tools": {}}
+        if FULL:
+            capabilities["resources"] = {}
+            capabilities["prompts"] = {}
         result = {
             "protocolVersion": "2025-06-18",
-            "capabilities": {"tools": {}},
+            "capabilities": capabilities,
             "serverInfo": {"name": "fake-mcp-server", "version": "1.0.0"},
             "instructions": "这是一个测试服务端。",
         }
     elif method == "tools/list":
         result = {"tools": TOOLS}
+    elif FULL and method == "resources/list":
+        result = {
+            "resources": [
+                {
+                    "uri": "file:///demo/readme.txt",
+                    "name": "readme",
+                    "description": "演示资源",
+                    "mimeType": "text/plain",
+                },
+                {
+                    "uri": "file:///demo/blob.bin",
+                    "name": "blob",
+                    "mimeType": "application/octet-stream",
+                },
+            ]
+        }
+    elif FULL and method == "resources/templates/list":
+        result = {
+            "resourceTemplates": [
+                {
+                    "uriTemplate": "file:///demo/{name}.txt",
+                    "name": "demo-file",
+                    "description": "按名字取演示文件",
+                    "mimeType": "text/plain",
+                }
+            ]
+        }
+    elif FULL and method == "resources/read":
+        params = request.get("params") or {}
+        assert isinstance(params, dict)
+        uri = params.get("uri")
+        if uri == "file:///demo/blob.bin":
+            result = {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "application/octet-stream",
+                        "blob": base64.b64encode(bytes(range(64))).decode("ascii"),
+                    }
+                ]
+            }
+        else:
+            result = {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "text/plain",
+                        "text": f"资源正文：{uri}",
+                    }
+                ]
+            }
+    elif FULL and method == "prompts/list":
+        result = {
+            "prompts": [
+                {
+                    "name": "review",
+                    "description": "代码评审模板",
+                    "arguments": [{"name": "target", "description": "评审目标", "required": True}],
+                }
+            ]
+        }
+    elif FULL and method == "prompts/get":
+        params = request.get("params") or {}
+        assert isinstance(params, dict)
+        arguments = params.get("arguments") or {}
+        assert isinstance(arguments, dict)
+        result = {
+            "description": "代码评审模板",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": f"请评审：{arguments.get('target', '未指定')}",
+                    },
+                }
+            ],
+        }
     elif method == "tools/call":
         params = request.get("params") or {}
         assert isinstance(params, dict)

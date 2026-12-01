@@ -84,7 +84,12 @@ def workspace() -> Iterator[Workspace]:
 
 
 def server_entry(*, env: dict[str, str] | None = None) -> dict[str, object]:
-    return {"command": sys.executable, "args": [str(FIXTURE)], "env": env or {}}
+    return {
+        "command": sys.executable,
+        "args": [str(FIXTURE)],
+        "env": env or {},
+        "loading": "eager",
+    }
 
 
 def run_cli(
@@ -135,7 +140,7 @@ def first_system_message(workspace: Workspace) -> dict[str, object]:
         for record in records
         if record["type"] == "message" and record["message"]["role"] == "system"
     ]
-    assert len(systems) == 1, systems
+    assert systems, systems
     return systems[0]  # type: ignore[no-any-return]
 
 
@@ -482,10 +487,10 @@ def test_repl_mcp_command_lists_servers(workspace: Workspace) -> None:
     )
 
     assert result.returncode == 0, result.stderr
-    assert "MCP 服务器：" in result.stdout
+    assert "MCP 服务器（1 个）" in result.stdout
     assert "fake" in result.stdout
-    assert "connected" in result.stdout
-    assert "4 个工具" in result.stdout
+    assert "ready" in result.stdout
+    assert "工具 4" in result.stdout
 
 
 def test_repl_clear_reconnects_the_mcp_server(workspace: Workspace) -> None:
@@ -545,7 +550,7 @@ def test_rpc_mcp_status_reports_state_and_tool_count(workspace: Workspace) -> No
     servers = responses[0]["data"]["servers"]  # type: ignore[index]
     assert len(servers) == 1
     assert servers[0]["name"] == "fake"
-    assert servers[0]["state"] == "connected"
+    assert servers[0]["state"] == "ready"
     assert servers[0]["toolCount"] == 4
     assert servers[0]["tools"] == [
         "mcp__fake__echo",

@@ -298,6 +298,7 @@ from braid_coding_agent.sandbox.policy import (
 )
 from braid_coding_agent.settings import (
     SETTINGS_FILE_NAME,
+    McpSettings,
     SettingsError,
     SettingsFile,
     read_settings,
@@ -612,6 +613,8 @@ class AgentConfig:
     format: FormatSettings = field(default_factory=FormatSettings)
     #: 可观测性：结构化日志、span、权限审计。OTel 导出默认关闭。
     observability: ObservabilitySettings = field(default_factory=ObservabilitySettings)
+    #: MCP 的全局加载方式、超时与缓存开关。服务器定义在 mcp.json。
+    mcp: McpSettings = field(default_factory=McpSettings)
     #: 读到的配置格式版本。``config_version`` 缺失的文件按 0 迁移到当前版本。
     config_version: int = CURRENT_CONFIG_VERSION
     #: 读取时发生过版本迁移的文件路径。``braid doctor`` 与 ``braid config path`` 据此报告。
@@ -771,11 +774,13 @@ def load_config(
     pending_migrations: list[str] = []
 
     # settings.json 在 config.toml 之前：后者可以逐字段改从 settings.json 生成的模型。
+    mcp_settings = McpSettings()
     try:
         user_settings = read_settings(agent_dir)
     except SettingsError as exc:
         raise ConfigError(str(exc)) from exc
     if user_settings is not None:
+        mcp_settings = user_settings.mcp
         _merge_settings(
             user_settings,
             providers=providers,
@@ -869,6 +874,7 @@ def load_config(
         verify=verify,
         formatting=formatting,
         observability=observability,
+        mcp=mcp_settings,
         pending_migrations=tuple(pending_migrations),
     )
 
@@ -2130,6 +2136,56 @@ def replace_permission(
     )
 
 
+def merge_mcp_permissions(
+    settings: PermissionSettings, rules: Mapping[str, PermissionAction]
+) -> PermissionSettings:
+    """把 MCP 服务器的调用策略并进权限设置。
+
+    配置里已经写过的同名工具规则优先：服务器条目给的是默认值，用户为某个工具
+    显式写下的 allow / ask / deny 覆盖它。没有现有规则时，先把四张规则表展开成
+    带来源的规则，再加入 MCP 规则；否则 ``rules`` 一旦非空就会让其余三张表失效。
+    """
+    if not rules:
+        return settings
+    existing = settings.rules or tuple(_rules_from_tables(settings))
+    taken = {(rule.table, rule.pattern, rule.scope) for rule in existing}
+    incoming = [
+        ScopedRule("tools", name, action, "global", "mcp")
+        for name, action in rules.items()
+        if ("tools", name, "global") not in taken
+    ]
+    tools = dict(settings.tools)
+    for name, action in rules.items():
+        tools.setdefault(name, action)
+    return replace(
+        settings,
+        tools=MappingProxyType(tools),
+        rules=_replace_rules(existing, incoming),
+    )
+
+
+def _rules_from_tables(settings: PermissionSettings) -> list[ScopedRule]:
+    """把四张规则表展开成带来源的规则，来源记为 ``settings``。"""
+    return [
+        *(
+            ScopedRule("tools", pattern, action, "global", "settings")
+            for pattern, action in settings.tools.items()
+        ),
+        *(
+            ScopedRule("bash", pattern, action, "global", "settings")
+            for pattern, action in settings.bash.items()
+        ),
+        *(
+            ScopedRule("paths", pattern, action, "global", "settings")
+            for pattern, action in settings.paths.items()
+        ),
+        *(
+            ScopedRule("domains", pattern, action, "global", "settings")
+            for pattern, action in settings.domains.items()
+        ),
+    ]
+
+
 def replace_sandbox(
     settings: SandboxSettings,
     *,
@@ -2411,6 +2467,7 @@ def _build_config(
     verify: _VerifyDraft,
     formatting: _FormatDraft,
     observability: ObservabilitySettings,
+    mcp: McpSettings,
     pending_migrations: tuple[str, ...] = (),
 ) -> AgentConfig:
     for (provider_id, model_id), draft in models.items():
@@ -2498,6 +2555,7 @@ def _build_config(
             commands=dict(formatting.commands),
         ),
         observability=observability,
+        mcp=mcp,
         config_version=CURRENT_CONFIG_VERSION,
         pending_migrations=pending_migrations,
     )
@@ -2666,6 +2724,7 @@ __all__ = [
     "create_models",
     "is_local_endpoint",
     "load_config",
+    "merge_mcp_permissions",
     "replace_compaction",
     "replace_permission",
     "replace_retry",

@@ -25,8 +25,9 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from braid_ai.types import CACHE_ANCHORS, CacheAnchor, JsonValue
 
@@ -41,6 +42,9 @@ DEFAULT_MAX_TOKENS = 16_384
 #: 三种协议。``anthropic-messages`` 打 ``/v1/messages``，缓存断点与思考预算的字段都不一样。
 SUPPORTED_APIS = ("openai-completions", "openai-responses", "anthropic-messages")
 MAX_TOKENS_FIELDS = ("max_tokens", "max_completion_tokens")
+_MCP_KEYS = frozenset(
+    {"loading", "tool_token_budget", "connect_timeout_s", "call_timeout_s", "cache"}
+)
 
 _TOP_LEVEL_KEYS = frozenset(
     {
@@ -58,6 +62,7 @@ _TOP_LEVEL_KEYS = frozenset(
         "providers",
         "default_model",
         "default_thinking",
+        "mcp",
     }
 )
 _PROVIDER_KEYS = frozenset(
@@ -105,6 +110,27 @@ class SettingsFile:
     providers: tuple[SettingsProvider, ...]
     default_model: str | None = None
     default_thinking: str | None = None
+    mcp: McpSettings = field(default_factory=lambda: McpSettings())
+
+
+@dataclass(slots=True, frozen=True)
+class McpSettings:
+    """``settings.json`` 的 ``mcp`` 节：全局加载方式与预算。
+
+    服务器定义放在 ``mcp.json``；这里只放"所有服务器共用"的默认值，避免同一份
+    配置在两个人手里表现出不同的工具可见性。
+    """
+
+    #: 默认把工具延迟加载。``eager`` 只适合工具很少且每次都要用的服务器。
+    loading: Literal["lazy", "eager"] = "lazy"
+    #: 延迟加载目录在系统提示词里的近似 Token 上限。0 表示不放目录。
+    tool_token_budget: int = 4_000
+    #: 建立连接与握手的上限。
+    connect_timeout_s: float = 15.0
+    #: 单次工具调用的默认上限；服务器条目里的 ``timeout`` 优先。
+    call_timeout_s: float = 60.0
+    #: 是否把发现结果写进 ``mcp_cache.json``，供 ``braid mcp get`` 与诊断使用。
+    cache: bool = True
 
 
 def settings_path(agent_dir: Path) -> Path:
@@ -167,11 +193,55 @@ def read_settings(agent_dir: Path) -> SettingsFile | None:
     default_thinking = None
     if "default_thinking" in parsed:
         default_thinking = _text(parsed["default_thinking"], f"{path}: default_thinking")
+    mcp = _parse_mcp_settings(parsed.get("mcp"), where=f"{path}: mcp")
     return SettingsFile(
         path=path,
         providers=providers,
         default_model=default_model,
         default_thinking=default_thinking,
+        mcp=mcp,
+    )
+
+
+def _parse_mcp_settings(value: JsonValue | None, *, where: str) -> McpSettings:
+    if value is None:
+        return McpSettings()
+    if not isinstance(value, dict):
+        raise SettingsError(f"{where}: 必须是 JSON 对象")
+    unknown = sorted(set(value) - _MCP_KEYS)
+    if unknown:
+        raise SettingsError(
+            f"{where}: 未知字段 {', '.join(unknown)}（可用: {', '.join(sorted(_MCP_KEYS))}）"
+        )
+    loading = value.get("loading", "lazy")
+    if loading not in ("lazy", "eager"):
+        raise SettingsError(f'{where}.loading: 只能是 "lazy" 或 "eager"')
+    budget = value.get("tool_token_budget", 4_000)
+    if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
+        raise SettingsError(f"{where}.tool_token_budget: 必须是非负整数")
+    connect_timeout = value.get("connect_timeout_s", 15.0)
+    if (
+        isinstance(connect_timeout, bool)
+        or not isinstance(connect_timeout, int | float)
+        or connect_timeout <= 0
+    ):
+        raise SettingsError(f"{where}.connect_timeout_s: 必须是正数（秒）")
+    call_timeout = value.get("call_timeout_s", 60.0)
+    if (
+        isinstance(call_timeout, bool)
+        or not isinstance(call_timeout, int | float)
+        or call_timeout <= 0
+    ):
+        raise SettingsError(f"{where}.call_timeout_s: 必须是正数（秒）")
+    cache = value.get("cache", True)
+    if not isinstance(cache, bool):
+        raise SettingsError(f"{where}.cache: 必须是 true 或 false")
+    return McpSettings(
+        loading=loading,
+        tool_token_budget=budget,
+        connect_timeout_s=float(connect_timeout),
+        call_timeout_s=float(call_timeout),
+        cache=cache,
     )
 
 
@@ -182,7 +252,7 @@ def _parse_provider(
         raise SettingsError(f"{where}: provider 名不能为空，也不能是 faux")
     unknown = sorted(set(raw) - (_FLAT_KEYS if flat else _PROVIDER_KEYS))
     if flat:
-        unknown = sorted(set(unknown) - {"$schema", "default_model", "default_thinking"})
+        unknown = sorted(set(unknown) - {"$schema", "default_model", "default_thinking", "mcp"})
     if unknown:
         raise SettingsError(
             f"{where}: 未知字段 {', '.join(unknown)}（可用: {', '.join(sorted(_PROVIDER_KEYS))}）"
@@ -285,6 +355,7 @@ __all__ = [
     "DEFAULT_MAX_TOKENS",
     "SETTINGS_FILE_NAME",
     "SUPPORTED_APIS",
+    "McpSettings",
     "SettingsError",
     "SettingsFile",
     "SettingsProvider",

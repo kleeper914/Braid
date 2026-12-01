@@ -73,6 +73,12 @@ async def wait_until(predicate: object, timeout: float = 5.0) -> bool:
     return bool(predicate())
 
 
+def header(headers: dict[str, str], name: str) -> str | None:
+    """HTTP 头名大小写不敏感；``http.server`` 保留发送时的大小写。"""
+    lowered = name.lower()
+    return next((value for key, value in headers.items() if key.lower() == lowered), None)
+
+
 async def test_handshake_carries_session_and_protocol_headers() -> None:
     with McpHttpServer() as server:
         client, transport = await connect(server)
@@ -89,11 +95,11 @@ async def test_handshake_carries_session_and_protocol_headers() -> None:
             await client.close()
 
         initialize_headers = server.headers_seen[0]
-        assert "Mcp-Session-Id" not in initialize_headers
+        assert header(initialize_headers, "Mcp-Session-Id") is None
         later = server.headers_seen[-1]
-        assert later["Mcp-Session-Id"] == session_id
-        assert later["MCP-Protocol-Version"] == PROTOCOL_VERSION
-        assert later["Accept"] == "application/json, text/event-stream"
+        assert header(later, "Mcp-Session-Id") == session_id
+        assert header(later, "MCP-Protocol-Version") == PROTOCOL_VERSION
+        assert header(later, "Accept") == "application/json, text/event-stream"
 
 
 async def test_plain_json_response_is_accepted() -> None:

@@ -49,6 +49,7 @@ from braid_coding_agent import __version__
 from braid_coding_agent.checkpoint.git import GitError
 from braid_coding_agent.checkpoint.store import CheckpointError
 from braid_coding_agent.mcp import McpRuntime
+from braid_coding_agent.mcp.panel import run_panel
 from braid_coding_agent.permissions.command import (
     PermissionCommandError,
     execute_permission_command,
@@ -1291,6 +1292,8 @@ class Tui:
             await self._show_diff(command.args)
         elif name == "plan":
             await self._handle_plan(command.args)
+        elif name == "mcp":
+            self._model.on_markdown(await run_panel(self._mcp, command.args))
         elif name == "status":
             self._refresh_status()
             self._model.on_markdown(self._status_markdown())

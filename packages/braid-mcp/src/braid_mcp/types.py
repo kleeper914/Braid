@@ -188,6 +188,76 @@ class CallToolResult:
     extra: dict[str, JsonValue] = field(default_factory=dict[str, JsonValue])
 
 
+# ------------------------------------------------------------------ 资源与提示词
+
+
+@dataclass(slots=True)
+class McpResource:
+    """``resources/list`` 里的一项：可由 ``resources/read`` 读取的地址。"""
+
+    uri: str
+    name: str
+    description: str | None = None
+    mime_type: str | None = None
+    size: int | None = None
+    extra: dict[str, JsonValue] = field(default_factory=dict[str, JsonValue])
+
+
+@dataclass(slots=True)
+class McpResourceTemplate:
+    """``resources/templates/list`` 里的一项：带参数的 URI 模板。"""
+
+    uri_template: str
+    name: str
+    description: str | None = None
+    mime_type: str | None = None
+    extra: dict[str, JsonValue] = field(default_factory=dict[str, JsonValue])
+
+
+@dataclass(slots=True)
+class ReadResourceResult:
+    """``resources/read`` 的结果：一项资源可能返回多个内容块。"""
+
+    contents: list[TextResourceContents | BlobResourceContents] = field(
+        default_factory=list[TextResourceContents | BlobResourceContents]
+    )
+
+
+@dataclass(slots=True)
+class McpPromptArgument:
+    """提示词模板的参数声明。"""
+
+    name: str
+    description: str | None = None
+    required: bool = False
+
+
+@dataclass(slots=True)
+class McpPrompt:
+    """``prompts/list`` 里的一项。"""
+
+    name: str
+    description: str | None = None
+    arguments: list[McpPromptArgument] = field(default_factory=list[McpPromptArgument])
+    extra: dict[str, JsonValue] = field(default_factory=dict[str, JsonValue])
+
+
+@dataclass(slots=True)
+class PromptMessage:
+    """``prompts/get`` 返回的一条消息。角色只有 user 与 assistant 两种。"""
+
+    role: str
+    content: ContentBlock
+
+
+@dataclass(slots=True)
+class GetPromptResult:
+    """``prompts/get`` 的结果：可选的说明与若干条消息。"""
+
+    messages: list[PromptMessage] = field(default_factory=list[PromptMessage])
+    description: str | None = None
+
+
 # ------------------------------------------------------------------ 解析
 
 
@@ -297,6 +367,114 @@ def initialize_result_from_wire(value: dict[str, Any]) -> InitializeResult:
     )
 
 
+def parse_resource(value: dict[str, JsonValue]) -> McpResource:
+    """把 ``resources/list`` 的一项折叠成 :class:`McpResource`。"""
+    size = value.get("size")
+    description = value.get("description")
+    mime_type = value.get("mimeType")
+    return McpResource(
+        uri=str(value["uri"]),
+        name=str(value.get("name", value["uri"])),
+        description=description if isinstance(description, str) else None,
+        mime_type=mime_type if isinstance(mime_type, str) else None,
+        size=size if isinstance(size, int) and not isinstance(size, bool) else None,
+        extra={
+            key: item
+            for key, item in value.items()
+            if key not in ("uri", "name", "description", "mimeType", "size")
+        },
+    )
+
+
+def parse_resource_template(value: dict[str, JsonValue]) -> McpResourceTemplate:
+    """把 ``resources/templates/list`` 的一项折叠成模板。"""
+    uri_template = value.get("uriTemplate")
+    if not isinstance(uri_template, str) or not uri_template:
+        raise ValueError("MCP 资源模板缺少 uriTemplate")
+    description = value.get("description")
+    mime_type = value.get("mimeType")
+    return McpResourceTemplate(
+        uri_template=uri_template,
+        name=str(value.get("name", uri_template)),
+        description=description if isinstance(description, str) else None,
+        mime_type=mime_type if isinstance(mime_type, str) else None,
+        extra={
+            key: item
+            for key, item in value.items()
+            if key not in ("uriTemplate", "name", "description", "mimeType")
+        },
+    )
+
+
+def parse_resource_contents(
+    value: dict[str, JsonValue],
+) -> TextResourceContents | BlobResourceContents:
+    """``resources/read`` 的内容块：有 ``text`` 就是文本，否则按二进制处理。"""
+    mime_type = value.get("mimeType")
+    uri = str(value.get("uri", ""))
+    if "text" in value:
+        return TextResourceContents(
+            uri=uri,
+            text=str(value.get("text", "")),
+            mime_type=mime_type if isinstance(mime_type, str) else None,
+        )
+    return BlobResourceContents(
+        uri=uri,
+        blob=str(value.get("blob", "")),
+        mime_type=mime_type if isinstance(mime_type, str) else None,
+    )
+
+
+def parse_prompt(value: dict[str, JsonValue]) -> McpPrompt:
+    """把 ``prompts/list`` 的一项折叠成 :class:`McpPrompt`。"""
+    raw_arguments = value.get("arguments")
+    arguments: list[McpPromptArgument] = []
+    if isinstance(raw_arguments, list):
+        for item in raw_arguments:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                raise ValueError("MCP 提示词参数缺少 name")
+            description = item.get("description")
+            arguments.append(
+                McpPromptArgument(
+                    name=str(item["name"]),
+                    description=description if isinstance(description, str) else None,
+                    required=item.get("required") is True,
+                )
+            )
+    description = value.get("description")
+    return McpPrompt(
+        name=str(value["name"]),
+        description=description if isinstance(description, str) else None,
+        arguments=arguments,
+        extra={
+            key: item
+            for key, item in value.items()
+            if key not in ("name", "description", "arguments")
+        },
+    )
+
+
+def parse_get_prompt_result(value: dict[str, JsonValue]) -> GetPromptResult:
+    """``prompts/get`` 的结果：角色与内容块逐条解析。"""
+    raw_messages = value.get("messages")
+    if not isinstance(raw_messages, list):
+        raise ValueError("MCP prompts/get 结果缺少 messages 数组")
+    messages: list[PromptMessage] = []
+    for item in raw_messages:
+        if not isinstance(item, dict):
+            raise ValueError("MCP prompts/get 的消息必须是对象")
+        role = item.get("role")
+        content = item.get("content")
+        if role not in ("user", "assistant") or not isinstance(content, dict):
+            raise ValueError("MCP prompts/get 的消息缺少 role 或 content")
+        messages.append(PromptMessage(role=str(role), content=parse_content_block(content)))
+    description = value.get("description")
+    return GetPromptResult(
+        messages=messages,
+        description=description if isinstance(description, str) else None,
+    )
+
+
 __all__ = [
     "LATEST_PROTOCOL_VERSION",
     "SUPPORTED_PROTOCOL_VERSIONS",
@@ -306,10 +484,17 @@ __all__ = [
     "ClientCapabilities",
     "ContentBlock",
     "EmbeddedResourceBlock",
+    "GetPromptResult",
     "ImageBlock",
     "Implementation",
     "InitializeResult",
+    "McpPrompt",
+    "McpPromptArgument",
+    "McpResource",
+    "McpResourceTemplate",
     "McpTool",
+    "PromptMessage",
+    "ReadResourceResult",
     "ResourceLinkBlock",
     "Root",
     "ServerCapabilities",
@@ -319,5 +504,10 @@ __all__ = [
     "initialize_result_from_wire",
     "parse_call_tool_result",
     "parse_content_block",
+    "parse_get_prompt_result",
+    "parse_prompt",
+    "parse_resource",
+    "parse_resource_contents",
+    "parse_resource_template",
     "parse_tool",
 ]

@@ -14,6 +14,7 @@ import pytest
 
 from braid_coding_agent.config import AgentConfig, ConfigError, load_config
 from braid_coding_agent.credentials import Credentials
+from braid_coding_agent.settings import SettingsError, read_settings
 
 SETTINGS_NAME = "settings.json"
 
@@ -288,3 +289,82 @@ def test_unknown_cache_anchor_in_settings_is_rejected(tmp_path: Path) -> None:
 def test_missing_settings_file_is_fine(tmp_path: Path) -> None:
     assert not settings(tmp_path).exists()
     assert "custom" not in load(tmp_path).provider_ids()
+
+
+def test_mcp_section_uses_documented_defaults(tmp_path: Path) -> None:
+    write_settings(
+        tmp_path,
+        """
+        {
+          "base_url": "https://gateway.example.com/v1",
+          "apikey": "sk-flat",
+          "model": "flash-1"
+        }
+        """,
+    )
+
+    parsed = read_settings(tmp_path)
+
+    assert parsed is not None
+    assert parsed.mcp.loading == "lazy"
+    assert parsed.mcp.tool_token_budget == 4_000
+    assert parsed.mcp.connect_timeout_s == 15.0
+    assert parsed.mcp.call_timeout_s == 60.0
+    assert parsed.mcp.cache is True
+
+
+def test_mcp_section_overrides_defaults(tmp_path: Path) -> None:
+    write_settings(
+        tmp_path,
+        """
+        {
+          "base_url": "https://gateway.example.com/v1",
+          "apikey": "sk-flat",
+          "model": "flash-1",
+          "mcp": {
+            "loading": "eager",
+            "tool_token_budget": 1200,
+            "connect_timeout_s": 5,
+            "call_timeout_s": 30,
+            "cache": false
+          }
+        }
+        """,
+    )
+
+    parsed = read_settings(tmp_path)
+
+    assert parsed is not None
+    assert parsed.mcp.loading == "eager"
+    assert parsed.mcp.tool_token_budget == 1200
+    assert parsed.mcp.connect_timeout_s == 5.0
+    assert parsed.mcp.call_timeout_s == 30.0
+    assert parsed.mcp.cache is False
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ('"loading": "sometimes"', "loading"),
+        ('"tool_token_budget": -1', "tool_token_budget"),
+        ('"connect_timeout_s": 0', "connect_timeout_s"),
+        ('"call_timeout_s": "30"', "call_timeout_s"),
+        ('"cache": "yes"', "cache"),
+        ('"unknown": true', "unknown"),
+    ],
+)
+def test_invalid_mcp_settings_are_rejected(tmp_path: Path, body: str, expected: str) -> None:
+    write_settings(
+        tmp_path,
+        f"""
+        {{
+          "base_url": "https://gateway.example.com/v1",
+          "apikey": "sk-flat",
+          "model": "flash-1",
+          "mcp": {{ {body} }}
+        }}
+        """,
+    )
+
+    with pytest.raises(SettingsError, match=expected):
+        read_settings(tmp_path)

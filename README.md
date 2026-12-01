@@ -22,7 +22,7 @@
 | 完成证据 | 改了文件却没跑验证命令时追问模型一次；最终回答随 `completion_evidence` 事件标记「未验证」 |
 | 命令行四通道 | 无参数默认交互（slash 命令）/ `-p` 非交互单发 / `--mode json` 事件流 / `--mode rpc` 长驻协议；`SIGTERM` / `SIGHUP` 会取消在跑的 run、写完会话再退出（143 / 129）；管道读端关闭时安静退出（141） |
 | 扩展机制 | 7 类钩子（提示词补丁、工具拦截、上下文注入等）与 Python 扩展文件装载 |
-| MCP 客户端 | JSON-RPC 2.0、initialize 握手、tools/list 与 tools/call、超时 / 取消 / 进程组清理；两种传输（本地 stdio 与远程 Streamable HTTP + OAuth）、`tools/list_changed` 动态刷新、配置驱动的命令行接入（`mcp__<服务器>__<工具>`、`/mcp`、`mcp_status`、`braid mcp login`） |
+| MCP 客户端 | JSON-RPC 2.0、initialize 握手、Tools / Resources / Prompts 发现、超时 / 取消 / 进程组清理；四种传输（stdio、Streamable HTTP、旧版 HTTP+SSE、WebSocket）、OAuth、`tools/list_changed` 动态刷新、延迟加载与工具目录、配置驱动的命令行接入（`mcp__<服务器>__<工具>`、`/mcp`、`mcp_status`、`braid mcp add / list / get / remove / login / logout`） |
 | 网络工具 | `webfetch` 抓取 URL 并转成文本（每跳重定向重新校验主机、拒绝回环与链路本地地址、TTL + LRU 缓存）；`websearch` 按配置选来源（`bing` 免密钥，`tavily` / `brave` 走各自的 Key）；两者受 `[permission.domains]` 约束，结果包在 `<untrusted-content>` 里 |
 | 安装与自检 | 一键安装脚本把 `braid` 放进 `~/.local/bin`；`braid doctor` 逐项检查 Python、配置版本、凭证来源、沙箱后端、MCP 服务器、会话目录与终端（`--json` 给脚本用）；`braid upgrade` 查包索引、核对 Python 依赖、确认后 `uv tool install`；`braid config init/path/migrate` 管理配置模板与旧版本迁移 |
 | 终端界面 | 全屏 TUI：prompt_toolkit 负责布局、按键、补全与浮层，Rich 负责 Markdown、代码高亮、Diff、Panel 与进度条；agent 回合作后台任务，alternate screen、跟随末尾与审批浮层齐备。`braid_tui` 仍作为独立的零依赖差分渲染库提供 |
@@ -207,12 +207,12 @@ read = "allow"
 }
 ```
 
-服务器声明的工具以 `mcp__<服务器>__<工具>` 出现在模型面前，进程退出（`session_shutdown`）时子进程一起关掉，远程会话则发 `DELETE` 结束。服务端发 `notifications/tools/list_changed` 时工具表跟着刷新，下一回合的声明差异会告诉模型哪个工具没了。非回环地址必须用 `https`：Bearer 令牌在明文连接上等于公开的。
+服务器声明的工具以 `mcp__<服务器>__<工具>` 出现在模型面前，进程退出（`session_shutdown`）时子进程一起关掉，远程会话则发 `DELETE` 结束。服务端发 `notifications/tools/list_changed` 时工具表跟着刷新，下一回合的声明差异会告诉模型哪个工具没了。远程传输支持 `http`、`sse` 与 `ws`；非回环地址必须使用 `https` 或 `wss`，明文连接只允许回环地址。默认使用延迟加载，完整工具 Schema 留在本地目录里，模型通过 `mcp_search_tools` 与 `mcp_load_tool` 按需载入。
 
 远程服务器的 OAuth 走标准发现链（受保护资源元数据 → 授权服务器元数据 → 动态注册 → 授权码 + PKCE），令牌存在 `~/.braid/mcp_oauth.json`（权限 0600），过期前 60 秒自动刷新：
 
 ```bash
-braid mcp status              # 传输、信任与令牌状态
+braid mcp list                # 传输、信任与令牌状态
 braid mcp login issue-tracker # 浏览器授权一次（--no-browser 只打印地址）
 braid mcp logout issue-tracker
 ```
@@ -226,7 +226,7 @@ braid -p                 非交互式启动，任务从 stdin 读取
 braid -p "任务"          非交互式执行任务，输出后退出
 braid models             列出模型目录、价格与凭证来源（--refresh 顺带刷端点清单）
 braid auth status        查看凭证来源（login / logout 见 braid auth --help）
-braid mcp status         查看 MCP 服务器的传输、信任与令牌状态（login / logout 见 braid mcp --help）
+braid mcp list           查看 MCP 服务器的传输、信任与令牌状态（add / get / remove / login / logout 见 braid mcp --help）
 braid [options] [--] [@files...] [message...]
 
   -p, --print            非交互式单发：处理完提示就退出；不给提示时读 stdin
@@ -383,7 +383,7 @@ flowchart LR
 | `braid-ai` | 模型边界：消息协议与 wire 映射、事件流（含消费者退出时的关闭）、faux / OpenAI 兼容 / OpenAI Responses / Anthropic Messages 四个 Provider、模型注册与凭证解析链、重试与溢出分类、工具参数校验 | 无内部依赖 |
 | `braid-agent` | Agent 内核：回合状态机、工具闭环（预检 / 并发 / 钩子）、有状态 Agent（订阅、steer / follow_up / abort / wait_for_idle） | braid-ai |
 | `braid-coding-agent` | 产品组装：JSONL 会话树、七个编码工具、两个网络工具、`lsp` / `verify` / `format`、系统提示词分节、AgentSession、命令行四模式、上下文压缩、扩展运行时、MCP 接入 | braid-ai, braid-agent, braid-mcp |
-| `braid-mcp` | MCP 客户端：JSON-RPC 2.0、握手、工具发现与调用、stdio 与 Streamable HTTP 传输、OAuth 令牌链、结果到 LLM 内容块的映射 | braid-ai |
+| `braid-mcp` | MCP 客户端：JSON-RPC 2.0、握手、工具 / 资源 / 提示词发现、stdio、Streamable HTTP、HTTP+SSE 与 WebSocket 传输、OAuth 令牌链、结果到 LLM 内容块的映射 | braid-ai |
 | `braid-tui` | 差分渲染终端 UI：宽度 / 换行 / 截断（ANSI 感知）、行 diff 渲染器、Text / Input / Loader / ScrollView / Container | 无（纯标准库） |
 
 ## 开发计划

@@ -20,6 +20,7 @@ from braid_coding_agent.extensions import ExtensionRunner
 from braid_coding_agent.mcp import McpOAuthConfig, McpRuntime, McpServerConfig
 from braid_coding_agent.messages import convert_to_llm
 from braid_coding_agent.session import AgentSession, PromptBuilder, SessionManager
+from braid_coding_agent.settings import McpSettings
 from braid_mcp import (
     AuthorizationServerMetadata,
     ClientRegistration,
@@ -57,7 +58,9 @@ def http_config(server: McpHttpServer, **overrides: object) -> McpServerConfig:
 async def start_runtime(
     workdir: Path, config: McpServerConfig
 ) -> tuple[McpRuntime, ExtensionRunner]:
-    runtime = McpRuntime([config], cwd=str(workdir), agent_dir=workdir)
+    runtime = McpRuntime(
+        [config], cwd=str(workdir), agent_dir=workdir, settings=McpSettings(loading="eager")
+    )
     await runtime.connect()
     runner = ExtensionRunner()
     await runner.load(runtime)
@@ -185,7 +188,7 @@ async def test_oauth_token_from_the_store_is_used(workdir: Path) -> None:
         )
         runtime, runner = await start_runtime(workdir, http_config(server, oauth=McpOAuthConfig()))
         try:
-            assert runtime.statuses()[0].state == "connected"
+            assert runtime.statuses()[0].state == "ready"
             result = await call(tool_by_name(runner, "mcp__remote__add"), {"a": 2, "b": 3})
             assert result.is_error is False
             assert "\n5\n" in result.content[0].text  # type: ignore[union-attr]
@@ -196,11 +199,13 @@ async def test_oauth_token_from_the_store_is_used(workdir: Path) -> None:
 async def test_missing_oauth_token_explains_the_next_step(workdir: Path) -> None:
     with McpHttpServer(require_auth="good-token") as server:
         config = http_config(server, oauth=McpOAuthConfig())
-        runtime = McpRuntime([config], cwd=str(workdir), agent_dir=workdir)
+        runtime = McpRuntime(
+            [config], cwd=str(workdir), agent_dir=workdir, settings=McpSettings(loading="eager")
+        )
         await runtime.connect()
         try:
             status = runtime.statuses()[0]
-            assert status.state == "failed"
+            assert status.state == "needs_auth"
             assert status.error is not None
             assert "401" in status.error
             assert "braid mcp login" in status.error

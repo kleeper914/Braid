@@ -9,9 +9,10 @@
 
 ## 记录什么
 
-stdio 记 ``command`` 与 ``args`` 的指纹；HTTP 记 ``url`` 与全部请求头。改一个参数
-就等于换了一个程序——``npx foo`` 与 ``npx foo --allow-write-everything`` 不是同一
-件事，名字相同也不该沿用上次的信任。请求头里可能有租户标识，换租户等于换了服务。
+stdio 记 ``command`` 与 ``args`` 的指纹；远程传输（http、sse、ws）记 ``url`` 与
+全部请求头。改一个参数就等于换了一个程序——``npx foo`` 与
+``npx foo --allow-write-everything`` 不是同一件事，名字相同也不该沿用上次的信任。
+请求头里可能有租户标识，换租户等于换了服务。
 
 stdio 的指纹构成保持不变：升级不该让用户已有的信任记录全部失效。
 
@@ -56,10 +57,10 @@ class TrustRecord:
 
 
 def server_fingerprint(server: McpServerConfig) -> str:
-    """连接目标的指纹：stdio 看命令与参数，HTTP 看地址与请求头。"""
-    if server.transport == "http":
+    """连接目标的指纹：stdio 看命令与参数，远程传输看地址与请求头。"""
+    if server.transport in ("http", "sse", "ws"):
         headers = "\0".join(f"{key}:{value}" for key, value in sorted(server.headers.items()))
-        payload = "\0".join(("http", server.url or "", headers))
+        payload = "\0".join((server.transport, server.url or "", headers))
     else:
         # 这一段的构成不要改动：改了会让升级前写下的信任记录全部失效。
         payload = "\0".join((server.command or "", *server.args, server.cwd or ""))
@@ -126,7 +127,7 @@ def remember(records: dict[str, TrustRecord], server: McpServerConfig) -> TrustR
 
 def risk_notice(server: McpServerConfig) -> str:
     """连接前的风险说明。写清来源与它拿到了什么。"""
-    if server.transport == "http":
+    if server.transport in ("http", "sse", "ws"):
         return (
             f"MCP 服务器 {server.name} 是一个远程服务（{server.url}），"
             "它会收到本机的请求头（含 OAuth 令牌），并决定把哪些工具声明交给模型。"

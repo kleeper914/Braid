@@ -23,9 +23,11 @@ from braid_coding_agent.mcp.config import (
     parse_mcp_document,
 )
 from braid_coding_agent.mcp.runtime import (
+    HELPER_TOOL_NAMES,
     MAX_TOOL_DESCRIPTION_CHARS,
     MAX_TOOL_NAME_LENGTH,
     MCP_EXTENSION_NAME,
+    MCP_PROMPT_SECTION,
     TOOL_NAME_PREFIX,
     McpRuntime,
     McpServerConnection,
@@ -37,9 +39,11 @@ from braid_coding_agent.mcp.runtime import (
 __all__ = [
     "DEFAULT_TIMEOUT_SECONDS",
     "GLOBAL_CONFIG_NAME",
+    "HELPER_TOOL_NAMES",
     "MAX_TOOL_DESCRIPTION_CHARS",
     "MAX_TOOL_NAME_LENGTH",
     "MCP_EXTENSION_NAME",
+    "MCP_PROMPT_SECTION",
     "PROJECT_CONFIG_DIR",
     "TOOL_NAME_PREFIX",
     "TRANSPORT_NAMES",

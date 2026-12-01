@@ -7,7 +7,8 @@ braid -p ["任务"]                非交互式单发（不给任务时从 stdin
 braid serve [options]            启动 HTTP 服务（默认 127.0.0.1:4096）
 braid models [--refresh]         列出模型目录、价格与凭证来源
 braid auth status|login|logout   管理系统钥匙串里的 API Key
-braid mcp status|login|logout    管理 MCP 服务器与远程服务器的 OAuth 令牌
+braid mcp add|list|get|remove    添加、查看、删除 MCP 服务器
+braid mcp login|logout           处理远程服务器的 OAuth 授权
 braid doctor                     检查安装、配置、凭证、沙箱后端与终端能力
 braid upgrade [--check]          检查（并询问后执行）版本升级
 braid config path|init|migrate   查看、创建与迁移配置文件
@@ -243,6 +244,7 @@ from braid_coding_agent.config import (
     RetrySettings,
     create_models,
     load_config,
+    merge_mcp_permissions,
     replace_permission,
     replace_sandbox,
 )
@@ -311,6 +313,7 @@ from braid_coding_agent.server import ServerConfigError, ServerOptions, serve
 from braid_coding_agent.session import AgentSession, SessionLockedError, SessionManager
 from braid_coding_agent.session.discovery import list_sessions
 from braid_coding_agent.session.manager import default_session_dir
+from braid_coding_agent.settings import McpSettings
 from braid_coding_agent.skills.loader import SkillsLoader
 from braid_coding_agent.subagents.definitions import load_definitions
 from braid_coding_agent.subagents.runtime import SubagentRuntime
@@ -329,7 +332,7 @@ _EPILOG = """\
 子命令:
   braid models             列出模型目录、价格与凭证来源
   braid auth status        查看每个 provider 的凭证来源（login / logout 见 braid auth -h）
-  braid mcp status         查看 MCP 服务器的传输、信任与令牌（login / logout 见 braid mcp -h）
+  braid mcp list           查看 MCP 服务器的传输、信任与令牌（add / login 见 braid mcp -h）
   braid doctor             检查本机安装：Python、配置、凭证、沙箱、MCP 与终端
   braid upgrade            检查最新版本，询问后升级（--check 只检查）
   braid config init        写一份带注释的默认配置模板（path / migrate 见 braid config -h）
@@ -1277,7 +1280,7 @@ async def _run_rpc(
     return code
 
 
-async def _connect_mcp(args: CliArgs, cwd: str) -> McpRuntime | None:
+async def _connect_mcp(args: CliArgs, cwd: str, settings: McpSettings) -> McpRuntime | None:
     """读 MCP 配置并连接选中的服务器。没有服务器时返回 ``None``。
 
     配置错误写 stderr 后继续：一条写坏的条目不该让整个进程起不来。``--mcp`` 指名的
@@ -1313,6 +1316,7 @@ async def _connect_mcp(args: CliArgs, cwd: str) -> McpRuntime | None:
         approved,
         cwd=cwd,
         agent_dir=_agent_dir(),
+        settings=settings,
         # 服务端一个进程多个会话共用这份运行时：一个会话结束不该关掉别人的工具。
         close_on_session_shutdown=not args.serve,
     )
@@ -1606,7 +1610,11 @@ async def run_cli(argv: Sequence[str]) -> int:
     # 从这里往后所有路径都在 try/finally 里：装配中途的配置错误也要把子进程收掉，
     # 否则一个写错的 --tools 会留下一个没人管的 MCP 服务端。
     subagent_runtime: SubagentRuntime | None = None
-    mcp_runtime = await _connect_mcp(args, cwd)
+    mcp_runtime = await _connect_mcp(args, cwd, config.mcp)
+    if mcp_runtime is not None:
+        permission_settings = merge_mcp_permissions(
+            permission_settings, mcp_runtime.permission_rules()
+        )
     try:
         # ---- 工具白名单（内建工具 + MCP 工具）。只校验名字，工具实例在
         # ``build_session`` 里按会话重建：``bash`` 的完整输出目录与计划 store 属于会话。
