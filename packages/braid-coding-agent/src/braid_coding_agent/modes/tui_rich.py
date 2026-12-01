@@ -626,6 +626,27 @@ def _block_renderable(block: RenderBlock, theme: Theme, width: int) -> Renderabl
                 border_style=accent,
                 padding=(0, 1),
             )
+        case "mcp":
+            body = Text()
+            if block.text:
+                body.append(block.text, style=theme.color("ok"))
+                body.append("\n")
+            for index, line in enumerate(block.lines):
+                if index:
+                    body.append("\n")
+                selected = index == block.selected
+                body.append("▸ " if selected else "  ", style=accent)
+                body.append(line, style=f"bold {fg}" if selected else fg)
+            if block.detail:
+                body.append("\n\n")
+                body.append(block.detail, style=muted)
+            return Panel(
+                body,
+                title=f" {block.label} ",
+                title_align="left",
+                border_style=accent,
+                padding=(0, 1),
+            )
     return None
 
 

@@ -142,6 +142,12 @@ def test_statusline_is_in_command_completions() -> None:
     assert "statusline" in names
 
 
+def test_mcp_is_in_command_completions() -> None:
+    names = [item.name for item in command_completions("/mc")]
+    assert names == ["mcp"]
+    assert "MCP" in command_completions("/mc")[0].summary
+
+
 def test_command_completions_only_for_leading_slash_token() -> None:
     assert command_completions("你好") == ()
     assert command_completions("路径里有 /models") == ()

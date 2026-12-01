@@ -50,6 +50,7 @@ from braid_coding_agent.checkpoint.git import GitError
 from braid_coding_agent.checkpoint.store import CheckpointError
 from braid_coding_agent.mcp import McpRuntime
 from braid_coding_agent.mcp.panel import run_panel
+from braid_coding_agent.mcp.tui_panel import McpPanel, McpPanelAction, McpPanelView
 from braid_coding_agent.permissions.command import (
     PermissionCommandError,
     execute_permission_command,
@@ -155,6 +156,7 @@ _HELP_MARKDOWN = r"""\
 | `/plan [目标]` | 进入规划模式；`/plan show` 看计划，`/plan approve` 批准，`/plan off` 退出 |
 | `/status` | 模型、上下文、费用与权限 |
 | `/context` | 上下文明细：系统提示词、工具、MCP、技能、子代理、对话与压缩摘要 |
+| `/mcp` | 打开 MCP 管理面板；`/mcp <子命令>` 直接查看服务器、工具、Schema 与调用历史 |
 | `/statusline [字段,...\|reset]` | 查看或修改底部状态栏字段；不带参数列出全部可选字段 |
 | `/permission [子命令]` | 查看或管理权限模式、规则与项目信任 |
 | `/agents [list\|reload\|create\|show\|switch]` | 查看、创建、重载子代理定义，或切换到子会话 |
@@ -306,6 +308,7 @@ class Tui:
         self._build_session = build_session
         self._models = models
         self._mcp = mcp
+        self._mcp_panel: McpPanel | None = None
         self._subagents = subagents
         self._keys = keys
         self._output = output
@@ -365,6 +368,8 @@ class Tui:
         self._buffer.accept_handler = self._on_buffer_accept
         self._history_window: Window | None = None
         self._history_control: RichControl | None = None
+        self._overlay_window: Window | None = None
+        self._input_window: Window | None = None
         self._activity_control: RichControl | None = None
         self._app: Application[int] | None = None
 
@@ -443,6 +448,7 @@ class Tui:
             BufferControl(buffer=self._buffer),
             height=Dimension(min=1, max=1),
         )
+        self._input_window = input_window
         # Claude Code 风格：输入框用可见边框圈起来，提示与内容都在框内。
         input_box = Frame(
             VSplit([prompt_window, input_window]),
@@ -450,9 +456,10 @@ class Tui:
             height=3,
         )
         overlay_window = Window(
-            RichControl(self._overlay_source),
+            RichControl(self._overlay_source, focusable=True),
             wrap_lines=False,
         )
+        self._overlay_window = overlay_window
         root = FloatContainer(
             content=HSplit(
                 [
@@ -591,6 +598,7 @@ class Tui:
                 else ""
             ),
             prompt=self._prompt_view(),
+            mcp=self._mcp_view(),
             banner=self._banner,
             activity=self._activity_view(),
         )
@@ -643,6 +651,16 @@ class Tui:
                 hint=hint,
             )
         return None
+
+    def _mcp_view(self) -> McpPanelView | None:
+        if self._overlay != "mcp" or self._mcp_panel is None:
+            return None
+        return self._mcp_panel.view(self._mcp_page_size())
+
+    def _mcp_page_size(self) -> int:
+        """浮层去掉边框、提示与消息行之后可用的正文行数。"""
+        _, rows = self._terminal_size()
+        return max(4, rows - 11)
 
     def _plan_visible(self) -> bool:
         return self._model.snapshot().plan is not None
@@ -812,12 +830,48 @@ class Tui:
         @kb.add("pageup", eager=True)
         def page_up(event: KeyPressEvent) -> None:
             del event
+            if self._mcp_open():
+                self._mcp_page(-1)
+                return
             self._scroll_by(-10)
 
         @kb.add("pagedown", eager=True)
         def page_down(event: KeyPressEvent) -> None:
             del event
+            if self._mcp_open():
+                self._mcp_page(1)
+                return
             self._scroll_by(10)
+
+        @kb.add("e", filter=Condition(self._mcp_open), eager=True)
+        def mcp_toggle(event: KeyPressEvent) -> None:
+            del event
+            self._mcp_shortcut("e")
+
+        @kb.add("r", filter=Condition(self._mcp_open), eager=True)
+        def mcp_reconnect(event: KeyPressEvent) -> None:
+            del event
+            self._mcp_shortcut("r")
+
+        @kb.add("f", filter=Condition(self._mcp_open), eager=True)
+        def mcp_refresh(event: KeyPressEvent) -> None:
+            del event
+            self._mcp_shortcut("f")
+
+        @kb.add("h", filter=Condition(self._mcp_open), eager=True)
+        def mcp_history(event: KeyPressEvent) -> None:
+            del event
+            self._mcp_shortcut("h")
+
+        @kb.add("l", filter=Condition(self._mcp_open), eager=True)
+        def mcp_load(event: KeyPressEvent) -> None:
+            del event
+            self._mcp_shortcut("l")
+
+        @kb.add("L", filter=Condition(self._mcp_open), eager=True)
+        def mcp_reload(event: KeyPressEvent) -> None:
+            del event
+            self._mcp_shortcut("L")
 
         @kb.add("c-t", eager=True)
         def toggle_thinking(event: KeyPressEvent) -> None:
@@ -844,6 +898,12 @@ class Tui:
                 return
             if self._question is not None:
                 self._cancel_question()
+                return
+            if self._mcp_open():
+                if self._mcp_panel is not None and self._mcp_panel.back():
+                    self._invalidate()
+                    return
+                self._close_mcp_panel()
                 return
             self._overlay = None
             self._selected_model_index = 0
@@ -873,7 +933,7 @@ class Tui:
     # ------------------------------------------------------------ 选择浮层
 
     def _overlay_selecting(self) -> bool:
-        return self._overlay in ("models", "sessions", "rewind")
+        return self._overlay in ("models", "sessions", "rewind", "mcp")
 
     def _overlay_options(self) -> tuple[str, ...]:
         if self._overlay == "sessions":
@@ -884,6 +944,11 @@ class Tui:
 
     def _overlay_move(self, delta: int) -> None:
         """在选择框内循环移动高亮项。"""
+        if self._mcp_open():
+            if self._mcp_panel is not None:
+                self._mcp_panel.move(delta)
+            self._invalidate()
+            return
         options = self._overlay_options()
         if not options:
             return
@@ -892,6 +957,15 @@ class Tui:
 
     async def _overlay_confirm(self) -> None:
         """Enter：确认高亮项。模型框切模型，会话框切会话，回退框问范围再回退。"""
+        if self._mcp_open():
+            if self._mcp_panel is None:
+                return
+            action = self._mcp_panel.activate()
+            if action is None:
+                self._invalidate()
+                return
+            await self._run_mcp_action(action)
+            return
         options = self._overlay_options()
         if self._overlay == "models" and options:
             index = min(self._selected_model_index, len(options) - 1)
@@ -917,12 +991,79 @@ class Tui:
 
     def _overlay_confirm_sync(self) -> None:
         """Tab：与 Enter 同义的确认。"""
-        if self._overlay in ("models", "sessions", "rewind"):
+        if self._overlay in ("models", "sessions", "rewind", "mcp"):
             self.application.create_background_task(self._overlay_confirm())
         else:
             self._overlay = None
             self._selected_model_index = 0
             self._invalidate()
+
+    # ------------------------------------------------------------ MCP 面板
+
+    def _mcp_open(self) -> bool:
+        return self._overlay == "mcp" and self._mcp_panel is not None
+
+    def _open_mcp_panel(self) -> None:
+        self._mcp_panel = McpPanel(self._mcp)
+        self._overlay = "mcp"
+        self._selected_model_index = 0
+        self._completion = ()
+        self._completion_selected = 0
+        if self._overlay_window is not None:
+            self.application.layout.focus(self._overlay_window)
+        self._invalidate()
+
+    def _close_mcp_panel(self) -> None:
+        self._mcp_panel = None
+        self._overlay = None
+        if self._input_window is not None:
+            self.application.layout.focus(self._input_window)
+        self._invalidate()
+
+    def _mcp_page(self, direction: int) -> None:
+        if self._mcp_panel is not None:
+            self._mcp_panel.page(direction, self._mcp_page_size())
+        self._invalidate()
+
+    def _mcp_shortcut(self, key: str) -> None:
+        if self._mcp_panel is None:
+            return
+        action = self._mcp_panel.shortcut(key)
+        if action is not None:
+            self.application.create_background_task(self._run_mcp_action(action))
+        self._invalidate()
+
+    async def _run_mcp_action(self, action: McpPanelAction) -> None:
+        panel = self._mcp_panel
+        runtime = self._mcp
+        if panel is None or runtime is None:
+            return
+        if action.verb == "reload":
+            await runtime.reload()
+            panel.refresh()
+            panel.set_message("已重新读取配置")
+            self._invalidate()
+            return
+        if action.server is None:
+            raise ValueError("MCP 动作缺少服务器名")
+        if action.verb == "toggle":
+            current = runtime.status(action.server)
+            if current.state == "disabled":
+                status = await runtime.enable(action.server)
+            else:
+                status = await runtime.disable(action.server)
+        elif action.verb == "reconnect":
+            status = await runtime.reconnect(action.server)
+        else:
+            status = await runtime.refresh(action.server)
+        panel.refresh()
+        message = f"{status.name} → {status.state}"
+        if action.verb == "toggle":
+            message = f"{message}（仅本次会话）"
+        if status.error:
+            message = f"{message}（{' '.join(status.error.split())}）"
+        panel.set_message(message)
+        self._invalidate()
 
     # ------------------------------------------------------------ 补全导航
 
@@ -1293,7 +1434,10 @@ class Tui:
         elif name == "plan":
             await self._handle_plan(command.args)
         elif name == "mcp":
-            self._model.on_markdown(await run_panel(self._mcp, command.args))
+            if command.args.strip():
+                self._model.on_markdown(await run_panel(self._mcp, command.args))
+            else:
+                self._open_mcp_panel()
         elif name == "status":
             self._refresh_status()
             self._model.on_markdown(self._status_markdown())

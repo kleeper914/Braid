@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from braid_coding_agent.mcp.tui_panel import McpPanelView
+
 from .tui_model import CompletionItem, StatusView, TuiSnapshot
 
 __all__ = [
@@ -42,6 +44,7 @@ type BlockKind = Literal[
     "select",
     "rewind",
     "prompt",
+    "mcp",
 ]
 
 
@@ -143,6 +146,8 @@ class TuiRenderState:
     notice: str = ""
     #: 审批 / 提问浮层；非空时优先于补全与选择框显示。
     prompt: PromptView | None = None
+    #: MCP 管理面板的当前一帧；``overlay == "mcp"`` 时使用。
+    mcp: McpPanelView | None = None
     #: 启动横幅（版本、模型、快捷键），只在会话开始时的记录顶部出现。
     banner: tuple[str, ...] = ()
     #: 正在执行任务的标识；空闲时为 ``None``，对应的一行不占高度。
@@ -236,7 +241,7 @@ def activity_block(view: ActivityView) -> RenderBlock:
 
 
 def overlay_blocks(state: TuiRenderState) -> tuple[RenderBlock, ...]:
-    """浮层内容：审批 / 提问优先，其次是模型、会话、回退三个清单与命令补全。"""
+    """浮层内容：审批 / 提问优先，其次是 MCP 面板、模型、会话、回退与补全。"""
     if state.prompt is not None:
         prompt = state.prompt
         return (
@@ -249,6 +254,18 @@ def overlay_blocks(state: TuiRenderState) -> tuple[RenderBlock, ...]:
                 selected=prompt.selected,
                 checked=prompt.checked,
                 multiple=prompt.multiple,
+            ),
+        )
+    if state.overlay == "mcp" and state.mcp is not None:
+        panel = state.mcp
+        return (
+            RenderBlock(
+                kind="mcp",
+                label=panel.title,
+                lines=panel.lines,
+                selected=panel.selected,
+                detail=panel.hint,
+                text=panel.message,
             ),
         )
     if state.overlay == "models":

@@ -5,6 +5,7 @@ from typing import Any
 
 from braid_agent import Agent
 from braid_ai import EnvAuthResolver, FakeClock, FauxProvider, Model, Models
+from braid_coding_agent.mcp import McpRuntime
 from braid_coding_agent.messages import convert_to_llm
 from braid_coding_agent.modes.tui import Tui, TuiOptions
 from braid_coding_agent.render.theme import LIGHT_THEME
@@ -24,6 +25,7 @@ def build_tui(
     model_catalog: Sequence[Model] | None = None,
     chunk_delay_ms: float = 0,
     skills: SkillsLoader | None = None,
+    mcp: McpRuntime | None = None,
 ) -> Tui:
     clock = FakeClock(now=T0, monotonic=0)
     faux = FauxProvider(
@@ -58,6 +60,7 @@ def build_tui(
         output=output,
         options=TuiOptions(theme=LIGHT_THEME, color=False),
         clock=clock,
+        mcp=mcp,
     )
     tui._faux = faux
     return tui
