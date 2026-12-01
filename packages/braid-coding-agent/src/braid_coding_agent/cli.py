@@ -312,17 +312,9 @@ from braid_coding_agent.session import AgentSession, SessionLockedError, Session
 from braid_coding_agent.session.discovery import list_sessions
 from braid_coding_agent.session.manager import default_session_dir
 from braid_coding_agent.skills.loader import SkillsLoader
-from braid_coding_agent.subagents.definitions import DefinitionError, load_definitions
+from braid_coding_agent.subagents.definitions import load_definitions
 from braid_coding_agent.subagents.runtime import SubagentRuntime
-from braid_coding_agent.tools import (
-    BUILTIN_TOOL_NAMES,
-    ENCODING_TOOL_NAMES,
-    FORMAT_TOOL_NAMES,
-    LSP_TOOL_NAMES,
-    NETWORK_TOOL_NAMES,
-    TASK_TOOL_NAMES,
-    VERIFY_TOOL_NAMES,
-)
+from braid_coding_agent.tools import BUILTIN_TOOL_NAMES
 
 APP_NAME = "braid"
 
@@ -1472,23 +1464,6 @@ async def run_cli(argv: Sequence[str]) -> int:
 
     cwd = os.path.abspath(args.cwd) if args.cwd else os.getcwd()
 
-    # ---- 子代理定义：坏文件在连 MCP、建会话之前就停下，错误里带完整路径。
-    try:
-        agent_definitions = load_definitions(
-            agent_dir=_agent_dir(),
-            cwd=cwd,
-            known_tools=(
-                *ENCODING_TOOL_NAMES,
-                *NETWORK_TOOL_NAMES,
-                *LSP_TOOL_NAMES,
-                *VERIFY_TOOL_NAMES,
-                *FORMAT_TOOL_NAMES,
-                *TASK_TOOL_NAMES,
-            ),
-        )
-    except DefinitionError as exc:
-        raise CliError(str(exc)) from exc
-
     # ---- 配置：内置默认值 + 全局 + 项目 + --config + 环境变量，在这里一次定稿。
     # 配置写错在装配之前停下：一条写错的 base_url 不该等到第一次提问才变成 404。
     # --trust-project 既是本次运行的信任，也写入项目信任记录；写不进去时只在
@@ -1636,6 +1611,18 @@ async def run_cli(argv: Sequence[str]) -> int:
         # ---- 工具白名单（内建工具 + MCP 工具）。只校验名字，工具实例在
         # ``build_session`` 里按会话重建：``bash`` 的完整输出目录与计划 store 属于会话。
         mcp_names = set(mcp_runtime.tool_names()) if mcp_runtime is not None else set[str]()
+        # 子代理定义里的工具名要含本次运行接上的 MCP 工具，因此扫描排在 MCP 连接之后。
+        # 坏定义只产生诊断，不中止启动：无法解析的文件跳过，其余定义照常生效。
+        known_tools = (*BUILTIN_TOOL_NAMES, *sorted(mcp_names))
+        agent_scan = load_definitions(agent_dir=_agent_dir(), cwd=cwd, known_tools=known_tools)
+        # RPC 客户端的 stderr 属于进程诊断通道，协议里已经有 get_agents 的
+        # definitionDiagnostics；只有人在终端里直接跑 RPC 时才往 stderr 打提示。
+        if args.mode != "rpc" or sys.stderr.isatty():
+            for diagnostic in agent_scan.diagnostics:
+                print(
+                    f"[agents] {diagnostic.kind}: {diagnostic.message} ({diagnostic.path})",
+                    file=sys.stderr,
+                )
         if args.tools is not None:
             wanted = {name.strip() for name in args.tools.split(",") if name.strip()}
             known = set(BUILTIN_TOOL_NAMES) | mcp_names
@@ -1728,7 +1715,9 @@ async def run_cli(argv: Sequence[str]) -> int:
                 max_turns=args.max_turns,
                 append_prompt=append_prompt,
                 credentials=credentials,
-                subagents=agent_definitions,
+                subagents=agent_scan.specs,
+                known_tools=known_tools,
+                definition_diagnostics=agent_scan.diagnostics,
                 channels=channels,
                 observability=observability_settings,
                 span_exporter=span_exporter,

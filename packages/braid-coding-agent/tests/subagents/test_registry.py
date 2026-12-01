@@ -37,6 +37,7 @@ def test_create_and_finish_a_task() -> None:
     assert task.duration_ms == 15
     assert registry.running() == ()
     assert "auth/login.py" in task.result_text()
+    assert "子代理费用：$0.0000" in task.result_text()
     assert task.wire()["status"] == "completed"
 
 
@@ -181,3 +182,55 @@ def test_without_a_total_limit_only_the_background_cap_applies() -> None:
             cwd="/w",
         )
     assert len(registry.running()) == 5
+
+
+# ------------------------------------------------------------------ 句柄与清理
+
+
+async def test_handle_is_exposed_and_clear_finished_drops_records_and_handles() -> None:
+    registry = SubagentRegistry(max_background=2)
+    registry.create(
+        task_id="task-1", agent="general", prompt="一", background=True, depth=1, cwd="/w"
+    )
+    handle = asyncio.create_task(asyncio.sleep(10))
+    registry.attach("task-1", handle)
+    assert registry.handle("task-1") is handle
+
+    registry.finish("task-1", status="completed", summary="完成")
+    removed = registry.clear_finished()
+
+    assert removed == ("task-1",)
+    assert registry.get("task-1") is None
+    assert registry.handle("task-1") is None
+    handle.cancel()
+    await asyncio.gather(handle, return_exceptions=True)
+
+
+def test_clear_finished_keeps_running_tasks() -> None:
+    registry = SubagentRegistry(max_background=2)
+    done = registry.create(
+        task_id="done", agent="general", prompt="一", background=False, depth=1, cwd="/w"
+    )
+    running = registry.create(
+        task_id="running", agent="general", prompt="二", background=False, depth=1, cwd="/w"
+    )
+    registry.finish(done.id, status="cancelled")
+
+    assert registry.clear_finished() == ("done",)
+    assert registry.get("running") is running
+
+
+async def test_wait_all_ignores_detached_handles() -> None:
+    """``/background`` 的分离任务不属于任何回合的收尾，``wait_all`` 不能等它。"""
+    registry = SubagentRegistry(max_background=2)
+    registry.create(
+        task_id="detached", agent="general", prompt="一", background=True, depth=1, cwd="/w"
+    )
+    slow = asyncio.create_task(asyncio.sleep(10))
+    registry.attach("detached", slow, detached=True)
+
+    await asyncio.wait_for(registry.wait_all(), timeout=1.0)
+
+    assert not slow.done()
+    slow.cancel()
+    await asyncio.gather(slow, return_exceptions=True)

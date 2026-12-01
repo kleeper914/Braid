@@ -124,6 +124,7 @@ def test_specs_cover_every_command_the_repl_dispatches() -> None:
         "review",
         "agents",
         "tasks",
+        "background",
         "skills",
         "skill",
         "plugin",

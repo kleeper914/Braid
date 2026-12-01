@@ -67,8 +67,13 @@ from braid_coding_agent.questions import QuestionAnswer, QuestionHandler, Questi
 from braid_coding_agent.session import AgentSession, PlanStore, PromptBuilder, SessionManager
 from braid_coding_agent.session.plan_mode import PlanMode
 from braid_coding_agent.skills.loader import SkillsLoader, create_skill_tool
+from braid_coding_agent.subagents.definitions import DefinitionDiagnostic
 from braid_coding_agent.subagents.runtime import SpawnRequest, SubagentRuntime
-from braid_coding_agent.subagents.settings import SubagentSpec, clamp_permission_mode
+from braid_coding_agent.subagents.settings import (
+    SubagentSpec,
+    clamp_permission_mode,
+    resolve_tools,
+)
 from braid_coding_agent.tools import (
     PROMPT_GUIDELINES,
     PROMPT_SNIPPETS,
@@ -155,11 +160,15 @@ class AssemblyOptions:
     append_prompt: str
     credentials: Credentials
     subagents: Sequence[SubagentSpec]
+    #: 定义文件里允许出现的工具名（内建 + 本次运行接上的 MCP 工具）。
+    known_tools: tuple[str, ...]
     channels: Channels
     #: 进程级可观测性设置。每个会话在 build() 里用它造一份独立收集器。
     observability: ObservabilitySettings = field(default_factory=ObservabilitySettings)
     span_exporter: SpanExporter | None = None
     secret_values: tuple[str, ...] = ()
+    #: 定义扫描阶段被忽略或被跳过的内容，用来在启动提示与 ``/agents`` 里展示。
+    definition_diagnostics: tuple[DefinitionDiagnostic, ...] = ()
 
 
 class SessionAssembler:
@@ -179,6 +188,9 @@ class SessionAssembler:
             session_root=f"{options.agent_dir}/subagents",
             worktree_root=f"{options.agent_dir}/worktrees",
             parent_cwd=options.cwd,
+            agent_dir=options.agent_dir,
+            known_tools=options.known_tools,
+            definition_diagnostics=options.definition_diagnostics,
             clock=options.clock,
         )
 
@@ -210,7 +222,7 @@ class SessionAssembler:
         options = self.options
         session_cwd = child_cwd if child_cwd is not None else options.cwd
         owner = self.subagents.new_owner(depth=depth)
-        allowed = options.tools if spec is None else tuple(spec.tools)
+        allowed = options.tools if spec is None else resolve_tools(spec, options.tools)
         bound = channels if channels is not None else options.channels
 
         store = ToolOutputStore.for_session(target, keep=options.keep_tool_output)
@@ -284,7 +296,7 @@ class SessionAssembler:
             tools.append(create_verify_tool(verify_runner))
         # 主会话遵守工具白名单；子会话由嵌套深度决定是否还能派生。
         # 到达上限的会话连工具声明都没有，模型不会白试一次。
-        if depth < options.config.subagents.max_depth and (spec is not None or "task" in allowed):
+        if depth < options.config.subagents.max_depth and "task" in allowed:
             tools.append(self.subagents.make_task_tool(owner))
 
         # 子代理不装检查点：它的文件改动由独立会话与工作树隔离，撤销是父会话
@@ -303,6 +315,11 @@ class SessionAssembler:
         # 提示词只列真的创建出来的工具。白名单里的名字决定了顺序，
         # 但"配置了 lsp 却没有服务器"这类情况不该在提示词里留下一个空工具。
         created = [name for name in allowed if any(tool.name == name for tool in tools)]
+        custom_prompt = spec.system_prompt if spec is not None else None
+        if spec is not None and spec.skills:
+            custom_prompt = self._with_preloaded_skills(
+                custom_prompt or "", spec=spec, options=options
+            )
         builder = PromptBuilder(
             cwd=session_cwd,
             tools=tools,
@@ -314,7 +331,7 @@ class SessionAssembler:
             },
             context_files=options.context_files,
             skills=options.skills.prompt_skills() if spec is None else (),
-            custom_prompt=spec.system_prompt if spec is not None else None,
+            custom_prompt=custom_prompt,
             append_system_prompt=options.append_prompt,
             clock=options.clock,
         )
@@ -353,7 +370,11 @@ class SessionAssembler:
             prompt_builder=builder,
             clock=options.clock,
             # 子代理是有界的一次性任务，靠 max_turns 与 timeout 收口，不压缩。
-            compaction_settings=options.config.compaction if compaction and spec is None else None,
+            # 子代理同样可以压缩：它有自己的上下文窗口与用量账单，长任务撞到窗口时
+            # 应当按同一套阈值处理，而不是靠 maxTurns 或超时被动中断。
+            compaction_settings=(
+                options.config.compaction if compaction or spec is not None else None
+            ),
             # 扩展与 MCP 工具不继承：子代理的工具白名单是唯一的边界。
             extensions=options.extensions if spec is None else None,
             tool_outputs=store,
@@ -397,11 +418,15 @@ class SessionAssembler:
 
     def _spawn_child(self, request: SpawnRequest) -> AgentSession:
         """子代理运行时的装配入口：一份独立会话文件 + 一次同样的 build。"""
-        manager = SessionManager.create(
-            request.cwd,
-            request.session_dir,
-            parent_session=request.parent_session_file,
-            clock=self.options.clock,
+        manager = (
+            request.fork
+            if request.fork is not None
+            else SessionManager.create(
+                request.cwd,
+                request.session_dir,
+                parent_session=request.parent_session_file,
+                clock=self.options.clock,
+            )
         )
         return self.build(
             manager,
@@ -410,6 +435,19 @@ class SessionAssembler:
             depth=request.depth,
             parent_mode=request.permission_mode,
         )
+
+    @staticmethod
+    def _with_preloaded_skills(prompt: str, *, spec: SubagentSpec, options: AssemblyOptions) -> str:
+        """把定义里 ``skills`` 指定的正文装进系统提示词。找不到名字就地失败。"""
+        blocks: list[str] = []
+        for name in spec.skills:
+            document = options.skills.find(name)
+            if document is None:
+                raise ValueError(
+                    f"子代理 {spec.name} 预加载的技能 {name!r} 不存在（用 /skills 查看可用技能）"
+                )
+            blocks.append(f'<skill name="{document.name}">\n{document.body}\n</skill>')
+        return prompt + "\n\n" + "\n\n".join(blocks)
 
     def _model_for_spec(self, spec: SubagentSpec | None) -> Model:
         """子代理定义的模型；没定义时用主会话的模型。"""

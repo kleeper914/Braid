@@ -152,6 +152,11 @@ from braid_coding_agent.statusline import (
     parse_status_fields,
     render_status_line,
 )
+from braid_coding_agent.subagents.definitions import (
+    agent_template,
+    is_valid_agent_name,
+)
+from braid_coding_agent.subagents.registry import SubagentTask
 from braid_coding_agent.subagents.runtime import SubagentRuntime
 
 from .lifecycle import TerminationHandler, exit_code_for, exit_process, shutdown_session
@@ -850,7 +855,9 @@ class Repl:
             case "agents":
                 await self._cmd_agents(command.args)
             case "tasks":
-                self._cmd_tasks()
+                await self._cmd_tasks(command.args)
+            case "background":
+                await self._cmd_background(command.args)
             case "skills":
                 self._cmd_skills(command.args)
             case "skill":
@@ -1049,10 +1056,25 @@ class Repl:
             return []
         lines: list[str] = []
         for spec in runtime.specs():
-            tools = ", ".join(spec.tools)
-            label = f"{spec.name} · {tools} · {spec.permission_mode}"
+            tools = "继承父会话" if spec.tools is None else (", ".join(spec.tools) or "无工具")
+            label = f"{spec.name} · {tools} · {spec.permission_mode or 'inherit'}"
             model = f" · 模型 {spec.model}" if spec.model is not None else ""
             lines.append(f"  {label}{model}\n    {spec.description}\n    来源 {spec.source}")
+            extras: list[str] = []
+            if spec.disallowed_tools:
+                extras.append("排除 " + ", ".join(spec.disallowed_tools))
+            if spec.skills:
+                extras.append("预加载技能 " + ", ".join(spec.skills))
+            if spec.memory != "none":
+                extras.append(f"记忆 {spec.memory}（接口）")
+            if spec.mcp_servers:
+                extras.append("MCP " + ", ".join(spec.mcp_servers) + "（接口）")
+            if spec.isolation != "inherit":
+                extras.append(f"隔离 {spec.isolation}")
+            if spec.hooks:
+                extras.append(f"Hooks {len(spec.hooks)} 个（接口）")
+            extras.append(f"轮次上限 {spec.max_turns}")
+            lines.append("    " + " · ".join(extras))
         return lines
 
     def _task_lines(self) -> list[str]:
@@ -1068,11 +1090,15 @@ class Repl:
                 lines.append(f"    子会话：{task.session_file}")
         return lines
 
-    def _cmd_tasks(self) -> None:
-        """后台任务清单。没有运行时或没有任务时都要说清原因。"""
+    async def _cmd_tasks(self, args: str = "") -> None:
+        """任务清单与任务管理：查看、取消、追加消息、清理已结束记录。"""
         runtime = self._subagents
         if runtime is None:
             self._renderer.notice("本次运行没有装配子代理运行时，/tasks 不可用")
+            return
+        text = args.strip()
+        if text and text != "list":
+            await self._task_action(runtime, text)
             return
         lines = self._task_lines()
         settings = runtime.settings
@@ -1086,9 +1112,46 @@ class Repl:
             return
         for line in lines:
             self._renderer.write_line(line)
+        self._renderer.notice(
+            "用 /tasks show <任务号> 看完整结果，cancel 取消，send 追加消息，clear 清理已结束记录"
+        )
+
+    async def _task_action(self, runtime: SubagentRuntime, text: str) -> None:
+        """``/tasks`` 的子命令。任务号本身等于 ``show``。"""
+        command, _, rest = text.partition(" ")
+        rest = rest.strip()
+        if command == "show" or (command not in ("cancel", "send", "clear") and not rest):
+            task = runtime.registry.get(command if command != "show" else rest)
+            if task is None:
+                self._renderer.error(f"没有任务 {rest or command}；用 /tasks 查看任务号")
+                return
+            self._renderer.section(f"子代理任务 {task.id}")
+            for line in task.result_text().splitlines():
+                self._renderer.write_line(line)
+            return
+        if command == "cancel":
+            self._renderer.notice(runtime.cancel(rest))
+            return
+        if command == "send":
+            task_id, _, message = rest.partition(" ")
+            if not task_id or not message.strip():
+                self._renderer.error("用法：/tasks send <任务号> <消息>")
+                return
+            self._renderer.notice(await runtime.send(task_id, message.strip()))
+            return
+        if command == "clear":
+            removed = runtime.clear_finished()
+            if removed:
+                self._renderer.notice(f"已清理 {len(removed)} 条已结束的任务：{', '.join(removed)}")
+            else:
+                self._renderer.notice("没有可清理的已结束任务")
+            return
+        self._renderer.error(
+            "用法：/tasks [list|show <任务号>|cancel <任务号>|send <任务号> <消息>|clear]"
+        )
 
     async def _cmd_agents(self, args: str) -> None:
-        """``/agents`` 看定义与任务；给任务号看完整结果；``switch`` 切换到子会话。"""
+        """``/agents`` 看定义与任务；支持重载、创建与切换到子会话。"""
         runtime = self._subagents
         if runtime is None:
             self._renderer.notice("本次运行没有装配子代理运行时，/agents 不可用")
@@ -1097,7 +1160,23 @@ class Repl:
         if text.startswith("switch "):
             await self._switch_to_child(text[len("switch ") :].strip())
             return
-        if text:
+        if text.startswith("create "):
+            self._create_agent_definition(text[len("create ") :].strip())
+            return
+        if text == "reload":
+            try:
+                scan = runtime.reload()
+            except RuntimeError as exc:
+                self._renderer.error(str(exc))
+                return
+            self._renderer.notice(
+                f"已重新扫描子代理定义，共 {len(scan.specs)} 个；运行中的任务不受影响"
+            )
+            self._show_definition_list(runtime)
+            return
+        if text.startswith("show "):
+            text = text[len("show ") :].strip()
+        if text and text not in ("list", "reload"):
             task = runtime.registry.get(text)
             if task is None:
                 self._renderer.error(f"没有任务 {text}；用 /tasks 查看任务号")
@@ -1107,9 +1186,17 @@ class Repl:
                 self._renderer.write_line(line)
             return
 
+        self._show_definition_list(runtime)
+
+    def _show_definition_list(self, runtime: SubagentRuntime) -> None:
         self._renderer.section("可用子代理")
         for line in self._definition_lines():
             self._renderer.write_line(line)
+        issues = runtime.definition_diagnostics
+        if issues:
+            self._renderer.section("定义问题")
+            for issue in issues:
+                self._renderer.notice(f"{issue.path}: {issue.message}")
         settings = runtime.settings
         self._renderer.notice(
             f"嵌套上限 {settings.max_depth} 层 · 并发上限 {settings.max_concurrent}"
@@ -1118,11 +1205,66 @@ class Repl:
         tasks = self._task_lines()
         self._renderer.section("任务")
         if not tasks:
-            self._renderer.notice("还没有派生过子代理；模型用 task 工具派生，/tasks 查状态")
+            self._renderer.notice(
+                "还没有派生过子代理；模型用 task 工具派生，/tasks 查状态，/background 分离整个会话"
+            )
             return
         for line in tasks:
             self._renderer.write_line(line)
-        self._renderer.notice("用 /agents <任务号> 看完整结果；/agents switch <会话文件> 切换过去")
+        self._renderer.notice(
+            "用 /agents <任务号> 看完整结果；/agents switch <会话文件> 切换过去；"
+            "/agents create <名字> 生成项目级定义"
+        )
+
+    def _create_agent_definition(self, name: str) -> None:
+        """在项目的 ``.braid/agents/`` 下生成一份 YAML 定义模板，不覆盖已有文件。"""
+        if not is_valid_agent_name(name):
+            self._renderer.error("名字只能用小写字母、数字、下划线与连字符，且以字母开头")
+            return
+        from braid_coding_agent.config import PROJECT_CONFIG_DIR
+
+        directory = Path(self._session.session.get_cwd()) / PROJECT_CONFIG_DIR / "agents"
+        path = directory / f"{name}.md"
+        if path.exists():
+            self._renderer.error(f"{path} 已经存在；直接编辑它，或换一个名字")
+            return
+        directory.mkdir(parents=True, exist_ok=True)
+        path.write_text(agent_template(name), encoding="utf-8")
+        self._renderer.notice(f"已创建子代理定义 {path}")
+        self._renderer.notice("编辑 frontmatter 与正文后执行 /agents reload，之后模型就能派生它")
+
+    async def _cmd_background(self, args: str) -> None:
+        """``/background``：把当前会话克隆成一份后台 Agent 继续干活。"""
+        runtime = self._subagents
+        if runtime is None:
+            self._renderer.notice("本次运行没有装配子代理运行时，/background 不可用")
+            return
+        prompt = args.strip()
+        if not prompt:
+            self._renderer.error(
+                "用法：/background <任务描述>；会把当前会话的完整转录克隆到后台继续执行"
+            )
+            return
+
+        async def notify(task: SubagentTask) -> None:
+            if self._session.is_disposed:
+                return
+            await self._session.follow_up(
+                f"[后台会话结果 · {task.id}]\n{task.result_text()}\n请把结果汇总给用户。"
+            )
+
+        try:
+            task = await runtime.start_detached(session=self._session, prompt=prompt, notify=notify)
+        except (RuntimeError, ValueError) as exc:
+            self._renderer.error(str(exc))
+            return
+        self._renderer.notice(
+            f"后台会话 {task.id} 已启动，子会话文件 {task.session_file or '准备中'}"
+        )
+        self._renderer.notice(
+            "它拥有当前转录的副本，与当前会话共享工作目录；完成时结果会作为排队消息注入，"
+            "下次提问后模型能读到。用 /tasks 查看状态"
+        )
 
     async def _switch_to_child(self, raw: str) -> None:
         """把当前会话换成子代理的会话文件，便于直接读它的完整转录。"""

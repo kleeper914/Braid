@@ -17,8 +17,9 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 from braid_agent.tools import AgentTool, AgentToolResult, ToolUpdateSink
 from braid_agent.types import ToolExecutionStartEvent
@@ -32,12 +33,18 @@ from braid_coding_agent.session.agent_session import (
     AgentSession,
     SessionEvent,
 )
+from braid_coding_agent.session.manager import SessionManager
 from braid_coding_agent.subagents.contract import (
     TASK_DESCRIPTION,
     TASK_PARAMETERS,
     TASK_TOOL_NAME,
 )
-from braid_coding_agent.subagents.definitions import definition_by_name
+from braid_coding_agent.subagents.definitions import (
+    DefinitionDiagnostic,
+    DefinitionScan,
+    definition_by_name,
+    load_definitions,
+)
 from braid_coding_agent.subagents.registry import (
     SubagentLimitError,
     SubagentRegistry,
@@ -71,6 +78,8 @@ class SpawnRequest:
     session_dir: str
     parent_session_file: str | None
     permission_mode: PermissionMode | None = None
+    #: 后台会话分离时传入已经克隆好的会话树；``None`` 表示新建一份空会话。
+    fork: SessionManager | None = None
 
 
 type SpawnFactory = Callable[[SpawnRequest], AgentSession]
@@ -122,6 +131,9 @@ class SubagentRuntime:
         worktree_root: str,
         parent_cwd: str,
         session_root: str | None = None,
+        agent_dir: str | None = None,
+        known_tools: Sequence[str] = (),
+        definition_diagnostics: Sequence[DefinitionDiagnostic] = (),
         clock: Clock | None = None,
     ) -> None:
         self._settings = settings
@@ -135,11 +147,16 @@ class SubagentRuntime:
             else os.path.join(os.path.dirname(self._worktree_root), "subagents")
         )
         self._clock: Clock = clock if clock is not None else SystemClock()
+        self._agent_dir = None if agent_dir is None else os.path.abspath(agent_dir)
+        self._known_tools = tuple(known_tools)
+        self._diagnostics = tuple(definition_diagnostics)
         self._registry = SubagentRegistry(
             max_background=settings.max_background,
             max_concurrent=settings.max_concurrent,
         )
         self._notified: set[str] = set()
+        #: 运行中的子会话。``/tasks send`` 通过这些引用把消息投给子代理。
+        self._children: dict[str, AgentSession] = {}
 
     # ---------------------------------------------------------------- 只读
 
@@ -160,11 +177,71 @@ class SubagentRuntime:
     def agents_wire(self) -> list[dict[str, JsonValue]]:
         return [spec.wire() for spec in self._specs]
 
+    @property
+    def definition_diagnostics(self) -> tuple[DefinitionDiagnostic, ...]:
+        return self._diagnostics
+
+    def diagnostics_wire(self) -> list[dict[str, JsonValue]]:
+        return [issue.wire() for issue in self._diagnostics]
+
     def settings_wire(self) -> dict[str, JsonValue]:
         return self._settings.wire()
 
     def tasks_wire(self) -> list[dict[str, JsonValue]]:
         return [task.wire() for task in self._registry.tasks()]
+
+    def reload(self) -> DefinitionScan:
+        """重新扫描定义目录。运行中的任务不受影响，后续派生使用新定义。"""
+        if self._agent_dir is None:
+            raise RuntimeError("这次运行没有记录配置目录，无法重新扫描子代理定义")
+        scan = load_definitions(
+            agent_dir=Path(self._agent_dir),
+            cwd=self._parent_cwd,
+            known_tools=self._known_tools,
+        )
+        self._specs = scan.specs
+        self._diagnostics = scan.diagnostics
+        return scan
+
+    async def send(self, task_id: str, text: str) -> str:
+        """给运行中的子代理追加一条消息。父代理与子代理之间的唯一通信入口。"""
+        task = self._registry.get(task_id)
+        if task is None:
+            return f"没有任务 {task_id}"
+        if task.status != "running":
+            return f"任务 {task_id} 状态是 {task.status}，不能再发送消息"
+        child = self._children.get(task_id)
+        if child is None:
+            return f"任务 {task_id} 没有可写的子会话（同步任务只能在当前回合内完成）"
+        if not text.strip():
+            return "消息不能为空"
+        await child.follow_up(text)
+        return f"消息已排队给任务 {task_id}，子代理下一次停下时会读到"
+
+    def cancel(self, task_id: str) -> str:
+        """取消一个运行中的后台任务；同步任务没有独立句柄，不能从这里停。"""
+        task = self._registry.get(task_id)
+        if task is None:
+            return f"没有任务 {task_id}"
+        if task.status != "running":
+            return f"任务 {task_id} 状态是 {task.status}，不需要取消"
+        handle = self._registry.handle(task_id)
+        if handle is None:
+            return f"任务 {task_id} 是同步任务，取消请直接中断当前回合"
+        handle.cancel()
+        self._registry.finish(
+            task_id,
+            status="cancelled",
+            error="用户通过 /tasks cancel 取消",
+            finished_ms=self._clock.monotonic_ms(),
+        )
+        return f"已取消任务 {task_id}"
+
+    def clear_finished(self) -> tuple[str, ...]:
+        removed = self._registry.clear_finished()
+        for task_id in removed:
+            self._notified.discard(task_id)
+        return removed
 
     # ------------------------------------------------------------ 装配接线
 
@@ -191,7 +268,7 @@ class SubagentRuntime:
 
     def make_task_tool(self, owner: SubagentOwner) -> AgentTool:
         """造 ``task`` 工具。``owner`` 是持有它的那一个会话，不是全局当前会话。"""
-        names = ", ".join(spec.name for spec in self._specs)
+        names = "; ".join(f"{spec.name}: {spec.description}" for spec in self._specs)
         description = TASK_DESCRIPTION.format(agents=names)
 
         async def execute(
@@ -270,27 +347,33 @@ class SubagentRuntime:
             return _error_result(f"无法登记子代理任务：{type(exc).__name__}: {exc}")
 
         if background:
-            try:
-                handle = await create_worktree(
-                    cwd=self._parent_cwd, root=self._worktree_root, task_id=task.id
-                )
-            except (GitError, GitWorkspaceError, OSError) as exc:
-                message = f"{type(exc).__name__}: {exc}"
-                self._registry.finish(
-                    task.id,
-                    status="failed",
-                    error=message,
-                    finished_ms=self._clock.monotonic_ms(),
-                )
-                return _error_result(
-                    f"后台子代理 {task.id} 启动失败：{message}。"
-                    "后台任务要求当前目录是至少有一次提交的 Git 仓库；"
-                    "可以改用同步任务或在别处初始化仓库。",
-                    details=task.wire(),
-                )
-            task.cwd = handle.path
-            task.worktree = handle.path
-            task.branch = handle.branch
+            handle: WorktreeHandle | None = None
+            if spec.isolation == "none":
+                task.cwd = self._parent_cwd
+                location = f"共享工作目录 {self._parent_cwd}"
+            else:
+                try:
+                    handle = await create_worktree(
+                        cwd=self._parent_cwd, root=self._worktree_root, task_id=task.id
+                    )
+                except (GitError, GitWorkspaceError, OSError) as exc:
+                    message = f"{type(exc).__name__}: {exc}"
+                    self._registry.finish(
+                        task.id,
+                        status="failed",
+                        error=message,
+                        finished_ms=self._clock.monotonic_ms(),
+                    )
+                    return _error_result(
+                        f"后台子代理 {task.id} 启动失败：{message}。"
+                        "后台任务要求当前目录是至少有一次提交的 Git 仓库；"
+                        "可以改用同步任务、把 isolation 设为 none，或在别处初始化仓库。",
+                        details=task.wire(),
+                    )
+                task.cwd = handle.path
+                task.worktree = handle.path
+                task.branch = handle.branch
+                location = f"工作树 {handle.path}"
             runner = asyncio.create_task(
                 self._background(task, spec, prompt, handle, parent_file, parent_mode)
             )
@@ -299,7 +382,7 @@ class SubagentRuntime:
                 content=[
                     TextContent(
                         text=(
-                            f"后台子代理 {task.id}（{agent}）已启动，工作树 {handle.path}。"
+                            f"后台子代理 {task.id}（{agent}）已启动，{location}。"
                             "结果会在本次运行结束时以一条通知回到主会话；"
                             "用 /tasks 查看状态，/agents 查看定义。"
                         )
@@ -313,12 +396,85 @@ class SubagentRuntime:
             return _error_result(task.result_text(), details=task.wire())
         return AgentToolResult(content=[TextContent(text=task.result_text())], details=task.wire())
 
+    async def start_detached(
+        self,
+        *,
+        session: AgentSession,
+        prompt: str,
+        spec_name: str = "background",
+        notify: Callable[[SubagentTask], Awaitable[None]] | None = None,
+    ) -> SubagentTask:
+        """把当前会话克隆成一份后台 Agent，并立刻返回任务记录。
+
+        克隆发生在会话管理层：新会话文件包含当前活动分支的全部条目，头里的
+        ``parentSession`` 指回原文件。子代理看到的是同一段对话，后续写入只落在新文件。
+        工作目录与父会话共享；后台任务的交付物是摘要与子会话文件。
+
+        ``notify`` 在任务收尾后调用一次，用来把结果送回原会话。分离任务的句柄不参与
+        ``wait_all``：它不属于任何一次回合的收尾，父会话结束一回合时不该等它。
+        """
+        spec = self.lookup(spec_name)
+        if spec is None:
+            raise ValueError(f"没有名为 {spec_name!r} 的子代理定义")
+        if not prompt.strip():
+            raise ValueError("后台会话需要一个非空任务")
+        clone = session.session.clone()
+        parent_file = session.session.get_session_file()
+        parent_engine = session.permission_engine
+        parent_mode = parent_engine.settings.mode if parent_engine is not None else None
+        task = self._registry.create(
+            agent=spec.name,
+            prompt=prompt,
+            background=True,
+            depth=1,
+            cwd=self._parent_cwd,
+            started_ms=self._clock.monotonic_ms(),
+        )
+        runner = asyncio.create_task(
+            self._run_detached(
+                task,
+                spec,
+                prompt,
+                clone,
+                parent_file,
+                parent_mode,
+                notify,
+            )
+        )
+        self._registry.attach(task.id, runner, detached=True)
+        return task
+
+    async def _run_detached(
+        self,
+        task: SubagentTask,
+        spec: SubagentSpec,
+        prompt: str,
+        clone: SessionManager,
+        parent_file: str | None,
+        parent_mode: PermissionMode | None,
+        notify: Callable[[SubagentTask], Awaitable[None]] | None,
+    ) -> None:
+        await self._execute_task(
+            task,
+            spec,
+            prompt,
+            None,
+            None,
+            parent_file,
+            parent_mode,
+            fork=clone,
+        )
+        # 结果已经直接交给原会话，``agent_end`` 汇合时不能再注入一次。
+        self._notified.add(task.id)
+        if notify is not None:
+            await notify(task)
+
     async def _background(
         self,
         task: SubagentTask,
         spec: SubagentSpec,
         prompt: str,
-        handle: WorktreeHandle,
+        handle: WorktreeHandle | None,
         parent_file: str | None,
         parent_mode: PermissionMode | None,
     ) -> None:
@@ -333,6 +489,8 @@ class SubagentRuntime:
         handle: WorktreeHandle | None,
         parent_file: str | None,
         parent_mode: PermissionMode | None,
+        *,
+        fork: SessionManager | None = None,
     ) -> None:
         """跑一个子代理并把结果写进登记记录。异常一律变成 failed 状态。"""
         child: AgentSession | None = None
@@ -349,9 +507,11 @@ class SubagentRuntime:
                     session_dir=os.path.join(self._session_root, task.id),
                     parent_session_file=parent_file,
                     permission_mode=parent_mode,
+                    fork=fork,
                 )
             )
             task.session_file = child.session.get_session_file()
+            self._children[task.id] = child
             unsubscribe = child.subscribe(lambda event: _collect_paths(event, paths))
             if signal is not None:
                 watcher = asyncio.create_task(self._watch_cancel(child, signal))
@@ -373,16 +533,20 @@ class SubagentRuntime:
                 files=files,
                 diff=diff,
                 usage=usage,
+                cost_usd=child.usage.cost.total,
                 finished_ms=self._clock.monotonic_ms(),
             )
         except asyncio.CancelledError:
-            self._registry.finish(
-                task.id,
-                status="cancelled",
-                error="父会话收尾，子代理被取消",
-                summary=_final_text(child),
-                finished_ms=self._clock.monotonic_ms(),
-            )
+            if task.status == "running":
+                self._registry.finish(
+                    task.id,
+                    status="cancelled",
+                    error="父会话收尾，子代理被取消",
+                    summary=_final_text(child),
+                    finished_ms=self._clock.monotonic_ms(),
+                )
+            else:
+                task.summary = _final_text(child) or task.summary
             raise
         except Exception as exc:
             self._registry.finish(
@@ -393,6 +557,7 @@ class SubagentRuntime:
                 finished_ms=self._clock.monotonic_ms(),
             )
         finally:
+            self._children.pop(task.id, None)
             if unsubscribe is not None:
                 unsubscribe()
             if watcher is not None:

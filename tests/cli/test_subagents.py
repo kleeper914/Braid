@@ -253,6 +253,18 @@ def test_max_depth_two_gives_the_child_a_task_tool() -> None:
         root = Path(tmp)
         project, home, sessions = root / "project", root / "home", root / "sessions"
         write(project / "notes.txt", "第一行\n")
+        # 白名单是唯一的边界：要嵌套派生，就必须显式把 task 放进子代理的工具集合。
+        write(
+            project / ".braid" / "agents" / "explore.md",
+            """---
+name: explore
+description: 允许继续派生的只读探索代理
+tools: [read, grep, find, ls, task]
+permissionMode: read-only
+---
+你是只读探索子代理，可以继续把独立的小任务派给别的子代理。
+""",
+        )
         config = write(root / "agents.toml", "[agents]\nmax_depth = 2\n")
         result = run_cli(*base_args(project, sessions, TASK), "--config", str(config), home=home)
         assert result.returncode == 0, result.stderr
@@ -310,7 +322,9 @@ def test_agents_and_tasks_commands_show_definitions_and_running_state() -> None:
             str(sessions),
             "--no-context-files",
             "--no-checkpoint",
-            stdin="请查一下项目\n/agents\n/tasks\n/help\n/quit\n",
+            stdin=(
+                "请查一下项目\n/agents\n/tasks\n/tasks show task-1\n/tasks clear\n/tasks\n/quit\n"
+            ),
             home=home,
             cwd=ROOT,
         )
@@ -320,7 +334,8 @@ def test_agents_and_tasks_commands_show_definitions_and_running_state() -> None:
         assert "只读探索" in out
         assert "task-1" in out
         assert "工作树" in out or "worktree" in out
-        assert "/agents" in out and "/tasks" in out
+        assert "已清理 1 条已结束的任务" in out
+        assert "还没有派生过子代理" in out
 
 
 def test_custom_definition_is_listed_and_overrides_a_builtin() -> None:
@@ -423,9 +438,14 @@ def test_rpc_get_agents_reports_definitions_settings_and_tasks(
             assert first["success"] is True
             data = first["data"]
             assert data["available"] is True
-            assert [item["name"] for item in data["agents"]] == ["explore", "general"]
+            assert [item["name"] for item in data["agents"]] == [
+                "explore",
+                "general",
+                "background",
+            ]
             assert data["settings"]["maxDepth"] == 1
             assert data["tasks"] == []
+            assert data["definitionDiagnostics"] == []
 
             rpc.send({"id": "p", "type": "prompt", "message": "请查一下 notes.txt"})
             rpc.read_until(lambda record: record.get("type") == "agent_settled")
@@ -448,3 +468,226 @@ def test_default_tool_set_has_sixteen_tools_including_task() -> None:
     assert BUILTIN_TOOL_NAMES[-1] == "task"
     assert len(BUILTIN_TOOL_NAMES) == 16
     assert {"lsp", "verify", "format"} <= set(BUILTIN_TOOL_NAMES)
+
+
+# ------------------------------------------------------------ YAML 定义与字段
+
+
+def delegation_script(root: Path, agent: str) -> Path:
+    """一次最小派生：父代理调用 task，子代理回答，父代理收尾。"""
+    return write(
+        root / "script.json",
+        json.dumps(
+            {
+                "provider": {"seed": 0, "chunk_size": [4, 4]},
+                "script": [
+                    {
+                        "tool_calls": [
+                            {
+                                "id": "call_task",
+                                "name": "task",
+                                "arguments": {"agent": agent, "prompt": "读一下项目"},
+                            }
+                        ],
+                        "stop_reason": "toolUse",
+                    },
+                    {"text": "子代理完成。"},
+                    {"text": "父代理收尾。"},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+    )
+
+
+def child_tools(home: Path) -> list[str]:
+    child = session_files(home / "agent" / "subagents" / "task-1")[0]
+    first = json.loads(child.read_text(encoding="utf-8").splitlines()[1])
+    return [item["name"] for item in first["message"].get("toolsAdded", [])]
+
+
+def test_yaml_definition_inherits_tools_and_honours_disallowed() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        project, home, sessions = root / "project", root / "home", root / "sessions"
+        write(project / "notes.txt", "第一行\n")
+        write(
+            project / ".braid" / "agents" / "worker.md",
+            """---
+name: worker
+description: 能读写文件但不能运行命令
+disallowedTools: [bash]
+permissionMode: inherit
+---
+你是项目助手，读完文件后给出结论。
+""",
+        )
+        script = delegation_script(root, "worker")
+
+        result = run_cli(*base_args(project, sessions, script), home=home)
+
+        assert result.returncode == 0, result.stderr
+        declared = child_tools(home)
+        # tools 缺省时继承父会话，disallowedTools 再从中扣除。
+        assert "read" in declared and "write" in declared
+        assert "bash" not in declared
+        assert "task" not in declared  # 深度 1 不再派生
+
+
+def test_empty_tools_whitelist_removes_every_tool() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        project, home, sessions = root / "project", root / "home", root / "sessions"
+        write(project / "notes.txt", "第一行\n")
+        write(
+            project / ".braid" / "agents" / "worker.md",
+            """---
+name: worker
+description: 没有工具，只能靠已有上下文回答
+tools: []
+---
+你没有任何工具，只能根据提示词回答。
+""",
+        )
+        script = delegation_script(root, "worker")
+
+        result = run_cli(*base_args(project, sessions, script), home=home)
+
+        assert result.returncode == 0, result.stderr
+        assert child_tools(home) == []
+
+
+def test_unknown_tool_name_is_dropped_and_the_run_continues() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        project, home, sessions = root / "project", root / "home", root / "sessions"
+        write(project / "notes.txt", "第一行\n")
+        write(
+            project / ".braid" / "agents" / "worker.md",
+            """---
+name: worker
+description: 写了一个不存在的工具
+tools: [teleport]
+---
+你只读文件。
+""",
+        )
+        script = delegation_script(root, "worker")
+
+        result = run_cli(*base_args(project, sessions, script), home=home)
+
+        assert result.returncode == 0, result.stderr
+        assert "teleport" in result.stderr
+        assert "worker.md" in result.stderr
+        assert child_tools(home) == []
+
+
+def test_broken_definition_does_not_block_repl_startup() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        project, home = root / "project", root / "home"
+        write(
+            project / ".braid" / "agents" / "broken.md",
+            "---\nname: [\n---\n坏掉的 YAML。\n",
+        )
+        write(
+            project / ".braid" / "agents" / "colorful.md",
+            """---
+name: colorful
+description: 带未知字段的定义
+color: blue
+tools: [read]
+---
+你只读文件。
+""",
+        )
+
+        result = run_cli(
+            "--repl",
+            "--model",
+            "faux/faux-1",
+            "--script",
+            str(SCRIPTS / "hello.json"),
+            "--cwd",
+            str(project),
+            "--no-session",
+            "--no-context-files",
+            "--no-checkpoint",
+            stdin="/agents\n/quit\n",
+            home=home,
+            cwd=ROOT,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert "colorful" in result.stdout
+        assert "定义问题" in result.stdout
+        assert "broken.md" in result.stderr
+        assert "color" in result.stderr
+
+
+def test_skills_field_preloads_the_skill_body_into_the_system_prompt() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        project, home, sessions = root / "project", root / "home", root / "sessions"
+        write(project / "notes.txt", "第一行\n")
+        write(
+            home / "agent" / "skills" / "review-style" / "SKILL.md",
+            """---
+name: review-style
+description: 审查时的输出格式
+---
+审查结论先用一句话给出，再列出关键文件。
+""",
+        )
+        write(
+            project / ".braid" / "agents" / "worker.md",
+            """---
+name: worker
+description: 带预加载技能的项目助手
+tools: [read]
+skills: [review-style]
+---
+你是审查助手。
+""",
+        )
+        script = delegation_script(root, "worker")
+
+        result = run_cli(*base_args(project, sessions, script), home=home)
+
+        assert result.returncode == 0, result.stderr
+        child = session_files(home / "agent" / "subagents" / "task-1")[0]
+        transcript = child.read_text(encoding="utf-8")
+        assert "review-style" in transcript
+        assert "审查结论先用一句话给出" in transcript
+
+
+def test_agents_create_writes_a_yaml_template_and_reload_finds_it() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        project, home = root / "project", root / "home"
+        project.mkdir()
+        result = run_cli(
+            "--repl",
+            "--model",
+            "faux/faux-1",
+            "--script",
+            str(SCRIPTS / "hello.json"),
+            "--cwd",
+            str(project),
+            "--no-session",
+            "--no-context-files",
+            "--no-checkpoint",
+            stdin="/agents create reviewer\n/agents reload\n/agents\n/quit\n",
+            home=home,
+            cwd=ROOT,
+        )
+
+        assert result.returncode == 0, result.stderr
+        path = project / ".braid" / "agents" / "reviewer.md"
+        assert path.is_file()
+        text = path.read_text(encoding="utf-8")
+        assert "name: reviewer" in text
+        assert "disallowedTools" in text
+        assert "isolation" in text
+        assert "已创建子代理定义" in result.stdout
+        assert "reviewer" in result.stdout.split("已重新扫描")[-1]

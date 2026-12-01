@@ -87,6 +87,11 @@ from braid_coding_agent.statusline import (
     STATUS_FIELDS,
     parse_status_fields,
 )
+from braid_coding_agent.subagents.definitions import (
+    agent_template,
+    is_valid_agent_name,
+)
+from braid_coding_agent.subagents.registry import SubagentTask
 from braid_coding_agent.subagents.runtime import SubagentRuntime
 
 from .lifecycle import TerminationHandler, shutdown_session
@@ -151,6 +156,9 @@ _HELP_MARKDOWN = r"""\
 | `/context` | 上下文明细：系统提示词、工具、MCP、技能、子代理、对话与压缩摘要 |
 | `/statusline [字段,...\|reset]` | 查看或修改底部状态栏字段；不带参数列出全部可选字段 |
 | `/permission [子命令]` | 查看或管理权限模式、规则与项目信任 |
+| `/agents [list\|reload\|create\|show\|switch]` | 查看、创建、重载子代理定义，或切换到子会话 |
+| `/tasks [list\|show\|cancel\|send\|clear]` | 查看与管理子代理任务 |
+| `/background <任务描述>` | 把当前会话分离成后台 Agent，继续完成一项独立任务 |
 | `/skills [关键词]` | 列出可用技能、来源与调用方式 |
 | `/skill <名字>` | 只加载技能正文，不立即执行 |
 | `/<技能名> [参数]` | 直接调用技能：正文进上下文并立刻开始一轮 |
@@ -1293,6 +1301,12 @@ class Tui:
             self._run_statusline_command(command.args)
         elif name == "permission":
             self._run_permission_command(command.args)
+        elif name == "agents":
+            await self._show_agents(command.args)
+        elif name == "tasks":
+            await self._show_tasks(command.args)
+        elif name == "background":
+            await self._run_background(command.args)
         elif name == "clear":
             await self._clear_session()
         elif name == "rewind":
@@ -1494,6 +1508,187 @@ class Tui:
         if self._mcp is None:
             return ()
         return tuple(status.name for status in self._mcp.statuses())
+
+    # -------------------------------------------------------- 子代理命令
+
+    async def _show_agents(self, args: str) -> None:
+        runtime = self._subagents
+        if runtime is None:
+            self._model.on_notice("本次运行没有装配子代理运行时，/agents 不可用", role="warn")
+            return
+        text = args.strip()
+        if text == "reload":
+            try:
+                scan = runtime.reload()
+            except RuntimeError as exc:
+                self._model.on_notice(str(exc), role="err")
+                return
+            self._model.on_notice(f"已重新扫描子代理定义，共 {len(scan.specs)} 个")
+        elif text.startswith("create "):
+            self._create_agent_definition(text[len("create ") :].strip())
+            return
+        elif text.startswith("switch "):
+            await self._resume_path(os.path.expanduser(text[len("switch ") :].strip()))
+            return
+        elif text.startswith("show "):
+            text = text[len("show ") :].strip()
+        elif text and text != "list":
+            task = runtime.registry.get(text)
+            if task is None:
+                self._model.on_notice(f"没有任务 {text}；用 /tasks 查看任务号", role="err")
+                return
+            self._model.on_notice(task.result_text())
+            return
+        self._model.on_markdown(self._agents_markdown(runtime))
+        if runtime.definition_diagnostics:
+            self._model.on_markdown(self._diagnostics_markdown(runtime))
+        tasks = runtime.registry.tasks()
+        if tasks:
+            self._model.on_markdown(self._tasks_markdown(runtime))
+        else:
+            self._model.on_notice(
+                "还没有派生过子代理；模型用 task 工具派生，/background 分离整个会话"
+            )
+
+    def _agents_markdown(self, runtime: SubagentRuntime) -> str:
+        lines = ["| 子代理 | 工具 | 权限 | 说明 |", "|---|---|---|---|"]
+        for spec in runtime.specs():
+            tools = "继承父会话" if spec.tools is None else (", ".join(spec.tools) or "无")
+            extras: list[str] = [tools]
+            if spec.disallowed_tools:
+                extras.append("排除 " + ", ".join(spec.disallowed_tools))
+            if spec.skills:
+                extras.append("技能 " + ", ".join(spec.skills))
+            if spec.isolation != "inherit":
+                extras.append(f"隔离 {spec.isolation}")
+            description = spec.description.replace("|", "\\|")
+            lines.append(
+                f"| `{spec.name}` | {' · '.join(extras)} | "
+                f"{spec.permission_mode or 'inherit'} | {description} |"
+            )
+        return "\n".join(lines)
+
+    def _diagnostics_markdown(self, runtime: SubagentRuntime) -> str:
+        lines = ["| 定义问题 | 说明 |", "|---|---|"]
+        for issue in runtime.definition_diagnostics:
+            kind = "跳过" if issue.kind == "skipped" else "忽略"
+            message = issue.message.replace("|", "\\|")
+            lines.append(f"| `{issue.path}`（{kind}） | {message} |")
+        return "\n".join(lines)
+
+    def _tasks_markdown(self, runtime: SubagentRuntime) -> str:
+        lines = ["| 任务 | 子代理 | 状态 | 结果 |", "|---|---|---|---|"]
+        for task in runtime.registry.tasks():
+            detail = task.error if task.status in ("failed", "cancelled") else task.summary
+            detail = (detail or task.cwd).replace("\n", " ")[:60].replace("|", "\\|")
+            location = "后台" if task.background else "同步"
+            lines.append(f"| `{task.id}` | {task.agent} | {task.status}（{location}） | {detail} |")
+        return "\n".join(lines)
+
+    async def _show_tasks(self, args: str) -> None:
+        runtime = self._subagents
+        if runtime is None:
+            self._model.on_notice("本次运行没有装配子代理运行时，/tasks 不可用", role="warn")
+            return
+        text = args.strip()
+        if text and text != "list":
+            await self._task_action(runtime, text)
+            return
+        tasks = runtime.registry.tasks()
+        if not tasks:
+            self._model.on_notice("还没有派生过子代理")
+            return
+        self._model.on_markdown(self._tasks_markdown(runtime))
+        for task in tasks:
+            if task.worktree:
+                self._model.on_notice(
+                    f"{task.id} 工作树 {task.worktree}（{task.branch or '未知'}）"
+                )
+            if task.session_file:
+                self._model.on_notice(f"{task.id} 子会话 {task.session_file}")
+        self._model.on_notice(
+            "/tasks show <任务号> 看完整结果，cancel 取消，send 追加消息，clear 清理已结束记录"
+        )
+
+    async def _task_action(self, runtime: SubagentRuntime, text: str) -> None:
+        command, _, rest = text.partition(" ")
+        rest = rest.strip()
+        if command == "show" or (command not in ("cancel", "send", "clear") and not rest):
+            task_id = rest if command == "show" else command
+            task = runtime.registry.get(task_id)
+            if task is None:
+                self._model.on_notice(f"没有任务 {task_id}；用 /tasks 查看任务号", role="err")
+                return
+            self._model.on_notice(task.result_text())
+            return
+        if command == "cancel":
+            self._model.on_notice(runtime.cancel(rest))
+            return
+        if command == "send":
+            task_id, _, message = rest.partition(" ")
+            if not task_id or not message.strip():
+                self._model.on_notice("用法：/tasks send <任务号> <消息>", role="err")
+                return
+            self._model.on_notice(await runtime.send(task_id, message.strip()))
+            return
+        if command == "clear":
+            removed = runtime.clear_finished()
+            if removed:
+                self._model.on_notice(f"已清理 {len(removed)} 条已结束的任务：{', '.join(removed)}")
+            else:
+                self._model.on_notice("没有可清理的已结束任务")
+            return
+        self._model.on_notice(
+            "用法：/tasks [list|show <任务号>|cancel <任务号>|send <任务号> <消息>|clear]",
+            role="err",
+        )
+
+    def _create_agent_definition(self, name: str) -> None:
+        if not is_valid_agent_name(name):
+            self._model.on_notice(
+                "名字只能用小写字母、数字、下划线与连字符，且以字母开头", role="err"
+            )
+            return
+        from braid_coding_agent.config import PROJECT_CONFIG_DIR
+
+        directory = Path(self._session.session.get_cwd()) / PROJECT_CONFIG_DIR / "agents"
+        path = directory / f"{name}.md"
+        if path.exists():
+            self._model.on_notice(f"{path} 已经存在；直接编辑它，或换一个名字", role="err")
+            return
+        directory.mkdir(parents=True, exist_ok=True)
+        path.write_text(agent_template(name), encoding="utf-8")
+        self._model.on_notice(f"已创建子代理定义 {path}；编辑后执行 /agents reload")
+
+    async def _run_background(self, args: str) -> None:
+        runtime = self._subagents
+        if runtime is None:
+            self._model.on_notice("本次运行没有装配子代理运行时，/background 不可用", role="warn")
+            return
+        prompt = args.strip()
+        if not prompt:
+            self._model.on_notice(
+                "用法：/background <任务描述>；会把当前会话的完整转录克隆到后台继续执行",
+                role="err",
+            )
+            return
+
+        async def notify(task: SubagentTask) -> None:
+            if self._session.is_disposed:
+                return
+            await self._session.follow_up(
+                f"[后台会话结果 · {task.id}]\n{task.result_text()}\n请把结果汇总给用户。"
+            )
+            self._model.on_notice(f"后台会话 {task.id} 已完成，结果已排队")
+
+        try:
+            task = await runtime.start_detached(session=self._session, prompt=prompt, notify=notify)
+        except (RuntimeError, ValueError) as exc:
+            self._model.on_notice(str(exc), role="err")
+            return
+        self._model.on_notice(
+            f"后台会话 {task.id} 已启动；共享工作目录，完成时结果会作为排队消息注入"
+        )
 
     async def _show_diff(self, args: str) -> None:
         """``/diff``：把会话基线到当前工作区的差异放进记录，交给 Rich 高亮。"""

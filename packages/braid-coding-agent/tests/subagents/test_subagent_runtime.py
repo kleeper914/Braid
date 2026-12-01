@@ -18,6 +18,7 @@ from braid_coding_agent.permissions.model import PermissionMode
 from braid_coding_agent.session.agent_session import AgentSession, PromptBuilder
 from braid_coding_agent.session.manager import SessionManager
 from braid_coding_agent.subagents.definitions import BUILTIN_SPECS
+from braid_coding_agent.subagents.registry import SubagentTask
 from braid_coding_agent.subagents.runtime import SpawnRequest, SubagentRuntime
 from braid_coding_agent.subagents.settings import SubagentSettings, SubagentSpec
 from braid_coding_agent.tools import PROMPT_GUIDELINES, PROMPT_SNIPPETS, create_encoding_tools
@@ -44,28 +45,39 @@ def repo(path: Path) -> Path:
 class ChildHarness:
     """用真实的 AgentSession 造子代理，脚本来自各自的 faux provider。"""
 
-    def __init__(self, tmp: Path, scripts: dict[str, list[FauxResponse]] | None = None) -> None:
+    def __init__(
+        self,
+        tmp: Path,
+        scripts: dict[str, list[FauxResponse]] | None = None,
+        *,
+        chunk_delay_ms: float = 0,
+    ) -> None:
         self.tmp = tmp
         self.scripts = scripts or {}
+        self.chunk_delay_ms = chunk_delay_ms
         self.children: list[AgentSession] = []
         self.spawned: list[SpawnRequest] = []
 
     def spawn(self, request: SpawnRequest) -> AgentSession:
         self.spawned.append(request)
         clock = FakeClock(now=CLOCK_NOW, monotonic=0)
-        faux = FauxProvider(chunk_size=(4, 4), clock=clock)
+        faux = FauxProvider(chunk_size=(4, 4), clock=clock, chunk_delay_ms=self.chunk_delay_ms)
         steps = self.scripts.get(request.task_id, [faux_message("认证逻辑在 auth/login.py。")])
         faux.set_responses(steps)
         models = Models()
         models.set_provider(faux)
-        manager = SessionManager.create(
-            request.cwd, str(self.tmp / "sessions" / request.task_id), clock=clock
+        manager = request.fork or SessionManager.create(
+            request.cwd,
+            str(self.tmp / "sessions" / request.task_id),
+            parent_session=request.parent_session_file,
+            clock=clock,
         )
         store = ToolOutputStore.for_session(manager, memory_root=str(self.tmp / "outputs"))
+        allowed = request.spec.tools
         tools = [
             tool
             for tool in create_encoding_tools(request.cwd, output_store=store)
-            if tool.name in request.spec.tools
+            if allowed is None or tool.name in allowed
         ]
         builder = PromptBuilder(
             cwd=request.cwd,
@@ -89,7 +101,9 @@ class ChildHarness:
             prompt_builder=builder,
             clock=clock,
             permission_engine=PermissionEngine(
-                settings=PermissionSettings(mode=request.spec.permission_mode, default="allow"),
+                settings=PermissionSettings(
+                    mode=request.spec.permission_mode or "full", default="allow"
+                ),
                 cwd=request.cwd,
             ),
         )
@@ -146,6 +160,7 @@ async def test_sync_task_returns_a_summary_in_one_tool_result(tmp_path: Path) ->
     usage = details["usage"]
     assert isinstance(usage, dict)
     assert usage["totalTokens"] > 0
+    assert details["costUsd"] == 0.0
 
     task = runtime.registry.get("task-1")
     assert task is not None
@@ -357,13 +372,26 @@ def test_task_tool_is_declared_with_the_three_required_arguments(tmp_path: Path)
     assert set(properties) == {"agent", "prompt", "run_in_background"}
 
 
-def test_agents_wire_exposes_the_two_builtin_definitions(tmp_path: Path) -> None:
+def test_agents_wire_exposes_the_builtin_definitions(tmp_path: Path) -> None:
     harness = ChildHarness(tmp_path)
     runtime = make_runtime(tmp_path, harness)
     wire = runtime.agents_wire()
-    assert [item["name"] for item in wire] == ["explore", "general"]
+    assert [item["name"] for item in wire] == ["explore", "general", "background"]
     assert wire[0]["permissionMode"] == "read-only"
     assert wire[1]["permissionMode"] == "full"
+    assert wire[2]["tools"] is None  # 后台会话继承父会话的工具集合
+    assert wire[2]["permissionMode"] == "inherit"
+
+
+def test_task_tool_description_carries_each_definition_description(tmp_path: Path) -> None:
+    harness = ChildHarness(tmp_path)
+    runtime = make_runtime(tmp_path, harness)
+
+    description = runtime.make_task_tool(runtime.new_owner(depth=0)).description
+
+    assert "explore: 只读探索" in description
+    assert "general: 通用执行" in description
+    assert "background: 后台会话" in description
 
 
 @pytest.mark.parametrize(
@@ -469,3 +497,191 @@ async def test_concurrency_limit_rejects_the_extra_child(tmp_path: Path) -> None
     text = text_of(errors[0])
     assert "并发" in text or "上限" in text
     assert len(harness.spawned) == 1
+
+
+# ------------------------------------------------------------ 分离会话与生命周期
+
+
+async def make_parent_with_history(tmp_path: Path) -> AgentSession:
+    clock = FakeClock(now=CLOCK_NOW, monotonic=0)
+    faux = FauxProvider(chunk_size=(4, 4), clock=clock)
+    faux.set_responses([faux_message("我在。")])
+    models = Models()
+    models.set_provider(faux)
+    manager = SessionManager.create(
+        str(tmp_path / "parent"), str(tmp_path / "parent-sessions"), clock=clock
+    )
+    builder = PromptBuilder(
+        cwd=str(tmp_path), tools=[], tool_snippets={}, tool_guidelines={}, clock=clock
+    )
+    agent = Agent(
+        stream_fn=models.stream,
+        model=faux.get_model(),
+        clock=clock,
+        convert_to_llm=default_convert_to_llm,
+    )
+    session = AgentSession(
+        agent=agent,
+        session=manager,
+        models=models,
+        prompt_builder=builder,
+        clock=clock,
+        permission_engine=PermissionEngine(
+            settings=PermissionSettings(mode="full", default="allow"), cwd=str(tmp_path)
+        ),
+    )
+    await session.prompt("你好")
+    return session
+
+
+async def test_start_detached_clones_the_parent_transcript(tmp_path: Path) -> None:
+    """``/background`` 的克隆会话要能看到父会话此前的完整转录。"""
+    parent = await make_parent_with_history(tmp_path)
+    harness = ChildHarness(tmp_path)
+    runtime = make_runtime(tmp_path, harness)
+
+    task = await runtime.start_detached(session=parent, prompt="继续做完")
+    handle = runtime.registry.handle(task.id)
+    assert handle is not None
+    await handle
+
+    assert task.status == "completed"
+    assert task.background is True
+    assert task.worktree is None
+    assert task.summary == "认证逻辑在 auth/login.py。"
+    assert task.session_file is not None
+    transcript = Path(task.session_file).read_text(encoding="utf-8")
+    assert "你好" in transcript  # 父会话的用户消息被克隆进子会话
+    assert "继续做完" in transcript
+    assert harness.spawned[0].fork is not None  # 装配层拿到的是克隆而不是空会话
+
+
+async def test_start_detached_calls_notify_once_with_the_finished_task(tmp_path: Path) -> None:
+    parent = await make_parent_with_history(tmp_path)
+    harness = ChildHarness(tmp_path)
+    runtime = make_runtime(tmp_path, harness)
+    notified: list[object] = []
+
+    async def notify(task: SubagentTask) -> None:
+        notified.append(task)
+
+    task = await runtime.start_detached(session=parent, prompt="继续", notify=notify)
+    handle = runtime.registry.handle(task.id)
+    assert handle is not None
+    await handle
+
+    assert notified == [task]
+    assert task.status == "completed"
+
+
+async def test_background_isolation_none_shares_the_parent_working_directory(
+    tmp_path: Path,
+) -> None:
+    """``isolation: none`` 不建工作树，因此不需要 Git 仓库。"""
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    harness = ChildHarness(tmp_path)
+    runtime = make_runtime(tmp_path, harness, parent_cwd=plain)
+
+    result = await runtime.execute(
+        agent="background",
+        prompt="接着做",
+        background=True,
+        owner=runtime.new_owner(depth=0),
+    )
+    assert result.is_error is False
+    await runtime.wait_background()
+
+    task = runtime.registry.get("task-1")
+    assert task is not None
+    assert task.status == "completed"
+    assert task.worktree is None
+    assert task.cwd == str(plain)
+
+
+async def test_cancel_and_clear_manage_a_running_background_task(tmp_path: Path) -> None:
+    harness = ChildHarness(tmp_path)
+    runtime = make_runtime(tmp_path, harness)
+    task = runtime.registry.create(
+        agent="general", prompt="慢任务", background=True, depth=1, cwd=str(tmp_path)
+    )
+    handle = asyncio.create_task(asyncio.sleep(10))
+    runtime.registry.attach(task.id, handle)
+
+    assert runtime.cancel(task.id) == f"已取消任务 {task.id}"
+    await asyncio.sleep(0)
+    assert task.status == "cancelled"
+    assert handle.cancelled()
+
+    assert runtime.clear_finished() == (task.id,)
+    assert runtime.registry.get(task.id) is None
+
+
+async def test_cancel_keeps_the_user_supplied_reason(tmp_path: Path) -> None:
+    """``/tasks cancel`` 写下的原因不能在收尾时被改写成"父会话收尾"。
+
+    取消先写登记记录，协程随后才收到 ``CancelledError``；如果后者无条件覆盖错误
+    字段，用户看到的取消原因就变成了父会话退出，分不清是自己主动停的还是进程收尾。
+    """
+    parent = await make_parent_with_history(tmp_path)
+    harness = ChildHarness(tmp_path, chunk_delay_ms=20)
+    harness.scripts["task-1"] = [faux_message("很慢的回答" * 400)]
+    runtime = make_runtime(tmp_path, harness)
+
+    task = await runtime.start_detached(session=parent, prompt="慢慢写一份长报告")
+    handle = runtime.registry.handle(task.id)
+    assert handle is not None
+    await asyncio.sleep(0.05)
+
+    assert runtime.cancel(task.id) == f"已取消任务 {task.id}"
+    await asyncio.gather(handle, return_exceptions=True)
+
+    assert task.status == "cancelled"
+    assert task.error == "用户通过 /tasks cancel 取消"
+
+
+async def test_send_reports_missing_and_finished_tasks(tmp_path: Path) -> None:
+    harness = ChildHarness(tmp_path)
+    runtime = make_runtime(tmp_path, harness)
+    assert "没有任务" in await runtime.send("task-404", "继续")
+
+    task = runtime.registry.create(
+        agent="general", prompt="完成", background=False, depth=1, cwd=str(tmp_path)
+    )
+    runtime.registry.finish(task.id, status="completed", summary="完成")
+    assert "不能再发送消息" in await runtime.send(task.id, "继续")
+
+
+async def test_reload_rescans_project_definitions(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    agent_dir = tmp_path / "agent"
+    harness = ChildHarness(tmp_path)
+    runtime = SubagentRuntime(
+        settings=SubagentSettings(),
+        specs=BUILTIN_SPECS,
+        spawn=harness.spawn,
+        worktree_root=str(tmp_path / "worktrees"),
+        parent_cwd=str(project),
+        agent_dir=str(agent_dir),
+        known_tools=("read", "write", "edit", "bash", "grep", "find", "ls"),
+        clock=FakeClock(now=CLOCK_NOW, monotonic=0),
+    )
+    path = project / ".braid" / "agents" / "helper.md"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        """---
+name: helper
+description: 项目级助手
+tools: [read]
+permissionMode: read-only
+---
+你只读文件。
+""",
+        encoding="utf-8",
+    )
+
+    scan = runtime.reload()
+
+    assert "helper" in [spec.name for spec in scan.specs]
+    assert runtime.lookup("helper") is not None

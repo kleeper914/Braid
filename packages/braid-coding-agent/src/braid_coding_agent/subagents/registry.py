@@ -43,6 +43,8 @@ class SubagentTask:
     files: tuple[str, ...] = ()
     diff: str = ""
     usage: dict[str, int] = field(default_factory=dict[str, int])
+    #: 子代理自己的美元账单，与父会话的累计费用分开记录。
+    cost_usd: float = 0.0
     error: str | None = None
     started_ms: int = 0
     finished_ms: int | None = None
@@ -66,6 +68,7 @@ class SubagentTask:
             "files": list(self.files[:MAX_FILE_PATHS]),
             "diff": self.diff[:DEFAULT_DIFF_LIMIT],
             "usage": {key: value for key, value in self.usage.items()},
+            "costUsd": self.cost_usd,
             "startedMs": self.started_ms,
             "finishedMs": self.finished_ms,
             "durationMs": self.duration_ms,
@@ -96,6 +99,7 @@ class SubagentTask:
                 f"输出 {self.usage.get('output', 0)} · "
                 f"合计 {self.usage.get('totalTokens', 0)} tokens（独立账单）"
             )
+        lines.append(f"子代理费用：${self.cost_usd:.4f}（独立账单）")
         if self.session_file:
             lines.append(f"子会话文件：{self.session_file}")
         if self.worktree:
@@ -127,6 +131,9 @@ class SubagentRegistry:
         self._counter = itertools.count(1)
         self._tasks: dict[str, SubagentTask] = {}
         self._handles: dict[str, asyncio.Task[None]] = {}
+        #: 不参与 ``wait_all`` 的句柄。``/background`` 分离出来的任务与父会话没有
+        #: 同一个回合的收尾关系，父会话结束时不该替它等；它仍然可以被取消与查询。
+        self._detached: set[str] = set()
 
     @property
     def max_background(self) -> int:
@@ -200,6 +207,7 @@ class SubagentRegistry:
         files: tuple[str, ...] = (),
         diff: str = "",
         usage: dict[str, int] | None = None,
+        cost_usd: float = 0.0,
         error: str | None = None,
         finished_ms: int = 0,
     ) -> SubagentTask:
@@ -209,19 +217,38 @@ class SubagentRegistry:
         task.files = tuple(dict.fromkeys(files))[:MAX_FILE_PATHS]
         task.diff = diff
         task.usage = dict(usage or {})
+        task.cost_usd = cost_usd
         task.error = error
         task.finished_ms = finished_ms
         return task
 
-    def attach(self, task_id: str, handle: asyncio.Task[None]) -> None:
+    def attach(self, task_id: str, handle: asyncio.Task[None], *, detached: bool = False) -> None:
         self._handles[task_id] = handle
+        if detached:
+            self._detached.add(task_id)
 
     def detach(self, task_id: str) -> None:
         self._handles.pop(task_id, None)
+        self._detached.discard(task_id)
+
+    def handle(self, task_id: str) -> asyncio.Task[None] | None:
+        """后台任务的 asyncio 句柄。同步任务没有句柄，返回 ``None``。"""
+        return self._handles.get(task_id)
+
+    def clear_finished(self) -> tuple[str, ...]:
+        """删掉已经结束的任务记录，返回被删掉的任务号。运行中的任务不动。"""
+        removed = [task_id for task_id, task in self._tasks.items() if task.status != "running"]
+        for task_id in removed:
+            del self._tasks[task_id]
+            self._handles.pop(task_id, None)
+            self._detached.discard(task_id)
+        return tuple(removed)
 
     async def wait_all(self) -> None:
-        """等全部后台任务收尾。每个任务自己带超时，这里不会无限等。"""
-        handles = list(self._handles.values())
+        """等本次回合派出的后台任务收尾。``/background`` 的分离任务不在其中。"""
+        handles = [
+            handle for task_id, handle in self._handles.items() if task_id not in self._detached
+        ]
         if not handles:
             return
         await asyncio.gather(*handles, return_exceptions=True)

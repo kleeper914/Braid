@@ -692,12 +692,19 @@ class RpcServer:
         """子代理定义、运行参数与任务状态。客户端一次查询就能画出一个面板。"""
         runtime = self._subagents
         if runtime is None:
-            return {"available": False, "agents": [], "tasks": [], "settings": {}}
+            return {
+                "available": False,
+                "agents": [],
+                "tasks": [],
+                "settings": {},
+                "definitionDiagnostics": [],
+            }
         return {
             "available": True,
             "agents": runtime.agents_wire(),
             "tasks": runtime.tasks_wire(),
             "settings": runtime.settings_wire(),
+            "definitionDiagnostics": runtime.diagnostics_wire(),
         }
 
     # ---------------------------------------------------------- 后台 run
