@@ -30,7 +30,7 @@ import json
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, cast
 
@@ -48,6 +48,8 @@ from braid_coding_agent.permissions.engine import (
     evaluate_rules,
 )
 from braid_coding_agent.prompt import Skill
+from braid_coding_agent.startup.cache import JsonCacheFile, file_fingerprint
+from braid_coding_agent.startup.monitor import StartupMonitor
 from braid_coding_agent.subagents.settings import as_permission_mode, clamp_permission_mode
 from braid_coding_agent.tools.args import string_arg
 from braid_coding_agent.tools.truncate import DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncate_head
@@ -95,6 +97,8 @@ class SkillDocument:
     body: str
     user_invocable: bool = True
     argument_hint: str | None = None
+    #: 文件修改时间、大小与工具上下文的指纹；缓存与刷新比较都读它。
+    fingerprint: str = ""
 
     def to_prompt_skill(self) -> Skill:
         """折成系统提示词里的一条清单项。"""
@@ -264,7 +268,7 @@ def _digest(entries: Sequence[SkillDocument]) -> str:
     payload = [
         [
             doc.file_path,
-            doc.body,
+            doc.fingerprint,
             doc.description,
             doc.source,
             doc.name,
@@ -280,6 +284,41 @@ def _digest(entries: Sequence[SkillDocument]) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+class SkillMetadataCache:
+    """按绝对路径保存技能元信息，读写都经过同一份 JSON 文件。"""
+
+    def __init__(self, path: Path) -> None:
+        self._file = JsonCacheFile(path)
+        self._entries = self._file.load()
+        self._dirty = False
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, path: Path, fingerprint: str) -> SkillDocument | None:
+        raw = self._entries.get(str(path))
+        if raw is None or raw.get("fingerprint") != fingerprint:
+            self.misses += 1
+            return None
+        document = _document_from_payload(raw.get("document"), fingerprint)
+        if document is None:
+            self.misses += 1
+            return None
+        self.hits += 1
+        return document
+
+    def put(self, path: Path, fingerprint: str, document: SkillDocument) -> None:
+        self._entries[str(path)] = {
+            "fingerprint": fingerprint,
+            "document": _document_to_payload(document),
+        }
+        self._dirty = True
+
+    def save(self) -> None:
+        if self._dirty:
+            self._file.save(self._entries)
+            self._dirty = False
+
+
 class SkillsLoader:
     """一份可刷新的技能快照。构造时扫一次，每次 ``refresh`` 再扫并比较哈希。"""
 
@@ -289,10 +328,16 @@ class SkillsLoader:
         cwd: str | Path,
         agent_dir: str | Path,
         known_tools: Sequence[str] | None = None,
+        cache_enabled: bool = True,
+        monitor: StartupMonitor | None = None,
     ) -> None:
         self._cwd = Path(cwd).expanduser().resolve()
         self._agent_dir = Path(agent_dir).expanduser().resolve()
         self._known_tools = None if known_tools is None else tuple(known_tools)
+        self._cache = (
+            SkillMetadataCache(self._agent_dir / "skill_cache.json") if cache_enabled else None
+        )
+        self._monitor = monitor
         raw = self._load()
         self._docs = raw[0]
         self._diagnostics = raw[1]
@@ -310,7 +355,11 @@ class SkillsLoader:
         collisions: list[SkillDiagnostic] = []
         for directory, source in ordered:
             for path, doc in _scan_dir_with_diagnostics(
-                directory, source, self._known_tools, all_diagnostics
+                directory,
+                source,
+                self._known_tools,
+                all_diagnostics,
+                self._cache,
             ):
                 if doc.name in by_name:
                     loser = by_name[doc.name]
@@ -324,6 +373,14 @@ class SkillsLoader:
                     )
                 by_name[doc.name] = doc
         documents = tuple(by_name[name] for name in sorted(by_name))
+        if self._cache is not None:
+            self._cache.save()
+            total = self._cache.hits + self._cache.misses
+            if self._monitor is not None:
+                self._monitor.increment("skill_cache_hit", self._cache.hits)
+                self._monitor.increment("skill_cache_miss", self._cache.misses)
+                if total:
+                    self._monitor.metric("skill_cache_hit_rate", self._cache.hits / total)
         return (
             documents,
             tuple([*all_diagnostics, *collisions]),
@@ -359,10 +416,28 @@ class SkillsLoader:
         )
 
     def find(self, name: str) -> SkillDocument | None:
-        for doc in self._docs:
+        for index, doc in enumerate(self._docs):
             if doc.name == name:
-                return doc
+                if doc.body:
+                    return doc
+                hydrated = self._read_body(doc)
+                self._docs = (*self._docs[:index], hydrated, *self._docs[index + 1 :])
+                return hydrated
         return None
+
+    def _read_body(self, document: SkillDocument) -> SkillDocument:
+        """按名字取正文时再读文件，元信息阶段不做这件事。"""
+        path = Path(document.file_path)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        parsed, _ = parse_skill_document(
+            text,
+            source=document.source,
+            path=document.file_path,
+            known_tools=self._known_tools,
+        )
+        if parsed is None:
+            raise RuntimeError(f"技能文件 {document.file_path} 在读取正文时解析失败")
+        return replace(parsed, fingerprint=document.fingerprint)
 
 
 def _scan_dir_with_diagnostics(
@@ -370,21 +445,89 @@ def _scan_dir_with_diagnostics(
     source: SkillSource,
     known_tools: Sequence[str] | None,
     diagnostics: list[SkillDiagnostic],
+    cache: SkillMetadataCache | None,
 ) -> list[tuple[Path, SkillDocument]]:
     found: list[tuple[Path, SkillDocument]] = []
     if not directory.is_dir():
         return found
+    context = "" if known_tools is None else "\0".join(known_tools)
     for path in sorted(directory.glob(f"*/{SKILL_FILENAME}")):
         if not path.is_file():
             continue
+        fingerprint = file_fingerprint(path, extra=context)
+        if cache is not None:
+            cached = cache.get(path, fingerprint)
+            if cached is not None:
+                found.append((path, cached))
+                continue
         text = path.read_text(encoding="utf-8", errors="replace")
         doc, issues = parse_skill_document(
             text, source=source, path=str(path), known_tools=known_tools
         )
         diagnostics.extend(issues)
         if doc is not None:
-            found.append((path, doc))
+            metadata = replace(doc, body="", fingerprint=fingerprint)
+            if cache is not None:
+                cache.put(path, fingerprint, metadata)
+            found.append((path, metadata))
     return found
+
+
+def _document_to_payload(document: SkillDocument) -> dict[str, JsonValue]:
+    return {
+        "name": document.name,
+        "description": document.description,
+        "file_path": document.file_path,
+        "base_dir": document.base_dir,
+        "source": document.source,
+        "disable_model_invocation": document.disable_model_invocation,
+        "allowed_tools": list(document.allowed_tools),
+        "permission": document.permission,
+        "user_invocable": document.user_invocable,
+        "argument_hint": document.argument_hint,
+    }
+
+
+def _document_from_payload(raw: JsonValue, fingerprint: str) -> SkillDocument | None:
+    if not isinstance(raw, dict):
+        return None
+    name = raw.get("name")
+    description = raw.get("description")
+    file_path = raw.get("file_path")
+    base_dir = raw.get("base_dir")
+    source = raw.get("source")
+    allowed_tools = raw.get("allowed_tools")
+    if (
+        not isinstance(name, str)
+        or not isinstance(description, str)
+        or not isinstance(file_path, str)
+        or not isinstance(base_dir, str)
+        or source not in ("user", "claude", "project")
+        or not isinstance(allowed_tools, list)
+    ):
+        return None
+    permission = raw.get("permission")
+    argument_hint = raw.get("argument_hint")
+    if permission is not None and (
+        not isinstance(permission, str) or permission not in PERMISSION_MODES
+    ):
+        return None
+    return SkillDocument(
+        name=name,
+        description=description,
+        file_path=file_path,
+        base_dir=base_dir,
+        source=source,
+        disable_model_invocation=raw.get("disable_model_invocation") is True,
+        allowed_tools=tuple(str(item) for item in allowed_tools),
+        permission=(
+            as_permission_mode(permission, where=file_path) if permission is not None else None
+        ),
+        body="",
+        user_invocable=raw.get("user_invocable") is not False,
+        argument_hint=argument_hint if isinstance(argument_hint, str) else None,
+        fingerprint=fingerprint,
+    )
 
 
 def check_skill_access(

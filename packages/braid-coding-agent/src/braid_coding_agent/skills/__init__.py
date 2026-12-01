@@ -14,18 +14,47 @@
 
 from __future__ import annotations
 
-from braid_coding_agent.skills.loader import (
-    CLAUDE_SKILLS_DIRNAME,
-    PROJECT_SKILLS_DIRNAME,
-    USER_SKILLS_DIRNAME,
-    SkillAccess,
-    SkillDiagnostic,
-    SkillDocument,
-    SkillsLoader,
-    check_skill_access,
-    create_skill_tool,
-    parse_skill_document,
-)
+import importlib
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from braid_coding_agent.skills.loader import (
+        CLAUDE_SKILLS_DIRNAME,
+        PROJECT_SKILLS_DIRNAME,
+        USER_SKILLS_DIRNAME,
+        SkillAccess,
+        SkillDiagnostic,
+        SkillDocument,
+        SkillsLoader,
+        check_skill_access,
+        create_skill_tool,
+        parse_skill_document,
+    )
+
+_LAZY_EXPORTS: dict[str, str] = {
+    "CLAUDE_SKILLS_DIRNAME": "braid_coding_agent.skills.loader",
+    "PROJECT_SKILLS_DIRNAME": "braid_coding_agent.skills.loader",
+    "USER_SKILLS_DIRNAME": "braid_coding_agent.skills.loader",
+    "SkillAccess": "braid_coding_agent.skills.loader",
+    "SkillDiagnostic": "braid_coding_agent.skills.loader",
+    "SkillDocument": "braid_coding_agent.skills.loader",
+    "SkillsLoader": "braid_coding_agent.skills.loader",
+    "check_skill_access": "braid_coding_agent.skills.loader",
+    "create_skill_tool": "braid_coding_agent.skills.loader",
+    "parse_skill_document": "braid_coding_agent.skills.loader",
+}
+
+
+def __getattr__(name: str) -> object:
+    """按需导入导出名。"""
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(module_name)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value
+
 
 __all__ = [
     "CLAUDE_SKILLS_DIRNAME",

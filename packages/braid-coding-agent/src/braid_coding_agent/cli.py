@@ -199,125 +199,69 @@ import shutil
 import signal
 import sys
 import threading
+import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, NoReturn, TextIO, cast
+from typing import TYPE_CHECKING, Any, NoReturn, TextIO, cast
 from urllib.parse import urlsplit
 
-from braid_ai import (
-    FakeClock,
-    FauxProvider,
-    FauxProviderState,
-    FauxResponse,
-    Model,
-    Models,
-    RetryPolicy,
-    SystemClock,
-    faux_message,
-    faux_thinking,
-    faux_tool_call,
-)
-from braid_ai.types import (
-    AssistantMessage,
-    ImageContent,
-    JsonValue,
-    ModelThinkingLevel,
-    StreamOptions,
-    TextContent,
-    ThinkingContent,
-    ToolCall,
-    TranscriptContext,
-)
-from braid_ai.utils.clock import Clock
-from braid_coding_agent.assembly import AssemblyOptions, Channels, SessionAssembler
-from braid_coding_agent.commands import CommandError
-from braid_coding_agent.commands.auth import run as run_auth_command
-from braid_coding_agent.commands.config import run as run_config_command
-from braid_coding_agent.commands.doctor import run as run_doctor_command
-from braid_coding_agent.commands.mcp import run as run_mcp_command
-from braid_coding_agent.commands.models import run as run_models_command
-from braid_coding_agent.commands.upgrade import run as run_upgrade_command
-from braid_coding_agent.config import (
-    AgentConfig,
-    ConfigError,
-    RetrySettings,
-    create_models,
-    load_config,
-    merge_mcp_permissions,
-    replace_permission,
-    replace_sandbox,
-)
-from braid_coding_agent.credentials import Credentials
-from braid_coding_agent.discovery import merge_cached, refresh_catalog
-from braid_coding_agent.extensions import ExtensionError, ExtensionLoadError, ExtensionRunner
-from braid_coding_agent.lsp import LspManager
-from braid_coding_agent.mcp import McpRuntime, load_mcp_config
-from braid_coding_agent.mcp.config import McpServerConfig
-from braid_coding_agent.mcp.trust import (
-    is_trusted,
-    load_trust,
-    remember,
-    risk_notice,
-    save_trust,
-)
-from braid_coding_agent.modes import (
-    NewSessionFn,
-    PrintModeOptions,
-    RpcServer,
-    Stdout,
-    run_print_mode,
-)
 from braid_coding_agent.modes.lifecycle import (
     BROKEN_PIPE_EXIT_CODE,
     exit_process,
     silence_broken_pipe,
 )
-from braid_coding_agent.modes.repl import (
-    PromptToolkitInput,
-    Repl,
-    ReplInput,
-    ReplOptions,
-    StdinInput,
-)
-from braid_coding_agent.observability.exporter import (
-    JsonFileSpanExporter,
-    NoopSpanExporter,
-    SpanExporter,
-)
-from braid_coding_agent.observability.settings import (
-    LOG_FORMATS,
-    LOG_LEVELS,
-    ObservabilitySettings,
-)
-from braid_coding_agent.permissions.engine import (
-    PERMISSION_MODES,
-    ApprovalHandler,
-    PermissionMode,
-)
-from braid_coding_agent.permissions.store import (
-    PermissionStore,
-    PermissionStoreError,
-)
-from braid_coding_agent.prompt import InstructionFileError, ProjectContext, strip_bom
-from braid_coding_agent.questions import QuestionHandler
-from braid_coding_agent.render.stream import RenderStyle, StreamRenderer
+from braid_coding_agent.observability.settings import LOG_FORMATS, LOG_LEVELS
+from braid_coding_agent.permissions.model import PERMISSION_MODES
 from braid_coding_agent.render.theme import THEME_NAMES, resolve_theme
-from braid_coding_agent.sandbox import (
-    SANDBOX_MODES,
-    SandboxMode,
-    SandboxUnavailableError,
-    build_sandbox_operations,
-)
-from braid_coding_agent.server import ServerConfigError, ServerOptions, serve
-from braid_coding_agent.session import AgentSession, SessionLockedError, SessionManager
-from braid_coding_agent.session.discovery import list_sessions
-from braid_coding_agent.session.manager import default_session_dir
-from braid_coding_agent.settings import McpSettings
-from braid_coding_agent.skills.loader import SkillsLoader
-from braid_coding_agent.subagents.definitions import load_definitions
-from braid_coding_agent.subagents.runtime import SubagentRuntime
-from braid_coding_agent.tools import BUILTIN_TOOL_NAMES
+from braid_coding_agent.sandbox.policy import SANDBOX_MODES
+
+#: 本模块开始执行的时刻。启动监控用它作为基准，``--version`` 不会为此导入
+#: 监控模块；真正创建监控器时把这个值传进去。
+_PROCESS_START = time.perf_counter()
+
+if TYPE_CHECKING:
+    from braid_ai import (
+        FakeClock,
+        FauxProvider,
+        FauxProviderState,
+        FauxResponse,
+        Model,
+        Models,
+        RetryPolicy,
+    )
+    from braid_ai.types import (
+        AssistantMessage,
+        ImageContent,
+        JsonValue,
+        ModelThinkingLevel,
+        StreamOptions,
+        TextContent,
+        ThinkingContent,
+        ToolCall,
+        TranscriptContext,
+    )
+    from braid_ai.utils.clock import Clock
+    from braid_coding_agent.assembly import SessionAssembler
+    from braid_coding_agent.config import AgentConfig, RetrySettings
+    from braid_coding_agent.credentials import Credentials
+    from braid_coding_agent.extensions import ExtensionError
+    from braid_coding_agent.mcp import McpRuntime
+    from braid_coding_agent.mcp.config import McpServerConfig
+    from braid_coding_agent.modes import NewSessionFn, Stdout
+    from braid_coding_agent.modes.repl import ReplInput
+    from braid_coding_agent.observability.exporter import SpanExporter
+    from braid_coding_agent.observability.settings import ObservabilitySettings
+    from braid_coding_agent.permissions.engine import ApprovalHandler, PermissionMode
+    from braid_coding_agent.questions import QuestionHandler
+    from braid_coding_agent.sandbox import SandboxMode
+    from braid_coding_agent.session import AgentSession
+    from braid_coding_agent.settings import McpSettings
+    from braid_coding_agent.startup.monitor import StartupMonitor
+    from braid_coding_agent.startup.scheduler import BackgroundScheduler
+    from braid_coding_agent.subagents.definitions import DefinitionDiagnostic
+    from braid_coding_agent.subagents.runtime import SubagentRuntime
+    from braid_coding_agent.subagents.settings import SubagentSpec
 
 APP_NAME = "braid"
 
@@ -804,6 +748,8 @@ def _echo_max_tokens(
     输出预算是请求参数，不出现在事件流里，所以只能让它绕一圈回到回答文本上：
     ``max_tokens=<值>``。``None`` 表示 CLI 没设上限，Provider 会用模型目录的值。
     """
+    from braid_ai import faux_message
+
     del context, state, model
     budget = options.max_tokens if options is not None else None
     return faux_message(f"max_tokens={budget}")
@@ -820,6 +766,14 @@ def _faux_provider(script_path: str, clock: FakeClock) -> FauxProvider:
     - ``{"thinking": "推理内容", ...}``：推理块，后跟可选的 ``text``；
     - ``{"echo_max_tokens": true}``：把收到的输出预算写进回答（见 :func:`_echo_max_tokens`）。
     """
+    from braid_ai import (
+        FauxProvider,
+        faux_message,
+        faux_thinking,
+        faux_tool_call,
+    )
+    from braid_ai.types import TextContent
+
     try:
         data: dict[str, JsonValue] = json.loads(Path(script_path).read_text(encoding="utf-8"))
     except OSError as exc:
@@ -962,6 +916,8 @@ def infer_model_spec(config: AgentConfig, credentials: Credentials) -> str | Non
 
 def _load_file_args(paths: Sequence[str], cwd: str) -> tuple[str, list[ImageContent]]:
     """``@file`` → 文本拼进首条提示；图片转 base64 附件（相对 --cwd 解析）。"""
+    from braid_ai.types import ImageContent
+
     texts: list[str] = []
     images: list[ImageContent] = []
     for raw in paths:
@@ -988,6 +944,8 @@ def _prompt_input(value: str) -> str:
     文件读不出来时直接报错，而不是退回原字符串：把一段提示词静默换成一段文件名，
     用户看到的是模型行为莫名变化，查不到原因。
     """
+    from braid_coding_agent.prompt.context_files import strip_bom
+
     path = Path(value).expanduser()
     if not path.is_file():
         return value
@@ -1027,6 +985,11 @@ def _build_span_exporter(
     settings: ObservabilitySettings, *, agent_dir: Path
 ) -> SpanExporter | None:
     """按配置选择导出器。OTel 关闭且不落 JSONL 时返回 None（收集器用 noop）。"""
+    from braid_coding_agent.observability.exporter import (
+        JsonFileSpanExporter,
+        NoopSpanExporter,
+    )
+
     if not settings.enabled:
         return None
     if settings.export_jsonl:
@@ -1044,6 +1007,8 @@ def _resolve_retry_policy(args: CliArgs, settings: RetrySettings) -> RetryPolicy
     必须自己选策略。``--no-retry`` 直接关掉开关，``--max-retries`` 只改次数；
     其余数值来自配置，四个字段都在装配点一次定好，三种模式共用同一个对象。
     """
+    from braid_ai import RetryPolicy
+
     return RetryPolicy(
         enabled=settings.enabled and not args.no_retry,
         max_retries=settings.max_retries if args.max_retries is None else args.max_retries,
@@ -1123,6 +1088,14 @@ SUBCOMMANDS = frozenset({"models", "auth", "mcp", "doctor", "upgrade", "config"}
 
 async def _run_subcommand(argv: Sequence[str]) -> int:
     """跑一个子命令。``CommandError`` 翻成 ``CliError``，退出码约定只有一份。"""
+    from braid_coding_agent.commands import CommandError
+    from braid_coding_agent.commands.auth import run as run_auth_command
+    from braid_coding_agent.commands.config import run as run_config_command
+    from braid_coding_agent.commands.doctor import run as run_doctor_command
+    from braid_coding_agent.commands.mcp import run as run_mcp_command
+    from braid_coding_agent.commands.models import run as run_models_command
+    from braid_coding_agent.commands.upgrade import run as run_upgrade_command
+
     name = argv[0]
     rest = list(argv[1:])
     cwd = os.getcwd()
@@ -1199,6 +1172,8 @@ async def _run_serve(
     到 ``--session-dir`` 或按 cwd 编码的目录，重启后仍能从列表里找到。
     """
     from braid_coding_agent import __version__
+    from braid_coding_agent.server import ServerConfigError, ServerOptions, serve
+    from braid_coding_agent.session.manager import default_session_dir
 
     session_dir = (
         None
@@ -1252,6 +1227,8 @@ async def _run_rpc(
     bind_question: Callable[[QuestionHandler], None],
     mcp: McpRuntime | None = None,
     subagents: SubagentRuntime | None = None,
+    monitor: StartupMonitor | None = None,
+    scheduler: BackgroundScheduler | None = None,
 ) -> int:
     """跑到 stdin 关闭或收到终止信号。协议内的失败都是响应，不是进程失败。
 
@@ -1266,9 +1243,18 @@ async def _run_rpc(
     MCP 子进程已经由 ``dispose`` 里的 ``session_shutdown`` 关掉，跳过外层
     ``finally`` 不会留下孤儿。
     """
+    from braid_coding_agent.modes.rpc import RpcServer
+
     stdout = sys.stdout
     with contextlib.redirect_stdout(sys.stderr):
-        server = RpcServer(session=session, new_session=new_session, mcp=mcp, subagents=subagents)
+        server = RpcServer(
+            session=session,
+            new_session=new_session,
+            mcp=mcp,
+            subagents=subagents,
+            monitor=monitor,
+            scheduler=scheduler,
+        )
         bind_approval(server.request_approval)
         bind_question(server.request_question)
         code = await server.run(
@@ -1280,8 +1266,15 @@ async def _run_rpc(
     return code
 
 
-async def _connect_mcp(args: CliArgs, cwd: str, settings: McpSettings) -> McpRuntime | None:
-    """读 MCP 配置并连接选中的服务器。没有服务器时返回 ``None``。
+async def _connect_mcp(
+    args: CliArgs,
+    cwd: str,
+    settings: McpSettings,
+    *,
+    monitor: StartupMonitor | None = None,
+    defer: bool = False,
+) -> McpRuntime | None:
+    """读 MCP 配置、完成信任确认并装入工具目录。没有服务器时返回 ``None``。
 
     配置错误写 stderr 后继续：一条写坏的条目不该让整个进程起不来。``--mcp`` 指名的
     服务器不存在则是用法错误——用户明确要的东西给不出来，退出比"少了一个工具"清楚。
@@ -1291,9 +1284,14 @@ async def _connect_mcp(args: CliArgs, cwd: str, settings: McpSettings) -> McpRun
     ``--trust-mcp`` / 条目上的 ``"trusted": true`` 显式表达。无终端又不确认的服务器
     直接跳过——「悄悄启动一个不受保护的进程」不该是默认行为。
 
-    连接失败同样只写 stderr：服务器状态记在运行时里，``/mcp`` 与 ``mcp_status``
-    能看到原因，模型只是少了那批工具。
+    ``defer`` 为真时这里不建立连接：缓存里的工具元信息先注册给界面与模型，服务器
+    由后台调度器逐个启动，慢服务器不会挡住首次界面。缓存缺失时工具在第一次调用或
+    后台连接完成后出现。全屏 TUI 与真实终端里的行式 REPL 使用这条路径；批量模式与
+    管道 stdin 在第一次提问或命令之前就把服务器接好，脚本里点名的 MCP 工具不会因为
+    连接还没完成而报错。
     """
+    from braid_coding_agent.mcp.config import load_mcp_config
+
     if args.no_mcp:
         return None
     loaded = load_mcp_config(_agent_dir(), cwd)
@@ -1312,6 +1310,8 @@ async def _connect_mcp(args: CliArgs, cwd: str, settings: McpSettings) -> McpRun
     approved = _mcp_trust_gate(selected, trust_all=args.trust_mcp)
     if not approved:
         return None
+    from braid_coding_agent.mcp.runtime import McpRuntime
+
     runtime = McpRuntime(
         approved,
         cwd=cwd,
@@ -1320,10 +1320,24 @@ async def _connect_mcp(args: CliArgs, cwd: str, settings: McpSettings) -> McpRun
         # 服务端一个进程多个会话共用这份运行时：一个会话结束不该关掉别人的工具。
         close_on_session_shutdown=not args.serve,
     )
-    await runtime.connect()
-    for status in runtime.statuses():
-        if status.error is not None:
-            print(f"{APP_NAME}: MCP 服务器 {status.name} 连接失败：{status.error}", file=sys.stderr)
+    hydrated = runtime.hydrate_cache()
+    if monitor is not None:
+        total = len(runtime.connections)
+        monitor.increment("mcp_servers_total", total)
+        monitor.increment("mcp_servers_cached", hydrated)
+        if total:
+            monitor.metric("mcp_cache_hit_rate", hydrated / total)
+        monitor.mark("mcp_catalog_cached", detail=f"{hydrated}/{total} 个服务器命中缓存")
+    if not defer:
+        await runtime.connect()
+        for status in runtime.statuses():
+            if status.error is not None:
+                print(
+                    f"{APP_NAME}: MCP 服务器 {status.name} 连接失败：{status.error}",
+                    file=sys.stderr,
+                )
+        if monitor is not None:
+            monitor.mark("mcp_servers_ready")
     return runtime
 
 
@@ -1335,6 +1349,14 @@ def _mcp_trust_gate(
     :param trust_all: ``--trust-mcp``。一次命令行里的显式批准，只对本次运行有效；
         想跨进程记住就回答一次交互提问，或写进配置。
     """
+    from braid_coding_agent.mcp.trust import (
+        is_trusted,
+        load_trust,
+        remember,
+        risk_notice,
+        save_trust,
+    )
+
     agent_dir = _agent_dir()
     records = load_trust(agent_dir)
     interactive = sys.stdin.isatty()
@@ -1383,6 +1405,9 @@ def _latest_session_path(args: CliArgs, cwd: str) -> str:
 
     :raises CliError: 目录里没有任何会话。
     """
+    from braid_coding_agent.session.discovery import list_sessions
+    from braid_coding_agent.session.manager import default_session_dir
+
     session_dir = args.session_dir or default_session_dir(cwd, str(_agent_dir()))
     listing = list_sessions(session_dir, limit=1)
     if not listing.sessions:
@@ -1416,6 +1441,11 @@ async def run_cli(argv: Sequence[str]) -> int:
     for _, message in args.diagnostics:
         print(message, file=sys.stderr)
         return 1
+    from braid_coding_agent.startup.monitor import StartupMonitor
+
+    monitor = StartupMonitor(process_start=_PROCESS_START)
+    monitor.begin()
+    monitor.mark("args_parsed")
     # 模式互斥在装配之前判定：这几种组合都不该先建出一个会话文件再报错。
     interactive_flags = (args.repl, args.tui, args.simple)
     if any(interactive_flags) and args.print_mode:
@@ -1466,6 +1496,45 @@ async def run_cli(argv: Sequence[str]) -> int:
         if args.messages or args.file_args:
             raise CliError("--mode rpc 不接受位置参数与 @file：提示要通过 prompt 命令从 stdin 发送")
 
+    # 到这里才加载装配链路：``--version``、``--help`` 与参数错误都在上面结束，
+    # 不必为打印一行版本号导入模型、工具、终端渲染与 HTTP 服务。
+    import_started = time.perf_counter()
+    from braid_ai import FakeClock, SystemClock
+    from braid_coding_agent.assembly import AssemblyOptions, Channels, SessionAssembler
+    from braid_coding_agent.config import (
+        ConfigError,
+        create_models,
+        load_config,
+        merge_mcp_permissions,
+        replace_permission,
+        replace_sandbox,
+    )
+    from braid_coding_agent.credentials import Credentials
+    from braid_coding_agent.discovery import merge_cached, refresh_catalog
+    from braid_coding_agent.extensions import ExtensionLoadError, ExtensionRunner
+    from braid_coding_agent.lsp import LspManager
+    from braid_coding_agent.modes import PrintModeOptions, run_print_mode
+    from braid_coding_agent.modes.repl import (
+        PromptToolkitInput,
+        Repl,
+        ReplOptions,
+        StdinInput,
+    )
+    from braid_coding_agent.permissions.store import (
+        PermissionStore,
+        PermissionStoreError,
+    )
+    from braid_coding_agent.prompt import InstructionFileError, ProjectContext
+    from braid_coding_agent.render.stream import RenderStyle, StreamRenderer
+    from braid_coding_agent.sandbox import SandboxUnavailableError, build_sandbox_operations
+    from braid_coding_agent.session import SessionLockedError, SessionManager
+    from braid_coding_agent.skills.loader import SkillsLoader
+    from braid_coding_agent.startup.project import ProjectCache
+    from braid_coding_agent.startup.scheduler import BackgroundScheduler, TaskPriority
+    from braid_coding_agent.subagents.definitions import BUILTIN_SPECS, load_definitions
+    from braid_coding_agent.tools import BUILTIN_TOOL_NAMES
+
+    monitor.metric("import_ms", (time.perf_counter() - import_started) * 1000.0)
     cwd = os.path.abspath(args.cwd) if args.cwd else os.getcwd()
 
     # ---- 配置：内置默认值 + 全局 + 项目 + --config + 环境变量，在这里一次定稿。
@@ -1477,6 +1546,7 @@ async def run_cli(argv: Sequence[str]) -> int:
             PermissionStore(agent_dir=_agent_dir(), cwd=cwd).remember_project()
         except PermissionStoreError as exc:
             print(f"{APP_NAME}: 无法写入项目信任记录：{exc}", file=sys.stderr)
+    config_started = time.perf_counter()
     try:
         config = load_config(
             agent_dir=_agent_dir(),
@@ -1486,6 +1556,8 @@ async def run_cli(argv: Sequence[str]) -> int:
         )
     except ConfigError as exc:
         raise CliError(str(exc)) from exc
+    monitor.metric("config_load_ms", (time.perf_counter() - config_started) * 1000.0)
+    monitor.mark("config_loaded", detail=f"{len(config.sources)} 层配置")
     credentials = Credentials(config)
 
     # ---- 可观测性：配置 + CLI 覆盖，一次定稿。日志走 stderr，不动协议通道。
@@ -1606,33 +1678,78 @@ async def run_cli(argv: Sequence[str]) -> int:
         args.thinking if args.thinking is not None else (config.default_thinking or "off")
     )
 
-    # ---- MCP 服务器：先连上，工具名才能进 --tools 白名单的校验。
+    # ---- MCP 服务器：信任确认与缓存目录先完成，连接交给后台调度。
     # 从这里往后所有路径都在 try/finally 里：装配中途的配置错误也要把子进程收掉，
     # 否则一个写错的 --tools 会留下一个没人管的 MCP 服务端。
     subagent_runtime: SubagentRuntime | None = None
-    mcp_runtime = await _connect_mcp(args, cwd, config.mcp)
+    scheduler: BackgroundScheduler | None = None
+    background_waiters: list[asyncio.Task[None]] = []
+    # 交互画面把 MCP 连接放到首帧之后；批量与服务模式在第一次提问或请求之前接好。
+    # 全屏 TUI 的首帧之后才启动后台任务。行式 REPL 只有在真实终端里这样安排：
+    # stdin 是管道时没有"用户等待首帧"这回事，脚本化的下一条命令必须看到已就绪的
+    # MCP 与子代理目录，所以在处理第一条命令之前同步完成同一批初始化。
+    defer_background = bool(args.tui or (args.repl and sys.stdin.isatty()))
+    from braid_coding_agent.startup.diagnostics import RuntimeDiagnostics
+
+    background_diagnostics = RuntimeDiagnostics()
+    mcp_runtime = await _connect_mcp(args, cwd, config.mcp, monitor=monitor, defer=defer_background)
     if mcp_runtime is not None:
         permission_settings = merge_mcp_permissions(
             permission_settings, mcp_runtime.permission_rules()
         )
+    monitor.mark("security_ready")
+    monitor.set_phase("first_render")
     try:
         # ---- 工具白名单（内建工具 + MCP 工具）。只校验名字，工具实例在
         # ``build_session`` 里按会话重建：``bash`` 的完整输出目录与计划 store 属于会话。
         mcp_names = set(mcp_runtime.tool_names()) if mcp_runtime is not None else set[str]()
-        # 子代理定义里的工具名要含本次运行接上的 MCP 工具，因此扫描排在 MCP 连接之后。
-        # 坏定义只产生诊断，不中止启动：无法解析的文件跳过，其余定义照常生效。
+        wanted = (
+            None
+            if args.tools is None
+            else {name.strip() for name in args.tools.split(",") if name.strip()}
+        )
+        # ``--tools`` 点名 MCP 工具属于任务明确要求：缓存缺失时无法只靠元信息校验，
+        # 这一种情况在首次界面之前把服务器连上。没有点名 MCP 工具的运行照常走后台。
+        if (
+            wanted is not None
+            and mcp_runtime is not None
+            and any(
+                name.startswith("mcp__") or name.startswith("mcp_")
+                for name in wanted - set(BUILTIN_TOOL_NAMES)
+            )
+            and not (wanted - set(BUILTIN_TOOL_NAMES)).issubset(mcp_names)
+        ):
+            await mcp_runtime.connect()
+            mcp_names = set(mcp_runtime.tool_names())
+            for status in mcp_runtime.statuses():
+                if status.error is not None:
+                    print(
+                        f"{APP_NAME}: MCP 服务器 {status.name} 连接失败：{status.error}",
+                        file=sys.stderr,
+                    )
+            monitor.mark("mcp_tools_required", detail="--tools 点名了 MCP 工具")
+        # 子代理定义里的工具名要含本次运行接上的 MCP 工具，因此可用工具集在缓存
+        # 目录装好之后就确定。交互模式先装内置三份，全局与项目定义交给后台扫描；
+        # 批量模式在第一次提问之前扫完，脚本里按名字派出的子代理不会缺席。
         known_tools = (*BUILTIN_TOOL_NAMES, *sorted(mcp_names))
-        agent_scan = load_definitions(agent_dir=_agent_dir(), cwd=cwd, known_tools=known_tools)
-        # RPC 客户端的 stderr 属于进程诊断通道，协议里已经有 get_agents 的
-        # definitionDiagnostics；只有人在终端里直接跑 RPC 时才往 stderr 打提示。
-        if args.mode != "rpc" or sys.stderr.isatty():
-            for diagnostic in agent_scan.diagnostics:
-                print(
-                    f"[agents] {diagnostic.kind}: {diagnostic.message} ({diagnostic.path})",
-                    file=sys.stderr,
-                )
-        if args.tools is not None:
-            wanted = {name.strip() for name in args.tools.split(",") if name.strip()}
+        agent_specs: Sequence[SubagentSpec]
+        definition_diagnostics: tuple[DefinitionDiagnostic, ...]
+        if defer_background:
+            agent_specs = BUILTIN_SPECS
+            definition_diagnostics = ()
+        else:
+            agent_scan = load_definitions(agent_dir=_agent_dir(), cwd=cwd, known_tools=known_tools)
+            agent_specs = agent_scan.specs
+            definition_diagnostics = agent_scan.diagnostics
+            # RPC 客户端的 stderr 属于进程诊断通道，协议里已经有 get_agents 的
+            # definitionDiagnostics；只有人在终端里直接跑 RPC 时才往 stderr 打提示。
+            if args.mode != "rpc" or sys.stderr.isatty():
+                for diagnostic in definition_diagnostics:
+                    print(
+                        f"[agents] {diagnostic.kind}: {diagnostic.message} ({diagnostic.path})",
+                        file=sys.stderr,
+                    )
+        if wanted is not None:
             known = set(BUILTIN_TOOL_NAMES) | mcp_names
             unknown = wanted - known
             if unknown:
@@ -1670,7 +1787,9 @@ async def run_cli(argv: Sequence[str]) -> int:
             cwd=cwd,
             agent_dir=_agent_dir(),
             known_tools=list(BUILTIN_TOOL_NAMES) + list(mcp_names),
+            monitor=monitor,
         )
+        monitor.mark("skills_metadata_ready", detail=f"{len(skills_loader.documents)} 个技能")
         for diagnostic in skills_loader.diagnostics:
             print(
                 f"[skills] {diagnostic.kind}: {diagnostic.message} ({diagnostic.path})",
@@ -1723,9 +1842,9 @@ async def run_cli(argv: Sequence[str]) -> int:
                 max_turns=args.max_turns,
                 append_prompt=append_prompt,
                 credentials=credentials,
-                subagents=agent_scan.specs,
+                subagents=agent_specs,
                 known_tools=known_tools,
-                definition_diagnostics=agent_scan.diagnostics,
+                definition_diagnostics=definition_diagnostics,
                 channels=channels,
                 observability=observability_settings,
                 span_exporter=span_exporter,
@@ -1734,6 +1853,85 @@ async def run_cli(argv: Sequence[str]) -> int:
         )
         build_session = assembler.build
         subagent_runtime = assembler.subagents
+
+        # ---- 后台初始化：先是必需的安全与配置，之后才轮到可延后的能力。
+        # 只有交互画面需要这条路径：任务在首帧画完之后才提交，MCP 连接、子代理
+        # 目录与项目信息并发执行，慢服务器不会挡住输入框。批量与服务模式已经在
+        # 第一次提问或请求之前完成了同一批初始化。
+        background_launcher: Callable[[], None] | None = None
+        if defer_background:
+            scheduler = BackgroundScheduler(
+                monitor=monitor,
+                on_failure=lambda task: background_diagnostics.emit(
+                    f"{APP_NAME}: 后台任务 {task.name} 未完成（{task.state}）：{task.error}",
+                    role="err",
+                ),
+            )
+            await scheduler.start()
+            background_started = False
+            project_cache = ProjectCache(_agent_dir())
+
+            async def connect_one_mcp(name: str) -> None:
+                assert mcp_runtime is not None
+                status = await mcp_runtime.connect_server(name)
+                if status.error is not None:
+                    background_diagnostics.emit(
+                        f"{APP_NAME}: MCP 服务器 {name} 连接失败：{status.error}",
+                        role="err",
+                    )
+
+            async def reload_subagents() -> None:
+                scan = await asyncio.to_thread(subagent_runtime.reload)
+                for diagnostic in scan.diagnostics:
+                    background_diagnostics.emit(
+                        f"[agents] {diagnostic.kind}: {diagnostic.message} ({diagnostic.path})",
+                        role="err" if diagnostic.kind == "skipped" else "warn",
+                    )
+
+            async def scan_project() -> None:
+                info = await project_cache.scan(cwd)
+                monitor.mark(
+                    "project_ready",
+                    detail=f"{info.kind} · {info.git_branch or '没有 Git 仓库'}",
+                )
+
+            async def mark_background_ready() -> None:
+                await scheduler.wait_idle()
+                monitor.set_phase("on_demand")
+                monitor.mark("background_ready")
+
+            def launch_background() -> None:
+                nonlocal background_started
+                if background_started:
+                    return
+                background_started = True
+                monitor.set_phase("background")
+                monitor.mark("background_started")
+                if mcp_runtime is not None:
+                    for connection in mcp_runtime.connections:
+                        if not connection.config.enabled:
+                            continue
+                        scheduler.submit(
+                            f"mcp.{connection.name}",
+                            lambda name=connection.name: connect_one_mcp(name),
+                            priority=TaskPriority.EAGER,
+                            # 连接超时由每个服务器自己的 connect_timeout_s 负责，
+                            # 调度器再套一层会把配置得更长的超时截短。
+                            timeout_s=None,
+                        )
+                scheduler.submit(
+                    "subagents.metadata",
+                    reload_subagents,
+                    priority=TaskPriority.EAGER,
+                )
+                scheduler.submit(
+                    "project.info",
+                    scan_project,
+                    priority=TaskPriority.NORMAL,
+                )
+                background_waiters.append(asyncio.create_task(mark_background_ready()))
+
+            background_launcher = launch_background
 
         # ---- HTTP 服务：会话按需创建，不在启动时先建一个。
         if args.serve:
@@ -1758,6 +1956,7 @@ async def run_cli(argv: Sequence[str]) -> int:
         # TUI、REPL 与 RPC 的会话活得更久，需要 compact 与自动压缩；print 模式
         # 一次性往返用不上，故不启用。
         session = build_session(manager, compaction=session_uses_compaction(args))
+        monitor.mark("session_created")
 
         # 显式给了 --model 时把选择写进会话：恢复旧会话意味着它的 model_change 条目
         # 可能指着另一个模型，只改内存里的 Agent 会让"这次用的哪个模型"在进程退出后消失。
@@ -1784,6 +1983,8 @@ async def run_cli(argv: Sequence[str]) -> int:
                 bind_question=bind_question,
                 mcp=mcp_runtime,
                 subagents=subagent_runtime,
+                monitor=monitor,
+                scheduler=scheduler,
             )
 
         # ---- 全屏 TUI：历史区 + 思考/工具小卡 + 状态栏 + 底部输入框。
@@ -1804,8 +2005,13 @@ async def run_cli(argv: Sequence[str]) -> int:
                 clock=clock,
                 mcp=mcp_runtime,
                 subagents=subagent_runtime,
+                monitor=monitor,
+                scheduler=scheduler,
+                on_ready=background_launcher,
                 statusline_fields=config.statusline.fields,
             )
+            if scheduler is not None:
+                background_diagnostics.bind(tui.notify)
             # 全屏界面提供审批与提问通道：浮层里裁决，失败关闭的默认值不再生效。
             channels.approval = tui.request_approval
             channels.question = tui.request_question
@@ -1837,6 +2043,9 @@ async def run_cli(argv: Sequence[str]) -> int:
                 clock=clock,
                 mcp=mcp_runtime,
                 subagents=subagent_runtime,
+                monitor=monitor,
+                scheduler=scheduler,
+                on_ready=background_launcher,
                 statusline_fields=config.statusline.fields,
             )
             channels.approval = repl.request_approval
@@ -1885,6 +2094,7 @@ async def run_cli(argv: Sequence[str]) -> int:
             options = PrintModeOptions(
                 mode=args.mode, messages=prompts, initial_message=initial, initial_images=images
             )
+            monitor.mark("print_ready")
             exit_code = await run_print_mode(session, options)
             if interrupted[0]:
                 exit_code = SIGINT_EXIT_CODE
@@ -1892,6 +2102,13 @@ async def run_cli(argv: Sequence[str]) -> int:
         finally:
             loop.remove_signal_handler(signal.SIGINT)
     finally:
+        if scheduler is not None:
+            await scheduler.shutdown()
+        for waiter in background_waiters:
+            if not waiter.done():
+                waiter.cancel()
+        if background_waiters:
+            await asyncio.gather(*background_waiters, return_exceptions=True)
         if subagent_runtime is not None:
             # 后台子代理要写自己的会话文件与工作树；进程退出前等齐它们，
             # 顺序排在关沙箱与关 MCP 之前，否则它们手里的资源会先被收走。

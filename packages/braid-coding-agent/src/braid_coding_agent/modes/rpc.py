@@ -79,6 +79,8 @@ from braid_coding_agent.permissions.engine import (
 from braid_coding_agent.questions import QuestionAnswer, QuestionRequest
 from braid_coding_agent.session.agent_session import AgentSession, SessionEvent
 from braid_coding_agent.session.status import plan_mode_wire, plan_wire, status_wire_parts
+from braid_coding_agent.startup.monitor import StartupMonitor
+from braid_coding_agent.startup.scheduler import BackgroundScheduler, ScheduledTask
 from braid_coding_agent.subagents.runtime import SubagentRuntime
 
 from .lifecycle import TerminationHandler, shutdown_session
@@ -194,6 +196,20 @@ def _error(request_id: str | None, command: str, message: str) -> JsonRecord:
     return record
 
 
+def _task_wire(task: ScheduledTask) -> JsonRecord:
+    """后台任务快照 → 协议记录。``priority`` 用数值，客户端自己排顺序。"""
+    return {
+        "name": task.name,
+        "priority": int(task.priority),
+        "policy": task.policy,
+        "state": task.state,
+        "attempts": task.attempts,
+        "durationMs": round(task.duration_ms, 3),
+        "cpuMs": round(task.cpu_ms, 3),
+        "error": task.error,
+    }
+
+
 def _require_str(command: Mapping[str, JsonValue], key: str, kind: str) -> str:
     """必填字符串字段。缺了或类型不对都算客户端的问题，直接回一条错误响应。"""
     value = command.get(key)
@@ -242,6 +258,8 @@ class RpcServer:
         ``new_session`` 命令会回一条错误响应，不假装成功。
     :param mcp: MCP 运行时。``mcp_status`` 从这里读状态；``None`` 时回空列表。
     :param subagents: 子代理运行时。``get_agents`` 从这里读定义与任务状态。
+    :param monitor: 启动监控。``get_monitor`` 从这里读检查点与派生指标。
+    :param scheduler: 后台调度器。``get_monitor`` 同时返回任务快照。
 
     生命周期只有一次：:meth:`run` 退订、释放会话、等后台任务收尾，然后返回。
     """
@@ -253,11 +271,15 @@ class RpcServer:
         new_session: NewSessionFn | None = None,
         mcp: McpRuntime | None = None,
         subagents: SubagentRuntime | None = None,
+        monitor: StartupMonitor | None = None,
+        scheduler: BackgroundScheduler | None = None,
     ) -> None:
         self._session = session
         self._new_session_factory = new_session
         self._mcp = mcp
         self._subagents = subagents
+        self._monitor = monitor
+        self._scheduler = scheduler
         self._stdout: Stdout | None = None
         self._write_lock: asyncio.Lock | None = None
         self._unsubscribe: Callable[[], None] | None = None
@@ -462,6 +484,8 @@ class RpcServer:
                 )
             case "get_agents":
                 return _success(request_id, kind, self._agents_state())
+            case "get_monitor":
+                return _success(request_id, kind, self._monitor_state())
             case _:
                 return _error(request_id, kind, f"Unknown command: {kind}")
 
@@ -705,6 +729,16 @@ class RpcServer:
             "tasks": runtime.tasks_wire(),
             "settings": runtime.settings_wire(),
             "definitionDiagnostics": runtime.diagnostics_wire(),
+        }
+
+    def _monitor_state(self) -> JsonRecord:
+        """启动检查点、派生指标与后台任务。客户端按同一形状画监控面板。"""
+        return {
+            "monitor": (None if self._monitor is None else self._monitor.snapshot().wire()),
+            "tasks": [
+                _task_wire(task)
+                for task in (() if self._scheduler is None else self._scheduler.snapshot())
+            ],
         }
 
     # ---------------------------------------------------------- 后台 run

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from braid_ai.types import AssistantMessage, JsonValue, Usage
 from braid_coding_agent.session.entries import (
@@ -20,7 +20,9 @@ from braid_coding_agent.session.entries import (
     UsageEntry,
 )
 from braid_coding_agent.session.plan import PlanState, plan_to_wire
-from braid_coding_agent.session.plan_mode import PlanModeState
+
+if TYPE_CHECKING:
+    from braid_coding_agent.session.plan_mode import PlanModeState
 
 __all__ = [
     "CONTEXT_WARNING_RATIO",

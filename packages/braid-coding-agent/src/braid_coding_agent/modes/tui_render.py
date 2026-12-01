@@ -8,11 +8,12 @@ Web 前端时，这一层可以原样复用。
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
-
-from braid_coding_agent.mcp.tui_panel import McpPanelView
+from typing import TYPE_CHECKING, Literal
 
 from .tui_model import CompletionItem, StatusView, TuiSnapshot
+
+if TYPE_CHECKING:
+    from braid_coding_agent.mcp.tui_panel import McpPanelView
 
 __all__ = [
     "ActivityView",

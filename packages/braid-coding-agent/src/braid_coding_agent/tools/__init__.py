@@ -47,64 +47,34 @@
 
 from __future__ import annotations
 
+import importlib
 from typing import TYPE_CHECKING
 
-from braid_agent.tools import AgentTool, tool_declaration, tool_declarations
-from braid_coding_agent.network import fetch as _webfetch
-from braid_coding_agent.network import search as _websearch
-from braid_coding_agent.network.fetch import (
-    WEBFETCH_PARAMETERS,
-    create_webfetch_tool,
-)
-from braid_coding_agent.network.search import (
-    WEBSEARCH_PARAMETERS,
-    create_websearch_tool,
-)
-from braid_coding_agent.network.settings import WebSettings
-from braid_coding_agent.questions import QuestionHandler
-from braid_coding_agent.session.plan import PlanStore
-from braid_coding_agent.subagents.contract import (
-    TASK_PROMPT_GUIDELINES,
-    TASK_PROMPT_SNIPPET,
-    TASK_TOOL_NAME,
-)
-from braid_coding_agent.tools import bash as _bash
-from braid_coding_agent.tools import edit as _edit
-from braid_coding_agent.tools import find as _find
-from braid_coding_agent.tools import grep as _grep
-from braid_coding_agent.tools import ls as _ls
-from braid_coding_agent.tools import plan as _plan_tool
-from braid_coding_agent.tools import question as _question_tool
-from braid_coding_agent.tools import read as _read
-from braid_coding_agent.tools import write as _write
-from braid_coding_agent.tools.bash import BASH_PARAMETERS, create_bash_tool
-from braid_coding_agent.tools.edit import EDIT_PARAMETERS, create_edit_tool
-from braid_coding_agent.tools.find import FIND_PARAMETERS, create_find_tool
-from braid_coding_agent.tools.grep import GREP_PARAMETERS, create_grep_tool
-from braid_coding_agent.tools.ls import LS_PARAMETERS, create_ls_tool
-from braid_coding_agent.tools.output_store import ToolOutputStore
-from braid_coding_agent.tools.plan import (
-    UPDATE_PLAN_PARAMETERS,
-    create_update_plan_tool,
-)
-from braid_coding_agent.tools.prompt_notes import (
-    FORMAT_GUIDELINES,
-    FORMAT_SNIPPET,
-    LSP_GUIDELINES,
-    LSP_SNIPPET,
-    VERIFY_GUIDELINES,
-    VERIFY_SNIPPET,
-)
-from braid_coding_agent.tools.question import (
-    QUESTION_PARAMETERS,
-    create_question_tool,
-)
-from braid_coding_agent.tools.read import READ_PARAMETERS, create_read_tool
-from braid_coding_agent.tools.write import WRITE_PARAMETERS, create_write_tool
+from braid_coding_agent.subagents.contract import TASK_TOOL_NAME
 
 if TYPE_CHECKING:
+    from braid_agent.tools import AgentTool, tool_declaration, tool_declarations
+    from braid_coding_agent.network.fetch import WEBFETCH_PARAMETERS, create_webfetch_tool
+    from braid_coding_agent.network.search import WEBSEARCH_PARAMETERS, create_websearch_tool
+    from braid_coding_agent.network.settings import WebSettings
+    from braid_coding_agent.questions import QuestionHandler
+
     # 只为类型标注导入：``sandbox`` 反过来依赖 ``tools.operations``，运行时导入会成环。
     from braid_coding_agent.sandbox.operations import SandboxOperations
+    from braid_coding_agent.session.plan import PlanStore
+    from braid_coding_agent.tools.bash import BASH_PARAMETERS, create_bash_tool
+    from braid_coding_agent.tools.edit import EDIT_PARAMETERS, create_edit_tool
+    from braid_coding_agent.tools.find import FIND_PARAMETERS, create_find_tool
+    from braid_coding_agent.tools.grep import GREP_PARAMETERS, create_grep_tool
+    from braid_coding_agent.tools.ls import LS_PARAMETERS, create_ls_tool
+    from braid_coding_agent.tools.output_store import ToolOutputStore
+    from braid_coding_agent.tools.plan import UPDATE_PLAN_PARAMETERS, create_update_plan_tool
+    from braid_coding_agent.tools.question import QUESTION_PARAMETERS, create_question_tool
+    from braid_coding_agent.tools.read import READ_PARAMETERS, create_read_tool
+    from braid_coding_agent.tools.write import WRITE_PARAMETERS, create_write_tool
+
+    PROMPT_SNIPPETS: dict[str, str]
+    PROMPT_GUIDELINES: dict[str, tuple[str, ...]]
 
 #: 七个文件/命令工具的名字，按"先看再改、最后执行"的顺序排列（提示词里的呈现顺序）。
 ENCODING_TOOL_NAMES: tuple[str, ...] = ("read", "write", "edit", "bash", "grep", "find", "ls")
@@ -145,48 +115,113 @@ BUILTIN_TOOL_NAMES: tuple[str, ...] = (
     *TASK_TOOL_NAMES,
 )
 
-#: 工具名 → 系统提示词里的一行介绍。缺某个工具就是不把它列进 ``tools`` 节。
-PROMPT_SNIPPETS: dict[str, str] = {
-    "read": _read.PROMPT_SNIPPET,
-    "write": _write.PROMPT_SNIPPET,
-    "edit": _edit.PROMPT_SNIPPET,
-    "bash": _bash.PROMPT_SNIPPET,
-    "grep": _grep.PROMPT_SNIPPET,
-    "find": _find.PROMPT_SNIPPET,
-    "ls": _ls.PROMPT_SNIPPET,
-    "webfetch": _webfetch.PROMPT_SNIPPET,
-    "websearch": _websearch.PROMPT_SNIPPET,
-    "update_plan": _plan_tool.PROMPT_SNIPPET,
-    "question": _question_tool.PROMPT_SNIPPET,
-    "skill": "Load a named skill's full instructions into context on demand",
-    "lsp": LSP_SNIPPET,
-    "verify": VERIFY_SNIPPET,
-    "format": FORMAT_SNIPPET,
-    TASK_TOOL_NAME: TASK_PROMPT_SNIPPET,
+#: 直接转出的参数常量、工厂与轻量类型。工具模块只在第一次取用时加载：
+#: 权限规则匹配只需要 ``tools.path_utils``，不该因此加载 HTTP 客户端与全部工具。
+_LAZY_EXPORTS: dict[str, str] = {
+    "AgentTool": "braid_agent.tools",
+    "tool_declaration": "braid_agent.tools",
+    "tool_declarations": "braid_agent.tools",
+    "WebSettings": "braid_coding_agent.network.settings",
+    "WEBFETCH_PARAMETERS": "braid_coding_agent.network.fetch",
+    "create_webfetch_tool": "braid_coding_agent.network.fetch",
+    "WEBSEARCH_PARAMETERS": "braid_coding_agent.network.search",
+    "create_websearch_tool": "braid_coding_agent.network.search",
+    "BASH_PARAMETERS": "braid_coding_agent.tools.bash",
+    "create_bash_tool": "braid_coding_agent.tools.bash",
+    "EDIT_PARAMETERS": "braid_coding_agent.tools.edit",
+    "create_edit_tool": "braid_coding_agent.tools.edit",
+    "FIND_PARAMETERS": "braid_coding_agent.tools.find",
+    "create_find_tool": "braid_coding_agent.tools.find",
+    "GREP_PARAMETERS": "braid_coding_agent.tools.grep",
+    "create_grep_tool": "braid_coding_agent.tools.grep",
+    "LS_PARAMETERS": "braid_coding_agent.tools.ls",
+    "create_ls_tool": "braid_coding_agent.tools.ls",
+    "ToolOutputStore": "braid_coding_agent.tools.output_store",
+    "UPDATE_PLAN_PARAMETERS": "braid_coding_agent.tools.plan",
+    "create_update_plan_tool": "braid_coding_agent.tools.plan",
+    "QUESTION_PARAMETERS": "braid_coding_agent.tools.question",
+    "create_question_tool": "braid_coding_agent.tools.question",
+    "READ_PARAMETERS": "braid_coding_agent.tools.read",
+    "create_read_tool": "braid_coding_agent.tools.read",
+    "WRITE_PARAMETERS": "braid_coding_agent.tools.write",
+    "create_write_tool": "braid_coding_agent.tools.write",
 }
 
-#: 工具名 → 该工具贡献的规则条目。顺序即最终 ``rules`` 节里的顺序。
-PROMPT_GUIDELINES: dict[str, tuple[str, ...]] = {
-    "read": _read.PROMPT_GUIDELINES,
-    "write": _write.PROMPT_GUIDELINES,
-    "edit": _edit.PROMPT_GUIDELINES,
-    "bash": _bash.PROMPT_GUIDELINES,
-    "grep": _grep.PROMPT_GUIDELINES,
-    "find": _find.PROMPT_GUIDELINES,
-    "ls": _ls.PROMPT_GUIDELINES,
-    "webfetch": _webfetch.PROMPT_GUIDELINES,
-    "websearch": _websearch.PROMPT_GUIDELINES,
-    "update_plan": _plan_tool.PROMPT_GUIDELINES,
-    "question": _question_tool.PROMPT_GUIDELINES,
-    "skill": (
-        "When a skill's description matches the task, load its full instructions with the "
-        "skill tool before proceeding; use /skills to see the list",
-    ),
-    "lsp": LSP_GUIDELINES,
-    "verify": VERIFY_GUIDELINES,
-    "format": FORMAT_GUIDELINES,
-    TASK_TOOL_NAME: TASK_PROMPT_GUIDELINES,
-}
+
+def _prompt_tables() -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
+    """汇总各工具自己的提示词片段。只在第一次取用时加载全部工具模块。"""
+    from braid_coding_agent.network import fetch as webfetch
+    from braid_coding_agent.network import search as websearch
+    from braid_coding_agent.subagents.contract import (
+        TASK_PROMPT_GUIDELINES,
+        TASK_PROMPT_SNIPPET,
+    )
+    from braid_coding_agent.tools import bash, edit, find, grep, ls, plan, question, read, write
+    from braid_coding_agent.tools.prompt_notes import (
+        FORMAT_GUIDELINES,
+        FORMAT_SNIPPET,
+        LSP_GUIDELINES,
+        LSP_SNIPPET,
+        VERIFY_GUIDELINES,
+        VERIFY_SNIPPET,
+    )
+
+    snippets: dict[str, str] = {
+        "read": read.PROMPT_SNIPPET,
+        "write": write.PROMPT_SNIPPET,
+        "edit": edit.PROMPT_SNIPPET,
+        "bash": bash.PROMPT_SNIPPET,
+        "grep": grep.PROMPT_SNIPPET,
+        "find": find.PROMPT_SNIPPET,
+        "ls": ls.PROMPT_SNIPPET,
+        "webfetch": webfetch.PROMPT_SNIPPET,
+        "websearch": websearch.PROMPT_SNIPPET,
+        "update_plan": plan.PROMPT_SNIPPET,
+        "question": question.PROMPT_SNIPPET,
+        "skill": "Load a named skill's full instructions into context on demand",
+        "lsp": LSP_SNIPPET,
+        "verify": VERIFY_SNIPPET,
+        "format": FORMAT_SNIPPET,
+        TASK_TOOL_NAME: TASK_PROMPT_SNIPPET,
+    }
+    guidelines: dict[str, tuple[str, ...]] = {
+        "read": read.PROMPT_GUIDELINES,
+        "write": write.PROMPT_GUIDELINES,
+        "edit": edit.PROMPT_GUIDELINES,
+        "bash": bash.PROMPT_GUIDELINES,
+        "grep": grep.PROMPT_GUIDELINES,
+        "find": find.PROMPT_GUIDELINES,
+        "ls": ls.PROMPT_GUIDELINES,
+        "webfetch": webfetch.PROMPT_GUIDELINES,
+        "websearch": websearch.PROMPT_GUIDELINES,
+        "update_plan": plan.PROMPT_GUIDELINES,
+        "question": question.PROMPT_GUIDELINES,
+        "skill": (
+            "When a skill's description matches the task, load its full instructions with the "
+            "skill tool before proceeding; use /skills to see the list",
+        ),
+        "lsp": LSP_GUIDELINES,
+        "verify": VERIFY_GUIDELINES,
+        "format": FORMAT_GUIDELINES,
+        TASK_TOOL_NAME: TASK_PROMPT_GUIDELINES,
+    }
+    return snippets, guidelines
+
+
+def __getattr__(name: str) -> object:
+    """按需导入工具模块与提示词表。"""
+    if name in ("PROMPT_SNIPPETS", "PROMPT_GUIDELINES"):
+        snippets, guidelines = _prompt_tables()
+        globals()["PROMPT_SNIPPETS"] = snippets
+        globals()["PROMPT_GUIDELINES"] = guidelines
+        return snippets if name == "PROMPT_SNIPPETS" else guidelines
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(module_name)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value
 
 
 def create_encoding_tools(
@@ -202,6 +237,14 @@ def create_encoding_tools(
     :param sandbox: 操作系统沙箱。给了就交给 ``bash``——只有命令执行需要它，
         文件工具走的是权限引擎那条判定链。
     """
+    from braid_coding_agent.tools.bash import create_bash_tool
+    from braid_coding_agent.tools.edit import create_edit_tool
+    from braid_coding_agent.tools.find import create_find_tool
+    from braid_coding_agent.tools.grep import create_grep_tool
+    from braid_coding_agent.tools.ls import create_ls_tool
+    from braid_coding_agent.tools.read import create_read_tool
+    from braid_coding_agent.tools.write import create_write_tool
+
     return [
         create_read_tool(cwd),
         create_write_tool(cwd),
@@ -218,6 +261,9 @@ def create_network_tools(settings: WebSettings) -> list[AgentTool]:
 
     两个工具共享同一份配置；缓存按工具实例存在，也就是按会话存在。
     """
+    from braid_coding_agent.network.fetch import create_webfetch_tool
+    from braid_coding_agent.network.search import create_websearch_tool
+
     return [create_webfetch_tool(settings), create_websearch_tool(settings)]
 
 
@@ -232,6 +278,9 @@ def create_session_tools(
     ``update_plan`` 写的计划对 ``/plan`` 与 ``plan_update`` 事件不可见。
     ``question`` 是提问通道；``None`` 表示这次运行没有交互方，每次提问都按取消收尾。
     """
+    from braid_coding_agent.tools.plan import create_update_plan_tool
+    from braid_coding_agent.tools.question import create_question_tool
+
     return [create_update_plan_tool(plan), create_question_tool(question)]
 
 

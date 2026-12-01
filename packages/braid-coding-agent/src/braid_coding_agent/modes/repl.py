@@ -69,7 +69,7 @@ from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, Protocol, TextIO
+from typing import TYPE_CHECKING, Literal, Protocol, TextIO
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import CompleteEvent, Completer, Completion
@@ -100,8 +100,6 @@ from braid_coding_agent.checkpoint import (
     UndoResult,
 )
 from braid_coding_agent.checkpoint.git import GitError
-from braid_coding_agent.mcp import McpRuntime
-from braid_coding_agent.mcp.panel import run_panel
 from braid_coding_agent.models_view import catalog_lines
 from braid_coding_agent.permissions.command import (
     PermissionCommandError,
@@ -172,6 +170,11 @@ from .repl_commands import (
     reserved_spec,
 )
 from .skill_commands import conflicting_skill_names, skill_completions, skill_specs
+
+if TYPE_CHECKING:
+    from braid_coding_agent.mcp import McpRuntime
+    from braid_coding_agent.startup.monitor import StartupMonitor
+    from braid_coding_agent.startup.scheduler import BackgroundScheduler
 
 __all__ = [
     "InterruptAction",
@@ -510,6 +513,9 @@ class Repl:
         clock: Clock | None = None,
         mcp: McpRuntime | None = None,
         subagents: SubagentRuntime | None = None,
+        monitor: StartupMonitor | None = None,
+        scheduler: BackgroundScheduler | None = None,
+        on_ready: Callable[[], None] | None = None,
         statusline_fields: tuple[str, ...] = DEFAULT_STATUS_FIELDS,
     ) -> None:
         self._session = session
@@ -518,6 +524,10 @@ class Repl:
         self._input = input
         self._mcp = mcp
         self._subagents = subagents
+        self._monitor = monitor
+        self._scheduler = scheduler
+        self._on_ready = on_ready
+        self._first_turn_marked = False
         self._statusline_fields = tuple(statusline_fields)
         self._out: TextIO = output if output is not None else sys.stdout
         self._options = options if options is not None else ReplOptions()
@@ -593,6 +603,10 @@ class Repl:
         )
         self._show_banner()
         self._print_history()
+        if self._monitor is not None:
+            self._monitor.mark("repl_ready")
+        if self._on_ready is not None:
+            self._on_ready()
         try:
             if initial:
                 await self._turn(initial)
@@ -659,6 +673,10 @@ class Repl:
         """
         self._router.begin()
         self._install_interrupt()
+        if not self._first_turn_marked:
+            self._first_turn_marked = True
+            if self._monitor is not None:
+                self._monitor.mark("first_turn_start")
         ticker = self._start_status_ticker()
         try:
             if skill is None:
@@ -815,6 +833,8 @@ class Repl:
                 self._show_catalog()
             case "mcp":
                 await self._cmd_mcp(command.args)
+            case "monitor":
+                self._cmd_monitor(command.args)
             case "status":
                 await self._cmd_status()
             case "context":
@@ -1550,9 +1570,19 @@ class Repl:
 
     async def _cmd_mcp(self, args: str) -> None:
         """显示或管理 MCP 服务器。"""
+        from braid_coding_agent.mcp.panel import run_panel
+
         text = await run_panel(self._mcp, args)
         self._renderer.section("MCP：")
         for line in text.splitlines():
+            self._renderer.write_line(line)
+
+    def _cmd_monitor(self, args: str) -> None:
+        """显示启动检查点、派生指标、后台任务与初始化策略。"""
+        from braid_coding_agent.startup.report import format_monitor_report
+
+        self._renderer.section("监控：")
+        for line in format_monitor_report(self._monitor, self._scheduler, args).splitlines():
             self._renderer.write_line(line)
 
     async def _cmd_effort(self, args: str) -> None:

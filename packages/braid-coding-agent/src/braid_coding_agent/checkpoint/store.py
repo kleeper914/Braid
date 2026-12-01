@@ -63,6 +63,10 @@ from braid_ai.cancel import CancelToken
 from braid_ai.types import JsonValue
 from braid_ai.utils.clock import Clock, SystemClock
 from braid_coding_agent.checkpoint.git import SHADOW_CONFIG, Git, GitError
+from braid_coding_agent.checkpoint.settings import (
+    DEFAULT_MAX_FILE_BYTES,
+    CheckpointSettings,
+)
 from braid_coding_agent.session.entries import iso_from_ms
 
 logger = logging.getLogger(__name__)
@@ -74,8 +78,6 @@ SNAPSHOTS_DIR: Final[str] = "snapshots"
 LOG_NAME: Final[str] = "turns.log"
 #: 日志格式版本。结构变化时递增，旧日志按读得懂的部分读入。
 LOG_VERSION: Final[int] = 1
-#: 单个文件进入快照的上限。超过它的文件只记一条跳过说明。
-DEFAULT_MAX_FILE_BYTES: Final[int] = 2 * 1024 * 1024
 #: ``git checkout-index`` 单批路径数量。避免一次 argv 超过 ARG_MAX。
 _CHECKOUT_BATCH: Final[int] = 200
 
@@ -91,16 +93,6 @@ SHELL_TOOLS: Final[frozenset[str]] = frozenset({"bash"})
 
 class CheckpointError(RuntimeError):
     """检查点不可用或不一致。调用方要么拒绝这次工具调用，要么关掉检查点。"""
-
-
-@dataclass(slots=True, frozen=True)
-class CheckpointSettings:
-    """``[checkpoint]`` 表。"""
-
-    enabled: bool = True
-    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
-    #: 追加到 ``snapshots/info/exclude`` 的模式，语义同 ``.gitignore``。
-    exclude: tuple[str, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)

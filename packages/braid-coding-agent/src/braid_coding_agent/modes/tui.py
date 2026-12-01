@@ -20,7 +20,7 @@ from collections.abc import Callable, Hashable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from prompt_toolkit.application import Application, get_app
 from prompt_toolkit.buffer import Buffer
@@ -48,9 +48,6 @@ from braid_ai.utils.clock import Clock, SystemClock
 from braid_coding_agent import __version__
 from braid_coding_agent.checkpoint.git import GitError
 from braid_coding_agent.checkpoint.store import CheckpointError
-from braid_coding_agent.mcp import McpRuntime
-from braid_coding_agent.mcp.panel import run_panel
-from braid_coding_agent.mcp.tui_panel import McpPanel, McpPanelAction, McpPanelView
 from braid_coding_agent.permissions.command import (
     PermissionCommandError,
     execute_permission_command,
@@ -62,6 +59,7 @@ from braid_coding_agent.questions import (
     QuestionOption,
     QuestionRequest,
 )
+from braid_coding_agent.render.batch import RenderBatcher
 from braid_coding_agent.render.theme import LIGHT_THEME, Theme
 from braid_coding_agent.session.agent_session import AgentSession
 from braid_coding_agent.session.context_breakdown import ContextBreakdown
@@ -123,6 +121,12 @@ from .tui_render import (
 from .tui_rich import FragmentLine, overlay_line_count, render_blocks
 from .tui_style import build_style
 
+if TYPE_CHECKING:
+    from braid_coding_agent.mcp import McpRuntime
+    from braid_coding_agent.mcp.tui_panel import McpPanel, McpPanelAction, McpPanelView
+    from braid_coding_agent.startup.monitor import StartupMonitor
+    from braid_coding_agent.startup.scheduler import BackgroundScheduler
+
 __all__ = ["CompletionView", "Tui", "TuiOptions"]
 
 #: 审批各档的中文标签。``project`` 只在引擎允许写入项目规则时出现。
@@ -165,6 +169,7 @@ _HELP_MARKDOWN = r"""\
 | `/skills [关键词]` | 列出可用技能、来源与调用方式 |
 | `/skill <名字>` | 只加载技能正文，不立即执行 |
 | `/<技能名> [参数]` | 直接调用技能：正文进上下文并立刻开始一轮 |
+| `/monitor [specs\|tasks]` | 查看启动检查点、派生指标与后台任务 |
 | `/clear` | 开始一个新会话 |
 | `/quit` | 退出 |
 
@@ -302,6 +307,9 @@ class Tui:
         clock: Any = None,
         mcp: McpRuntime | None = None,
         subagents: SubagentRuntime | None = None,
+        monitor: StartupMonitor | None = None,
+        scheduler: BackgroundScheduler | None = None,
+        on_ready: Callable[[], None] | None = None,
         statusline_fields: tuple[str, ...] = DEFAULT_STATUS_FIELDS,
     ) -> None:
         self._session = session
@@ -310,6 +318,17 @@ class Tui:
         self._mcp = mcp
         self._mcp_panel: McpPanel | None = None
         self._subagents = subagents
+        self._monitor = monitor
+        self._scheduler = scheduler
+        self._on_ready = on_ready
+        self._render_started = False
+        self._first_turn_marked = False
+        self._batch = RenderBatcher(self._flush_invalidate)
+        self._unsubscribe_scheduler: Callable[[], None] = (
+            scheduler.subscribe(lambda task: self._batch.request())
+            if scheduler is not None
+            else lambda: None
+        )
         self._keys = keys
         self._output = output
         self._options = options if options is not None else TuiOptions()
@@ -401,6 +420,11 @@ class Tui:
     @property
     def completion(self) -> CompletionView:
         return CompletionView(items=self._completion, selected=self._completion_selected)
+
+    def notify(self, text: str, role: str = "warn") -> None:
+        """把后台诊断写进记录区，刷新交给渲染批处理。"""
+        self._model.on_notice(text, role=role)
+        self._invalidate()
 
     @property
     def application(self) -> Application[int]:
@@ -494,6 +518,7 @@ class Tui:
             max_render_postpone_time=0.01,
             terminal_size_polling_interval=0.5,
             before_render=self._before_render,
+            after_render=self._after_render,
             input=self._keys,
             output=self._output,
         )
@@ -737,8 +762,22 @@ class Tui:
         self._invalidate()
 
     def _invalidate(self) -> None:
+        self._batch.request()
+
+    def _flush_invalidate(self) -> None:
         with suppress(RuntimeError):
             get_app().invalidate()
+
+    def _after_render(self, app: Application[int]) -> None:
+        """第一帧画完后启动后台初始化，保证首次界面先出现。"""
+        del app
+        if self._render_started:
+            return
+        self._render_started = True
+        if self._monitor is not None:
+            self._monitor.mark("tui_first_render")
+        if self._on_ready is not None:
+            self._on_ready()
 
     def _on_input_changed(self, buffer: Buffer) -> None:
         """输入变化时刷新补全；审批等待中允许 y/s/n 直达。"""
@@ -1004,6 +1043,8 @@ class Tui:
         return self._overlay == "mcp" and self._mcp_panel is not None
 
     def _open_mcp_panel(self) -> None:
+        from braid_coding_agent.mcp.tui_panel import McpPanel
+
         self._mcp_panel = McpPanel(self._mcp)
         self._overlay = "mcp"
         self._selected_model_index = 0
@@ -1115,6 +1156,10 @@ class Tui:
         self._turn_task = task
         self._turn_started_at = time.monotonic()
         self._spinner_index = 0
+        if not self._first_turn_marked:
+            self._first_turn_marked = True
+            if self._monitor is not None:
+                self._monitor.mark("first_turn_start")
         self._invalidate()
         try:
             if skill is None:
@@ -1435,9 +1480,17 @@ class Tui:
             await self._handle_plan(command.args)
         elif name == "mcp":
             if command.args.strip():
+                from braid_coding_agent.mcp.panel import run_panel
+
                 self._model.on_markdown(await run_panel(self._mcp, command.args))
             else:
                 self._open_mcp_panel()
+        elif name == "monitor":
+            from braid_coding_agent.startup.report import format_monitor_report
+
+            self._model.on_markdown(
+                format_monitor_report(self._monitor, self._scheduler, command.args)
+            )
         elif name == "status":
             self._refresh_status()
             self._model.on_markdown(self._status_markdown())
@@ -2132,6 +2185,8 @@ class Tui:
         try:
             self._exit_code = await app.run_async()
         finally:
+            self._batch.close()
+            self._unsubscribe_scheduler()
             activity_task.cancel()
             await asyncio.gather(activity_task, return_exceptions=True)
             if self._watch_task is not None:

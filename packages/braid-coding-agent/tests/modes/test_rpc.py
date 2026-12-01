@@ -46,6 +46,8 @@ from braid_coding_agent.compaction import CompactionSettings
 from braid_coding_agent.messages import convert_to_llm
 from braid_coding_agent.modes.rpc import RpcServer, iter_json_lines
 from braid_coding_agent.session import AgentSession, PromptBuilder, SessionManager
+from braid_coding_agent.startup.monitor import StartupMonitor
+from braid_coding_agent.startup.scheduler import BackgroundScheduler
 
 T0 = 1_760_000_000_000
 CHUNK = (4, 4)
@@ -247,6 +249,31 @@ async def test_get_state_reports_the_session_facts() -> None:
     assert state["sessionId"] == harness.manager.get_session_id()
     # 内存会话没有文件：键要省略（不写 null）。
     assert "sessionFile" not in state
+
+
+async def test_get_monitor_reports_checkpoints_and_background_tasks() -> None:
+    harness = Harness.build()
+    monitor = StartupMonitor()
+    monitor.begin()
+    monitor.metric("ttfp_ms", 123.0)
+    scheduler = BackgroundScheduler(monitor=monitor)
+    await scheduler.start()
+    scheduler.submit("demo", lambda: None)
+    await scheduler.wait_idle()
+
+    async with Pipe(
+        RpcServer(session=harness.session, monitor=monitor, scheduler=scheduler)
+    ) as pipe:
+        pipe.send({"id": "monitor-1", "type": "get_monitor"})
+        response = await pipe.wait_for(lambda r: r.get("id") == "monitor-1")
+        await pipe.close()
+    await scheduler.shutdown()
+
+    assert response["success"] is True
+    data = response["data"]
+    assert data["monitor"]["metrics"]["ttfp_ms"] == 123.0
+    assert data["tasks"][0]["name"] == "demo"
+    assert data["tasks"][0]["state"] == "succeeded"
 
 
 async def test_get_messages_returns_the_transcript_after_a_turn() -> None:

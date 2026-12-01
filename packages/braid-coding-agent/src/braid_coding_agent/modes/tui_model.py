@@ -154,6 +154,7 @@ TUI_COMMAND_NAMES = (
     "compact",
     "skills",
     "skill",
+    "monitor",
     "quit",
 )
 
@@ -216,6 +217,7 @@ _COMPLETION_ITEMS: tuple[CompletionItem, ...] = (
     CompletionItem("compact", "/compact [要求]", "压缩当前上下文"),
     CompletionItem("skills", "/skills [关键词]", "列出可用技能与调用方式"),
     CompletionItem("skill", "/skill <名字>", "只加载技能正文，不立即执行"),
+    CompletionItem("monitor", "/monitor [specs|tasks]", "查看启动检查点、指标与后台任务"),
     CompletionItem("quit", "/quit", "退出会话"),
 )
 

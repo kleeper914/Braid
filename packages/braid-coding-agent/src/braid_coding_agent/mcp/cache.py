@@ -202,4 +202,29 @@ def _server_to_json(server: CachedServer) -> dict[str, JsonValue]:
     }
 
 
-__all__ = ["CACHE_FILE_NAME", "CACHE_VERSION", "CachedServer", "CatalogCache"]
+def tool_from_json(item: dict[str, JsonValue]) -> McpTool | None:
+    """把缓存里的一条工具记录还原成 ``McpTool``。
+
+    缓存是上一进程写下的外部数据。名字或参数 Schema 缺失时跳过这一条，调用方
+    继续使用其余记录；整个缓存坏掉由 :meth:`CatalogCache.load` 统一处理。
+    """
+    name = item.get("name")
+    schema = item.get("inputSchema")
+    if not isinstance(name, str) or not name or not isinstance(schema, dict):
+        logger.warning("忽略 MCP 缓存里结构不完整的工具记录：%r", item)
+        return None
+    description = item.get("description")
+    return McpTool(
+        name=name,
+        input_schema={str(key): value for key, value in schema.items()},
+        description=description if isinstance(description, str) else None,
+    )
+
+
+__all__ = [
+    "CACHE_FILE_NAME",
+    "CACHE_VERSION",
+    "CachedServer",
+    "CatalogCache",
+    "tool_from_json",
+]

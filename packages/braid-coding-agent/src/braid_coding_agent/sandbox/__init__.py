@@ -15,26 +15,60 @@
 
 from __future__ import annotations
 
-from braid_coding_agent.sandbox.backend import (
-    SandboxBackend,
-    SandboxUnavailableError,
-    detect_backend,
-)
-from braid_coding_agent.sandbox.operations import (
-    SandboxInfo,
-    SandboxOperations,
-    build_sandbox_operations,
-)
-from braid_coding_agent.sandbox.policy import (
-    NETWORK_MODES,
-    SANDBOX_MODES,
-    NetworkMode,
-    NetworkPolicy,
-    SandboxMode,
-    SandboxSettings,
-    dedupe_domains,
-)
-from braid_coding_agent.sandbox.proxy import EgressProxy, NetworkDenial
+import importlib
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from braid_coding_agent.sandbox.backend import (
+        SandboxBackend,
+        SandboxUnavailableError,
+        detect_backend,
+    )
+    from braid_coding_agent.sandbox.operations import (
+        SandboxInfo,
+        SandboxOperations,
+        build_sandbox_operations,
+    )
+    from braid_coding_agent.sandbox.policy import (
+        NETWORK_MODES,
+        SANDBOX_MODES,
+        NetworkMode,
+        NetworkPolicy,
+        SandboxMode,
+        SandboxSettings,
+        dedupe_domains,
+    )
+    from braid_coding_agent.sandbox.proxy import EgressProxy, NetworkDenial
+
+_LAZY_EXPORTS: dict[str, str] = {
+    "SandboxBackend": "braid_coding_agent.sandbox.backend",
+    "SandboxUnavailableError": "braid_coding_agent.sandbox.backend",
+    "detect_backend": "braid_coding_agent.sandbox.backend",
+    "SandboxInfo": "braid_coding_agent.sandbox.operations",
+    "SandboxOperations": "braid_coding_agent.sandbox.operations",
+    "build_sandbox_operations": "braid_coding_agent.sandbox.operations",
+    "NETWORK_MODES": "braid_coding_agent.sandbox.policy",
+    "SANDBOX_MODES": "braid_coding_agent.sandbox.policy",
+    "NetworkMode": "braid_coding_agent.sandbox.policy",
+    "NetworkPolicy": "braid_coding_agent.sandbox.policy",
+    "SandboxMode": "braid_coding_agent.sandbox.policy",
+    "SandboxSettings": "braid_coding_agent.sandbox.policy",
+    "dedupe_domains": "braid_coding_agent.sandbox.policy",
+    "EgressProxy": "braid_coding_agent.sandbox.proxy",
+    "NetworkDenial": "braid_coding_agent.sandbox.proxy",
+}
+
+
+def __getattr__(name: str) -> object:
+    """按需导入导出名。"""
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(module_name)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value
+
 
 __all__ = [
     "NETWORK_MODES",

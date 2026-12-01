@@ -48,7 +48,7 @@ from braid_coding_agent.extensions import (
     BeforeAgentStartPatch,
     ExtensionAPI,
 )
-from braid_coding_agent.mcp.cache import CatalogCache
+from braid_coding_agent.mcp.cache import CatalogCache, tool_from_json
 from braid_coding_agent.mcp.catalog import ToolCatalog, ToolEntry, estimate_tokens
 from braid_coding_agent.mcp.config import McpServerConfig, load_mcp_config
 from braid_coding_agent.mcp.inspector import CallInspector, CallRecord
@@ -136,6 +136,8 @@ class McpServerStatus:
     loaded_tools: int = 0
     #: 最近一次错误。成功连接与成功调用会清掉它。
     error: str | None = None
+    #: 当前工具目录来自上次发现的缓存，服务器尚未连上。
+    cached: bool = False
 
 
 def mcp_tool_name(server: str, tool: str, *, is_taken: Callable[[str], bool] | None = None) -> str:
@@ -179,6 +181,7 @@ class McpServerConnection:
         self._resources: list[McpResource] = []
         self._resource_templates: list[McpResourceTemplate] = []
         self._prompts: list[McpPrompt] = []
+        self._cached = False
         self._instructions: str | None = None
         self._lock = asyncio.Lock()
         self._refresh_task: asyncio.Task[None] | None = None
@@ -238,9 +241,21 @@ class McpServerConnection:
         return self._instructions
 
     @property
+    def cached(self) -> bool:
+        """工具目录是否来自缓存。连接成功并完成发现后回到 ``False``。"""
+        return self._cached
+
+    @property
     def call_timeout_s(self) -> float:
         """单次调用与单个发现请求使用的超时。"""
         return self._call_timeout_s
+
+    def load_cached_tools(self, tools: Sequence[McpTool]) -> None:
+        """在连接之前装入上次发现的工具元信息。"""
+        if self._client is not None:
+            return
+        self._tools = list(tools)
+        self._cached = True
 
     # --------------------------------------------------------------- 连接
 
@@ -302,6 +317,7 @@ class McpServerConnection:
                 return
             self._state = "ready"
             self._error = None
+            self._cached = False
             self._notify_changed()
 
     async def call_tool(
@@ -396,6 +412,7 @@ class McpServerConnection:
         self._resources = []
         self._resource_templates = []
         self._prompts = []
+        self._cached = False
         self._instructions = None
         self._server_name = None
         if client is not None:
@@ -631,6 +648,7 @@ class McpRuntime:
                     if entry.provider_name in self._loaded
                 ),
                 error=connection.error,
+                cached=connection.cached,
             )
             for connection in self._connections
         ]
@@ -691,7 +709,15 @@ class McpRuntime:
                 ("ask", permissions.ask),
                 ("deny", permissions.deny),
             )
-            for entry in self._catalog.by_server(connection.name):
+            entries = self._catalog.by_server(connection.name)
+            if not entries:
+                # 服务器还没发现过工具时也要先把策略装进权限引擎：后台连接完成后
+                # 注册出来的工具不能绕过服务器条目里写下的 deny / ask。
+                for action, patterns in action_patterns:
+                    for pattern in patterns:
+                        rules[_provider_pattern(connection.name, pattern)] = action
+                continue
+            for entry in entries:
                 for action, patterns in action_patterns:
                     if any(
                         _matches(entry.tool.name, entry.provider_name, pattern)
@@ -706,13 +732,43 @@ class McpRuntime:
         """限定注册哪些工具。``None`` 表示全部。"""
         self._tool_filter = None if allowed is None else set(allowed)
 
+    def hydrate_cache(self) -> int:
+        """把缓存里的工具目录装进运行时，返回命中的服务器数。
+
+        这一步只读 ``~/.braid/mcp_cache.json``，不启动任何子进程。命中时工具
+        元信息立刻进入目录与扩展注册表，首次界面不必等任何服务器。
+        """
+        if self._cache is None:
+            return 0
+        cached_servers = self._cache.load()
+        hydrated = 0
+        for connection in self._connections:
+            if not connection.config.enabled:
+                continue
+            cached = cached_servers.get(connection.name)
+            if cached is None or cached.fingerprint != server_fingerprint(connection.config):
+                continue
+            tools = [tool for item in cached.tools if (tool := tool_from_json(item)) is not None]
+            connection.load_cached_tools(tools)
+            self._catalog.replace_server(connection.name, self._entries_for(connection))
+            hydrated += 1
+        return hydrated
+
     async def connect(self) -> None:
         """并发连接全部服务器。每个连接自己记账，失败不影响其它服务器。"""
         if not self._connections:
             return
-        await asyncio.gather(*(connection.connect() for connection in self._connections))
-        for connection in self._connections:
-            self._refresh_catalog(connection)
+        await asyncio.gather(
+            *(self.connect_server(connection.name) for connection in self._connections)
+        )
+
+    async def connect_server(self, name: str) -> McpServerStatus:
+        """连接一个服务器并刷新它的目录。启动后台任务按服务器逐个调用。"""
+        connection = self.connection(name)
+        await connection.connect()
+        self._register_helpers()
+        self._refresh_catalog(connection)
+        return self._status_of(name)
 
     async def activate(self, api: ExtensionAPI) -> None:
         """扩展激活：注册工具，并接管会话释放与提示词目录。"""
@@ -864,6 +920,12 @@ class McpRuntime:
 
     def _refresh_catalog(self, connection: McpServerConnection) -> None:
         """从连接当前的能力表重建目录，再按注册策略落成工具。"""
+        self._catalog.replace_server(connection.name, self._entries_for(connection))
+        self._save_cache(connection)
+        self._register_server(connection)
+
+    def _entries_for(self, connection: McpServerConnection) -> list[ToolEntry]:
+        """一个连接当前能力表对应的目录项。连接前后共用同一套加载策略。"""
         entries: list[ToolEntry] = []
         for tool in connection.tools:
             setting = connection.config.tool_settings.get(tool.name)
@@ -879,9 +941,7 @@ class McpRuntime:
                     ),
                 )
             )
-        self._catalog.replace_server(connection.name, entries)
-        self._save_cache(connection)
-        self._register_server(connection)
+        return entries
 
     def _resolve_loading(
         self, config: McpServerConfig, tool_eager: bool | None
@@ -933,7 +993,11 @@ class McpRuntime:
 
     def _register_helpers(self) -> None:
         api = self._api
-        if api is None or not any(connection.state == "ready" for connection in self._connections):
+        if api is None:
+            return
+        if not self._catalog.entries and not any(
+            connection.state == "ready" for connection in self._connections
+        ):
             return
         for tool in helper_tools(self):
             if self._tool_filter is not None and tool.name not in self._tool_filter:
@@ -961,6 +1025,23 @@ def _matches(tool_name: str, provider_name: str, pattern: str) -> bool:
     from fnmatch import fnmatchcase
 
     return fnmatchcase(tool_name, pattern) or fnmatchcase(provider_name, pattern)
+
+
+_GLOB_CHARS = frozenset("*?[")
+_PATTERN_SAFE = re.compile(r"[^A-Za-z0-9_*?\[\]!-]")
+
+
+def _provider_pattern(server: str, pattern: str) -> str:
+    """把服务器条目的工具匹配模式换算成 Provider 侧工具名模式。
+
+    没有通配符的名字走与真实工具名相同的规范化函数；带通配符的名字只清理不合法
+    字符，保留 ``*``、``?`` 与字符组。缓存缺失时权限规则先按这个模式生效。
+    """
+    if not (_GLOB_CHARS & set(pattern)):
+        return mcp_tool_name(server, pattern)
+    server_part = _SANITIZE.sub("_", server)
+    tool_part = _PATTERN_SAFE.sub("_", pattern)
+    return f"{TOOL_NAME_PREFIX}{server_part}__{tool_part}"
 
 
 __all__ = [

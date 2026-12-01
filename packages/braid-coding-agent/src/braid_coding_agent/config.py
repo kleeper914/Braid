@@ -219,20 +219,15 @@ from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from braid_ai import (
-    AnthropicConfig,
-    AnthropicProvider,
     Model,
     ModelCost,
     Models,
-    OpenAICompatConfig,
-    OpenAICompatProvider,
-    OpenAIResponsesProvider,
 )
 from braid_ai.auth import AuthResolver, EnvAuthResolver
 from braid_ai.models import EXTENDED_THINKING_LEVELS
 from braid_ai.types import CACHE_ANCHORS, CacheAnchor, JsonValue, ModelInput, ModelThinkingLevel
 from braid_ai.utils.clock import Clock
-from braid_coding_agent.checkpoint import CheckpointSettings
+from braid_coding_agent.checkpoint.settings import CheckpointSettings
 from braid_coding_agent.compaction.prepare import CompactionSettings
 from braid_coding_agent.compaction.tool_results import (
     DEFAULT_TOOL_RESULT_CLEANUP,
@@ -2666,6 +2661,14 @@ def create_models(config: AgentConfig, *, clock: Clock, auth: AuthResolver | Non
     :class:`~braid_coding_agent.credentials.Credentials` 的解析链，钥匙串与配置里的静态值
     才会参与。
     """
+    from braid_ai import (
+        AnthropicConfig,
+        AnthropicProvider,
+        OpenAICompatConfig,
+        OpenAICompatProvider,
+        OpenAIResponsesProvider,
+    )
+
     models = Models(auth=auth if auth is not None else EnvAuthResolver(), clock=clock)
     for entry in config.providers:
         provider: OpenAICompatProvider | OpenAIResponsesProvider | AnthropicProvider

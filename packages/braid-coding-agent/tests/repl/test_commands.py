@@ -99,6 +99,7 @@ def test_specs_cover_every_command_the_repl_dispatches() -> None:
         "help",
         "model",
         "models",
+        "monitor",
         "mcp",
         "status",
         "context",

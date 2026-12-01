@@ -27,9 +27,10 @@ import signal
 import sys
 import threading
 from collections.abc import Awaitable, Callable
-from typing import Final, NoReturn, TextIO
+from typing import TYPE_CHECKING, Final, NoReturn, TextIO
 
-from braid_coding_agent.session.agent_session import AgentSession
+if TYPE_CHECKING:
+    from braid_coding_agent.session.agent_session import AgentSession
 
 logger = logging.getLogger(__name__)
 

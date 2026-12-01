@@ -21,8 +21,11 @@ import sys
 
 # 子进程里只 import 目标包，然后打印"被顺带拉进来的禁止模块"。
 PROBE = """
+import importlib
 import sys
 import {module}
+for name in {must!r}:
+    importlib.import_module(name)
 leaked = [name for name in {forbidden!r} if name in sys.modules]
 loaded = [name for name in {must!r} if name in sys.modules]
 print("leaked=" + ",".join(sorted(leaked)))

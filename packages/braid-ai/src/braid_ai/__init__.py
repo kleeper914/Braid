@@ -1,146 +1,290 @@
 """模型边界层：只认识消息、事件流和 Provider，不知道 Agent、会话、工具的存在。
 
 不得导入 braid_agent / braid_coding_agent。
+
+## 导入开销
+
+``braid_ai`` 的导出覆盖类型、事件流、Provider 与校验四层。一次 ``braid --version``
+不该为此加载 HTTP 客户端、JSON Schema 与全部 Provider，因此本模块只声明导出名，
+真正导入发生在第一次读取属性时（PEP 562）。``from braid_ai import Models`` 仍然可用，
+代价是只加载 ``braid_ai.models`` 这一条依赖链。
 """
 
 from __future__ import annotations
 
-from typing import Final
+import importlib
+from typing import TYPE_CHECKING, Final
 
-from braid_ai.auth import (
-    AuthResolver,
-    ChainedAuthResolver,
-    ConfigFileAuthResolver,
-    EnvAuthResolver,
-    HasEnvKeys,
-)
-from braid_ai.cancel import CancelToken, RequestAborted, iter_until_cancelled
-from braid_ai.event_stream import (
-    AssistantMessageEventStream,
-    EventStream,
-    StreamEndedWithoutResult,
-    cancel_and_wait,
-)
-from braid_ai.models import (
-    EXTENDED_THINKING_LEVELS,
-    Models,
-    ModelsError,
-    ModelsErrorCode,
-    Provider,
-    clamp_thinking_level,
-    get_supported_thinking_levels,
-)
-from braid_ai.overflow import (
-    get_overflow_patterns,
-    is_context_overflow,
-    is_recoverable_length,
-)
-from braid_ai.providers.anthropic import (
-    AnthropicConfig,
-    AnthropicProvider,
-    build_anthropic_request,
-    convert_anthropic_messages,
-    convert_anthropic_tools,
-)
-from braid_ai.providers.faux import (
-    FauxProvider,
-    FauxProviderState,
-    FauxResponse,
-    FauxResponseFactory,
-    faux_message,
-    faux_text,
-    faux_thinking,
-    faux_tool_call,
-)
-from braid_ai.providers.openai_compat import (
-    MissingApiKeyError,
-    OpenAICompatConfig,
-    OpenAICompatProvider,
-    ProviderError,
-    build_chat_completions_request,
-    convert_messages,
-    convert_tools,
-)
-from braid_ai.providers.openai_responses import (
-    OpenAIResponsesProvider,
-    build_responses_request,
-    convert_responses_input,
-    convert_responses_tools,
-)
-from braid_ai.retry import (
-    DEFAULT_MAX_AGENT_RETRY_DELAY_MS,
-    RetryBackoffCancelled,
-    RetryCallbacks,
-    RetryPolicy,
-    RetrySleepFn,
-    backoff_sleep,
-    is_retryable_assistant_error,
-    retry_assistant_call,
-    retry_delay_ms,
-)
-from braid_ai.sse import SseDecoder, iter_sse_payloads
-from braid_ai.streaming_json import StreamingJsonParser, ToolCallArgumentsStream
-from braid_ai.transcript import (
-    ToolStateChanges,
-    collapse_system_messages,
-    declarations_equal,
-    get_current_system_message,
-    get_current_system_text,
-    get_current_tools,
-    get_declared_tools,
-    get_tool_state_changes,
-    to_tool_declaration,
-)
-from braid_ai.types import (
-    CACHE_ANCHORS,
-    AssistantMessage,
-    AssistantMessageEvent,
-    CacheAnchor,
-    ContentBlock,
-    Cost,
-    DoneEvent,
-    ErrorEvent,
-    ImageContent,
-    JsonValue,
-    Message,
-    Model,
-    ModelCost,
-    ModelInput,
-    ModelThinkingLevel,
-    SimpleStreamOptions,
-    StartEvent,
-    StopReason,
-    StreamOptions,
-    SystemMessage,
-    TextContent,
-    TextDeltaEvent,
-    TextEndEvent,
-    TextStartEvent,
-    ThinkingContent,
-    ThinkingDeltaEvent,
-    ThinkingEndEvent,
-    ThinkingStartEvent,
-    Tool,
-    ToolCall,
-    ToolCallDeltaEvent,
-    ToolCallEndEvent,
-    ToolCallStartEvent,
-    ToolReference,
-    ToolResultMessage,
-    TranscriptContext,
-    Usage,
-    UserMessage,
-)
-from braid_ai.utils.clock import Clock, FakeClock, SystemClock
-from braid_ai.utils.json import json_text, parse_tool_call_arguments, repair_json
-from braid_ai.validation import ToolArgumentsError, validate_tool_arguments
-from braid_ai.wire import (
-    WireError,
-    content_text,
-    message_from_wire,
-    message_to_wire,
-    system_message_text,
-)
+if TYPE_CHECKING:
+    from braid_ai.auth import (
+        AuthResolver,
+        ChainedAuthResolver,
+        ConfigFileAuthResolver,
+        EnvAuthResolver,
+        HasEnvKeys,
+    )
+    from braid_ai.cancel import CancelToken, RequestAborted, iter_until_cancelled
+    from braid_ai.event_stream import (
+        AssistantMessageEventStream,
+        EventStream,
+        StreamEndedWithoutResult,
+        cancel_and_wait,
+    )
+    from braid_ai.models import (
+        EXTENDED_THINKING_LEVELS,
+        Models,
+        ModelsError,
+        ModelsErrorCode,
+        Provider,
+        clamp_thinking_level,
+        get_supported_thinking_levels,
+    )
+    from braid_ai.overflow import (
+        get_overflow_patterns,
+        is_context_overflow,
+        is_recoverable_length,
+    )
+    from braid_ai.providers.anthropic import (
+        AnthropicConfig,
+        AnthropicProvider,
+        build_anthropic_request,
+        convert_anthropic_messages,
+        convert_anthropic_tools,
+    )
+    from braid_ai.providers.faux import (
+        FauxProvider,
+        FauxProviderState,
+        FauxResponse,
+        FauxResponseFactory,
+        faux_message,
+        faux_text,
+        faux_thinking,
+        faux_tool_call,
+    )
+    from braid_ai.providers.openai_compat import (
+        MissingApiKeyError,
+        OpenAICompatConfig,
+        OpenAICompatProvider,
+        ProviderError,
+        build_chat_completions_request,
+        convert_messages,
+        convert_tools,
+    )
+    from braid_ai.providers.openai_responses import (
+        OpenAIResponsesProvider,
+        build_responses_request,
+        convert_responses_input,
+        convert_responses_tools,
+    )
+    from braid_ai.retry import (
+        DEFAULT_MAX_AGENT_RETRY_DELAY_MS,
+        RetryBackoffCancelled,
+        RetryCallbacks,
+        RetryPolicy,
+        RetrySleepFn,
+        backoff_sleep,
+        is_retryable_assistant_error,
+        retry_assistant_call,
+        retry_delay_ms,
+    )
+    from braid_ai.sse import SseDecoder, iter_sse_payloads
+    from braid_ai.streaming_json import StreamingJsonParser, ToolCallArgumentsStream
+    from braid_ai.transcript import (
+        ToolStateChanges,
+        collapse_system_messages,
+        declarations_equal,
+        get_current_system_message,
+        get_current_system_text,
+        get_current_tools,
+        get_declared_tools,
+        get_tool_state_changes,
+        to_tool_declaration,
+    )
+    from braid_ai.types import (
+        CACHE_ANCHORS,
+        AssistantMessage,
+        AssistantMessageEvent,
+        CacheAnchor,
+        ContentBlock,
+        Cost,
+        DoneEvent,
+        ErrorEvent,
+        ImageContent,
+        JsonValue,
+        Message,
+        Model,
+        ModelCost,
+        ModelInput,
+        ModelThinkingLevel,
+        SimpleStreamOptions,
+        StartEvent,
+        StopReason,
+        StreamOptions,
+        SystemMessage,
+        TextContent,
+        TextDeltaEvent,
+        TextEndEvent,
+        TextStartEvent,
+        ThinkingContent,
+        ThinkingDeltaEvent,
+        ThinkingEndEvent,
+        ThinkingStartEvent,
+        Tool,
+        ToolCall,
+        ToolCallDeltaEvent,
+        ToolCallEndEvent,
+        ToolCallStartEvent,
+        ToolReference,
+        ToolResultMessage,
+        TranscriptContext,
+        Usage,
+        UserMessage,
+    )
+    from braid_ai.utils.clock import Clock, FakeClock, SystemClock
+    from braid_ai.utils.json import json_text, parse_tool_call_arguments, repair_json
+    from braid_ai.validation import ToolArgumentsError, validate_tool_arguments
+    from braid_ai.wire import (
+        WireError,
+        content_text,
+        message_from_wire,
+        message_to_wire,
+        system_message_text,
+    )
+
+#: 导出名 → 定义它的模块。导入发生在第一次读取属性时。
+_LAZY_EXPORTS: Final[dict[str, str]] = {
+    "AuthResolver": "braid_ai.auth",
+    "ChainedAuthResolver": "braid_ai.auth",
+    "ConfigFileAuthResolver": "braid_ai.auth",
+    "EnvAuthResolver": "braid_ai.auth",
+    "HasEnvKeys": "braid_ai.auth",
+    "CancelToken": "braid_ai.cancel",
+    "RequestAborted": "braid_ai.cancel",
+    "iter_until_cancelled": "braid_ai.cancel",
+    "AssistantMessageEventStream": "braid_ai.event_stream",
+    "EventStream": "braid_ai.event_stream",
+    "StreamEndedWithoutResult": "braid_ai.event_stream",
+    "cancel_and_wait": "braid_ai.event_stream",
+    "EXTENDED_THINKING_LEVELS": "braid_ai.models",
+    "Models": "braid_ai.models",
+    "ModelsError": "braid_ai.models",
+    "ModelsErrorCode": "braid_ai.models",
+    "Provider": "braid_ai.models",
+    "clamp_thinking_level": "braid_ai.models",
+    "get_supported_thinking_levels": "braid_ai.models",
+    "get_overflow_patterns": "braid_ai.overflow",
+    "is_context_overflow": "braid_ai.overflow",
+    "is_recoverable_length": "braid_ai.overflow",
+    "AnthropicConfig": "braid_ai.providers.anthropic",
+    "AnthropicProvider": "braid_ai.providers.anthropic",
+    "build_anthropic_request": "braid_ai.providers.anthropic",
+    "convert_anthropic_messages": "braid_ai.providers.anthropic",
+    "convert_anthropic_tools": "braid_ai.providers.anthropic",
+    "FauxProvider": "braid_ai.providers.faux",
+    "FauxProviderState": "braid_ai.providers.faux",
+    "FauxResponse": "braid_ai.providers.faux",
+    "FauxResponseFactory": "braid_ai.providers.faux",
+    "faux_message": "braid_ai.providers.faux",
+    "faux_text": "braid_ai.providers.faux",
+    "faux_thinking": "braid_ai.providers.faux",
+    "faux_tool_call": "braid_ai.providers.faux",
+    "MissingApiKeyError": "braid_ai.providers.openai_compat",
+    "OpenAICompatConfig": "braid_ai.providers.openai_compat",
+    "OpenAICompatProvider": "braid_ai.providers.openai_compat",
+    "ProviderError": "braid_ai.providers.openai_compat",
+    "build_chat_completions_request": "braid_ai.providers.openai_compat",
+    "convert_messages": "braid_ai.providers.openai_compat",
+    "convert_tools": "braid_ai.providers.openai_compat",
+    "OpenAIResponsesProvider": "braid_ai.providers.openai_responses",
+    "build_responses_request": "braid_ai.providers.openai_responses",
+    "convert_responses_input": "braid_ai.providers.openai_responses",
+    "convert_responses_tools": "braid_ai.providers.openai_responses",
+    "DEFAULT_MAX_AGENT_RETRY_DELAY_MS": "braid_ai.retry",
+    "RetryBackoffCancelled": "braid_ai.retry",
+    "RetryCallbacks": "braid_ai.retry",
+    "RetryPolicy": "braid_ai.retry",
+    "RetrySleepFn": "braid_ai.retry",
+    "backoff_sleep": "braid_ai.retry",
+    "is_retryable_assistant_error": "braid_ai.retry",
+    "retry_assistant_call": "braid_ai.retry",
+    "retry_delay_ms": "braid_ai.retry",
+    "SseDecoder": "braid_ai.sse",
+    "iter_sse_payloads": "braid_ai.sse",
+    "StreamingJsonParser": "braid_ai.streaming_json",
+    "ToolCallArgumentsStream": "braid_ai.streaming_json",
+    "ToolStateChanges": "braid_ai.transcript",
+    "collapse_system_messages": "braid_ai.transcript",
+    "declarations_equal": "braid_ai.transcript",
+    "get_current_system_message": "braid_ai.transcript",
+    "get_current_system_text": "braid_ai.transcript",
+    "get_current_tools": "braid_ai.transcript",
+    "get_declared_tools": "braid_ai.transcript",
+    "get_tool_state_changes": "braid_ai.transcript",
+    "to_tool_declaration": "braid_ai.transcript",
+    "CACHE_ANCHORS": "braid_ai.types",
+    "AssistantMessage": "braid_ai.types",
+    "AssistantMessageEvent": "braid_ai.types",
+    "CacheAnchor": "braid_ai.types",
+    "ContentBlock": "braid_ai.types",
+    "Cost": "braid_ai.types",
+    "DoneEvent": "braid_ai.types",
+    "ErrorEvent": "braid_ai.types",
+    "ImageContent": "braid_ai.types",
+    "JsonValue": "braid_ai.types",
+    "Message": "braid_ai.types",
+    "Model": "braid_ai.types",
+    "ModelCost": "braid_ai.types",
+    "ModelInput": "braid_ai.types",
+    "ModelThinkingLevel": "braid_ai.types",
+    "SimpleStreamOptions": "braid_ai.types",
+    "StartEvent": "braid_ai.types",
+    "StopReason": "braid_ai.types",
+    "StreamOptions": "braid_ai.types",
+    "SystemMessage": "braid_ai.types",
+    "TextContent": "braid_ai.types",
+    "TextDeltaEvent": "braid_ai.types",
+    "TextEndEvent": "braid_ai.types",
+    "TextStartEvent": "braid_ai.types",
+    "ThinkingContent": "braid_ai.types",
+    "ThinkingDeltaEvent": "braid_ai.types",
+    "ThinkingEndEvent": "braid_ai.types",
+    "ThinkingStartEvent": "braid_ai.types",
+    "Tool": "braid_ai.types",
+    "ToolCall": "braid_ai.types",
+    "ToolCallDeltaEvent": "braid_ai.types",
+    "ToolCallEndEvent": "braid_ai.types",
+    "ToolCallStartEvent": "braid_ai.types",
+    "ToolReference": "braid_ai.types",
+    "ToolResultMessage": "braid_ai.types",
+    "TranscriptContext": "braid_ai.types",
+    "Usage": "braid_ai.types",
+    "UserMessage": "braid_ai.types",
+    "Clock": "braid_ai.utils.clock",
+    "FakeClock": "braid_ai.utils.clock",
+    "SystemClock": "braid_ai.utils.clock",
+    "json_text": "braid_ai.utils.json",
+    "parse_tool_call_arguments": "braid_ai.utils.json",
+    "repair_json": "braid_ai.utils.json",
+    "ToolArgumentsError": "braid_ai.validation",
+    "validate_tool_arguments": "braid_ai.validation",
+    "WireError": "braid_ai.wire",
+    "content_text": "braid_ai.wire",
+    "message_from_wire": "braid_ai.wire",
+    "message_to_wire": "braid_ai.wire",
+    "system_message_text": "braid_ai.wire",
+}
+
+
+def __getattr__(name: str) -> object:
+    """按需导入导出名；未声明的名字照常报错。"""
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(module_name)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value
+
 
 __version__: Final[str] = "0.1.0"
 

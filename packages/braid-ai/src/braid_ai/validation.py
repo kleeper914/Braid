@@ -27,12 +27,12 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Final, Protocol, cast
-
-from jsonschema import Draft202012Validator
-from jsonschema.exceptions import ValidationError
+from typing import TYPE_CHECKING, Final, Protocol, cast
 
 from braid_ai.types import JsonValue, ToolCall
+
+if TYPE_CHECKING:
+    from jsonschema.exceptions import ValidationError
 
 #: 校验错误里"收到的参数"的缩进，便于模型逐行读懂自己的输出。
 _JSON_INDENT: Final[int] = 2
@@ -51,11 +51,11 @@ class _SchemaValidator(Protocol):
 
 def _validator(parameters: Mapping[str, JsonValue]) -> _SchemaValidator:
     """按 schema 造校验器。固定用 Draft 2020-12：跟随"最新版本"会让行为随依赖漂移。"""
+    # jsonschema 连同它的格式检查依赖要 100 毫秒左右才能导入。启动阶段只有工具
+    # 声明、没有工具调用，把导入推迟到第一次真正校验参数时，首次界面不必等它。
+    from jsonschema import Draft202012Validator
+
     return cast("_SchemaValidator", Draft202012Validator(dict(parameters)))
-
-
-#: 空 schema 的校验器：任何 JSON 对象都合法。工具不声明参数时用它，省掉一次分支判断。
-_EMPTY_VALIDATOR: Final[_SchemaValidator] = _validator({})
 
 
 class ToolArgumentsError(ValueError):
@@ -84,7 +84,9 @@ def validate_tool_arguments(
         )
 
     arguments = copy.deepcopy(dict(tool_call.arguments))
-    validator = _EMPTY_VALIDATOR if not parameters else _validator(parameters)
+    if not parameters:
+        return arguments
+    validator = _validator(parameters)
     errors = sorted(validator.iter_errors(arguments), key=_sort_key)
     if not errors:
         return arguments

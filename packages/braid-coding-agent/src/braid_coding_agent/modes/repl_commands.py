@@ -92,6 +92,7 @@ SPECS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec("status", "/status", "查看会话状态、上下文占用、用量与费用"),
     CommandSpec("context", "/context", "查看上下文占用、规则文件与自动压缩阈值"),
+    CommandSpec("monitor", "/monitor [specs|tasks]", "查看启动检查点、性能指标与后台任务"),
     CommandSpec(
         "statusline",
         "/statusline [字段,...|reset]",

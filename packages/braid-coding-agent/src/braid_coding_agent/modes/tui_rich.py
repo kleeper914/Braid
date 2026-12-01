@@ -13,12 +13,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import pairwise
-from typing import IO, ClassVar, cast
+from typing import IO, TYPE_CHECKING, ClassVar, cast
 
 from prompt_toolkit.formatted_text import FormattedText
 from rich.color import Color
 from rich.console import Console, ConsoleOptions, Group, JustifyMethod, RenderableType, RenderResult
-from rich.markdown import Heading, Markdown, MarkdownElement
 from rich.panel import Panel
 from rich.progress_bar import ProgressBar
 from rich.segment import Segment
@@ -41,6 +40,9 @@ from .tui_render import (
     transcript_blocks,
 )
 
+if TYPE_CHECKING:
+    from rich.markdown import Markdown
+
 __all__ = [
     "completion_fragments",
     "overlay_line_count",
@@ -62,24 +64,38 @@ DIFF_THEME = "ansi_light"
 THINKING_PREVIEW_LINES = 3
 
 
-class _LeftHeading(Heading):
-    """标题一律左对齐：会话记录里居中的一级标题会让整段文字错位。"""
+@lru_cache(maxsize=1)
+def _left_markdown_class() -> type[Markdown]:
+    """按需导入 Rich 的 Markdown 渲染器并造出左对齐子类。
 
-    LEVEL_ALIGN: ClassVar[dict[str, JustifyMethod]] = {
-        "h1": "left",
-        "h2": "left",
-        "h3": "left",
-        "h4": "left",
-        "h5": "left",
-        "h6": "left",
-    }
+    ``rich.markdown`` 会连带导入一整套 Markdown 元素与样式解析，超过 100 毫秒。
+    首帧只有输入框与状态栏，第一次回答到达之前用不到它。
+    """
+    from rich.markdown import Heading, Markdown, MarkdownElement
+
+    class _LeftHeading(Heading):
+        """标题一律左对齐：会话记录里居中的一级标题会让整段文字错位。"""
+
+        LEVEL_ALIGN: ClassVar[dict[str, JustifyMethod]] = {
+            "h1": "left",
+            "h2": "left",
+            "h3": "left",
+            "h4": "left",
+            "h5": "left",
+            "h6": "left",
+        }
+
+    class _LeftMarkdown(Markdown):
+        elements: ClassVar[dict[str, type[MarkdownElement]]] = {
+            **Markdown.elements,
+            "heading_open": _LeftHeading,
+        }
+
+    return _LeftMarkdown
 
 
-class _LeftMarkdown(Markdown):
-    elements: ClassVar[dict[str, type[MarkdownElement]]] = {
-        **Markdown.elements,
-        "heading_open": _LeftHeading,
-    }
+def _left_markdown(text: str) -> RenderableType:
+    return _left_markdown_class()(text, code_theme=CODE_THEME, justify="left")
 
 
 def _rich_theme(theme: Theme) -> RichTheme:
@@ -541,7 +557,7 @@ def _block_renderable(block: RenderBlock, theme: Theme, width: int) -> Renderabl
                 return Text(block.text, style=fg)
             if not block.text.strip():
                 return None
-            return _LeftMarkdown(block.text, code_theme=CODE_THEME, justify="left")
+            return _left_markdown(block.text)
         case "notice":
             style = _notice_style(block.level, theme)
             return _prefix(block.text, "· ", style, style)

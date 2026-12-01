@@ -64,11 +64,6 @@ from braid_coding_agent.session.plan import (
     plan_from_data,
     plan_to_wire,
 )
-from braid_coding_agent.session.plan_mode import (
-    PLAN_MODE_CUSTOM_TYPE,
-    PlanMode,
-    PlanModeState,
-)
 from braid_coding_agent.session.projection import (
     ModelRef,
     ProjectedSessionEntry,
@@ -127,6 +122,11 @@ if TYPE_CHECKING:
         ContextPart,
         build_context_breakdown,
     )
+    from braid_coding_agent.session.plan_mode import (
+        PLAN_MODE_CUSTOM_TYPE,
+        PlanMode,
+        PlanModeState,
+    )
 
 #: 惰性名字 → 所在模块。首次访问时才导入对应子模块。
 _LAZY: dict[str, str] = {
@@ -171,6 +171,12 @@ _LAZY.update(
             "ContextPart",
             "build_context_breakdown",
         )
+    }
+)
+_LAZY.update(
+    {
+        name: "braid_coding_agent.session.plan_mode"
+        for name in ("PLAN_MODE_CUSTOM_TYPE", "PlanMode", "PlanModeState")
     }
 )
 

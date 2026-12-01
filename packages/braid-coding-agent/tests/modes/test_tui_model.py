@@ -166,7 +166,11 @@ def test_command_completions_include_skill_candidates() -> None:
     """技能以扩展候选的形式进弹出列表：用法行带参数提示，说明来自 description。"""
     skill = CompletionItem("deploy", "/deploy [环境]", "部署到生产")
     assert command_completions("/dep", (skill,)) == (skill,)
-    assert [item.name for item in command_completions("/mo", (skill,))] == ["model", "models"]
+    assert [item.name for item in command_completions("/mo", (skill,))] == [
+        "model",
+        "models",
+        "monitor",
+    ]
     # 已有参数时不再弹候选
     assert command_completions("/deploy 生产", (skill,)) == ()
 
