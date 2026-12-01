@@ -561,6 +561,8 @@ def _block_renderable(block: RenderBlock, theme: Theme, width: int) -> Renderabl
         case "notice":
             style = _notice_style(block.level, theme)
             return _prefix(block.text, "· ", style, style)
+        case "plain":
+            return Text(block.text, style=fg)
         case "diff":
             header = Text()
             header.append("⎿ ", style=muted)

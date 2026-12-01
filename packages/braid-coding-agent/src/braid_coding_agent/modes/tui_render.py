@@ -37,6 +37,7 @@ type BlockKind = Literal[
     "result",
     "answer",
     "notice",
+    "plain",
     "diff",
     "plan",
     "status",

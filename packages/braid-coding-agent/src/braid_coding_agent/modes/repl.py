@@ -1582,7 +1582,13 @@ class Repl:
         from braid_coding_agent.startup.report import format_monitor_report
 
         self._renderer.section("监控：")
-        for line in format_monitor_report(self._monitor, self._scheduler, args).splitlines():
+        text = format_monitor_report(
+            self._monitor,
+            self._scheduler,
+            args,
+            width=max(20, self._options.width),
+        )
+        for line in text.splitlines():
             self._renderer.write_line(line)
 
     async def _cmd_effort(self, args: str) -> None:

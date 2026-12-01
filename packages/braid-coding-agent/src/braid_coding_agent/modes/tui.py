@@ -1488,8 +1488,14 @@ class Tui:
         elif name == "monitor":
             from braid_coding_agent.startup.report import format_monitor_report
 
-            self._model.on_markdown(
-                format_monitor_report(self._monitor, self._scheduler, command.args)
+            columns, _ = self._terminal_size()
+            self._model.on_plain(
+                format_monitor_report(
+                    self._monitor,
+                    self._scheduler,
+                    command.args,
+                    width=max(20, columns - 2),
+                )
             )
         elif name == "status":
             self._refresh_status()

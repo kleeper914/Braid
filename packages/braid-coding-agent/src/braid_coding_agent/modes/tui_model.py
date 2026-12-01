@@ -309,7 +309,7 @@ class TranscriptEntry:
     其余种类按行存储，便于逐行核对。
     """
 
-    kind: Literal["user", "thinking", "tool", "result", "answer", "notice", "diff"]
+    kind: Literal["user", "thinking", "tool", "result", "answer", "notice", "plain", "diff"]
     text: str
     detail: str = ""
     #: 结果与通知的角色：``ok`` / ``warn`` / ``err``，空串表示普通文本。
@@ -456,7 +456,7 @@ class TuiModel:
 
     def _transcript_append(
         self,
-        kind: Literal["user", "thinking", "tool", "result", "answer", "notice", "diff"],
+        kind: Literal["user", "thinking", "tool", "result", "answer", "notice", "plain", "diff"],
         text: str,
         detail: str = "",
         level: str = "",
@@ -712,6 +712,16 @@ class TuiModel:
     def on_markdown(self, text: str) -> None:
         """把一段 Markdown（帮助、状态表）放进会话记录，由渲染层做富文本。"""
         self._transcript.append(TranscriptEntry("answer", _clean_text(text)))
+        self._trim_transcript()
+        self._bump()
+
+    def on_plain(self, text: str) -> None:
+        """把一段保留换行的纯文本放进会话记录。
+
+        表格、启动报告与缩进文本走这条通道，Markdown 渲染器不会把单换行合并成
+        空格，列宽对齐也不会被重新解释。
+        """
+        self._transcript.append(TranscriptEntry("plain", _clean_text(text)))
         self._trim_transcript()
         self._bump()
 

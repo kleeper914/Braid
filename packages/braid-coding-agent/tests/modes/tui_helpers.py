@@ -11,6 +11,8 @@ from braid_coding_agent.modes.tui import Tui, TuiOptions
 from braid_coding_agent.render.theme import LIGHT_THEME
 from braid_coding_agent.session import AgentSession, PlanStore, PromptBuilder, SessionManager
 from braid_coding_agent.skills.loader import SkillsLoader
+from braid_coding_agent.startup.monitor import StartupMonitor
+from braid_coding_agent.startup.scheduler import BackgroundScheduler
 
 T0 = 1_760_000_000_000
 CWD = "/virtual/workspace"
@@ -26,6 +28,8 @@ def build_tui(
     chunk_delay_ms: float = 0,
     skills: SkillsLoader | None = None,
     mcp: McpRuntime | None = None,
+    monitor: StartupMonitor | None = None,
+    scheduler: BackgroundScheduler | None = None,
 ) -> Tui:
     clock = FakeClock(now=T0, monotonic=0)
     faux = FauxProvider(
@@ -61,6 +65,8 @@ def build_tui(
         options=TuiOptions(theme=LIGHT_THEME, color=False),
         clock=clock,
         mcp=mcp,
+        monitor=monitor,
+        scheduler=scheduler,
     )
     tui._faux = faux
     return tui
