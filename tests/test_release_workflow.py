@@ -86,3 +86,13 @@ def test_clean_runners_use_the_same_one_line_install_and_faux_request() -> None:
     assert "braid setup" in text
     assert "braid -p --model faux/faux-1" in text
     assert "-m network" not in text
+
+
+def test_install_smoke_passes_isolated_agent_dir_at_step_level() -> None:
+    smoke = _jobs(_workflow())["install-smoke"]
+    job_env = smoke.get("env") or {}
+    assert not any("runner." in str(value) for value in job_env.values())
+
+    for name in ("一句话安装", "验证安装、初始化与 faux 请求"):
+        step = next(step for step in smoke["steps"] if step.get("name") == name)
+        assert step["env"]["BRAID_AGENT_DIR"] == "${{ runner.temp }}/braid-agent"

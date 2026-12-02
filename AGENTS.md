@@ -32,7 +32,7 @@ Braid 是独立的、基于 Python 的 Agent Harness 客户端工具。它连接
 6. **真实 provider 测试使用显式预算。** 禁止把 API Key、个人数据或付费请求写入测试；模型调用优先用 faux provider 做确定性回归。
 7. **错误在出现位置就地失败。** 禁止捕获错误后静默降级，禁止用 mock、假实现或只为通过测试的 workaround 欺骗验证。
 8. **注释与文档使用中文，术语保留英文。** 代码里只写必要的 docstring 与解释非显然设计决策的关键注释；不再编写 `docs/learning/` 下的设计与验证记录，重构过程、学习记录、切片编号与历史背景不要写进源码。
-9. **保护工作区。** 修改前检查 `git status` 与现有实现，保留用户未提交的改动；不执行 `git reset --hard`、`git clean`、`git stash`，不擅自提交、推送或覆盖文件。禁止用 Git 回滚代码，需要恢复时用文件编辑工具手动改回。
+9. **保护工作区。** 修改前检查 `git status` 与现有实现，保留用户未提交的改动；不执行 `git reset --hard`、`git clean`、`git stash`，不擅自提交、推送或覆盖文件。禁止用 Git 回滚代码，需要恢复时用文件编辑工具手动改回。禁止擅自新增、删除 Git 缓存索引，包括 `git add`、`git rm --cached`、`git update-index` 等改动暂存区的操作；需要变更暂存区时先取得用户同意。
 10. **禁止用程序化方式修改代码。** 不用脚本、heredoc、sed、perl 等批量改写源码，统一使用文件编辑工具。
 11. **不编写 learning_doc。** 不再新增或修改 `docs/learning/` 下的文档，也不维护其 `README.md` 索引。
 

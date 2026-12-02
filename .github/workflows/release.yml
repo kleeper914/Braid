@@ -82,13 +82,13 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-    env:
-      BRAID_AGENT_DIR: ${{ runner.temp }}/braid-agent
     steps:
       - uses: actions/checkout@v4
 
       - name: 一句话安装
         shell: bash
+        env:
+          BRAID_AGENT_DIR: ${{ runner.temp }}/braid-agent
         run: |
           for attempt in 1 2 3 4 5; do
             if curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install.sh" | bash; then
@@ -117,6 +117,8 @@ jobs:
 
       - name: 验证安装、初始化与 faux 请求
         shell: bash
+        env:
+          BRAID_AGENT_DIR: ${{ runner.temp }}/braid-agent
         run: |
           braid --version
           braid setup
