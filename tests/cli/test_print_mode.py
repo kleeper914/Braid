@@ -436,12 +436,10 @@ def test_text_mode_prints_each_text_block_on_its_own_line() -> None:
 
 
 def _written_into_a_closed_pipe(*args: str) -> subprocess.CompletedProcess[bytes]:
-    """把 CLI 的 stdout 接到一个没有读者的管道上（``head -c 0`` 已经退出）。"""
+    """把 CLI 的 stdout 接到一个没有读者的管道上：读端在启动前就关掉。"""
     read_fd, write_fd = os.pipe()
-    head = subprocess.Popen(["head", "-c", "0"], stdin=read_fd)
     os.close(read_fd)
     try:
-        assert head.wait(timeout=30) == 0
         return subprocess.run(
             [sys.executable, "-m", "braid_coding_agent.cli", *args],
             stdout=write_fd,

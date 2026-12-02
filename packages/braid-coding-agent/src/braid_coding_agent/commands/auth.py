@@ -110,10 +110,10 @@ def _status(config: AgentConfig) -> int:
 
 
 def _login(provider: str, *, key_stdin: bool) -> int:
+    secret = _read_secret(provider, key_stdin=key_stdin)
     keychain = SystemKeychain()
     if not keychain.available:
         raise CommandError(f"系统钥匙串不可用（{keychain.name}），无法写入 {provider} 的密钥")
-    secret = _read_secret(provider, key_stdin=key_stdin)
     try:
         keychain.set(provider, secret)
     except KeychainError as exc:

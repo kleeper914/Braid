@@ -2,6 +2,7 @@
 
 用真钥匙串（``keyring``），但先声明一个本次运行独占的 provider 名，结束时删掉：
 断言因此不受开发机上的真实登录状态影响，也不会留下垃圾记录。
+写入与删除用例要求机器上有可用的钥匙串后端；容器与无桌面会话的 Linux 会跳过。
 """
 
 from __future__ import annotations
@@ -16,10 +17,17 @@ from pathlib import Path
 
 import pytest
 
+from braid_coding_agent.credentials import SystemKeychain
+
 ROOT = Path(__file__).resolve().parents[2]
 
 #: 本次运行独占的 provider 名。真钥匙串里的账户名就是它。
 PROVIDER = f"probe{uuid.uuid4().hex[:8]}"
+
+#: 写入与删除都要落在真钥匙串上；容器与无桌面会话的机器没有可用后端。
+requires_system_keychain = pytest.mark.skipif(
+    not SystemKeychain().available, reason="这台机器没有可用的系统钥匙串后端"
+)
 
 
 def write(path: Path, document: dict[str, object]) -> Path:
@@ -67,6 +75,7 @@ def project(tmp_path: Path) -> Iterator[Path]:
     run(tmp_path, "auth", "logout", PROVIDER, "--cwd", str(config.parent.parent))
 
 
+@requires_system_keychain
 def test_login_status_logout_round_trip(tmp_path: Path, project: Path) -> None:
     login = run(
         tmp_path,
@@ -104,6 +113,7 @@ def test_login_status_logout_round_trip(tmp_path: Path, project: Path) -> None:
     assert row.endswith("不可用")
 
 
+@requires_system_keychain
 def test_logout_without_a_record_is_not_an_error(tmp_path: Path, project: Path) -> None:
     result = run(tmp_path, "auth", "logout", PROVIDER, "--cwd", str(project))
 

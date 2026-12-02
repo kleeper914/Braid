@@ -399,15 +399,17 @@ class TestTimeoutAndCancel:
 
         async def slow_with_progress(params: dict[str, JsonValue] | None) -> dict[str, JsonValue]:
             token = (params or {}).get("_meta", {}).get("progressToken")  # type: ignore[union-attr]
-            await asyncio.sleep(0.04)
-            await server.transport.send(
-                {
-                    "jsonrpc": "2.0",
-                    "method": "notifications/progress",
-                    "params": {"progressToken": token, "progress": 1, "total": 2},
-                }
-            )
-            await asyncio.sleep(0.04)
+            # 20 条进度、每条间隔 20ms：总时长 400ms 是 200ms 超时的两倍，
+            # 每次间隔又只占超时的十分之一，机器再慢也不会被调度误差掐断。
+            for step in range(1, 21):
+                await asyncio.sleep(0.02)
+                await server.transport.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": {"progressToken": token, "progress": step, "total": 20},
+                    }
+                )
             return {"content": [{"type": "text", "text": "done"}]}
 
         server.set_handler("tools/call", slow_with_progress)
@@ -415,11 +417,12 @@ class TestTimeoutAndCancel:
         result = await client.call_tool(
             "slow",
             {},
-            McpRequestOptions(timeout_ms=50, on_progress=progress_events.append),
+            McpRequestOptions(timeout_ms=200, on_progress=progress_events.append),
         )
         assert result.content[0].text == "done"  # type: ignore[union-attr]
-        # 80ms 的总时长超过 50ms 的超时：没有进度续期这次调用就会死。
-        assert progress_events == [{"progressToken": 2, "progress": 1, "total": 2}]
+        # 400ms 的总时长超过 200ms 的超时：没有进度续期这次调用就会死。
+        assert [event["progress"] for event in progress_events] == list(range(1, 21))
+        assert all(event["progressToken"] == 2 for event in progress_events)
         await client.close()
 
 

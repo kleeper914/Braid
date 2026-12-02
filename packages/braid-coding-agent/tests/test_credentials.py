@@ -65,6 +65,8 @@ class StubKeychain:
 def isolated_keychain() -> Iterator[SystemKeychain]:
     store = SystemKeychain(service=KEYCHAIN_SERVICE)
     yield store
+    if not store.available:
+        return
     store.delete("probe")
     store.delete("local")
 

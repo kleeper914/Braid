@@ -106,6 +106,8 @@ def local_result(report: RefreshReport) -> ProviderRefresh:
 def isolated_keychain() -> Iterator[SystemKeychain]:
     """一个独占服务名的真钥匙串，用完把写进去的条目删掉。"""
     store = SystemKeychain(service=KEYCHAIN_SERVICE)
+    if not store.available:
+        pytest.skip("这台机器没有可用的系统钥匙串后端")
     yield store
     for account in ("local", "deepseek"):
         store.delete(account)
