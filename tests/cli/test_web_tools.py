@@ -4,9 +4,9 @@
 
 1. ``webfetch`` 与 ``websearch`` 出现在模型的工具声明里，调用真的打到服务器，
    结果带 ``<untrusted-content>`` 包裹；
-2. ``[permission.domains]`` 的拒绝规则让调用以 ``is_error`` 结束，理由写清规则；
-3. ``[web] enabled = false`` 把两个工具一起撤掉，调用得到「工具不存在」；
-4. ``[web]`` 的抓取上限真的生效。
+2. ``permission.domains`` 的拒绝规则让调用以 ``is_error`` 结束，理由写清规则；
+3. ``web.enabled = false`` 把两个工具一起撤掉，调用得到「工具不存在」；
+4. ``web`` 的抓取上限真的生效。
 """
 
 from __future__ import annotations
@@ -35,10 +35,10 @@ class Workspace:
         self.home.mkdir()
         self.sessions = root / "sessions"
 
-    def config(self, body: str) -> Path:
-        path = self.project / ".braid" / "config.toml"
+    def config(self, document: dict[str, object]) -> Path:
+        path = self.project / ".braid" / "settings.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(body.strip() + "\n", encoding="utf-8")
+        path.write_text(json.dumps(document), encoding="utf-8")
         return path
 
     def script(self, tool_calls: list[dict[str, object]], *, final: str) -> Path:
@@ -139,12 +139,7 @@ def fetch_script(url: str) -> list[dict[str, object]]:
 
 def test_webfetch_reaches_the_model_with_wrapped_text(workspace: Workspace) -> None:
     with ContentServer() as server:
-        workspace.config(
-            """
-            [web]
-            allow_private_hosts = true
-            """
-        )
+        workspace.config({"web": {"allow_private_hosts": True}})
         script = workspace.script(
             fetch_script(server.url("/page.html")),
             final=f"页面里的哨兵值是 {CANARY}。",
@@ -172,12 +167,13 @@ def test_websearch_uses_the_configured_endpoint(workspace: Workspace) -> None:
     with ContentServer() as server:
         endpoint = server.url("/search")
         workspace.config(
-            f"""
-            [web]
-            allow_private_hosts = true
-            search_provider = "bing"
-            search_endpoint = "{endpoint}"
-            """
+            {
+                "web": {
+                    "allow_private_hosts": True,
+                    "search_provider": "bing",
+                    "search_endpoint": endpoint,
+                }
+            }
         )
         script = workspace.script(
             [{"id": "call_search", "name": "websearch", "arguments": {"query": "python"}}],
@@ -199,13 +195,10 @@ def test_websearch_uses_the_configured_endpoint(workspace: Workspace) -> None:
 def test_domain_deny_rule_blocks_the_fetch(workspace: Workspace) -> None:
     with ContentServer() as server:
         workspace.config(
-            """
-            [web]
-            allow_private_hosts = true
-
-            [permission.domains]
-            "127.0.0.1" = "deny"
-            """
+            {
+                "web": {"allow_private_hosts": True},
+                "permission": {"domains": {"127.0.0.1": "deny"}},
+            }
         )
         script = workspace.script(fetch_script(server.url("/page.html")), final="被拦住了。")
         result = run_cli("--mode", "json", *workspace.args(script), "读页面", home=workspace.home)
@@ -219,12 +212,7 @@ def test_domain_deny_rule_blocks_the_fetch(workspace: Workspace) -> None:
 
 
 def test_disabling_web_removes_both_tools(workspace: Workspace) -> None:
-    workspace.config(
-        """
-        [web]
-        enabled = false
-        """
-    )
+    workspace.config({"web": {"enabled": False}})
     script = workspace.script(
         [{"id": "call_fetch", "name": "webfetch", "arguments": {"url": "https://example.com"}}],
         final="没有这个工具。",
@@ -242,13 +230,7 @@ def test_disabling_web_removes_both_tools(workspace: Workspace) -> None:
 
 def test_fetch_limit_comes_from_the_config(workspace: Workspace) -> None:
     with ContentServer() as server:
-        workspace.config(
-            """
-            [web]
-            allow_private_hosts = true
-            fetch_max_chars = 300
-            """
-        )
+        workspace.config({"web": {"allow_private_hosts": True, "fetch_max_chars": 300}})
         script = workspace.script(fetch_script(server.url("/big")), final="内容被截断了。")
         result = run_cli("--mode", "json", *workspace.args(script), "读页面", home=workspace.home)
 

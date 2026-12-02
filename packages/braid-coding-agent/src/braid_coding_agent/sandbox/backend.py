@@ -152,7 +152,7 @@ _INSTALL_HINTS: dict[str, str] = {
     "seatbelt": (
         "sandbox-exec 随 macOS 提供，不需要安装。它在这里无法应用 profile，通常是因为"
         "进程本身已在另一个沙箱里（虚拟化环境、MDM 策略或 App 沙箱会禁止嵌套）。"
-        '在普通终端里重试，或改用 `[sandbox] mode = "network-only"` 只做出口过滤'
+        '在普通终端里重试，或改用 `sandbox.mode = "network-only"` 只做出口过滤'
     ),
     "bubblewrap": (
         "安装 bubblewrap：Debian/Ubuntu `sudo apt install bubblewrap`，"

@@ -1397,8 +1397,10 @@ class Repl:
         sandbox = self._session.sandbox
         self._renderer.section("沙箱")
         if sandbox is None:
-            self._renderer.notice('未启用：bash 以当前用户权限运行（[sandbox] mode = "off"）')
-            self._renderer.notice("启用：--sandbox workspace-write，或在配置里写 [sandbox] mode")
+            self._renderer.notice('未启用：bash 以当前用户权限运行（sandbox.mode = "off"）')
+            self._renderer.notice(
+                "启用：--sandbox workspace-write，或在 settings.json 里写 sandbox.mode"
+            )
             return
         info = sandbox.info
         self._renderer.notice(info.summary())
@@ -2114,7 +2116,7 @@ class Repl:
             self._renderer.key_value([(field.key, field.summary) for field in STATUS_FIELDS])
             self._renderer.notice(
                 "用法：/statusline model,cost · /statusline reset；"
-                "写入 ~/.braid/config.toml 的 [statusline] fields 可跨会话生效"
+                "写入 ~/.braid/settings.json 的 statusline.fields 可跨会话生效"
             )
             return
         if text.lower() == "reset":

@@ -11,7 +11,7 @@ uv run --env-file .env pytest tests/cli/test_model_catalog_live.py -m network -q
    服务端拒绝。
 2. **只存在于配置文件的 provider**（``ds-alt``，同一个 DeepSeek 端点、不同 provider id）：
    同一条提示。缺陷的原始形态是 "未知 provider: ds-alt（当前注册: faux, deepseek）"，
-   这条一旦返回回答，说明 config.toml 真的造出了 Provider 并解析到了凭证。
+   这条一旦返回回答，说明 settings.json 真的造出了 Provider 并解析到了凭证。
 
 离线用例只能证明目录被读进了注册表；端到端是否打得通只有真实请求能回答。
 """
@@ -22,7 +22,6 @@ import json
 import os
 import subprocess
 import sys
-import textwrap
 from pathlib import Path
 
 import pytest
@@ -37,16 +36,21 @@ MAX_REQUESTS = 3
 
 QUESTION = "用一句话说明什么是模型目录，不要使用任何工具。"
 
-ALT_PROVIDER = """
-[providers.ds-alt]
-base_url = "https://api.deepseek.com/v1"
-env_key = "DEEPSEEK_API_KEY"
-
-[models."ds-alt/deepseek-flash"]
-name = "DeepSeek V4.1 Flash (配置声明)"
-context_window = 1048576
-max_tokens = 8192
-"""
+ALT_PROVIDER = {
+    "providers": {
+        "ds-alt": {
+            "base_url": "https://api.deepseek.com/v1",
+            "env_key": "DEEPSEEK_API_KEY",
+        }
+    },
+    "models": {
+        "ds-alt/deepseek-flash": {
+            "name": "DeepSeek V4.1 Flash (配置声明)",
+            "context_window": 1048576,
+            "max_tokens": 8192,
+        }
+    },
+}
 
 requests = {"n": 0}
 
@@ -121,9 +125,9 @@ def test_builtin_entry_serves_a_real_request(tmp_path: Path) -> None:
 @pytest.mark.skipif(not os.environ.get(API_KEY_ENV), reason=f"没有 {API_KEY_ENV}")
 def test_provider_from_config_file_serves_a_real_request(tmp_path: Path) -> None:
     project = tmp_path / "project"
-    config = project / ".braid" / "config.toml"
+    config = project / ".braid" / "settings.json"
     config.parent.mkdir(parents=True)
-    config.write_text(textwrap.dedent(ALT_PROVIDER).lstrip(), encoding="utf-8")
+    config.write_text(json.dumps(ALT_PROVIDER), encoding="utf-8")
 
     result = run_cli(
         "--mode",

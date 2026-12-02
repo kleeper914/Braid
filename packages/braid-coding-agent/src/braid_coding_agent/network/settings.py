@@ -1,16 +1,19 @@
 """网络工具的配置与默认值。
 
-```toml
-[web]
-enabled = true
-search_provider = "bing"        # bing | tavily | brave
-search_max_results = 5
-search_endpoint = ""            # 覆盖默认地址（自建代理或镜像）
-fetch_max_chars = 20000
-cache_ttl_seconds = 300
-cache_max_entries = 32
-timeout_seconds = 20
-allow_private_hosts = false
+```json
+{
+  "web": {
+    "enabled": true,
+    "search_provider": "bing",
+    "search_max_results": 5,
+    "search_endpoint": "",
+    "fetch_max_chars": 20000,
+    "cache_ttl_seconds": 300,
+    "cache_max_entries": 32,
+    "timeout_seconds": 20,
+    "allow_private_hosts": false
+  }
+}
 ```
 
 ## 为什么 ``allow_private_hosts`` 默认关闭
@@ -60,7 +63,7 @@ DEFAULT_USER_AGENT = "braid/0.1 (+https://github.com/; agent harness)"
 
 @dataclass(slots=True, frozen=True)
 class WebSettings:
-    """``[web]`` 一节合并后的结果。"""
+    """``web`` 一节合并后的结果。"""
 
     enabled: bool = True
     search_provider: SearchProvider = DEFAULT_SEARCH_PROVIDER

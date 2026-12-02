@@ -175,14 +175,15 @@ def test_config_can_tighten_a_bash_rule() -> None:
         project, home, sessions = root / "project", root / "home", root / "sessions"
         prepare(project)
         config = write(
-            root / "rules.toml",
-            """
-            [permission]
-            mode = "full"
-
-            [permission.bash]
-            "echo S36-BASH-OK" = "deny"
-            """,
+            root / "rules.json",
+            json.dumps(
+                {
+                    "permission": {
+                        "mode": "full",
+                        "bash": {"echo S36-BASH-OK": "deny"},
+                    }
+                }
+            ),
         )
 
         result = json_run(
@@ -192,12 +193,12 @@ def test_config_can_tighten_a_bash_rule() -> None:
         assert tool_ends(result)["call_bash"]["isError"] is True
 
 
-def test_broken_rule_file_fails_before_a_session_exists() -> None:
+def test_broken_config_file_fails_before_a_session_exists() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         project, home, sessions = root / "project", root / "home", root / "sessions"
         prepare(project)
-        broken = write(root / "broken.toml", '[permission]\ndefault = "ask"\nbroken = @\n')
+        broken = write(root / "broken.json", '{"permission": {"default": "ask",}}\n')
 
         result = run_cli(
             "--mode",
@@ -218,8 +219,8 @@ def test_broken_rule_file_fails_before_a_session_exists() -> None:
 
         assert result.returncode == 1
         assert result.stdout == ""
-        assert "第 3 行" in result.stderr
-        assert "broken.toml" in result.stderr
+        assert "不是合法的 JSON" in result.stderr
+        assert "broken.json" in result.stderr
         assert not list(sessions.rglob("*.jsonl")), "装配失败不该留下会话文件"
 
 
@@ -362,8 +363,8 @@ def test_trust_project_enables_project_permission_rules() -> None:
         project, home, sessions = root / "project", root / "home", root / "sessions"
         prepare(project)
         write(
-            project / ".braid" / "config.toml",
-            '[permission.bash]\n"echo S51-PERMISSION-OK" = "allow"\n',
+            project / ".braid" / "settings.json",
+            json.dumps({"permission": {"bash": {"echo S51-PERMISSION-OK": "allow"}}}),
         )
 
         untrusted = run_cli(

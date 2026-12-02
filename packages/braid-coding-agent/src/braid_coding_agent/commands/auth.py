@@ -7,7 +7,7 @@ braid auth logout deepseek   # 删除
 ```
 
 Key 只进钥匙串，不进配置文件、不进会话文件、不进日志。``login`` 之后
-``config.toml`` 里连 ``env_key`` 都不必改——provider 条目已经声明了该读哪个环境
+``settings.json`` 里连 ``env_key`` 都不必改——provider 条目已经声明了该读哪个环境
 变量，环境变量为空时解析链自然落到钥匙串。
 
 ``--key-stdin`` 是给脚本与测试用的：从标准输入读一行，省掉终端交互。它不适合

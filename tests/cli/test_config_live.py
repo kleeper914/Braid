@@ -20,7 +20,6 @@ import json
 import os
 import subprocess
 import sys
-import textwrap
 import uuid
 from pathlib import Path
 
@@ -84,9 +83,9 @@ def text_of(message: dict[str, object]) -> str:
     return "".join(str(block["text"]) for block in blocks if block["type"] == "text")  # type: ignore[index]
 
 
-def write(path: Path, body: str) -> Path:
+def write_config(path: Path, document: dict[str, object]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(textwrap.dedent(body).lstrip(), encoding="utf-8")
+    path.write_text(json.dumps(document), encoding="utf-8")
     return path
 
 
@@ -94,19 +93,23 @@ def write(path: Path, body: str) -> Path:
 def test_default_model_from_extra_config_serves_a_real_request(tmp_path: Path) -> None:
     project = tmp_path / "project"
     project.mkdir()
-    extra = write(
-        tmp_path / "extra.toml",
-        """
-        default_model = "ds-alt/deepseek-flash"
-
-        [providers.ds-alt]
-        base_url = "https://api.deepseek.com/v1"
-        env_key = "DEEPSEEK_API_KEY"
-
-        [models."ds-alt/deepseek-flash"]
-        context_window = 1048576
-        max_tokens = 512
-        """,
+    extra = write_config(
+        tmp_path / "extra.json",
+        {
+            "default_model": "ds-alt/deepseek-flash",
+            "providers": {
+                "ds-alt": {
+                    "base_url": "https://api.deepseek.com/v1",
+                    "env_key": "DEEPSEEK_API_KEY",
+                }
+            },
+            "models": {
+                "ds-alt/deepseek-flash": {
+                    "context_window": 1048576,
+                    "max_tokens": 512,
+                }
+            },
+        },
     )
 
     listed = run_cli("models", "--config", str(extra), home=tmp_path / "home", project=project)
@@ -150,19 +153,23 @@ def test_keychain_secret_serves_a_real_request(tmp_path: Path) -> None:
     # 环境变量名故意挑一个进程里不存在的：解析只能落到钥匙串上。
     env_name = f"{KEYCHAIN_PROVIDER.upper().replace('-', '_')}_API_KEY"
     assert env_name not in os.environ
-    extra = write(
-        tmp_path / "keychain.toml",
-        f"""
-        default_model = "{KEYCHAIN_PROVIDER}/deepseek-flash"
-
-        [providers.{KEYCHAIN_PROVIDER}]
-        base_url = "https://api.deepseek.com/v1"
-        env_key = "{env_name}"
-
-        [models."{KEYCHAIN_PROVIDER}/deepseek-flash"]
-        context_window = 1048576
-        max_tokens = 512
-        """,
+    extra = write_config(
+        tmp_path / "keychain.json",
+        {
+            "default_model": f"{KEYCHAIN_PROVIDER}/deepseek-flash",
+            "providers": {
+                KEYCHAIN_PROVIDER: {
+                    "base_url": "https://api.deepseek.com/v1",
+                    "env_key": env_name,
+                }
+            },
+            "models": {
+                f"{KEYCHAIN_PROVIDER}/deepseek-flash": {
+                    "context_window": 1048576,
+                    "max_tokens": 512,
+                }
+            },
+        },
     )
 
     login = run_cli(

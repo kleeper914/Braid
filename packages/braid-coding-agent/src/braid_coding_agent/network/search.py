@@ -1,6 +1,6 @@
 """``websearch``：用搜索来源把「一个问题」变成「几条候选链接」。
 
-三个 provider，能力与代价不同，选哪个由 ``[web] search_provider`` 决定：
+三个 provider，能力与代价不同，选哪个由 ``web.search_provider`` 决定：
 
 | provider | 是否需要 Key | 返回 |
 |---|---|---|
@@ -296,7 +296,7 @@ def _require_key(settings: WebSettings, provider: SearchProvider) -> str:
     value = os.environ.get(env_name)
     if not value:
         raise WebSearchError(
-            f"{provider} 需要环境变量 {env_name}；也可以把 [web] search_provider 换成 bing"
+            f"{provider} 需要环境变量 {env_name}；也可以把 web.search_provider 换成 bing"
         )
     return value
 

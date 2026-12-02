@@ -57,6 +57,12 @@ def write(path: Path, body: str) -> Path:
     return path
 
 
+def write_config(path: Path, document: dict[str, object]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
 def run(
     tmp_path: Path,
     *args: str,
@@ -86,21 +92,21 @@ def run(
     )
 
 
-def project_with_provider(tmp_path: Path, *, body: str | None = None) -> Path:
+def project_with_provider(tmp_path: Path, *, document: dict[str, object] | None = None) -> Path:
     """一份只声明本次 provider 的项目配置；调用方给出 ``PROBE_API_KEY`` 的值。"""
     project = tmp_path / "project"
-    write(
-        project / ".braid" / "config.toml",
-        body
-        or f"""
-        [providers.{PROVIDER}]
-        base_url = "http://127.0.0.1:9/v1"
-        env_key = "PROBE_API_KEY"
-
-        [models."{PROVIDER}/local"]
-        context_window = 8192
-        max_tokens = 1024
-        """,
+    write_config(
+        project / ".braid" / "settings.json",
+        document
+        or {
+            "providers": {
+                PROVIDER: {
+                    "base_url": "http://127.0.0.1:9/v1",
+                    "env_key": "PROBE_API_KEY",
+                }
+            },
+            "models": {f"{PROVIDER}/local": {"context_window": 8192, "max_tokens": 1024}},
+        },
     )
     return project
 
@@ -122,17 +128,16 @@ def test_healthy_machine_exits_zero_and_reports_the_entry_point(tmp_path: Path) 
 def test_missing_default_model_is_a_hard_failure(tmp_path: Path) -> None:
     project = project_with_provider(
         tmp_path,
-        body=f"""
-        default_model = "{PROVIDER}/does-not-exist"
-
-        [providers.{PROVIDER}]
-        base_url = "http://127.0.0.1:9/v1"
-        env_key = "PROBE_API_KEY"
-
-        [models."{PROVIDER}/local"]
-        context_window = 8192
-        max_tokens = 1024
-        """,
+        document={
+            "default_model": f"{PROVIDER}/does-not-exist",
+            "providers": {
+                PROVIDER: {
+                    "base_url": "http://127.0.0.1:9/v1",
+                    "env_key": "PROBE_API_KEY",
+                }
+            },
+            "models": {f"{PROVIDER}/local": {"context_window": 8192, "max_tokens": 1024}},
+        },
     )
 
     result = run(tmp_path, "--cwd", str(project), env={"PROBE_API_KEY": "value"})
@@ -145,48 +150,37 @@ def test_missing_default_model_is_a_hard_failure(tmp_path: Path) -> None:
 def test_broken_config_fails_with_the_file_and_key(tmp_path: Path) -> None:
     project = project_with_provider(
         tmp_path,
-        body=f"""
-        [providers.{PROVIDER}]
-        base_url = "http://127.0.0.1:9/v1"
-        env_key = "PROBE_API_KEY"
-        base_urls = "typo"
-
-        [models."{PROVIDER}/local"]
-        context_window = 8192
-        max_tokens = 1024
-        """,
+        document={
+            "providers": {
+                PROVIDER: {
+                    "base_url": "http://127.0.0.1:9/v1",
+                    "env_key": "PROBE_API_KEY",
+                    "base_urls": "typo",
+                }
+            },
+            "models": {f"{PROVIDER}/local": {"context_window": 8192, "max_tokens": 1024}},
+        },
     )
 
     result = run(tmp_path, "--cwd", str(project))
 
     assert result.returncode == 1
     assert "base_urls" in result.stdout
-    assert str(project / ".braid" / "config.toml") in result.stdout
+    assert str(project / ".braid" / "settings.json") in result.stdout
     assert "Traceback" not in result.stderr + result.stdout
     # 配置读不出来时仍然给出会话目录与终端的结论。
     assert "[fail] 配置：" in result.stdout
     assert "[ok] 会话目录：" in result.stdout
 
 
-def test_legacy_config_version_warns_with_the_migration_command(tmp_path: Path) -> None:
-    project = project_with_provider(
-        tmp_path,
-        body=f"""
-        [providers.{PROVIDER}]
-        base_url = "http://127.0.0.1:9/v1"
-        env_key = "PROBE_API_KEY"
-
-        [models."{PROVIDER}/local"]
-        context_window = 8192
-        max_tokens = 1024
-        """,
-    )
+def test_missing_config_version_is_reported_as_current(tmp_path: Path) -> None:
+    project = project_with_provider(tmp_path)
 
     result = run(tmp_path, "--cwd", str(project), env={"PROBE_API_KEY": "value"})
 
     assert result.returncode == 0, result.stdout
-    assert "[warn] 项目配置：" in result.stdout
-    assert "braid config migrate" in result.stdout
+    assert "[ok] 项目配置：" in result.stdout
+    assert "（版本 1）" in result.stdout
 
 
 def test_missing_mcp_command_is_a_warning(tmp_path: Path) -> None:

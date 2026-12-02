@@ -282,11 +282,11 @@ def _denial_text(denials: Sequence[NetworkDenial]) -> str:
     只说 ``exit code 1`` 时模型会重试同一条命令；写清主机与被哪条策略拦下，它才有
     机会换域名、换方案或请用户加白名单。
     """
-    lines = ["[sandbox] network requests denied:"]
+    lines = ["sandbox network requests denied:"]
     for denial in denials:
         lines.append(f"- {denial.method} {denial.host}:{denial.port} — {denial.reason}")
     lines.append(
-        "Add the host to [sandbox] allow_domains, pass --sandbox-allow-domain, or set"
+        "Add the host to sandbox.allow_domains, pass --sandbox-allow-domain, or set"
         ' network = "allow" if the user really wants unrestricted egress.'
     )
     return "\n".join(lines)

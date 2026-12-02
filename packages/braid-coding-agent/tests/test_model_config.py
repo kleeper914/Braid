@@ -7,8 +7,8 @@
 
 from __future__ import annotations
 
+import json
 import re
-import textwrap
 from pathlib import Path
 
 import pytest
@@ -26,9 +26,9 @@ from braid_coding_agent.config import (
 )
 
 
-def write(path: Path, body: str) -> Path:
+def write(path: Path, document: dict[str, object]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(textwrap.dedent(body).lstrip(), encoding="utf-8")
+    path.write_text(json.dumps(document), encoding="utf-8")
     return path
 
 
@@ -76,16 +76,21 @@ def test_builtin_catalog_needs_no_config_file(tmp_path: Path) -> None:
 def test_project_file_adds_a_provider_and_model(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [providers.local]
-        base_url = "http://127.0.0.1:8000/v1"
-        env_key = "LOCAL_API_KEY"
-
-        [models."local/qwen2.5-coder-32b"]
-        name = "Qwen2.5 Coder"
-        context_window = 32768
-        max_tokens = 4096
-        """,
+        {
+            "providers": {
+                "local": {
+                    "base_url": "http://127.0.0.1:8000/v1",
+                    "env_key": "LOCAL_API_KEY",
+                }
+            },
+            "models": {
+                "local/qwen2.5-coder-32b": {
+                    "name": "Qwen2.5 Coder",
+                    "context_window": 32768,
+                    "max_tokens": 4096,
+                }
+            },
+        },
     )
 
     config = load(tmp_path)
@@ -106,10 +111,7 @@ def test_project_file_adds_a_provider_and_model(tmp_path: Path) -> None:
 def test_model_entry_overrides_only_the_fields_it_writes(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [models."deepseek/deepseek-flash"]
-        context_window = 64000
-        """,
+        {"models": {"deepseek/deepseek-flash": {"context_window": 64000}}},
     )
 
     model = load(tmp_path).find("deepseek", "deepseek-flash")
@@ -126,18 +128,18 @@ def test_model_entry_overrides_only_the_fields_it_writes(tmp_path: Path) -> None
 def test_project_provider_block_overrides_the_global_block(tmp_path: Path) -> None:
     write(
         tmp_path / "agent" / CONFIG_FILE_NAME,
-        """
-        [providers.deepseek]
-        base_url = "http://127.0.0.1:8000/v1"
-        max_tokens_field = "max_completion_tokens"
-        """,
+        {
+            "providers": {
+                "deepseek": {
+                    "base_url": "http://127.0.0.1:8000/v1",
+                    "max_tokens_field": "max_completion_tokens",
+                }
+            }
+        },
     )
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [providers.deepseek]
-        env_key = "MY_DEEPSEEK_KEY"
-        """,
+        {"providers": {"deepseek": {"env_key": "MY_DEEPSEEK_KEY"}}},
     )
 
     entry = provider_of(load(tmp_path), "deepseek")
@@ -150,16 +152,14 @@ def test_project_provider_block_overrides_the_global_block(tmp_path: Path) -> No
 def test_defaults_are_read_from_both_files(tmp_path: Path) -> None:
     write(
         tmp_path / "agent" / CONFIG_FILE_NAME,
-        """
-        default_model = "deepseek/deepseek-flash"
-        default_thinking = "low"
-        """,
+        {
+            "default_model": "deepseek/deepseek-flash",
+            "default_thinking": "low",
+        },
     )
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        default_thinking = "high"
-        """,
+        {"default_thinking": "high"},
     )
 
     config = load(tmp_path)
@@ -174,10 +174,7 @@ def test_defaults_are_read_from_both_files(tmp_path: Path) -> None:
 def test_unknown_provider_field_is_rejected(tmp_path: Path) -> None:
     path = write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [providers.deepseek]
-        baseUrl = "https://example.com"
-        """,
+        {"providers": {"deepseek": {"baseUrl": "https://example.com"}}},
     )
 
     with pytest.raises(
@@ -186,32 +183,28 @@ def test_unknown_provider_field_is_rejected(tmp_path: Path) -> None:
         load(tmp_path)
 
 
-def test_models_cannot_be_nested_in_a_provider_block(tmp_path: Path) -> None:
-    """旧写法（``[[providers.x.models]]``）要报错并指出新位置，不能安静地不生效。"""
+def test_provider_model_shorthand_requires_string_ids(tmp_path: Path) -> None:
+    """``providers.x.models`` 只接受模型 id 字符串，完整条目写在顶层 ``models`` 里。"""
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [providers.deepseek]
-        base_url = "http://127.0.0.1:8000/v1"
-
-        [[providers.deepseek.models]]
-        id = "x"
-        context_window = 8000
-        max_tokens = 1000
-        """,
+        {
+            "providers": {
+                "deepseek": {
+                    "base_url": "http://127.0.0.1:8000/v1",
+                    "models": [{"id": "x", "context_window": 8000, "max_tokens": 1000}],
+                }
+            }
+        },
     )
 
-    with pytest.raises(ConfigError, match=r'独立的 \[models\."provider/模型 id"\] 表'):
+    with pytest.raises(ConfigError, match="必须是非空字符串"):
         load(tmp_path)
 
 
 def test_unknown_model_field_is_rejected(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [models."deepseek/deepseek-flash"]
-        contextWindow = 128000
-        """,
+        {"models": {"deepseek/deepseek-flash": {"contextWindow": 128000}}},
     )
 
     with pytest.raises(ConfigError, match="未知字段 contextWindow"):
@@ -221,11 +214,7 @@ def test_unknown_model_field_is_rejected(tmp_path: Path) -> None:
 def test_model_key_must_name_a_provider(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [models.deepseek-flash]
-        context_window = 128000
-        max_tokens = 8192
-        """,
+        {"models": {"deepseek-flash": {"context_window": 128000, "max_tokens": 8192}}},
     )
 
     with pytest.raises(ConfigError, match='模型键要写成 "provider/模型 id"'):
@@ -235,11 +224,7 @@ def test_model_key_must_name_a_provider(tmp_path: Path) -> None:
 def test_model_key_must_name_a_declared_provider(tmp_path: Path) -> None:
     path = write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [models."nowhere/m"]
-        context_window = 128000
-        max_tokens = 8192
-        """,
+        {"models": {"nowhere/m": {"context_window": 128000, "max_tokens": 8192}}},
     )
 
     with pytest.raises(
@@ -251,10 +236,7 @@ def test_model_key_must_name_a_declared_provider(tmp_path: Path) -> None:
 def test_context_window_is_required(tmp_path: Path) -> None:
     path = write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [models."deepseek/brand-new"]
-        max_tokens = 4096
-        """,
+        {"models": {"deepseek/brand-new": {"max_tokens": 4096}}},
     )
 
     # 错误指向真正写了这条模型的那份文件，而不是内置目录。
@@ -267,10 +249,7 @@ def test_context_window_is_required(tmp_path: Path) -> None:
 def test_max_tokens_is_required(tmp_path: Path) -> None:
     path = write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [models."deepseek/brand-new"]
-        context_window = 128000
-        """,
+        {"models": {"deepseek/brand-new": {"context_window": 128000}}},
     )
 
     with pytest.raises(
@@ -279,14 +258,11 @@ def test_max_tokens_is_required(tmp_path: Path) -> None:
         load(tmp_path)
 
 
-@pytest.mark.parametrize("value", ["0", "-1", "1.5", '"128000"'])
-def test_context_window_must_be_a_positive_integer(tmp_path: Path, value: str) -> None:
+@pytest.mark.parametrize("value", [0, -1, 1.5, "128000"])
+def test_context_window_must_be_a_positive_integer(tmp_path: Path, value: object) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        f"""
-        [models."deepseek/deepseek-flash"]
-        context_window = {value}
-        """,
+        {"models": {"deepseek/deepseek-flash": {"context_window": value}}},
     )
 
     with pytest.raises(ConfigError, match="必须是正整数"):
@@ -296,10 +272,7 @@ def test_context_window_must_be_a_positive_integer(tmp_path: Path, value: str) -
 def test_max_tokens_field_has_two_legal_values(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [providers.deepseek]
-        max_tokens_field = "max_output_tokens"
-        """,
+        {"providers": {"deepseek": {"max_tokens_field": "max_output_tokens"}}},
     )
 
     with pytest.raises(ConfigError, match="只支持 max_tokens、max_completion_tokens"):
@@ -309,10 +282,7 @@ def test_max_tokens_field_has_two_legal_values(tmp_path: Path) -> None:
 def test_unknown_input_modality_is_rejected(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [models."deepseek/deepseek-flash"]
-        input = ["text", "audio"]
-        """,
+        {"models": {"deepseek/deepseek-flash": {"input": ["text", "audio"]}}},
     )
 
     with pytest.raises(ConfigError, match="只支持 text、image"):
@@ -322,10 +292,7 @@ def test_unknown_input_modality_is_rejected(tmp_path: Path) -> None:
 def test_negative_cost_is_rejected(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [models."deepseek/deepseek-flash"]
-        cost_input = -1.0
-        """,
+        {"models": {"deepseek/deepseek-flash": {"cost_input": -1.0}}},
     )
 
     with pytest.raises(ConfigError, match="必须是非负数字"):
@@ -335,44 +302,37 @@ def test_negative_cost_is_rejected(tmp_path: Path) -> None:
 def test_unknown_cost_field_is_rejected(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [models."deepseek/deepseek-flash"]
-        cost_per_request = 0.01
-        """,
+        {"models": {"deepseek/deepseek-flash": {"cost_per_request": 0.01}}},
     )
 
     with pytest.raises(ConfigError, match="未知字段 cost_per_request"):
         load(tmp_path)
 
 
-def test_malformed_toml_names_the_file(tmp_path: Path) -> None:
-    path = write(tmp_path / ".braid" / CONFIG_FILE_NAME, "[providers.deepseek\n")
+def test_malformed_json_names_the_file(tmp_path: Path) -> None:
+    path = tmp_path / ".braid" / CONFIG_FILE_NAME
+    path.parent.mkdir(parents=True)
+    path.write_text('{"providers":', encoding="utf-8")
 
-    with pytest.raises(ConfigError, match=f"{path}: 第 1 行不是合法的 TOML"):
+    with pytest.raises(ConfigError, match=f"{path}: 不是合法的 JSON"):
         load(tmp_path)
 
 
-def test_toml_datetime_is_rejected(tmp_path: Path) -> None:
-    """TOML 的日期类型进不了目录：它在合并之前就被值树规范化拦下。"""
+def test_model_entry_must_be_an_object(tmp_path: Path) -> None:
+    """模型条目只能是 JSON 对象；标量或数组在合并之前就报错。"""
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [models."deepseek/deepseek-flash"]
-        released = 2026-11-07
-        """,
+        {"models": {"deepseek/deepseek-flash": "auto"}},
     )
 
-    with pytest.raises(ConfigError, match="不支持 TOML 的日期时间类型"):
+    with pytest.raises(ConfigError, match="必须是 JSON 对象"):
         load(tmp_path)
 
 
 def test_faux_provider_cannot_be_declared(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [providers.faux]
-        base_url = "http://127.0.0.1:1/v1"
-        """,
+        {"providers": {"faux": {"base_url": "http://127.0.0.1:1/v1"}}},
     )
 
     with pytest.raises(ConfigError, match="faux 是测试专用 provider"):
@@ -382,10 +342,7 @@ def test_faux_provider_cannot_be_declared(tmp_path: Path) -> None:
 def test_thinking_levels_can_be_declared(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [models."deepseek/deepseek-flash"]
-        thinking_levels = ["off", "high"]
-        """,
+        {"models": {"deepseek/deepseek-flash": {"thinking_levels": ["off", "high"]}}},
     )
 
     model = load(tmp_path).find("deepseek", "deepseek-flash")
@@ -397,13 +354,16 @@ def test_thinking_levels_can_be_declared(tmp_path: Path) -> None:
 def test_thinking_levels_need_reasoning(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [models."deepseek/no-thinking"]
-        context_window = 8000
-        max_tokens = 1000
-        reasoning = false
-        thinking_levels = ["off", "high"]
-        """,
+        {
+            "models": {
+                "deepseek/no-thinking": {
+                    "context_window": 8000,
+                    "max_tokens": 1000,
+                    "reasoning": False,
+                    "thinking_levels": ["off", "high"],
+                }
+            }
+        },
     )
 
     with pytest.raises(ConfigError, match="reasoning=false 的模型没有思考档位"):
@@ -413,10 +373,7 @@ def test_thinking_levels_need_reasoning(tmp_path: Path) -> None:
 def test_unknown_thinking_level_is_rejected(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [models."deepseek/deepseek-flash"]
-        thinking_levels = ["off", "extreme"]
-        """,
+        {"models": {"deepseek/deepseek-flash": {"thinking_levels": ["off", "extreme"]}}},
     )
 
     with pytest.raises(ConfigError, match="只支持 off、minimal"):
@@ -426,10 +383,7 @@ def test_unknown_thinking_level_is_rejected(tmp_path: Path) -> None:
 def test_duplicate_thinking_level_is_rejected(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [models."deepseek/deepseek-flash"]
-        thinking_levels = ["off", "high", "high"]
-        """,
+        {"models": {"deepseek/deepseek-flash": {"thinking_levels": ["off", "high", "high"]}}},
     )
 
     with pytest.raises(ConfigError, match="档位 high 重复了"):
@@ -439,17 +393,17 @@ def test_duplicate_thinking_level_is_rejected(tmp_path: Path) -> None:
 def test_discover_flags_are_read(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [providers.local]
-        base_url = "http://127.0.0.1:8000/v1"
-        discover = true
-        discover_context_window = 32000
-        discover_max_tokens = 4000
-
-        [models."local/one"]
-        context_window = 8000
-        max_tokens = 1000
-        """,
+        {
+            "providers": {
+                "local": {
+                    "base_url": "http://127.0.0.1:8000/v1",
+                    "discover": True,
+                    "discover_context_window": 32000,
+                    "discover_max_tokens": 4000,
+                }
+            },
+            "models": {"local/one": {"context_window": 8000, "max_tokens": 1000}},
+        },
     )
 
     entry = provider_of(load(tmp_path), "local")
@@ -470,17 +424,22 @@ def test_builtin_deepseek_is_discoverable_but_openai_is_not(tmp_path: Path) -> N
 def test_anthropic_provider_is_registered_with_its_adapter(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [providers.claude]
-        base_url = "https://api.anthropic.com"
-        api = "anthropic-messages"
-        env_key = "CLAUDE_KEY"
-
-        [models."claude/claude-sonnet-4-6"]
-        context_window = 200000
-        max_tokens = 8192
-        reasoning = true
-        """,
+        {
+            "providers": {
+                "claude": {
+                    "base_url": "https://api.anthropic.com",
+                    "api": "anthropic-messages",
+                    "env_key": "CLAUDE_KEY",
+                }
+            },
+            "models": {
+                "claude/claude-sonnet-4-6": {
+                    "context_window": 200000,
+                    "max_tokens": 8192,
+                    "reasoning": True,
+                }
+            },
+        },
     )
     config = load(tmp_path)
 
@@ -499,16 +458,21 @@ def test_anthropic_provider_is_registered_with_its_adapter(tmp_path: Path) -> No
 def test_cache_breakpoints_are_read_from_the_provider_block(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [providers.claude]
-        base_url = "https://api.anthropic.com"
-        api = "anthropic-messages"
-        cache_breakpoints = ["system", "messages"]
-
-        [models."claude/claude-sonnet-4-6"]
-        context_window = 200000
-        max_tokens = 8192
-        """,
+        {
+            "providers": {
+                "claude": {
+                    "base_url": "https://api.anthropic.com",
+                    "api": "anthropic-messages",
+                    "cache_breakpoints": ["system", "messages"],
+                }
+            },
+            "models": {
+                "claude/claude-sonnet-4-6": {
+                    "context_window": 200000,
+                    "max_tokens": 8192,
+                }
+            },
+        },
     )
     config = load(tmp_path)
 
@@ -523,16 +487,21 @@ def test_cache_breakpoints_are_read_from_the_provider_block(tmp_path: Path) -> N
 def test_disabled_cache_breakpoints_are_kept_as_an_empty_tuple(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [providers.claude]
-        base_url = "https://api.anthropic.com"
-        api = "anthropic-messages"
-        cache_breakpoints = []
-
-        [models."claude/claude-sonnet-4-6"]
-        context_window = 200000
-        max_tokens = 8192
-        """,
+        {
+            "providers": {
+                "claude": {
+                    "base_url": "https://api.anthropic.com",
+                    "api": "anthropic-messages",
+                    "cache_breakpoints": [],
+                }
+            },
+            "models": {
+                "claude/claude-sonnet-4-6": {
+                    "context_window": 200000,
+                    "max_tokens": 8192,
+                }
+            },
+        },
     )
 
     assert provider_of(load(tmp_path), "claude").cache_breakpoints == ()
@@ -541,16 +510,21 @@ def test_disabled_cache_breakpoints_are_kept_as_an_empty_tuple(tmp_path: Path) -
 def test_unknown_cache_anchor_is_rejected(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [providers.claude]
-        base_url = "https://api.anthropic.com"
-        api = "anthropic-messages"
-        cache_breakpoints = ["history"]
-
-        [models."claude/claude-sonnet-4-6"]
-        context_window = 200000
-        max_tokens = 8192
-        """,
+        {
+            "providers": {
+                "claude": {
+                    "base_url": "https://api.anthropic.com",
+                    "api": "anthropic-messages",
+                    "cache_breakpoints": ["history"],
+                }
+            },
+            "models": {
+                "claude/claude-sonnet-4-6": {
+                    "context_window": 200000,
+                    "max_tokens": 8192,
+                }
+            },
+        },
     )
 
     with pytest.raises(ConfigError, match="cache_breakpoints"):
@@ -560,15 +534,15 @@ def test_unknown_cache_anchor_is_rejected(tmp_path: Path) -> None:
 def test_unknown_api_is_rejected(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [providers.custom]
-        base_url = "https://example.test/v1"
-        api = "gemini-generate"
-
-        [models."custom/one"]
-        context_window = 8000
-        max_tokens = 1000
-        """,
+        {
+            "providers": {
+                "custom": {
+                    "base_url": "https://example.test/v1",
+                    "api": "gemini-generate",
+                }
+            },
+            "models": {"custom/one": {"context_window": 8000, "max_tokens": 1000}},
+        },
     )
 
     with pytest.raises(ConfigError, match="api"):
@@ -579,16 +553,21 @@ def test_anthropic_provider_cannot_discover_models(tmp_path: Path) -> None:
     """发现那条路只认 OpenAI 的模型清单；写错了要在配置期报出来。"""
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [providers.claude]
-        base_url = "https://api.anthropic.com"
-        api = "anthropic-messages"
-        discover = true
-
-        [models."claude/claude-sonnet-4-6"]
-        context_window = 200000
-        max_tokens = 8192
-        """,
+        {
+            "providers": {
+                "claude": {
+                    "base_url": "https://api.anthropic.com",
+                    "api": "anthropic-messages",
+                    "discover": True,
+                }
+            },
+            "models": {
+                "claude/claude-sonnet-4-6": {
+                    "context_window": 200000,
+                    "max_tokens": 8192,
+                }
+            },
+        },
     )
 
     with pytest.raises(ConfigError, match="discover"):
@@ -598,13 +577,10 @@ def test_anthropic_provider_cannot_discover_models(tmp_path: Path) -> None:
 def test_provider_without_base_url_is_rejected(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [providers.mystery]
-
-        [models."mystery/x"]
-        context_window = 8000
-        max_tokens = 1000
-        """,
+        {
+            "providers": {"mystery": {}},
+            "models": {"mystery/x": {"context_window": 8000, "max_tokens": 1000}},
+        },
     )
 
     with pytest.raises(ConfigError, match=r"providers\.mystery\.base_url: 必填"):
@@ -614,10 +590,7 @@ def test_provider_without_base_url_is_rejected(tmp_path: Path) -> None:
 def test_provider_without_models_is_rejected(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [providers.mystery]
-        base_url = "https://example.com/v1"
-        """,
+        {"providers": {"mystery": {"base_url": "https://example.com/v1"}}},
     )
 
     with pytest.raises(ConfigError, match=r"providers\.mystery: 至少要声明一个模型"):
@@ -627,9 +600,7 @@ def test_provider_without_models_is_rejected(tmp_path: Path) -> None:
 def test_default_model_must_exist(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        default_model = "deepseek/deepseek-chta"
-        """,
+        {"default_model": "deepseek/deepseek-chta"},
     )
 
     with pytest.raises(ConfigError, match="不在模型目录里"):
@@ -639,9 +610,7 @@ def test_default_model_must_exist(tmp_path: Path) -> None:
 def test_default_model_must_be_provider_qualified(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        default_model = "deepseek-chat"
-        """,
+        {"default_model": "deepseek-chat"},
     )
 
     with pytest.raises(ConfigError, match="要写成 provider/id"):
@@ -651,18 +620,15 @@ def test_default_model_must_be_provider_qualified(tmp_path: Path) -> None:
 def test_unknown_top_level_section_is_rejected(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [model]
-        id = "deepseek-flash"
-        """,
+        {"unknown_section": {"id": "deepseek-flash"}},
     )
 
-    with pytest.raises(ConfigError, match="未知的配置项 model"):
+    with pytest.raises(ConfigError, match="未知的配置项 unknown_section"):
         load(tmp_path)
 
 
 def test_missing_explicit_config_file_is_rejected(tmp_path: Path) -> None:
-    missing = tmp_path / "nope.toml"
+    missing = tmp_path / "nope.json"
 
     with pytest.raises(ConfigError, match=f"{missing}: 配置文件不存在"):
         load_config(
@@ -676,15 +642,15 @@ def test_missing_explicit_config_file_is_rejected(tmp_path: Path) -> None:
 def test_create_models_registers_every_provider(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [providers.local]
-        base_url = "http://127.0.0.1:8000/v1"
-        max_tokens_field = "max_completion_tokens"
-
-        [models."local/local-model"]
-        context_window = 8000
-        max_tokens = 1000
-        """,
+        {
+            "providers": {
+                "local": {
+                    "base_url": "http://127.0.0.1:8000/v1",
+                    "max_tokens_field": "max_completion_tokens",
+                }
+            },
+            "models": {"local/local-model": {"context_window": 8000, "max_tokens": 1000}},
+        },
     )
     config = load(tmp_path)
 

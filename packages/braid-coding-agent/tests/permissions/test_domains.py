@@ -3,7 +3,7 @@
 ``webfetch`` 的目标按主机判定，``websearch`` 没有 URL、按工具名判定。三条必须成立的
 行为：
 
-1. ``[permission.domains]`` 的 deny 优先于 default 的 ask，也优先于更宽的 allow；
+1. ``permission.domains`` 的 deny 优先于 default 的 ask，也优先于更宽的 allow；
 2. ``read-only`` / ``plan`` 不因为「网络工具不写工作区」就跳过询问；
 3. 批准「本会话同类操作」之后，同一主机的后续抓取不再询问。
 """

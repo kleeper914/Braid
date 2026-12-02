@@ -1,10 +1,11 @@
-"""``braid models``、``braid auth``、``braid mcp``、``braid doctor``、``braid upgrade``
-与 ``braid config`` 这些子命令的公共部分。
+"""``braid models``、``braid auth``、``braid mcp``、``braid doctor``、``braid upgrade``、
+``braid setup``、``braid uninstall`` 与 ``braid config`` 这些子命令的公共部分。
 
 子命令在 ``run_cli`` 解析参数之前分流：``braid models`` 是"看目录"，``braid auth``
 是"管钥匙串"，``braid mcp`` 是"管 MCP 服务器与它的令牌"，``braid doctor`` 是
 "查这台机器的安装状态"，``braid upgrade`` 是"换一个版本的 braid"，``braid config``
-是"管配置文件本身"。它们都不发提示、不建会话。
+是"管配置文件本身"，``braid setup`` 是"准备全局目录"，``braid uninstall`` 是
+"删掉工具与全局目录"。它们都不发提示、不建会话。
 把它们做成子命令而不是 ``--models`` 这样的开关，是因为它们与"这次跑哪个提示"没有
 关系——``braid models`` 后面跟的东西永远不是提示文本。
 

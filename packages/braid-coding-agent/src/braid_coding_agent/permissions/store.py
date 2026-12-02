@@ -1,19 +1,19 @@
 """运行时规则文件与项目信任记录。
 
-``config.toml`` 由用户手工维护，注释、空行与字段顺序都属于用户。运行时的
+``settings.json`` 由用户手工维护，字段顺序与内容都属于用户。运行时的
 ``/permission allow`` 不该改写它，因此另设两个文件：
 
 - ``~/.braid/permissions.toml``：全局运行时规则；
 - ``<cwd>/.braid/permissions.local.toml``：项目运行时规则。
 
 文件用数组表保存规则，写入时整份重写。这两个文件由工具生成，不承诺保留注释；
-用户手写的 ``config.toml`` 永远不被重写。
+用户手写的 ``settings.json`` 永远不被重写。
 
 ## 信任
 
-``~/.braid/permission_trust.json`` 记录项目路径与 ``.braid/config.toml`` 的指纹。
+``~/.braid/permission_trust.json`` 记录项目路径与 ``.braid/settings.json`` 的指纹。
 未信任项目的 ``permissions.local.toml`` 只取 deny 规则；项目配置里的
-``mode``、``default`` 与 allow / ask 规则都不生效。指纹只覆盖 ``config.toml``：
+``mode``、``default`` 与 allow / ask 规则都不生效。指纹只覆盖 ``settings.json``：
 运行时写入 ``permissions.local.toml`` 是用户的显式动作，不该让项目立刻退回未信任。
 """
 

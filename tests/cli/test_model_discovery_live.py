@@ -31,16 +31,16 @@ ROOT = Path(__file__).resolve().parents[2]
 API_KEY_ENV = "DEEPSEEK_API_KEY"
 MAX_REQUESTS = 2
 
-CONFIG = """
-[providers.ds-alt]
-base_url = "https://api.deepseek.com/v1"
-env_key = "DEEPSEEK_API_KEY"
-discover = true
-
-[models."ds-alt/placeholder"]
-context_window = 8000
-max_tokens = 1000
-"""
+CONFIG = {
+    "providers": {
+        "ds-alt": {
+            "base_url": "https://api.deepseek.com/v1",
+            "env_key": "DEEPSEEK_API_KEY",
+            "discover": True,
+        }
+    },
+    "models": {"ds-alt/placeholder": {"context_window": 8000, "max_tokens": 1000}},
+}
 
 QUESTION = "用一句话说明什么是模型目录，不要使用任何工具。"
 
@@ -75,9 +75,9 @@ def run_chat(*args: str, home: Path, project: Path) -> subprocess.CompletedProce
 def test_refresh_pulls_and_then_serves_a_real_request(tmp_path: Path) -> None:
     project = tmp_path / "project"
     home = tmp_path / "home"
-    config = project / ".braid" / "config.toml"
+    config = project / ".braid" / "settings.json"
     config.parent.mkdir(parents=True, exist_ok=True)
-    config.write_text(CONFIG.lstrip(), encoding="utf-8")
+    config.write_text(json.dumps(CONFIG), encoding="utf-8")
 
     refresh = run_cli(
         "--repl",

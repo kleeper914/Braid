@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import json
-import textwrap
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -60,9 +59,9 @@ DEEPSEEK_SHAPED = {
 }
 
 
-def write(path: Path, body: str) -> Path:
+def write(path: Path, document: dict[str, object]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(textwrap.dedent(body).lstrip(), encoding="utf-8")
+    path.write_text(json.dumps(document), encoding="utf-8")
     return path
 
 
@@ -70,24 +69,25 @@ def credentials_for(config: AgentConfig) -> Credentials:
     return Credentials(config, env={}, keychain=SystemKeychain(service=KEYCHAIN_SERVICE))
 
 
-def catalog_with(tmp_path: Path, provider_block: str) -> AgentConfig:
-    write(tmp_path / ".braid" / CONFIG_FILE_NAME, provider_block)
+def catalog_with(tmp_path: Path, document: dict[str, object]) -> AgentConfig:
+    write(tmp_path / ".braid" / CONFIG_FILE_NAME, document)
     return load_config(agent_dir=tmp_path / "agent", cwd=str(tmp_path), env={})
 
 
 def local_catalog(tmp_path: Path, *, fallbacks: bool = False) -> AgentConfig:
-    extra = "discover_context_window = 32000\ndiscover_max_tokens = 4000\n" if fallbacks else ""
+    provider: dict[str, object] = {
+        "base_url": "http://127.0.0.1:9/v1",
+        "discover": True,
+    }
+    if fallbacks:
+        provider["discover_context_window"] = 32000
+        provider["discover_max_tokens"] = 4000
     return catalog_with(
         tmp_path,
-        f"""
-        [providers.local]
-        base_url = "http://127.0.0.1:9/v1"
-        discover = true
-        {extra}
-        [models."local/hand-written"]
-        context_window = 8000
-        max_tokens = 1000
-        """,
+        {
+            "providers": {"local": provider},
+            "models": {"local/hand-written": {"context_window": 8000, "max_tokens": 1000}},
+        },
     )
 
 
@@ -258,16 +258,16 @@ async def test_http_error_is_reported_and_cache_survives(tmp_path: Path) -> None
 async def test_missing_env_key_skips_without_a_request(tmp_path: Path) -> None:
     config = catalog_with(
         tmp_path,
-        """
-        [providers.local]
-        base_url = "http://127.0.0.1:9/v1"
-        env_key = "LOCAL_API_KEY"
-        discover = true
-
-        [models."local/hand-written"]
-        context_window = 8000
-        max_tokens = 1000
-        """,
+        {
+            "providers": {
+                "local": {
+                    "base_url": "http://127.0.0.1:9/v1",
+                    "env_key": "LOCAL_API_KEY",
+                    "discover": True,
+                }
+            },
+            "models": {"local/hand-written": {"context_window": 8000, "max_tokens": 1000}},
+        },
     )
     called: list[httpx.Request] = []
 
@@ -294,16 +294,16 @@ async def test_a_keychain_secret_is_enough_for_the_refresh(
     """凭证链与请求路径共用同一份解析：钥匙串里有一条就够，不必设环境变量。"""
     config = catalog_with(
         tmp_path,
-        """
-        [providers.local]
-        base_url = "http://127.0.0.1:9/v1"
-        env_key = "LOCAL_API_KEY"
-        discover = true
-
-        [models."local/hand-written"]
-        context_window = 8000
-        max_tokens = 1000
-        """,
+        {
+            "providers": {
+                "local": {
+                    "base_url": "http://127.0.0.1:9/v1",
+                    "env_key": "LOCAL_API_KEY",
+                    "discover": True,
+                }
+            },
+            "models": {"local/hand-written": {"context_window": 8000, "max_tokens": 1000}},
+        },
     )
     isolated_keychain.set("local", "keychain-secret")
     headers: list[str] = []

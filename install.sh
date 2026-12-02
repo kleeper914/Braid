@@ -1,11 +1,49 @@
 #!/usr/bin/env bash
-# 一键安装 braid 命令行工具，安装体验与 Claude Code 的原生安装相同。
-# 用法：./install.sh                使用脚本同目录的 dist/ 产物
-#       ./install.sh <dist目录>      指定产物目录
-#       curl -fsSL <url>/install.sh | bash   发布到公网后直接安装
+# Install the braid command-line tool. When run as a file, use the dist/
+# directory next to the script. In pipe mode or without local artifacts,
+# download the five wheels for the current version from the GitHub Release.
 set -euo pipefail
 
-# 找 uv：优先 PATH，其次 ~/.local/bin/uv；都没有就给出官方安装命令后退出
+UV_INSTALL_URL="https://astral.sh/uv/install.sh"
+PACKAGE_NAME="braid-coding-agent"
+PYTHON_VERSION="3.12"
+DEFAULT_REPO_SLUG="kleeper914/braid"
+WHEEL_PACKAGES=(braid_ai braid_agent braid_coding_agent braid_mcp braid_tui)
+
+WORK_DIR=""
+TAG=""
+
+fail() {
+  echo "$1" >&2
+  exit 1
+}
+
+cleanup() {
+  if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+    rm -rf "$WORK_DIR"
+  fi
+}
+
+trap cleanup EXIT
+
+detect_platform() {
+  command -v uname >/dev/null 2>&1 || fail "uname was not found; cannot detect the operating system."
+  OS_NAME="$(uname -s)"
+  case "$OS_NAME" in
+    Darwin|Linux) ;;
+    *) fail "Unsupported operating system: ${OS_NAME}. Use install.ps1 on Windows." ;;
+  esac
+
+  ARCH_NAME="$(uname -m)"
+  case "$ARCH_NAME" in
+    x86_64|amd64|arm64|aarch64) ;;
+    *) fail "Unsupported processor architecture: ${ARCH_NAME}." ;;
+  esac
+
+  command -v curl >/dev/null 2>&1 || fail "curl was not found. Install curl and retry."
+  command -v mktemp >/dev/null 2>&1 || fail "mktemp was not found; cannot create a temporary directory."
+}
+
 find_uv() {
   if command -v uv >/dev/null 2>&1; then
     command -v uv
@@ -15,69 +53,236 @@ find_uv() {
     echo "$HOME/.local/bin/uv"
     return 0
   fi
-  echo "未找到 uv。先安装 uv，再重新运行本脚本：" >&2
-  echo "  curl -LsSf https://astral.sh/uv/install.sh | sh" >&2
+  if [ -x "$HOME/.cargo/bin/uv" ]; then
+    echo "$HOME/.cargo/bin/uv"
+    return 0
+  fi
   return 1
 }
 
-UV="$(find_uv)"
+ensure_uv() {
+  if UV="$(find_uv)"; then
+    return 0
+  fi
+  echo "uv was not found. Installing it into the user directory..."
+  curl -LsSf "$UV_INSTALL_URL" | sh
+  PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+  export PATH
+  UV="$(find_uv)" || fail "uv is still missing after installation. Check the output from $UV_INSTALL_URL."
+}
 
-# 脚本同目录作为默认的产物位置；从 stdin 执行时脚本目录是当前目录
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DIST_DIR="${1:-$SCRIPT_DIR/dist}"
+normalize_version() {
+  REQUESTED_VERSION="${BRAID_VERSION:-}"
+  REQUESTED_VERSION="${REQUESTED_VERSION#v}"
+  if [ -n "${BRAID_VERSION:-}" ] && [ -z "$REQUESTED_VERSION" ]; then
+    fail "BRAID_VERSION must not be empty."
+  fi
+  if [ -n "$REQUESTED_VERSION" ]; then
+    case "$REQUESTED_VERSION" in
+      *[!0-9A-Za-z.+_-]*)
+        fail "BRAID_VERSION contains invalid characters: $REQUESTED_VERSION"
+        ;;
+    esac
+  fi
+}
 
-# --reinstall 强制展开已装的同名同版本包：只加 --force 时 uv 会复用旧代码，
-# 修复后的新 wheel 装不进去（同名同版本缓存命中）。
-ARGS=(tool install --reinstall --force)
-if [ -d "$DIST_DIR" ] && ls "$DIST_DIR"/braid_coding_agent-*.whl >/dev/null 2>&1; then
-  # 本地产物：内部四个包从 dist/ 解析，第三方依赖走索引或 uv 缓存
-  ARGS+=(--find-links "$DIST_DIR")
-  echo "从本地产物安装：$DIST_DIR"
-elif [ -d "$DIST_DIR" ]; then
-  echo "$DIST_DIR 里没有 braid 的 wheel，请先运行 make dist" >&2
-  exit 1
-else
-  # 没有本地产物：从已发布的索引安装（发布到 PyPI 之后的路径）
-  echo "未发现本地产物，从默认索引安装"
+resolve_tag() {
+  if [ -n "$REQUESTED_VERSION" ]; then
+    TAG="v${REQUESTED_VERSION}"
+    return 0
+  fi
+
+  local latest_url effective
+  latest_url="https://github.com/${REPO_SLUG}/releases/latest"
+  effective="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$latest_url")" \
+    || fail "Could not resolve the latest GitHub Release: $latest_url"
+  case "$effective" in
+    */releases/tag/v*) TAG="${effective##*/releases/tag/}" ;;
+    *) fail "Could not resolve a release tag from ${effective}. Set BRAID_VERSION to choose a version." ;;
+  esac
+  TAG="${TAG%%\?*}"
+  case "$TAG" in
+    v[0-9A-Za-z]*) ;;
+    *) fail "Unsupported release tag format: $TAG" ;;
+  esac
+  case "$TAG" in
+    *[!0-9A-Za-z.+_-]*) fail "Release tag contains invalid characters: $TAG" ;;
+  esac
+}
+
+prepare_release() {
+  WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/braid-install.XXXXXX")" \
+    || fail "Could not create a temporary directory."
+  local base_url="https://github.com/${REPO_SLUG}/releases/download/${TAG}"
+  echo "Resolving GitHub Release: $TAG"
+
+  curl -fsSL --retry 3 -o "$WORK_DIR/SHA256SUMS" "$base_url/SHA256SUMS" \
+    || fail "Failed to download SHA256SUMS: ${base_url}/SHA256SUMS"
+
+  local package name
+  for package in "${WHEEL_PACKAGES[@]}"; do
+    name="$(awk -v prefix="${package}-" '$2 ~ "^" prefix ".*[.]whl$" {print $2; exit}' "$WORK_DIR/SHA256SUMS")"
+    [ -n "$name" ] || fail "SHA256SUMS does not contain a wheel for ${package}."
+    case "$name" in
+      */*|..) fail "Invalid filename in SHA256SUMS: $name" ;;
+    esac
+    curl -fsSL --retry 3 -o "$WORK_DIR/$name" "$base_url/$name" \
+      || fail "Failed to download ${name}."
+  done
+
+  DIST_DIR="$WORK_DIR"
+}
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+    return 0
+  fi
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+    return 0
+  fi
+  return 1
+}
+
+verify_checksums() {
+  local sums="$DIST_DIR/SHA256SUMS"
+  if [ ! -f "$sums" ]; then
+    return 0
+  fi
+
+  local file actual expected name count=0
+  for file in "$DIST_DIR"/*.whl "$DIST_DIR"/*.tar.gz; do
+    [ -e "$file" ] || continue
+    name="$(basename "$file")"
+    expected="$(awk -v target="$name" '$2 == target {print $1; exit}' "$sums")"
+    [ -n "$expected" ] || fail "SHA256SUMS is missing a checksum for $name."
+    actual="$(sha256_file "$file")" || fail "Neither sha256sum nor shasum is available; cannot verify installation artifacts."
+    [ "$actual" = "$expected" ] || fail "Checksum mismatch for $name. Download the release again or rebuild the local artifacts."
+    count=$((count + 1))
+  done
+
+  [ "$count" -gt 0 ] || fail "No wheels or source archives were found to verify in $DIST_DIR."
+}
+
+if [ "${BASH_VERSION:-}" = "" ]; then
+  fail "Run this installer with bash."
 fi
-ARGS+=(braid-coding-agent)
 
-"$UV" "${ARGS[@]}"
+detect_platform
 
-# 安装目录。隔离安装时 `uv` 用的是 UV_TOOL_BIN_DIR，不能假定 ~/.local/bin。
+PIPE_MODE=0
+SCRIPT_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+else
+  PIPE_MODE=1
+fi
+
+REPO_SLUG="${BRAID_REPO:-$DEFAULT_REPO_SLUG}"
+case "$REPO_SLUG" in
+  */*) ;;
+  *) fail "BRAID_REPO must use the owner/repo format: $REPO_SLUG" ;;
+esac
+case "$REPO_SLUG" in
+  *[!A-Za-z0-9._/-]*) fail "BRAID_REPO contains invalid characters: $REPO_SLUG" ;;
+esac
+
+ensure_uv
+normalize_version
+
+DIST_DIR=""
+if [ "$PIPE_MODE" -eq 1 ]; then
+  if [ "$#" -gt 0 ]; then
+    echo "Pipe mode ignores arguments and installs from the GitHub Release."
+  fi
+  resolve_tag
+  prepare_release
+else
+  if [ "$#" -gt 1 ]; then
+    fail "Usage: $0 [dist-directory]"
+  fi
+  if [ "$#" -eq 1 ] && [ ! -d "$1" ]; then
+    fail "Artifact directory does not exist: $1"
+  fi
+  DIST_DIR="${1:-$SCRIPT_DIR/dist}"
+  if [ ! -d "$DIST_DIR" ]; then
+    resolve_tag
+    prepare_release
+  fi
+fi
+
+"$UV" python install "$PYTHON_VERSION" \
+  || fail "Failed to install Python ${PYTHON_VERSION}."
+
+ARGS=(tool install --reinstall --force --python "$PYTHON_VERSION")
+verify_checksums
+
+ROOT_WHEELS=("$DIST_DIR"/braid_coding_agent-*.whl)
+if [ "${#ROOT_WHEELS[@]}" -ne 1 ] || [ ! -f "${ROOT_WHEELS[0]}" ]; then
+  fail "$DIST_DIR does not contain exactly one braid_coding_agent wheel."
+fi
+
+OTHER_WHEELS=(
+  "$DIST_DIR"/braid_ai-*.whl
+  "$DIST_DIR"/braid_agent-*.whl
+  "$DIST_DIR"/braid_mcp-*.whl
+  "$DIST_DIR"/braid_tui-*.whl
+)
+for wheel in "${OTHER_WHEELS[@]}"; do
+  [ -f "$wheel" ] || fail "Incomplete installation artifacts; missing ${wheel}."
+  ARGS+=(--with "$wheel")
+done
+ARGS+=("${ROOT_WHEELS[0]}")
+
+if [ -z "$TAG" ]; then
+  echo "Installing from local artifacts: $DIST_DIR"
+else
+  echo "Installing from GitHub Release ${TAG}: $DIST_DIR"
+fi
+
+if ! "$UV" "${ARGS[@]}"; then
+  fail "Installation failed. Check network access, package index configuration, and GitHub Release assets. When pinning a version, verify that BRAID_VERSION matches a published tag."
+fi
+
 BIN_DIR="$("$UV" tool dir --bin 2>/dev/null || true)"
 if [ -z "$BIN_DIR" ]; then
-  # 旧版 uv 没有 `tool dir --bin`：退回 uv 的默认启动器目录。
   BIN_DIR="$HOME/.local/bin"
 fi
 
-# 把安装目录写进 shell 配置，让新终端直接识别 braid。
-# 隔离安装（UV_TOOL_BIN_DIR / UV_TOOL_DIR 指向临时目录）必须跳过：`uv tool
-# update-shell` 不看这两个变量是不是临时的，会把它们写进 ~/.zshenv。临时目录
-# 留下一个永久 PATH 条目，轻则指向不存在的目录，重则遮住真正的安装，让旧版本
-# 一直生效。
+ISOLATED_INSTALL=0
 if [ -n "${UV_TOOL_BIN_DIR:-}" ] || [ -n "${UV_TOOL_DIR:-}" ]; then
-  echo "隔离安装：跳过 shell 配置，入口在 $BIN_DIR/braid"
+  ISOLATED_INSTALL=1
+  echo "Isolated install: skipping shell configuration and first-run setup. Entry point: $BIN_DIR/braid"
 elif ! "$UV" tool update-shell >/dev/null 2>&1; then
-  echo "无法自动配置 PATH，请把 $BIN_DIR 加入 PATH 后重开终端" >&2
+  echo "Could not configure PATH automatically. Add $BIN_DIR to PATH and open a new terminal." >&2
 fi
+
+[ -x "$BIN_DIR/braid" ] || fail "Installation finished, but $BIN_DIR/braid is missing. Run uv tool list to inspect the installation."
 
 echo ""
-if [ -x "$BIN_DIR/braid" ]; then
-  echo "安装完成："
-  "$BIN_DIR/braid" --version
-else
-  echo "安装完成。当前会话尚未刷新 PATH，请重开终端后运行："
-  echo "  braid --version"
+echo "Installation complete:"
+PATH="$BIN_DIR:$PATH" "$BIN_DIR/braid" --version
+if [ "$ISOLATED_INSTALL" -eq 0 ]; then
+  echo ""
+  "$BIN_DIR/braid" setup
 fi
 
-# PATH 上已经有别的 braid 时明确指出来：它可能是一个临时安装或旧版本，
-# 继续用 `braid` 得到的不是刚装好的这份代码。
 FOUND="$(command -v braid 2>/dev/null || true)"
 if [ -n "$FOUND" ] && [ "$FOUND" != "$BIN_DIR/braid" ]; then
   echo ""
-  echo "注意：PATH 上的 braid 是 ${FOUND}，不是刚安装的 ${BIN_DIR}/braid。"
-  echo "      旧安装会遮住新版本；调整 PATH 顺序，或运行 braid doctor 查看。"
+  echo "Warning: braid on PATH resolves to ${FOUND}; the newly installed entry point is $BIN_DIR/braid."
+  echo "         The older installation may shadow the new version. Reorder PATH or run braid doctor."
+elif [ -z "$FOUND" ]; then
+  echo ""
+  echo "The current terminal has not refreshed PATH. Open a new terminal or run:"
+  echo "  export PATH=\"$BIN_DIR:\$PATH\""
 fi
+
 echo ""
-echo "卸载命令：uv tool uninstall braid-coding-agent"
+echo "Next steps:"
+echo "  braid auth login    Configure model credentials"
+echo "  braid doctor        Check the installation, configuration, and sandbox"
+echo "  braid               Start the interactive terminal"
+echo ""
+echo "Uninstall: uv tool uninstall $PACKAGE_NAME"

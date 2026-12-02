@@ -10,7 +10,7 @@
 StreamOptions(api_key=...)   显式参数，编程调用方的一次性覆盖（Models 层处理）
   > 环境变量                 部署形态的事实标准；CI 与容器只认这个
   > 系统钥匙串               braid auth login 写入；三个桌面平台各有后端
-  > 配置里的 api_key         config.toml 只给本机端点；settings.json 可给远端端点
+  > 配置里的 api_key         全局 settings.json 可给远端端点；项目文件只给本机端点
 ```
 
 **为什么不提供 ``--api-key`` 命令行参数**：它会出现在 ``ps`` 的输出与 shell 历史里。
@@ -34,6 +34,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
 import keyring
@@ -41,7 +42,7 @@ from keyring.backends.fail import Keyring as FailKeyring
 from keyring.errors import KeyringError, PasswordDeleteError
 
 from braid_ai.auth import AuthResolver, HasEnvKeys
-from braid_coding_agent.config import SETTINGS_FILE_NAME, AgentConfig, ProviderEntry
+from braid_coding_agent.config import AgentConfig, ProviderEntry
 
 #: 钥匙串里的服务名。所有 provider 共用，账户名区分它们。
 SERVICE_NAME = "braid"
@@ -217,10 +218,8 @@ class Credentials:
             keychain_note = f"，系统钥匙串不可用（{self._keychain.name}）"
 
         if entry.api_key is not None:
-            if entry.api_key_source == SETTINGS_FILE_NAME:
-                detail = "settings.json 里的 api_key"
-            else:
-                detail = "配置文件里的 api_key"
+            source = Path(entry.api_key_source).name if entry.api_key_source else "配置文件"
+            detail = f"{source} 里的 api_key"
             return ProviderCredential(entry.id, "config", detail)
         if not entry.env_key:
             return ProviderCredential(entry.id, "keyless", "免密端点（没有声明 env_key）")

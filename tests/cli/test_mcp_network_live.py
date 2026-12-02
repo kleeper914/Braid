@@ -48,10 +48,10 @@ class Workspace:
         self.home = root / "home"
         self.home.mkdir()
 
-    def config(self, body: str) -> None:
-        path = self.project / ".braid" / "config.toml"
+    def config(self, document: dict[str, object]) -> None:
+        path = self.project / ".braid" / "settings.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(body.strip() + "\n", encoding="utf-8")
+        path.write_text(json.dumps(document), encoding="utf-8")
 
     def mcp(self, servers: dict[str, object]) -> None:
         path = self.project / ".braid" / "mcp.json"
@@ -158,12 +158,7 @@ def test_webfetch_used_by_real_model() -> None:
     require_key()
     with tempfile.TemporaryDirectory() as tmp:
         workspace = Workspace(Path(tmp))
-        workspace.config(
-            """
-            [web]
-            allow_private_hosts = true
-            """
-        )
+        workspace.config({"web": {"allow_private_hosts": True}})
         with ContentServer() as server:
             url = server.url("/page.html")
             result = run_cli(

@@ -157,14 +157,15 @@ def test_live_configured_deny_rule_reaches_the_model() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         config = write(
-            root / "rules.toml",
-            """
-            [permission]
-            mode = "full"
-
-            [permission.bash]
-            "echo S36-LIVE-DENY" = "deny"
-            """,
+            root / "rules.json",
+            json.dumps(
+                {
+                    "permission": {
+                        "mode": "full",
+                        "bash": {"echo S36-LIVE-DENY": "deny"},
+                    }
+                }
+            ),
         )
 
         result, actual = one_run(

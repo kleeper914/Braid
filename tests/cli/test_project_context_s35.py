@@ -76,8 +76,7 @@ def first_sections(session_file: Path) -> dict[str, str]:
 
 
 def config_file(root: Path, *patterns: str) -> Path:
-    body = "instructions = [" + ", ".join(json.dumps(item) for item in patterns) + "]\n"
-    return write(root / "rules.toml", body)
+    return write(root / "rules.json", json.dumps({"instructions": list(patterns)}))
 
 
 def tree(root: Path) -> tuple[Path, Path, Path, Path, Path]:

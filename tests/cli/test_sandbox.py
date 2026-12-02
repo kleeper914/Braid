@@ -47,11 +47,11 @@ class Workspace:
         self.home.mkdir()
         self.sessions = root / "sessions"
 
-    def config(self, body: str, *, project: bool = False) -> Path:
+    def config(self, document: dict[str, object], *, project: bool = False) -> Path:
         base = self.project / ".braid" if project else self.home / ".braid"
         base.mkdir(parents=True, exist_ok=True)
-        path = base / "config.toml"
-        path.write_text(body, encoding="utf-8")
+        path = base / "settings.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
         return path
 
     def stub_backend(self, *, exit_code: int = 71) -> Path:
@@ -147,7 +147,7 @@ def test_invalid_flag_value_is_rejected(workspace: Workspace) -> None:
 
 
 def test_invalid_config_value_names_the_key(workspace: Workspace) -> None:
-    path = workspace.config('[sandbox]\nmode = "bogus"\n')
+    path = workspace.config({"sandbox": {"mode": "bogus"}})
     result = run_cli("-p", "你好", *workspace.base_args(HELLO), home=workspace.home)
     assert result.returncode == 1
     assert "sandbox.mode" in result.stderr
@@ -157,9 +157,7 @@ def test_invalid_config_value_names_the_key(workspace: Workspace) -> None:
 def test_unavailable_backend_refuses_to_start(workspace: Workspace) -> None:
     """沙箱要求后端，后端探测失败：退出码 1，说明原因与修复方式，不创建会话。"""
     stub = workspace.stub_backend()
-    workspace.config(
-        f'[sandbox]\nmode = "workspace-write"\nexecutable = "{stub}"\n',
-    )
+    workspace.config({"sandbox": {"mode": "workspace-write", "executable": str(stub)}})
     result = run_cli("-p", "你好", *workspace.base_args(HELLO), home=workspace.home)
 
     assert result.returncode == 1
@@ -210,7 +208,7 @@ def test_network_only_reports_the_boundary(workspace: Workspace) -> None:
 
 @pytest.mark.skipif(shutil.which("curl") is None, reason="需要 curl 才能发起请求")
 def test_denied_request_reaches_the_model_as_a_readable_error(workspace: Workspace) -> None:
-    workspace.config('[sandbox]\nmode = "network-only"\nnetwork = "deny"\n')
+    workspace.config({"sandbox": {"mode": "network-only", "network": "deny"}})
     result = run_cli(
         "--mode", "json", "你好", *workspace.base_args(CURL_SCRIPT), home=workspace.home
     )

@@ -83,7 +83,7 @@ ENCODING_TOOL_NAMES: tuple[str, ...] = ("read", "write", "edit", "bash", "grep",
 #: 提示词规则都以"是否选中"为准，而不是与编码工具绑在一起。
 PLAN_TOOL_NAMES: tuple[str, ...] = ("update_plan", "question")
 
-#: 网络工具。它们会访问外部服务，权限判定走 ``[permission.domains]``，
+#: 网络工具。它们会访问外部服务，权限判定走 ``permission.domains``，
 #: 结果一律按不可信内容包裹。
 NETWORK_TOOL_NAMES: tuple[str, ...] = ("webfetch", "websearch")
 

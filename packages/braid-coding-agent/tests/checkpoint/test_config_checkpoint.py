@@ -1,8 +1,8 @@
-"""配置里的 ``[checkpoint]``：默认值、覆盖与严格校验。"""
+"""配置里的 ``checkpoint``：默认值、覆盖与严格校验。"""
 
 from __future__ import annotations
 
-import textwrap
+import json
 from pathlib import Path
 
 import pytest
@@ -11,9 +11,9 @@ from braid_coding_agent.checkpoint import CheckpointSettings
 from braid_coding_agent.config import ConfigError, load_config
 
 
-def write(path: Path, body: str) -> Path:
+def write(path: Path, document: dict[str, object]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(textwrap.dedent(body).lstrip(), encoding="utf-8")
+    path.write_text(json.dumps(document), encoding="utf-8")
     return path
 
 
@@ -32,13 +32,14 @@ def test_defaults_enable_checkpoints(tmp_path: Path) -> None:
 
 def test_table_is_parsed(tmp_path: Path) -> None:
     extra = write(
-        tmp_path / "checkpoint.toml",
-        """
-        [checkpoint]
-        enabled = false
-        max_file_bytes = 4096
-        exclude = ["node_modules/**", "*.log"]
-        """,
+        tmp_path / "checkpoint.json",
+        {
+            "checkpoint": {
+                "enabled": False,
+                "max_file_bytes": 4096,
+                "exclude": ["node_modules/**", "*.log"],
+            }
+        },
     )
     settings = load(tmp_path, extra)
     assert settings.enabled is False
@@ -47,29 +48,29 @@ def test_table_is_parsed(tmp_path: Path) -> None:
 
 
 def test_project_config_overrides_global(tmp_path: Path) -> None:
-    write(tmp_path / "agent" / "config.toml", "[checkpoint]\nenabled = false\n")
-    write(tmp_path / ".braid" / "config.toml", "[checkpoint]\nenabled = true\n")
+    write(tmp_path / "agent" / "settings.json", {"checkpoint": {"enabled": False}})
+    write(tmp_path / ".braid" / "settings.json", {"checkpoint": {"enabled": True}})
     assert load(tmp_path).enabled is True
 
 
 def test_unknown_field_is_rejected_with_the_key_name(tmp_path: Path) -> None:
-    extra = write(tmp_path / "bad.toml", "[checkpoint]\nkeep_days = 3\n")
+    extra = write(tmp_path / "bad.json", {"checkpoint": {"keep_days": 3}})
     with pytest.raises(ConfigError) as excinfo:
         load(tmp_path, extra)
     assert "keep_days" in str(excinfo.value)
-    assert "bad.toml" in str(excinfo.value)
+    assert "bad.json" in str(excinfo.value)
 
 
 @pytest.mark.parametrize("value", ["0", "-1"])
 def test_max_file_bytes_must_be_positive(tmp_path: Path, value: str) -> None:
-    extra = write(tmp_path / "bad.toml", f"[checkpoint]\nmax_file_bytes = {value}\n")
+    extra = write(tmp_path / "bad.json", {"checkpoint": {"max_file_bytes": int(value)}})
     with pytest.raises(ConfigError) as excinfo:
         load(tmp_path, extra)
     assert "max_file_bytes" in str(excinfo.value)
 
 
 def test_exclude_must_be_a_string_array(tmp_path: Path) -> None:
-    extra = write(tmp_path / "bad.toml", '[checkpoint]\nexclude = "*.log"\n')
+    extra = write(tmp_path / "bad.json", {"checkpoint": {"exclude": "*.log"}})
     with pytest.raises(ConfigError) as excinfo:
         load(tmp_path, extra)
     assert "exclude" in str(excinfo.value)

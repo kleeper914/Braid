@@ -12,6 +12,8 @@ braid mcp login|logout           处理远程服务器的 OAuth 授权
 braid doctor                     检查安装、配置、凭证、沙箱后端与终端能力
 braid upgrade [--check]          检查（并询问后执行）版本升级
 braid config path|init|migrate   查看、创建与迁移配置文件
+braid setup                      创建首次使用的全局目录与默认配置
+braid uninstall [--keep-data]    卸载工具并删除全局数据目录
 braid [options] [--] [@files...] [message...]
 ```
 
@@ -88,7 +90,7 @@ HTTP + SSE，给编辑器、Web 前端与其他程序用。五种通道两两互
 再叠一层环境变量，命令行参数最后压上去：
 
 ```text
-内置默认值 → ~/.braid/config.toml → <cwd>/.braid/config.toml
+内置默认值 → ~/.braid/settings.json → <cwd>/.braid/settings.json
            → --config PATH（可重复）→ 环境变量 → 命令行
 ```
 
@@ -101,21 +103,25 @@ HTTP + SSE，给编辑器、Web 前端与其他程序用。五种通道两两互
 和一条带文件路径与键名的消息结束。命令行参数与环境的完整说明见
 :mod:`braid_coding_agent.config` 的模块文档。
 
-## 安装面：doctor、upgrade 与 config
+## 安装面：doctor、upgrade、config、setup 与 uninstall
 
-三个子命令都只做"检查或修改安装状态"，不发提示、不建会话：
+这些子命令都只做"检查或修改安装状态"，不发提示、不建会话：
 
 ```text
 braid doctor            Python 版本、配置文件、凭证、沙箱后端、MCP 服务器与终端能力
 braid upgrade           查索引最新版本，询问后执行 uv tool install；--check 只查
-braid config            配置路径、默认模板与旧版本迁移
+braid config            配置路径、默认模板与旧目录迁移
+braid setup             准备全局目录与默认配置
+braid uninstall         卸载 uv tool 安装并删除全局数据目录
 ```
 
 ``doctor`` 不联网：它读配置文件、环境变量、钥匙串、``PATH``，再起一个最小
 ``/bin/true`` 探测沙箱后端。``upgrade`` 是唯一会访问包索引的命令，退出码 ``10``
-表示"有新版但没装"，脚本据此区分"查不到"与"确实该升级"。配置文件的版本戳
-（``config_version``）在读取时就地迁移，磁盘上的写回由 ``braid config migrate``
-完成并留 ``.bak``。
+表示"有新版但没装"，脚本据此区分"查不到"与"确实该升级"。配置文件版本戳
+``config_version`` 高于程序支持的版本时直接报错；``braid config migrate`` 只负责
+把旧全局目录 ``~/.braid/agent/`` 里的条目搬到 ``~/.braid/``。
+``setup`` 只补齐缺失内容，重复执行不覆盖已有文件。``uninstall`` 先卸载 uv tool
+安装，再删除全局目录；uv 卸载失败时全局目录保持不变。
 
 ## 凭证
 
@@ -134,7 +140,7 @@ provider id）；``braid auth status`` 看每个 provider 的来源，``braid au
 max_agent_delay_ms=60000)``。库层的
 ``AgentSession`` 仍保持 ``retry_policy=None``：编程调用方要显式选择才会退避。
 
-设置来自 ``config.toml`` 的 ``[retry]`` 节（全局 → 项目，逐字段覆盖），命令行
+设置来自 ``settings.json`` 的 ``retry`` 对象（全局 → 项目，逐字段覆盖），命令行
 ``--no-retry`` 关闭它、``--max-retries N`` 覆盖次数，优先级是命令行 > 项目 > 全局 >
 内置默认。``build_session`` 是 print、JSON、REPL、RPC 四种入口共用的装配闭包，
 ``/clear`` 与 ``new_session`` 换会话树时复用同一个策略对象。
@@ -158,15 +164,15 @@ status`` 看每个服务器的传输、信任与令牌状态，``logout`` 删掉
 
 ## 网络工具
 
-``webfetch`` 抓一个 URL 并转成文本，``websearch`` 用 ``[web] search_provider`` 指定的
-来源搜索。两者都受 ``[permission.domains]`` 约束，结果按 ``<untrusted-content>`` 包裹；
-``webfetch`` 默认拒绝回环与私有网段（``[web] allow_private_hosts`` 可以打开）。
-``[web] enabled = false`` 把两个工具一起关掉。
+``webfetch`` 抓一个 URL 并转成文本，``websearch`` 用 ``web.search_provider`` 指定的
+来源搜索。两者都受 ``permission.domains`` 约束，结果按 ``<untrusted-content>`` 包裹；
+``webfetch`` 默认拒绝回环与私有网段（``web.allow_private_hosts`` 可以打开）。
+``web.enabled = false`` 把两个工具一起关掉。
 
 ## 模型目录
 
 目录由 :mod:`braid_coding_agent.config` 提供：内置 DeepSeek 与 OpenAI 两组已验证条目，
-再叠加全局、项目与 ``--config`` 三处 ``config.toml`` 的同名字段。凭证按
+再叠加全局、项目与 ``--config`` 三处 ``settings.json`` 的同名字段。凭证按
 "环境变量 → 系统钥匙串 → 配置里的静态值" 解析（见 :mod:`braid_coding_agent.credentials`），
 ``uv run --env-file .env`` 只是把环境变量那一层填上。
 
@@ -279,7 +285,9 @@ _EPILOG = """\
   braid mcp list           查看 MCP 服务器的传输、信任与令牌（add / login 见 braid mcp -h）
   braid doctor             检查本机安装：Python、配置、凭证、沙箱、MCP 与终端
   braid upgrade            检查最新版本，询问后升级（--check 只检查）
-  braid config init        写一份带注释的默认配置模板（path / migrate 见 braid config -h）
+  braid config init        写一份默认配置模板（path / migrate 见 braid config -h）
+  braid setup              创建 ~/.braid 的目录与默认配置（重复执行不会覆盖）
+  braid uninstall          卸载工具并删除 ~/.braid（--keep-data 只卸载工具）
   braid serve              启动 HTTP 服务（默认 127.0.0.1:4096，OpenAPI 见 /openapi.json）
 
 通道:
@@ -1083,7 +1091,9 @@ def _history_path() -> Path | None:
 
 #: 子命令名。出现在第一个位置时不由主解析器处理——``braid models`` 后面的东西
 #: 永远不是提示文本。``serve`` 不在这里：它要走完整的装配流程。
-SUBCOMMANDS = frozenset({"models", "auth", "mcp", "doctor", "upgrade", "config"})
+SUBCOMMANDS = frozenset(
+    {"models", "auth", "mcp", "doctor", "upgrade", "config", "setup", "uninstall"}
+)
 
 
 async def _run_subcommand(argv: Sequence[str]) -> int:
@@ -1094,6 +1104,8 @@ async def _run_subcommand(argv: Sequence[str]) -> int:
     from braid_coding_agent.commands.doctor import run as run_doctor_command
     from braid_coding_agent.commands.mcp import run as run_mcp_command
     from braid_coding_agent.commands.models import run as run_models_command
+    from braid_coding_agent.commands.setup import run as run_setup_command
+    from braid_coding_agent.commands.uninstall import run as run_uninstall_command
     from braid_coding_agent.commands.upgrade import run as run_upgrade_command
 
     name = argv[0]
@@ -1110,6 +1122,10 @@ async def _run_subcommand(argv: Sequence[str]) -> int:
             return await run_upgrade_command(rest, agent_dir=_agent_dir(), cwd=cwd)
         if name == "config":
             return run_config_command(rest, agent_dir=_agent_dir(), cwd=cwd)
+        if name == "setup":
+            return run_setup_command(rest, agent_dir=_agent_dir(), cwd=cwd)
+        if name == "uninstall":
+            return run_uninstall_command(rest, agent_dir=_agent_dir(), cwd=cwd)
         return run_auth_command(rest, agent_dir=_agent_dir(), cwd=cwd)
     except CommandError as exc:
         raise CliError(str(exc)) from exc
@@ -1620,7 +1636,7 @@ async def run_cli(argv: Sequence[str]) -> int:
         checkpointing = False
 
     # ---- 语言服务器：进程内共享一份，按扩展名路由、按根复用、第一次用到才启动。
-    # 没有配置 ``[lsp.*]`` 时它什么也不做，``lsp`` 工具也不会出现。
+    # 没有配置 ``lsp`` 时它什么也不做，``lsp`` 工具也不会出现。
     lsp_manager = LspManager(config.lsp, cwd=cwd)
 
     # ---- 恢复的会话要先打开：它记录的模型是"这次该用哪个"的最后一条依据。

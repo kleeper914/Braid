@@ -3,7 +3,7 @@
 ```text
 [ok]   入口：/Users/roy/.local/bin/braid
 [ok]   Python：3.12.13（/Users/roy/.local/bin/python3.12）
-[ok]   全局配置：/Users/roy/.braid/config.toml（版本 1）
+[ok]   全局配置：/Users/roy/.braid/settings.json（版本 1）
 [warn] 凭证：deepseek 未配置
        环境变量 DEEPSEEK_API_KEY 为空；运行 braid auth login deepseek 写入系统钥匙串
 [ok]   沙箱：后端 seatbelt 可用（当前 mode = off，未启用）
@@ -229,17 +229,7 @@ def _config_checks(
         if not path.is_file():
             checks.append(Check(label, "info", f"{path} 不存在（使用内置默认值）"))
             continue
-        if str(path) in config.pending_migrations:
-            checks.append(
-                Check(
-                    label,
-                    "warn",
-                    f"{path} 是旧版本格式，已按当前结构读取",
-                    "运行 braid config migrate 写回磁盘",
-                )
-            )
-        else:
-            checks.append(Check(label, "ok", f"{path}（版本 {config.config_version}）"))
+        checks.append(Check(label, "ok", f"{path}（版本 {config.config_version}）"))
     for path in extra_files:
         expanded = path.expanduser()
         checks.append(Check("额外配置", "ok", f"{expanded}（--config）"))

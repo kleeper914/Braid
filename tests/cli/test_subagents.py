@@ -265,7 +265,7 @@ permissionMode: read-only
 你是只读探索子代理，可以继续把独立的小任务派给别的子代理。
 """,
         )
-        config = write(root / "agents.toml", "[agents]\nmax_depth = 2\n")
+        config = write(root / "agents.json", json.dumps({"agents": {"max_depth": 2}}))
         result = run_cli(*base_args(project, sessions, TASK), "--config", str(config), home=home)
         assert result.returncode == 0, result.stderr
         child = session_files(home / "agent" / "subagents" / "task-1")[0]

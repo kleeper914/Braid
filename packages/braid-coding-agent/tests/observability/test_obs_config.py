@@ -1,10 +1,11 @@
-"""配置：[observability] 段与 CLI 的 --log-format / --log-level。
+"""配置：``observability`` 对象与 CLI 的 --log-format / --log-level。
 
 未知字段直接报错，符合 config 层既有纪律；日志格式与级别只接受白名单值。
 """
 
 from __future__ import annotations
 
+import json
 import tempfile
 from pathlib import Path
 
@@ -20,9 +21,9 @@ from braid_coding_agent.observability.settings import (
 )
 
 
-def write_config(root: Path, body: str) -> Path:
-    path = root / "config.toml"
-    path.write_text(body, encoding="utf-8")
+def write_config(root: Path, body: dict[str, object]) -> Path:
+    path = root / "settings.json"
+    path.write_text(json.dumps(body), encoding="utf-8")
     return path
 
 
@@ -38,13 +39,14 @@ def test_config_section_is_parsed() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         path = write_config(
             Path(tmp),
-            """
-[observability]
-enabled = true
-log_level = "INFO"
-log_format = "json"
-otel_enabled = false
-""",
+            {
+                "observability": {
+                    "enabled": True,
+                    "log_level": "INFO",
+                    "log_format": "json",
+                    "otel_enabled": False,
+                }
+            },
         )
         config = load_config(agent_dir=Path(tmp) / "agent", cwd=tmp, extra_files=[path])
         assert config.observability.log_level == "INFO"
@@ -56,10 +58,7 @@ def test_unknown_observability_key_raises() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         path = write_config(
             Path(tmp),
-            """
-[observability]
-log_formt = "json"
-""",
+            {"observability": {"log_formt": "json"}},
         )
         with pytest.raises(ConfigError, match="log_formt"):
             load_config(agent_dir=Path(tmp) / "agent", cwd=tmp, extra_files=[path])

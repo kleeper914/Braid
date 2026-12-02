@@ -9,7 +9,7 @@
 - 会话记录的模型是否在恢复时被用上，显式 ``--model`` 是否写进会话文件。
 
 所有用例把 ``HOME`` 与 ``BRAID_AGENT_DIR`` 都指到临时目录：开发机上的
-``~/.braid/config.toml`` 会改变目录内容，让它参与断言等于让测试依赖个人的 dotfiles。
+``~/.braid/settings.json`` 会改变目录内容，让它参与断言等于让测试依赖个人的 dotfiles。
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ import json
 import os
 import subprocess
 import sys
-import textwrap
 from pathlib import Path
 
 from braid_ai.types import UserMessage
@@ -27,20 +26,21 @@ from braid_coding_agent.session import SessionManager
 ROOT = Path(__file__).resolve().parents[2]
 HELLO = ROOT / "fixtures" / "scripts" / "hello.json"
 
-LOCAL_PROVIDER = """
-[providers.local]
-base_url = "http://127.0.0.1:8000/v1"
+LOCAL_PROVIDER = {
+    "providers": {"local": {"base_url": "http://127.0.0.1:8000/v1"}},
+    "models": {
+        "local/coder-32b": {
+            "name": "Local Coder",
+            "context_window": 32768,
+            "max_tokens": 4096,
+        }
+    },
+}
 
-[models."local/coder-32b"]
-name = "Local Coder"
-context_window = 32768
-max_tokens = 4096
-"""
 
-
-def write_config(path: Path, body: str) -> Path:
+def write_config(path: Path, document: dict[str, object]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(textwrap.dedent(body).lstrip(), encoding="utf-8")
+    path.write_text(json.dumps(document), encoding="utf-8")
     return path
 
 
@@ -133,7 +133,7 @@ def make_session(project: Path, sessions: Path) -> Path:
 
 def test_models_lists_the_config_declared_catalog(tmp_path: Path) -> None:
     project = tmp_path / "project"
-    write_config(project / ".braid" / "config.toml", LOCAL_PROVIDER)
+    write_config(project / ".braid" / "settings.json", LOCAL_PROVIDER)
 
     result = repl(project, tmp_path / "home", "--model", "local/coder-32b")
 
@@ -148,7 +148,7 @@ def test_models_lists_the_config_declared_catalog(tmp_path: Path) -> None:
 def test_models_command_lists_the_same_catalog(tmp_path: Path) -> None:
     """``braid models`` 与 ``/models`` 读同一份目录：模型集合必须一致。"""
     project = tmp_path / "project"
-    write_config(project / ".braid" / "config.toml", LOCAL_PROVIDER)
+    write_config(project / ".braid" / "settings.json", LOCAL_PROVIDER)
 
     listed = run_cli("models", "--cwd", str(project), home=tmp_path / "home")
     assert listed.returncode == 0, listed.stderr
@@ -166,23 +166,16 @@ def test_project_config_overrides_a_global_entry(tmp_path: Path) -> None:
     home = tmp_path / "home"
     agent_dir = home / ".braid"
     write_config(
-        agent_dir / "config.toml",
-        """
-        [providers.local]
-        base_url = "http://127.0.0.1:8000/v1"
-
-        [models."local/coder-32b"]
-        context_window = 32768
-        max_tokens = 4096
-        """,
+        agent_dir / "settings.json",
+        {
+            "providers": {"local": {"base_url": "http://127.0.0.1:8000/v1"}},
+            "models": {"local/coder-32b": {"context_window": 32768, "max_tokens": 4096}},
+        },
     )
     project = tmp_path / "project"
     write_config(
-        project / ".braid" / "config.toml",
-        """
-        [models."local/coder-32b"]
-        context_window = 4096
-        """,
+        project / ".braid" / "settings.json",
+        {"models": {"local/coder-32b": {"context_window": 4096}}},
     )
 
     result = repl(project, home, "--model", "local/coder-32b")
@@ -194,7 +187,7 @@ def test_project_config_overrides_a_global_entry(tmp_path: Path) -> None:
 
 def test_global_config_dir_env_var_moves_the_catalog(tmp_path: Path) -> None:
     agent_dir = tmp_path / "elsewhere"
-    write_config(agent_dir / "config.toml", LOCAL_PROVIDER)
+    write_config(agent_dir / "settings.json", LOCAL_PROVIDER)
     project = tmp_path / "project"
     project.mkdir()
 
@@ -218,19 +211,19 @@ def test_global_config_dir_env_var_moves_the_catalog(tmp_path: Path) -> None:
 def test_default_model_chooses_the_model_and_thinking_level(tmp_path: Path) -> None:
     project = tmp_path / "project"
     write_config(
-        project / ".braid" / "config.toml",
-        """
-        default_model = "local/thinker"
-        default_thinking = "high"
-
-        [providers.local]
-        base_url = "http://127.0.0.1:8000/v1"
-
-        [models."local/thinker"]
-        context_window = 65536
-        max_tokens = 8192
-        reasoning = true
-        """,
+        project / ".braid" / "settings.json",
+        {
+            "default_model": "local/thinker",
+            "default_thinking": "high",
+            "providers": {"local": {"base_url": "http://127.0.0.1:8000/v1"}},
+            "models": {
+                "local/thinker": {
+                    "context_window": 65536,
+                    "max_tokens": 8192,
+                    "reasoning": True,
+                }
+            },
+        },
     )
 
     state = rpc_state(project, tmp_path / "home")
@@ -269,7 +262,7 @@ def test_unknown_provider_names_the_available_ones(tmp_path: Path) -> None:
 
 def test_unknown_model_names_the_available_ones(tmp_path: Path) -> None:
     project = tmp_path / "project"
-    write_config(project / ".braid" / "config.toml", LOCAL_PROVIDER)
+    write_config(project / ".braid" / "settings.json", LOCAL_PROVIDER)
 
     result = run_cli(
         "-p",
@@ -300,7 +293,7 @@ def test_bare_model_id_is_resolved_across_providers(tmp_path: Path) -> None:
 
 def test_provider_flag_takes_a_bare_model_id(tmp_path: Path) -> None:
     project = tmp_path / "project"
-    write_config(project / ".braid" / "config.toml", LOCAL_PROVIDER)
+    write_config(project / ".braid" / "settings.json", LOCAL_PROVIDER)
 
     result = repl(
         project,
@@ -320,11 +313,8 @@ def test_broken_config_stops_before_the_session_file(tmp_path: Path) -> None:
     project = tmp_path / "project"
     sessions = project / "sessions"
     path = write_config(
-        project / ".braid" / "config.toml",
-        """
-        [providers.local]
-        baseUrl = "http://127.0.0.1:8000/v1"
-        """,
+        project / ".braid" / "settings.json",
+        {"providers": {"local": {"baseUrl": "http://127.0.0.1:8000/v1"}}},
     )
 
     result = run_cli(
@@ -349,15 +339,11 @@ def test_explicit_model_on_resume_is_recorded_and_reused(tmp_path: Path) -> None
     project = tmp_path / "project"
     sessions = tmp_path / "sessions"
     write_config(
-        project / ".braid" / "config.toml",
-        """
-        [providers.local]
-        base_url = "http://127.0.0.1:8000/v1"
-
-        [models."local/thinker"]
-        context_window = 65536
-        max_tokens = 8192
-        """,
+        project / ".braid" / "settings.json",
+        {
+            "providers": {"local": {"base_url": "http://127.0.0.1:8000/v1"}},
+            "models": {"local/thinker": {"context_window": 65536, "max_tokens": 8192}},
+        },
     )
     session_file = make_session(project, sessions)
 

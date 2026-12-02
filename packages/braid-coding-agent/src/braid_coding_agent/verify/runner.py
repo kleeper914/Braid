@@ -98,7 +98,7 @@ class VerifyReport:
 class VerifyBudget:
     """连续失败计数。跨工具调用存在，一个用户回合开始时清零。
 
-    ``limit`` 来自 ``[verify].max_consecutive_failures``。计数只在验证**通过**时清零：
+    ``limit`` 来自 ``verify.max_consecutive_failures``。计数只在验证**通过**时清零：
     一次通过说明这一轮修复有效，之前的失败不再累积。
     """
 

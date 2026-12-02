@@ -6,10 +6,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
-import textwrap
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -22,9 +22,9 @@ ROOT = Path(__file__).resolve().parents[2]
 PROVIDER = f"probe{uuid.uuid4().hex[:8]}"
 
 
-def write(path: Path, body: str) -> Path:
+def write(path: Path, document: dict[str, object]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(textwrap.dedent(body).lstrip(), encoding="utf-8")
+    path.write_text(json.dumps(document), encoding="utf-8")
     return path
 
 
@@ -52,16 +52,16 @@ def run(tmp_path: Path, *args: str, stdin: str | None = None) -> subprocess.Comp
 def project(tmp_path: Path) -> Iterator[Path]:
     """一份只声明本次 provider 的项目配置。"""
     config = write(
-        tmp_path / "project" / ".braid" / "config.toml",
-        f"""
-        [providers.{PROVIDER}]
-        base_url = "http://127.0.0.1:9/v1"
-        env_key = "{PROVIDER.upper()}_API_KEY"
-
-        [models."{PROVIDER}/local"]
-        context_window = 8192
-        max_tokens = 1024
-        """,
+        tmp_path / "project" / ".braid" / "settings.json",
+        {
+            "providers": {
+                PROVIDER: {
+                    "base_url": "http://127.0.0.1:9/v1",
+                    "env_key": f"{PROVIDER.upper()}_API_KEY",
+                }
+            },
+            "models": {f"{PROVIDER}/local": {"context_window": 8192, "max_tokens": 1024}},
+        },
     )
     yield config.parent.parent
     run(tmp_path, "auth", "logout", PROVIDER, "--cwd", str(config.parent.parent))

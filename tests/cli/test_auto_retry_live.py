@@ -45,14 +45,14 @@ PROMPT = "用不超过 15 个字说明什么是自动重试。不要使用任何
 MAX_REAL_REQUESTS = 5
 real_requests = {"n": 0}
 
-PROJECT_CONFIG = """
-[providers.deepseek]
-base_url = "http://127.0.0.1:{port}/v1"
 
-[retry]
-max_retries = 2
-base_delay_ms = 1
-"""
+def project_config(port: int) -> str:
+    return json.dumps(
+        {
+            "providers": {"deepseek": {"base_url": f"http://127.0.0.1:{port}/v1"}},
+            "retry": {"max_retries": 2, "base_delay_ms": 1},
+        }
+    )
 
 
 def require_key() -> str:
@@ -209,10 +209,10 @@ def test_product_retry_recovers_from_a_transient_503_with_the_real_key(tmp_path:
     api_key = require_key()
     state = _RelayState(api_key)
     project = tmp_path / "project"
-    config = project / ".braid" / "config.toml"
+    config = project / ".braid" / "settings.json"
     config.parent.mkdir(parents=True)
     with relay_endpoint(state) as port:
-        config.write_text(PROJECT_CONFIG.format(port=port).lstrip(), encoding="utf-8")
+        config.write_text(project_config(port), encoding="utf-8")
         result = run_cli("--mode", "json", PROMPT, project=project)
 
     assert result.returncode == 0, result.stderr

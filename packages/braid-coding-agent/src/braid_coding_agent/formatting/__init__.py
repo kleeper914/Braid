@@ -1,6 +1,6 @@
 """格式化：按扩展名跑项目自己的格式化命令。
 
-- :mod:`.settings` —— ``[format]`` 的形状与占位符替换（纯数据）；
+- :mod:`.settings` —— ``format`` 的形状与占位符替换（纯数据）；
 - :mod:`.tool` —— 模型看到的 ``format`` 工具。
 
 导入包本身不执行任何命令。
@@ -40,7 +40,7 @@ _LAZY_EXPORTS: dict[str, str] = {
 
 
 def __getattr__(name: str) -> object:
-    """按需导入导出名。配置层只需要 ``[format]`` 的形状。"""
+    """按需导入导出名。配置层只需要 ``format`` 的形状。"""
     module_name = _LAZY_EXPORTS.get(name)
     if module_name is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

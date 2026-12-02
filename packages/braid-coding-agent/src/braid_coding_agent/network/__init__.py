@@ -4,7 +4,7 @@
 
 | 模块 | 职责 |
 |---|---|
-| :mod:`.settings` | ``[web]`` 配置的默认值与 provider 表 |
+| :mod:`.settings` | ``web`` 配置的默认值与 provider 表 |
 | :mod:`.urls` | 目标校验（协议、凭证、私网），重定向每跳复用 |
 | :mod:`.html_text` | HTML → 文本（标准库 ``html.parser``），标题提取与截断 |
 | :mod:`.cache` | 抓取结果的 TTL + LRU 缓存 |

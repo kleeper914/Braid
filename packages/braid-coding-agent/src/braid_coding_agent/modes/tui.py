@@ -1688,7 +1688,7 @@ class Tui:
             self._model.on_notice(f"当前状态栏字段：{current}")
             self._model.on_notice(
                 "用法：/statusline model,cost · /statusline reset；"
-                "写入 ~/.braid/config.toml 的 [statusline] fields 可跨会话生效"
+                "写入 ~/.braid/settings.json 的 statusline.fields 可跨会话生效"
             )
             return
         if text.lower() == "reset":

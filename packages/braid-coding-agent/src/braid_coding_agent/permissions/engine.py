@@ -296,7 +296,7 @@ class PermissionEngine:
         """清空某个来源的内存规则，返回删除的条数。
 
         ``source`` 给出时只删除该文件来源的规则；``/permission reset`` 用它区分
-        运行时文件与手写 ``config.toml``，避免把下次启动还会加载的规则一起清掉。
+        运行时文件与手写 ``settings.json``，避免把下次启动还会加载的规则一起清掉。
         """
         before = len(self._base_rules)
         self._base_rules = [

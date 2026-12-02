@@ -135,7 +135,7 @@ class LspClient:
         except FileNotFoundError as exc:
             raise LspServerGone(
                 f"无法启动语言服务器 {self._settings.name}：找不到可执行文件 "
-                f"{self._settings.command[0]}（检查 [lsp.{self._settings.name}].command）"
+                f"{self._settings.command[0]}（检查 lsp.{self._settings.name}.command）"
             ) from exc
         except OSError as exc:
             raise LspServerGone(f"无法启动语言服务器 {self._settings.name}：{exc}") from exc

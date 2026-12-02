@@ -160,12 +160,12 @@ class SubagentRegistry:
         if background and len(self.running_background()) >= self._max_background:
             raise SubagentLimitError(
                 f"同时在跑的后台子代理已达上限 {self._max_background}；"
-                "等一个任务结束，或在 [agents] 里调大 max_background"
+                "等一个任务结束，或调大 agents.max_background"
             )
         if self._max_concurrent is not None and len(self.running()) >= self._max_concurrent:
             raise SubagentLimitError(
                 f"同时在跑的子代理已达上限 {self._max_concurrent}（同步与后台合计）；"
-                "等一个任务结束，或在 [agents] 里调大 max_concurrent"
+                "等一个任务结束，或调大 agents.max_concurrent"
             )
         identifier = task_id or f"task-{next(self._counter)}"
         if task_id is None:

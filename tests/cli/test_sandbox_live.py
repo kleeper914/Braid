@@ -12,7 +12,7 @@ uv run --env-file .env pytest tests/cli/test_sandbox_live.py -m network -q -s
 
 两个用例回答离线断言回答不了的问题：
 
-1. 代理拒绝一条 ``curl`` 之后，真实模型会不会读懂 ``[sandbox] network requests denied``
+1. 代理拒绝一条 ``curl`` 之后，真实模型会不会读懂 ``sandbox network requests denied``
    并停止重试；
 2. 把域名显式加进允许列表后，同一条命令能不能真的连通——即"策略不是全关"。
 
@@ -139,12 +139,8 @@ def test_live_denied_egress_reaches_the_model() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         config = write(
-            root / "deny.toml",
-            """
-            [sandbox]
-            mode = "network-only"
-            network = "deny"
-            """,
+            root / "deny.json",
+            json.dumps({"sandbox": {"mode": "network-only", "network": "deny"}}),
         )
 
         result, actual = one_run(

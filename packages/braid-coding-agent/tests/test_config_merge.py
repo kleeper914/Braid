@@ -7,8 +7,8 @@
 
 from __future__ import annotations
 
+import json
 import re
-import textwrap
 from pathlib import Path
 
 import pytest
@@ -25,9 +25,9 @@ from braid_coding_agent.config import (
 )
 
 
-def write(path: Path, body: str) -> Path:
+def write(path: Path, document: dict[str, object]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(textwrap.dedent(body).lstrip(), encoding="utf-8")
+    path.write_text(json.dumps(document), encoding="utf-8")
     return path
 
 
@@ -47,13 +47,14 @@ def load(
 
 def test_four_file_layers_apply_in_order(tmp_path: Path) -> None:
     global_file = write(
-        tmp_path / "agent" / CONFIG_FILE_NAME, 'default_model = "openai/gpt-6.1-sol"\n'
+        tmp_path / "agent" / CONFIG_FILE_NAME, {"default_model": "openai/gpt-6.1-sol"}
     )
     project_file = write(
-        tmp_path / ".braid" / CONFIG_FILE_NAME, 'default_model = "deepseek/deepseek-flash"\n'
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        {"default_model": "deepseek/deepseek-flash"},
     )
-    first_extra = write(tmp_path / "first.toml", 'default_model = "openai/gpt-6-sol"\n')
-    second_extra = write(tmp_path / "second.toml", 'default_model = "deepseek/deepseek-v4-pro"\n')
+    first_extra = write(tmp_path / "first.json", {"default_model": "openai/gpt-6-sol"})
+    second_extra = write(tmp_path / "second.json", {"default_model": "deepseek/deepseek-v4-pro"})
 
     config = load(tmp_path, extra_files=(first_extra, second_extra))
 
@@ -71,17 +72,11 @@ def test_four_file_layers_apply_in_order(tmp_path: Path) -> None:
 def test_extra_file_patches_a_single_model_field(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [models."deepseek/deepseek-flash"]
-        context_window = 64000
-        """,
+        {"models": {"deepseek/deepseek-flash": {"context_window": 64000}}},
     )
     extra = write(
-        tmp_path / "tweak.toml",
-        """
-        [models."deepseek/deepseek-flash"]
-        max_tokens = 4096
-        """,
+        tmp_path / "tweak.json",
+        {"models": {"deepseek/deepseek-flash": {"max_tokens": 4096}}},
     )
 
     model = load(tmp_path, extra_files=(extra,)).find("deepseek", "deepseek-flash")
@@ -95,11 +90,11 @@ def test_extra_file_patches_a_single_model_field(tmp_path: Path) -> None:
 
 def test_env_overrides_the_highest_file_layer(tmp_path: Path) -> None:
     extra = write(
-        tmp_path / "extra.toml",
-        """
-        default_model = "deepseek/deepseek-flash"
-        default_thinking = "low"
-        """,
+        tmp_path / "extra.json",
+        {
+            "default_model": "deepseek/deepseek-flash",
+            "default_thinking": "low",
+        },
     )
 
     config = load(
@@ -115,7 +110,10 @@ def test_env_overrides_the_highest_file_layer(tmp_path: Path) -> None:
 
 
 def test_blank_env_var_means_no_override(tmp_path: Path) -> None:
-    write(tmp_path / ".braid" / CONFIG_FILE_NAME, 'default_model = "deepseek/deepseek-flash"\n')
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        {"default_model": "deepseek/deepseek-flash"},
+    )
 
     config = load(tmp_path, env={"BRAID_MODEL": "  "})
 
@@ -161,13 +159,14 @@ def test_retry_env_vars_override_the_files(
 ) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [retry]
-        enabled = true
-        max_retries = 5
-        base_delay_ms = 2000
-        max_agent_delay_ms = 60000
-        """,
+        {
+            "retry": {
+                "enabled": True,
+                "max_retries": 5,
+                "base_delay_ms": 2000,
+                "max_agent_delay_ms": 60000,
+            }
+        },
     )
 
     config = load(tmp_path, env={name: value})
@@ -201,12 +200,13 @@ def test_compaction_defaults_match_the_builtin_settings(tmp_path: Path) -> None:
 def test_compaction_section_overrides_every_field(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [compaction]
-        enabled = false
-        reserve_tokens = 1000
-        keep_recent_tokens = 2000
-        """,
+        {
+            "compaction": {
+                "enabled": False,
+                "reserve_tokens": 1000,
+                "keep_recent_tokens": 2000,
+            }
+        },
     )
 
     config = load(tmp_path)
@@ -239,10 +239,7 @@ def test_compaction_env_vars_are_applied(tmp_path: Path) -> None:
 def test_unknown_compaction_field_names_the_file(tmp_path: Path) -> None:
     path = write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [compaction]
-        threshold = 1000
-        """,
+        {"compaction": {"threshold": 1000}},
     )
 
     with pytest.raises(ConfigError, match=re.escape(f"{path}: compaction 里的未知字段 threshold")):
@@ -262,13 +259,16 @@ def test_tool_result_cleanup_defaults_follow_the_builtin_settings(tmp_path: Path
 def test_tool_result_cleanup_section_overrides_every_field(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [compaction.tool_results]
-        enabled = false
-        keep_recent = 2
-        min_chars = 0
-        trigger_ratio = 0.25
-        """,
+        {
+            "compaction": {
+                "tool_results": {
+                    "enabled": False,
+                    "keep_recent": 2,
+                    "min_chars": 0,
+                    "trigger_ratio": 0.25,
+                }
+            }
+        },
     )
 
     config = load(tmp_path)
@@ -281,14 +281,11 @@ def test_tool_result_cleanup_section_overrides_every_field(tmp_path: Path) -> No
     assert config.compaction.reserve_tokens == 16_384
 
 
-@pytest.mark.parametrize("value", ["0", "1.5", "-0.2", '"0.5"', "true"])
-def test_tool_result_cleanup_rejects_a_bad_ratio(tmp_path: Path, value: str) -> None:
+@pytest.mark.parametrize("value", [0, 1.5, -0.2, "0.5", True])
+def test_tool_result_cleanup_rejects_a_bad_ratio(tmp_path: Path, value: object) -> None:
     path = write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        f"""
-        [compaction.tool_results]
-        trigger_ratio = {value}
-        """,
+        {"compaction": {"tool_results": {"trigger_ratio": value}}},
     )
 
     with pytest.raises(
@@ -301,10 +298,7 @@ def test_tool_result_cleanup_rejects_a_bad_ratio(tmp_path: Path, value: str) -> 
 def test_tool_result_cleanup_rejects_a_negative_count(tmp_path: Path, field_name: str) -> None:
     path = write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        f"""
-        [compaction.tool_results]
-        {field_name} = -1
-        """,
+        {"compaction": {"tool_results": {field_name: -1}}},
     )
 
     with pytest.raises(
@@ -316,10 +310,7 @@ def test_tool_result_cleanup_rejects_a_negative_count(tmp_path: Path, field_name
 def test_unknown_field_in_the_tool_result_cleanup_section_names_the_file(tmp_path: Path) -> None:
     path = write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [compaction.tool_results]
-        threshold = 3
-        """,
+        {"compaction": {"tool_results": {"threshold": 3}}},
     )
 
     with pytest.raises(
@@ -332,14 +323,11 @@ def test_unknown_field_in_the_tool_result_cleanup_section_names_the_file(tmp_pat
 def test_tool_result_cleanup_must_be_a_table(tmp_path: Path) -> None:
     path = write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [compaction]
-        tool_results = 1
-        """,
+        {"compaction": {"tool_results": 1}},
     )
 
     with pytest.raises(
-        ConfigError, match=re.escape(f"{path}: compaction.tool_results: 必须是一个表")
+        ConfigError, match=re.escape(f"{path}: compaction.tool_results: 必须是 JSON 对象")
     ):
         load(tmp_path)
 
@@ -347,15 +335,12 @@ def test_tool_result_cleanup_must_be_a_table(tmp_path: Path) -> None:
 def test_retry_and_compaction_survive_an_extra_file_without_them(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [retry]
-        max_retries = 1
-
-        [compaction]
-        reserve_tokens = 512
-        """,
+        {
+            "retry": {"max_retries": 1},
+            "compaction": {"reserve_tokens": 512},
+        },
     )
-    extra = write(tmp_path / "extra.toml", 'default_model = "deepseek/deepseek-flash"\n')
+    extra = write(tmp_path / "extra.json", {"default_model": "deepseek/deepseek-flash"})
 
     config = load(tmp_path, extra_files=(extra,))
 
@@ -366,15 +351,15 @@ def test_retry_and_compaction_survive_an_extra_file_without_them(tmp_path: Path)
 def test_static_api_key_is_allowed_for_a_local_endpoint(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [providers.local]
-        base_url = "http://127.0.0.1:8000/v1"
-        api_key = "local-placeholder"
-
-        [models."local/coder"]
-        context_window = 8000
-        max_tokens = 1000
-        """,
+        {
+            "providers": {
+                "local": {
+                    "base_url": "http://127.0.0.1:8000/v1",
+                    "api_key": "local-placeholder",
+                }
+            },
+            "models": {"local/coder": {"context_window": 8000, "max_tokens": 1000}},
+        },
     )
 
     entry = load(tmp_path).provider("local")
@@ -390,15 +375,10 @@ def test_static_api_key_is_allowed_for_a_local_endpoint(tmp_path: Path) -> None:
 def test_static_api_key_is_rejected_for_a_remote_endpoint(tmp_path: Path, base_url: str) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        f"""
-        [providers.remote]
-        base_url = "{base_url}"
-        api_key = "sk-real-key"
-
-        [models."remote/coder"]
-        context_window = 8000
-        max_tokens = 1000
-        """,
+        {
+            "providers": {"remote": {"base_url": base_url, "api_key": "sk-real-key"}},
+            "models": {"remote/coder": {"context_window": 8000, "max_tokens": 1000}},
+        },
     )
 
     with pytest.raises(ConfigError, match="静态密钥只允许用于本机端点"):

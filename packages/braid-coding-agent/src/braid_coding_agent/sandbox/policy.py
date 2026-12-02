@@ -55,7 +55,7 @@ DEV_WRITE_PATHS: tuple[str, ...] = ("/dev/null", "/dev/stdout", "/dev/stderr", "
 
 @dataclass(slots=True, frozen=True)
 class SandboxSettings:
-    """一份合并完成的沙箱配置。字段与 ``[sandbox]`` 表一一对应。
+    """一份合并完成的沙箱配置。字段与 ``sandbox`` 对象一一对应。
 
     ``allow_domains`` / ``deny_domains`` 用 ``fnmatch`` 风格的域名模式：``*`` 匹配
     全部，``*.example.com`` 同时覆盖 ``example.com`` 本身与它的子域。``deny_domains``

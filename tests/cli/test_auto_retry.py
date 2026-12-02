@@ -25,24 +25,24 @@ ROOT = Path(__file__).resolve().parents[2]
 RETRY = ROOT / "fixtures" / "scripts" / "retry_then_success.json"
 TWICE = ROOT / "fixtures" / "scripts" / "retry_twice.json"
 
-FAST_CONFIG = "[retry]\nbase_delay_ms = 1\n"
+FAST_CONFIG: dict[str, object] = {"retry": {"base_delay_ms": 1}}
 FINAL_TEXT = "第三次终于好了。"
 
 
-def project(tmp_path: Path, config: str | None = FAST_CONFIG) -> Path:
+def project(tmp_path: Path, config: dict[str, object] | None = FAST_CONFIG) -> Path:
     target = tmp_path / "project"
     target.mkdir(parents=True, exist_ok=True)
     if config is not None:
-        path = target / ".braid" / "config.toml"
+        path = target / ".braid" / "settings.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(config, encoding="utf-8")
+        path.write_text(json.dumps(config), encoding="utf-8")
     return target
 
 
-def global_config(tmp_path: Path, config: str) -> Path:
+def global_config(tmp_path: Path, config: dict[str, object]) -> Path:
     agent_dir = tmp_path / "agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
-    (agent_dir / "config.toml").write_text(config, encoding="utf-8")
+    (agent_dir / "settings.json").write_text(json.dumps(config), encoding="utf-8")
     return agent_dir
 
 
@@ -205,7 +205,7 @@ def test_help_lists_the_retry_flags(tmp_path: Path) -> None:
 
 
 def test_project_config_controls_budget_and_delay(tmp_path: Path) -> None:
-    project(tmp_path, config="[retry]\nmax_retries = 1\nbase_delay_ms = 5\n")
+    project(tmp_path, config={"retry": {"max_retries": 1, "base_delay_ms": 5}})
     result = run_cli("--mode", "json", "在吗", tmp_path=tmp_path)
 
     records = jsonl(result)
@@ -216,7 +216,7 @@ def test_project_config_controls_budget_and_delay(tmp_path: Path) -> None:
 
 
 def test_cli_max_retries_overrides_the_project_config(tmp_path: Path) -> None:
-    project(tmp_path, config="[retry]\nmax_retries = 1\nbase_delay_ms = 1\n")
+    project(tmp_path, config={"retry": {"max_retries": 1, "base_delay_ms": 1}})
     result = run_cli("--mode", "json", "在吗", "--max-retries", "2", tmp_path=tmp_path)
 
     records = jsonl(result)
@@ -227,7 +227,7 @@ def test_cli_max_retries_overrides_the_project_config(tmp_path: Path) -> None:
 
 def test_global_disabled_config_turns_retry_off(tmp_path: Path) -> None:
     project(tmp_path, config=None)
-    agent_dir = global_config(tmp_path, "[retry]\nenabled = false\n")
+    agent_dir = global_config(tmp_path, {"retry": {"enabled": False}})
     result = run_cli("--mode", "json", "在吗", tmp_path=tmp_path, agent_dir=agent_dir)
 
     records = jsonl(result)
@@ -237,9 +237,10 @@ def test_global_disabled_config_turns_retry_off(tmp_path: Path) -> None:
 
 def test_project_enabled_field_overrides_global_and_keeps_other_fields(tmp_path: Path) -> None:
     agent_dir = global_config(
-        tmp_path, "[retry]\nenabled = false\nmax_retries = 2\nbase_delay_ms = 1\n"
+        tmp_path,
+        {"retry": {"enabled": False, "max_retries": 2, "base_delay_ms": 1}},
     )
-    project(tmp_path, config="[retry]\nenabled = true\n")
+    project(tmp_path, config={"retry": {"enabled": True}})
     result = run_cli("--mode", "json", "在吗", tmp_path=tmp_path, agent_dir=agent_dir, script=TWICE)
 
     records = jsonl(result)

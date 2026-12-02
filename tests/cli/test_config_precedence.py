@@ -10,15 +10,14 @@ import json
 import os
 import subprocess
 import sys
-import textwrap
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def write(path: Path, body: str) -> Path:
+def write(path: Path, document: dict[str, object]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(textwrap.dedent(body).lstrip(), encoding="utf-8")
+    path.write_text(json.dumps(document), encoding="utf-8")
     return path
 
 
@@ -89,8 +88,11 @@ def run_state(
 
 def test_extra_config_file_overrides_the_project_file(tmp_path: Path) -> None:
     project = tmp_path / "project"
-    write(project / ".braid" / "config.toml", 'default_model = "deepseek/deepseek-flash"\n')
-    extra = write(tmp_path / "extra.toml", 'default_model = "openai/gpt-6.1-sol"\n')
+    write(
+        project / ".braid" / "settings.json",
+        {"default_model": "deepseek/deepseek-flash"},
+    )
+    extra = write(tmp_path / "extra.json", {"default_model": "openai/gpt-6.1-sol"})
 
     state = run_state(project, tmp_path / "home", "--config", str(extra), explicit_model=False)
 
@@ -102,7 +104,7 @@ def test_extra_config_file_overrides_the_project_file(tmp_path: Path) -> None:
 def test_env_var_overrides_the_extra_config_file(tmp_path: Path) -> None:
     project = tmp_path / "project"
     project.mkdir()
-    extra = write(tmp_path / "extra.toml", 'default_model = "openai/gpt-6.1-sol"\n')
+    extra = write(tmp_path / "extra.json", {"default_model": "openai/gpt-6.1-sol"})
 
     state = run_state(
         project,
@@ -121,7 +123,7 @@ def test_env_var_overrides_the_extra_config_file(tmp_path: Path) -> None:
 def test_broken_extra_config_names_the_file_and_the_key(tmp_path: Path) -> None:
     project = tmp_path / "project"
     project.mkdir()
-    extra = write(tmp_path / "extra.toml", 'default_modle = "deepseek/deepseek-flash"\n')
+    extra = write(tmp_path / "extra.json", {"default_modle": "deepseek/deepseek-flash"})
 
     result = run_cli(
         "-p",
@@ -147,7 +149,7 @@ def test_missing_extra_config_is_an_error(tmp_path: Path) -> None:
         "-p",
         "hi",
         "--config",
-        str(tmp_path / "nope.toml"),
+        str(tmp_path / "nope.json"),
         "--no-session",
         "--no-context-files",
         home=tmp_path / "home",
@@ -160,9 +162,15 @@ def test_missing_extra_config_is_an_error(tmp_path: Path) -> None:
 
 def test_models_marks_the_project_default(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    write(home / ".braid" / "config.toml", 'default_model = "deepseek/deepseek-flash"\n')
+    write(
+        home / ".braid" / "settings.json",
+        {"default_model": "deepseek/deepseek-flash"},
+    )
     project = tmp_path / "project"
-    write(project / ".braid" / "config.toml", 'default_model = "openai/gpt-6.1-sol"\n')
+    write(
+        project / ".braid" / "settings.json",
+        {"default_model": "openai/gpt-6.1-sol"},
+    )
 
     result = run_cli(
         "--repl",
@@ -177,16 +185,17 @@ def test_models_marks_the_project_default(tmp_path: Path) -> None:
     # 项目配置压过全局配置：星号落在后写的那条上。
     assert "* openai/gpt-6.1-sol" in result.stdout
     assert "默认模型：openai/gpt-6.1-sol（来自 " in result.stdout
-    assert str(project / ".braid" / "config.toml") in result.stdout
+    assert str(project / ".braid" / "settings.json") in result.stdout
 
 
 def test_models_command_reports_both_config_files(tmp_path: Path) -> None:
     home = tmp_path / "home"
     global_file = write(
-        home / ".braid" / "config.toml", 'default_model = "deepseek/deepseek-flash"\n'
+        home / ".braid" / "settings.json",
+        {"default_model": "deepseek/deepseek-flash"},
     )
     project = tmp_path / "project"
-    project_file = write(project / ".braid" / "config.toml", 'default_thinking = "low"\n')
+    project_file = write(project / ".braid" / "settings.json", {"default_thinking": "low"})
 
     result = run_cli("models", home=home, project=project)
 
@@ -198,11 +207,8 @@ def test_models_command_reports_both_config_files(tmp_path: Path) -> None:
 def test_compaction_settings_reach_the_session(tmp_path: Path) -> None:
     project = tmp_path / "project"
     write(
-        project / ".braid" / "config.toml",
-        """
-        [compaction]
-        reserve_tokens = 2048
-        """,
+        project / ".braid" / "settings.json",
+        {"compaction": {"reserve_tokens": 2048}},
     )
 
     state = run_state(project, tmp_path / "home")
@@ -218,11 +224,8 @@ def test_compaction_settings_reach_the_session(tmp_path: Path) -> None:
 def test_disabling_compaction_removes_the_threshold(tmp_path: Path) -> None:
     project = tmp_path / "project"
     write(
-        project / ".braid" / "config.toml",
-        """
-        [compaction]
-        enabled = false
-        """,
+        project / ".braid" / "settings.json",
+        {"compaction": {"enabled": False}},
     )
 
     state = run_state(project, tmp_path / "home")

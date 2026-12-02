@@ -100,15 +100,15 @@ def test_untrusted_load_keeps_only_deny(tmp_path: Path) -> None:
 
 def test_project_trust_follows_the_config_fingerprint(tmp_path: Path) -> None:
     current = store(tmp_path)
-    config = tmp_path / "repo" / ".braid" / "config.toml"
+    config = tmp_path / "repo" / ".braid" / "settings.json"
     config.parent.mkdir(parents=True)
-    config.write_text('[permission]\nmode = "accept-edits"\n', encoding="utf-8")
+    config.write_text('{"permission": {"mode": "accept-edits"}}', encoding="utf-8")
 
     assert current.is_project_trusted() is False
     current.remember_project()
     assert current.is_project_trusted() is True
 
-    config.write_text('[permission]\nmode = "read-only"\n', encoding="utf-8")
+    config.write_text('{"permission": {"mode": "read-only"}}', encoding="utf-8")
     assert current.is_project_trusted() is False
 
     current.remember_project()

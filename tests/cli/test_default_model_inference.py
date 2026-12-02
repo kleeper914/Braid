@@ -11,7 +11,6 @@ import json
 import os
 import subprocess
 import sys
-import textwrap
 from pathlib import Path
 
 from braid_coding_agent.cli import infer_model_spec
@@ -40,29 +39,22 @@ class EmptyKeychain:
         return False
 
 
-TWO_PROVIDERS = """
-[providers.first]
-base_url = "http://127.0.0.1:8001/v1"
-env_key = "FIRST_KEY"
-
-[models."first/alpha"]
-context_window = 8000
-max_tokens = 1000
-
-[providers.second]
-base_url = "http://127.0.0.1:8002/v1"
-env_key = "SECOND_KEY"
-
-[models."second/beta"]
-context_window = 8000
-max_tokens = 1000
-"""
+TWO_PROVIDERS = {
+    "providers": {
+        "first": {"base_url": "http://127.0.0.1:8001/v1", "env_key": "FIRST_KEY"},
+        "second": {"base_url": "http://127.0.0.1:8002/v1", "env_key": "SECOND_KEY"},
+    },
+    "models": {
+        "first/alpha": {"context_window": 8000, "max_tokens": 1000},
+        "second/beta": {"context_window": 8000, "max_tokens": 1000},
+    },
+}
 
 
-def config_with(tmp_path: Path, body: str) -> AgentConfig:
-    path = tmp_path / ".braid" / "config.toml"
+def config_with(tmp_path: Path, document: dict[str, object]) -> AgentConfig:
+    path = tmp_path / ".braid" / "settings.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(textwrap.dedent(body).lstrip(), encoding="utf-8")
+    path.write_text(json.dumps(document), encoding="utf-8")
     return load_config(agent_dir=tmp_path / "agent", cwd=str(tmp_path), env={})
 
 
@@ -76,19 +68,18 @@ def test_infers_first_provider_with_a_credential(tmp_path: Path) -> None:
 def test_uses_first_model_when_provider_has_several(tmp_path: Path) -> None:
     config = config_with(
         tmp_path,
-        """
-        [providers.first]
-        base_url = "http://127.0.0.1:8001/v1"
-        env_key = "FIRST_KEY"
-
-        [models."first/alpha"]
-        context_window = 8000
-        max_tokens = 1000
-
-        [models."first/gamma"]
-        context_window = 8000
-        max_tokens = 1000
-        """,
+        {
+            "providers": {
+                "first": {
+                    "base_url": "http://127.0.0.1:8001/v1",
+                    "env_key": "FIRST_KEY",
+                }
+            },
+            "models": {
+                "first/alpha": {"context_window": 8000, "max_tokens": 1000},
+                "first/gamma": {"context_window": 8000, "max_tokens": 1000},
+            },
+        },
     )
     credentials = Credentials(config, env={"FIRST_KEY": "k"}, keychain=EmptyKeychain())
 
@@ -105,14 +96,10 @@ def test_returns_none_when_no_provider_has_a_credential(tmp_path: Path) -> None:
 def test_keyless_provider_counts_as_available(tmp_path: Path) -> None:
     config = config_with(
         tmp_path,
-        """
-        [providers.local]
-        base_url = "http://127.0.0.1:8001/v1"
-
-        [models."local/alpha"]
-        context_window = 8000
-        max_tokens = 1000
-        """,
+        {
+            "providers": {"local": {"base_url": "http://127.0.0.1:8001/v1"}},
+            "models": {"local/alpha": {"context_window": 8000, "max_tokens": 1000}},
+        },
     )
     credentials = Credentials(config, env={}, keychain=EmptyKeychain())
 
@@ -143,18 +130,18 @@ def test_script_flag_keeps_faux_fallback_even_with_credentials(tmp_path: Path) -
     project = tmp_path / "project"
     project.mkdir()
     (project / ".braid").mkdir()
-    (project / ".braid" / "config.toml").write_text(
-        textwrap.dedent(
-            """
-            [providers.ds]
-            base_url = "http://127.0.0.1:9/v1"
-            env_key = "DS_TEST_KEY"
-
-            [models."ds/local-model"]
-            context_window = 8000
-            max_tokens = 1000
-            """
-        ).lstrip(),
+    (project / ".braid" / "settings.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "ds": {
+                        "base_url": "http://127.0.0.1:9/v1",
+                        "env_key": "DS_TEST_KEY",
+                    }
+                },
+                "models": {"ds/local-model": {"context_window": 8000, "max_tokens": 1000}},
+            }
+        ),
         encoding="utf-8",
     )
     env = {
@@ -194,18 +181,18 @@ def test_bare_start_uses_credentialed_provider_without_script(tmp_path: Path) ->
     project = tmp_path / "project"
     project.mkdir()
     (project / ".braid").mkdir()
-    (project / ".braid" / "config.toml").write_text(
-        textwrap.dedent(
-            """
-            [providers.ds]
-            base_url = "http://127.0.0.1:9/v1"
-            env_key = "DS_TEST_KEY"
-
-            [models."ds/local-model"]
-            context_window = 8000
-            max_tokens = 1000
-            """
-        ).lstrip(),
+    (project / ".braid" / "settings.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "ds": {
+                        "base_url": "http://127.0.0.1:9/v1",
+                        "env_key": "DS_TEST_KEY",
+                    }
+                },
+                "models": {"ds/local-model": {"context_window": 8000, "max_tokens": 1000}},
+            }
+        ),
         encoding="utf-8",
     )
     env = {

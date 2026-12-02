@@ -148,7 +148,7 @@ def test_remove_session_rule_shadowing_a_builtin(tmp_path: Path) -> None:
 def test_remove_refuses_a_config_file_rule(tmp_path: Path) -> None:
     engine, store = build(
         tmp_path,
-        rules=(ScopedRule("bash", "make test*", "allow", "global", "/repo/.braid/config.toml"),),
+        rules=(ScopedRule("bash", "make test*", "allow", "global", "/repo/.braid/settings.json"),),
     )
 
     result = run('remove bash "make test*"', engine, store)
@@ -178,7 +178,7 @@ def test_reset_project_keeps_config_rules(tmp_path: Path) -> None:
                 "make test*",
                 "allow",
                 "project",
-                "/repo/.braid/config.toml",
+                "/repo/.braid/settings.json",
             ),
         ),
     )
@@ -231,6 +231,6 @@ def text(result: PermissionCommandResult) -> str:
 
 
 def write_project_config(tmp_path: Path) -> None:
-    config = tmp_path / "repo" / ".braid" / "config.toml"
+    config = tmp_path / "repo" / ".braid" / "settings.json"
     config.parent.mkdir(parents=True, exist_ok=True)
-    config.write_text('[permission]\nmode = "accept-edits"\n', encoding="utf-8")
+    config.write_text('{"permission": {"mode": "accept-edits"}}', encoding="utf-8")

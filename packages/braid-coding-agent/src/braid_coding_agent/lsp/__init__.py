@@ -2,7 +2,7 @@
 
 分四层，每层只依赖下一层：
 
-- :mod:`.settings` —— 配置文件里 ``[lsp.<name>]`` 的形状与路由规则（纯数据）；
+- :mod:`.settings` —— 配置文件里 ``lsp.<name>`` 的形状与路由规则（纯数据）；
 - :mod:`.protocol` —— ``Content-Length`` 分帧与四类失败（纯函数 + 异常）；
 - :mod:`.client` —— 一台服务器的进程、握手、文档同步与诊断等待；
 - :mod:`.manager` —— 按扩展名路由、按根复用、失败后重启；

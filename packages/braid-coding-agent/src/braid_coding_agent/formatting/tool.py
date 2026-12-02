@@ -76,7 +76,7 @@ def create_format_tool(
             return _failure(
                 f"没有为 {os.path.splitext(path)[1] or '无扩展名文件'} 配置格式化命令"
                 f"（已配置：{configured}）。可以用 bash 跑项目自己的格式化命令，"
-                "或在 [format.commands] 里加一条。",
+                "或在 format.commands 里加一条。",
                 {"path": path, "error": "no_formatter"},
             )
 

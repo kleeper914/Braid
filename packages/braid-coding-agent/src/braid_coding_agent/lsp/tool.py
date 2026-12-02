@@ -135,7 +135,7 @@ def create_lsp_tool(manager: LspManager, *, cwd: str) -> AgentTool:
         except LspTimeout as error:
             return _failure(
                 f"语言服务器在 {error.seconds:g} 秒内没有返回 {error.method} 的结果。"
-                "客户端已重启，可以再试一次；如果反复超时，检查 [lsp.*].timeout_seconds "
+                "客户端已重启，可以再试一次；如果反复超时，检查 lsp.<name>.timeout_seconds "
                 "与服务器的日志。",
                 {"action": action, "error": "timeout", "method": error.method},
             )
@@ -146,7 +146,7 @@ def create_lsp_tool(manager: LspManager, *, cwd: str) -> AgentTool:
             )
         except LspServerGone as error:
             return _failure(
-                f"{error}。可以用 bash 跑项目自己的检查命令，或检查 [lsp.*] 配置。",
+                f"{error}。可以用 bash 跑项目自己的检查命令，或检查 lsp 配置。",
                 {"action": action, "error": "unavailable"},
             )
         except LspError as error:

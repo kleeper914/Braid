@@ -222,8 +222,8 @@ def _segments_to_line(segments: list[Segment]) -> FragmentLine:
     return line
 
 
-def _render(console: Console, renderable: RenderableType) -> list[FragmentLine]:
-    options = console.options.update(height=None)
+def _render(console: Console, renderable: RenderableType, width: int) -> list[FragmentLine]:
+    options = console.options.update(width=max(1, width), height=None)
     segments = console.render_lines(renderable, options, pad=False)
     return [_segments_to_line(line) for line in segments]
 
@@ -677,7 +677,7 @@ def _block_lines(
     renderable = _block_renderable(block, theme, width)
     if renderable is None:
         return ()
-    lines = _trim(_render(_console(width, theme_name), renderable))
+    lines = _trim(_render(_console(width, theme_name), renderable, width))
     if not color:
         lines = [[("", text) for _, text in line] for line in lines]
     return tuple(tuple(line) for line in lines)

@@ -128,22 +128,22 @@ def test_tool_results_are_cleaned_on_a_real_session(workdir: Path) -> None:
     """
     target = workdir / "work" / "notes.txt"
     target.write_text("第一行：买菜\n第二行：写代码\n第三行：睡觉\n", encoding="utf-8")
-    config = workdir / "tight.toml"
+    config = workdir / "tight.json"
     config.write_text(
-        "\n".join(
-            [
-                "[compaction]",
-                "enabled = true",
-                "reserve_tokens = 1000",
-                "keep_recent_tokens = 20000",
-                "",
-                "[compaction.tool_results]",
-                "enabled = true",
-                "keep_recent = 0",
-                "min_chars = 0",
-                "trigger_ratio = 0.0001",
-                "",
-            ]
+        json.dumps(
+            {
+                "compaction": {
+                    "enabled": True,
+                    "reserve_tokens": 1000,
+                    "keep_recent_tokens": 20000,
+                    "tool_results": {
+                        "enabled": True,
+                        "keep_recent": 0,
+                        "min_chars": 0,
+                        "trigger_ratio": 0.0001,
+                    },
+                }
+            }
         ),
         encoding="utf-8",
     )

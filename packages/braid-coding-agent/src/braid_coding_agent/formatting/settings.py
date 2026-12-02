@@ -9,10 +9,15 @@
 
 ## 命令是 argv 数组，必须含 ``{path}``
 
-```toml
-[format.commands]
-".py" = ["ruff", "format", "{path}"]
-".ts" = ["npx", "prettier", "--write", "{path}"]
+```json
+{
+  "format": {
+    "commands": {
+      ".py": ["ruff", "format", "{path}"],
+      ".ts": ["npx", "prettier", "--write", "{path}"]
+    }
+  }
+}
 ```
 
 要求 ``{path}`` 是刻意的：没有占位符的命令（``prettier --write`` 不带文件）会去格式化
@@ -20,7 +25,7 @@ stdin 或者整个仓库，两种都不是"格式化我刚写的这个文件"。
 比在第一次调用时格式化半个仓库便宜得多。
 
 同一个扩展名只配一条命令。需要串两条（先 ``isort`` 再 ``black``）时，把它写成项目脚本
-（``./scripts/fmt.sh``）由 ``[format.commands]`` 调用，不要在工具里引入"步骤数组"——
+（``./scripts/fmt.sh``）由 ``format.commands`` 调用，不要在工具里引入"步骤数组"——
 那等于在配置里重写一遍 shell。
 """
 

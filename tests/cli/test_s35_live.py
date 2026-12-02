@@ -97,7 +97,7 @@ def test_live_layered_rules_and_instructions_reach_the_model() -> None:
             project / "docs" / "extra.md",
             f"- 回答的第二行必须单独写 {INSTRUCTION_MARKER}，不要加任何前缀。\n",
         )
-        config = write(root / "rules.toml", 'instructions = ["docs/*.md"]\n')
+        config = write(root / "rules.json", json.dumps({"instructions": ["docs/*.md"]}))
 
         result = run_cli(
             "-p",

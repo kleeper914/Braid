@@ -67,7 +67,7 @@ def parse_target(raw: str, *, allow_private_hosts: bool) -> FetchTarget:
     if not allow_private_hosts and is_private_host(host):
         raise WebUrlError(
             f"拒绝访问 {host}：它是本机或私有网段地址。"
-            "需要抓取内网地址时在配置 [web] 里设 allow_private_hosts = true"
+            "需要抓取内网地址时把配置里的 web.allow_private_hosts 设为 true"
         )
     return FetchTarget(url=text, host=host, scheme=scheme)
 

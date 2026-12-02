@@ -366,7 +366,7 @@ def test_set_mode_rejects_unknown_mode() -> None:
 async def test_project_approval_writes_an_exact_rule(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     (repo / ".braid").mkdir(parents=True)
-    (repo / ".braid" / "config.toml").write_text("[permission]\n", encoding="utf-8")
+    (repo / ".braid" / "settings.json").write_text('{"permission": {}}', encoding="utf-8")
     store = PermissionStore(agent_dir=tmp_path / "agent", cwd=str(repo))
     store.remember_project()
     asked: list[PermissionPrompt] = []

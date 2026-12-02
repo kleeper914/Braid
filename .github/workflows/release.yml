@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Publish packages
+    runs-on: ubuntu-latest
+    env:
+      TERM: xterm-256color
+    environment:
+      name: pypi
+      url: https://pypi.org/project/braid-coding-agent/
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.x"
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: 安装 workspace 依赖
+        run: uv sync
+
+      - name: 发布前门禁
+        run: make verify
+
+      - name: 干净环境安装检查
+        run: make smoke
+
+      - name: 检查标签与包版本
+        run: make release-check TAG="$GITHUB_REF_NAME"
+
+      - name: 构建发行包
+        run: make dist
+
+      - name: 检查构建产物版本
+        run: uv run python scripts/check_release_version.py --tag "$GITHUB_REF_NAME" --dist dist
+
+      - name: 生成 SHA256SUMS
+        run: make checksums
+
+      - name: 发布四个依赖包
+        run: |
+          uv publish --trusted-publishing always --check-url https://pypi.org/simple/ \
+            dist/braid_ai-* \
+            dist/braid_agent-* \
+            dist/braid_mcp-* \
+            dist/braid_tui-*
+
+      - name: 发布顶层包
+        run: uv publish --trusted-publishing always --check-url https://pypi.org/simple/ dist/braid_coding_agent-*
+
+      - name: 创建 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS
+            install.sh
+            install.ps1
+
+  install-smoke:
+    name: install (${{ matrix.os }})
+    needs: release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      BRAID_AGENT_DIR: ${{ runner.temp }}/braid-agent
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 一句话安装
+        shell: bash
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install.sh" | bash; then
+              exit 0
+            fi
+            echo "安装尚未成功，等待 Release 资产与依赖索引可用后重试（$attempt/5）"
+            sleep 20
+          done
+          exit 1
+
+      - name: 找到 uv 工具启动目录
+        shell: bash
+        run: |
+          UV_BIN="$(command -v uv || true)"
+          if [ -z "$UV_BIN" ]; then
+            for candidate in "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv"; do
+              if [ -x "$candidate" ]; then
+                UV_BIN="$candidate"
+                break
+              fi
+            done
+          fi
+          [ -n "$UV_BIN" ] || { echo "未找到 uv" >&2; exit 1; }
+          BIN_DIR="$("$UV_BIN" tool dir --bin)"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+
+      - name: 验证安装、初始化与 faux 请求
+        shell: bash
+        run: |
+          braid --version
+          braid setup
+          braid -p --model faux/faux-1 --script fixtures/scripts/hello.json --no-session "你好"

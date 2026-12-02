@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-import textwrap
+import json
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -69,27 +69,27 @@ def isolated_keychain() -> Iterator[SystemKeychain]:
     store.delete("local")
 
 
-def write(path: Path, body: str) -> Path:
+def write(path: Path, document: dict[str, object]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(textwrap.dedent(body).lstrip(), encoding="utf-8")
+    path.write_text(json.dumps(document), encoding="utf-8")
     return path
 
 
-def config_with(tmp_path: Path, body: str) -> AgentConfig:
-    write(tmp_path / ".braid" / CONFIG_FILE_NAME, body)
+def config_with(tmp_path: Path, document: dict[str, object]) -> AgentConfig:
+    write(tmp_path / ".braid" / CONFIG_FILE_NAME, document)
     return load_config(agent_dir=tmp_path / "agent", cwd=str(tmp_path), env={})
 
 
-LOCAL_PROVIDER = """
-[providers.local]
-base_url = "http://127.0.0.1:8000/v1"
-env_key = "LOCAL_API_KEY"
-api_key = "static-key"
-
-[models."local/coder"]
-context_window = 8000
-max_tokens = 1000
-"""
+LOCAL_PROVIDER = {
+    "providers": {
+        "local": {
+            "base_url": "http://127.0.0.1:8000/v1",
+            "env_key": "LOCAL_API_KEY",
+            "api_key": "static-key",
+        }
+    },
+    "models": {"local/coder": {"context_window": 8000, "max_tokens": 1000}},
+}
 
 
 def test_env_wins_over_keychain_and_static_value(tmp_path: Path) -> None:
@@ -121,21 +121,21 @@ def test_static_value_is_the_last_resort(tmp_path: Path) -> None:
     assert credentials.secret("local") == "static-key"
     status = credentials.status("local")
     assert status.source == "config"
-    assert status.detail == "配置文件里的 api_key"
+    assert status.detail == "settings.json 里的 api_key"
 
 
 def test_missing_everything_explains_what_to_do(tmp_path: Path) -> None:
     config = config_with(
         tmp_path,
-        """
-        [providers.local]
-        base_url = "http://127.0.0.1:8000/v1"
-        env_key = "LOCAL_API_KEY"
-
-        [models."local/coder"]
-        context_window = 8000
-        max_tokens = 1000
-        """,
+        {
+            "providers": {
+                "local": {
+                    "base_url": "http://127.0.0.1:8000/v1",
+                    "env_key": "LOCAL_API_KEY",
+                }
+            },
+            "models": {"local/coder": {"context_window": 8000, "max_tokens": 1000}},
+        },
     )
     credentials = Credentials(config, env={}, keychain=StubKeychain())
 
@@ -149,14 +149,10 @@ def test_missing_everything_explains_what_to_do(tmp_path: Path) -> None:
 def test_keyless_provider_is_available_without_a_secret(tmp_path: Path) -> None:
     config = config_with(
         tmp_path,
-        """
-        [providers.ollama]
-        base_url = "http://127.0.0.1:11434/v1"
-
-        [models."ollama/llama"]
-        context_window = 8000
-        max_tokens = 1000
-        """,
+        {
+            "providers": {"ollama": {"base_url": "http://127.0.0.1:11434/v1"}},
+            "models": {"ollama/llama": {"context_window": 8000, "max_tokens": 1000}},
+        },
     )
 
     credentials = Credentials(config, env={}, keychain=StubKeychain())
@@ -170,15 +166,15 @@ def test_keyless_provider_is_available_without_a_secret(tmp_path: Path) -> None:
 def test_unavailable_keychain_is_reported_next_to_the_missing_env_var(tmp_path: Path) -> None:
     config = config_with(
         tmp_path,
-        """
-        [providers.local]
-        base_url = "http://127.0.0.1:8000/v1"
-        env_key = "LOCAL_API_KEY"
-
-        [models."local/coder"]
-        context_window = 8000
-        max_tokens = 1000
-        """,
+        {
+            "providers": {
+                "local": {
+                    "base_url": "http://127.0.0.1:8000/v1",
+                    "env_key": "LOCAL_API_KEY",
+                }
+            },
+            "models": {"local/coder": {"context_window": 8000, "max_tokens": 1000}},
+        },
     )
 
     status = Credentials(config, env={}, keychain=StubKeychain(available=False)).status("local")
@@ -191,15 +187,15 @@ def test_a_broken_keychain_does_not_stop_the_start(tmp_path: Path) -> None:
     """钥匙串读不出来时仍然给出一份状态：界面能显示原因，进程照常启动。"""
     config = config_with(
         tmp_path,
-        """
-        [providers.local]
-        base_url = "http://127.0.0.1:8000/v1"
-        env_key = "LOCAL_API_KEY"
-
-        [models."local/coder"]
-        context_window = 8000
-        max_tokens = 1000
-        """,
+        {
+            "providers": {
+                "local": {
+                    "base_url": "http://127.0.0.1:8000/v1",
+                    "env_key": "LOCAL_API_KEY",
+                }
+            },
+            "models": {"local/coder": {"context_window": 8000, "max_tokens": 1000}},
+        },
     )
 
     status = Credentials(config, env={}, keychain=StubKeychain(broken=True)).status("local")
@@ -256,15 +252,15 @@ def test_service_and_account_shape(isolated_keychain: SystemKeychain) -> None:
 def test_catalog_marks_unavailable_models(tmp_path: Path) -> None:
     config = config_with(
         tmp_path,
-        """
-        [providers.local]
-        base_url = "http://127.0.0.1:8000/v1"
-        env_key = "LOCAL_API_KEY"
-
-        [models."local/coder"]
-        context_window = 8000
-        max_tokens = 1000
-        """,
+        {
+            "providers": {
+                "local": {
+                    "base_url": "http://127.0.0.1:8000/v1",
+                    "env_key": "LOCAL_API_KEY",
+                }
+            },
+            "models": {"local/coder": {"context_window": 8000, "max_tokens": 1000}},
+        },
     )
     credentials = Credentials(config, env={}, keychain=StubKeychain())
 
@@ -277,14 +273,10 @@ def test_catalog_marks_unavailable_models(tmp_path: Path) -> None:
 def test_catalog_omits_price_when_it_is_not_declared(tmp_path: Path) -> None:
     config = config_with(
         tmp_path,
-        """
-        [providers.local]
-        base_url = "http://127.0.0.1:8000/v1"
-
-        [models."local/coder"]
-        context_window = 8000
-        max_tokens = 1000
-        """,
+        {
+            "providers": {"local": {"base_url": "http://127.0.0.1:8000/v1"}},
+            "models": {"local/coder": {"context_window": 8000, "max_tokens": 1000}},
+        },
     )
 
     lines = catalog_lines(config.models(), current=None, config=config)

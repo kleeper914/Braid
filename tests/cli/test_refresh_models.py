@@ -11,7 +11,6 @@ import json
 import os
 import subprocess
 import sys
-import textwrap
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -34,15 +33,17 @@ PAYLOAD = {
     ],
 }
 
-CONFIG = """
-[providers.local]
-base_url = "http://127.0.0.1:{port}/v1"
-discover = true
 
-[models."local/hand-written"]
-context_window = 8000
-max_tokens = 1000
-"""
+def config_document(port: int) -> dict[str, object]:
+    return {
+        "providers": {
+            "local": {
+                "base_url": f"http://127.0.0.1:{port}/v1",
+                "discover": True,
+            }
+        },
+        "models": {"local/hand-written": {"context_window": 8000, "max_tokens": 1000}},
+    }
 
 
 class _ModelsHandler(BaseHTTPRequestHandler):
@@ -102,15 +103,16 @@ def run_cli(
             # 内置 deepseek 开着 discover：把这个 Key 抹成空串，测试才不会去碰真端点
             # （空串在 discovery 里等价于"没有设置"）。
             "DEEPSEEK_API_KEY": "",
+            "PYTHON_KEYRING_BACKEND": "keyring.backends.fail.Keyring",
         },
         timeout=60.0,
     )
 
 
 def write_project(project: Path, port: int) -> None:
-    config = project / ".braid" / "config.toml"
+    config = project / ".braid" / "settings.json"
     config.parent.mkdir(parents=True, exist_ok=True)
-    config.write_text(CONFIG.format(port=port).lstrip(), encoding="utf-8")
+    config.write_text(json.dumps(config_document(port)), encoding="utf-8")
 
 
 def test_refresh_adds_endpoint_models_and_marks_their_origin(tmp_path: Path) -> None:
@@ -208,6 +210,7 @@ def test_thinking_levels_reach_the_state_view(tmp_path: Path) -> None:
                 **os.environ,
                 "HOME": str(home),
                 "BRAID_AGENT_DIR": str(home / ".braid"),
+                "PYTHON_KEYRING_BACKEND": "keyring.backends.fail.Keyring",
             },
             timeout=60.0,
         )
@@ -233,19 +236,20 @@ def test_config_without_discover_is_never_contacted(tmp_path: Path) -> None:
     project = tmp_path / "project"
     home = tmp_path / "home"
     with models_endpoint() as port:
-        config = project / ".braid" / "config.toml"
+        config = project / ".braid" / "settings.json"
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_text(
-            textwrap.dedent(
-                f"""
-                [providers.local]
-                base_url = "http://127.0.0.1:{port}/v1"
-
-                [models."local/hand-written"]
-                context_window = 8000
-                max_tokens = 1000
-                """
-            ).lstrip(),
+            json.dumps(
+                {
+                    "providers": {"local": {"base_url": f"http://127.0.0.1:{port}/v1"}},
+                    "models": {
+                        "local/hand-written": {
+                            "context_window": 8000,
+                            "max_tokens": 1000,
+                        }
+                    },
+                }
+            ),
             encoding="utf-8",
         )
         result = run_cli(

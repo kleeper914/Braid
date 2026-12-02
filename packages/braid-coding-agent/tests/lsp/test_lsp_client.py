@@ -155,7 +155,7 @@ async def test_missing_executable_names_the_config_key() -> None:
     )
     with pytest.raises(LspServerGone) as error:
         await client.start()
-    assert "[lsp.missing].command" in str(error.value)
+    assert "lsp.missing.command" in str(error.value)
 
 
 async def test_tool_accepts_paths_relative_to_the_session_cwd(manager: LspManager) -> None:

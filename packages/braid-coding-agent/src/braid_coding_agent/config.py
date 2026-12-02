@@ -6,129 +6,133 @@
 
 ## 文件形状
 
-```toml
-config_version = 1
-default_model = "deepseek/deepseek-flash"
-default_thinking = "off"
-instructions = ["CONTRIBUTING.md", "docs/guidelines.md", "packages/*/AGENTS.md"]
+全局配置是 ``~/.braid/settings.json``，项目配置是 ``<cwd>/.braid/settings.json``，
+``--config`` 指向的额外文件也使用同一种 JSON 结构。下面是一份完整示例：
 
-[permission]
-default = "ask"
-mode = "full"
-approval_timeout_seconds = 60
-
-[permission.tools]
-read = "allow"
-
-[permission.bash]
-"*" = "ask"
-"git status*" = "allow"
-"rm -rf *" = "deny"
-
-[permission.paths]
-"~/.ssh/**" = "deny"
-"**/.env" = "deny"
-
-[sandbox]
-mode = "workspace-write"      # off | network-only | workspace-write | read-only
-backend = "auto"              # auto | seatbelt | bubblewrap
-network = "proxy"             # deny | proxy | allow
-read = "all"                  # all | workspace
-allow_domains = ["api.deepseek.com"]
-deny_domains = ["*.internal.example"]
-writable_paths = ["/tmp/build"]
-executable = "/opt/homebrew/bin/bwrap"
-
-[retry]
-enabled = true
-max_retries = 3
-base_delay_ms = 2000
-max_agent_delay_ms = 60000
-
-[compaction]
-enabled = true
-reserve_tokens = 16384
-keep_recent_tokens = 20000
-
-[compaction.tool_results]      # 整段摘要之外的轻量层：替换更早的大块工具结果
-enabled = true
-keep_recent = 8               # 最近多少条结果保留原文
-min_chars = 1000              # 单条低于这个字符数不动
-trigger_ratio = 0.6           # 上下文占用超过窗口的这个比例才开始清理
-
-[agents]
-max_depth = 1               # 1 或 2
-max_background = 2          # 同时在跑的后台子代理
-max_concurrent = 8          # 同时在跑的子代理总数（同步 + 后台）
-timeout_seconds = 300
-
-[web]
-enabled = true
-search_provider = "bing"    # bing | tavily | brave
-search_max_results = 5
-search_endpoint = ""        # 覆盖默认地址（自建代理或镜像）
-fetch_max_chars = 20000
-cache_ttl_seconds = 300
-cache_max_entries = 32
-timeout_seconds = 20
-allow_private_hosts = false
-
-[lsp.python]                       # 段名即服务器名，同时也是路由优先级
-command = ["pyright-langserver", "--stdio"]
-extensions = [".py", ".pyi"]
-language_id = "python"
-root_markers = ["pyproject.toml", "setup.cfg", ".git"]
-timeout_seconds = 15
-env = { PYTHONPATH = "src" }
-initialization_options = {}
-
-[verify]
-enabled = true
-timeout_seconds = 600
-fail_fast = false                  # true 时第一条失败就停
-max_consecutive_failures = 3
-
-[[verify.commands]]
-name = "lint"
-command = "uv run ruff check ."
-
-[[verify.commands]]
-name = "types"
-command = "uv run pyright"
-
-[[verify.commands]]
-name = "tests"
-command = "uv run pytest -q"
-
-[format]
-enabled = true
-timeout_seconds = 30
-
-[format.commands]
-".py" = ["ruff", "format", "{path}"]
-
-[providers.deepseek]
-base_url = "https://api.deepseek.com/v1"
-env_key = "DEEPSEEK_API_KEY"
-
-[providers.ollama]
-base_url = "http://127.0.0.1:11434/v1"
-api_key = "ollama"          # 只允许本机端点
-
-[models."deepseek/deepseek-flash"]
-name = "DeepSeek V4.1 Flash"
-context_window = 1048576
-max_tokens = 393216
-input = ["text", "image"]
-reasoning = true
-thinking_levels = ["off", "low", "high", "max"]
-cost_input = 0.15
-cost_output = 0.6
-cost_cache_read = 0.003
+```json
+{
+  "config_version": 1,
+  "default_model": "deepseek/deepseek-flash",
+  "default_thinking": "off",
+  "instructions": ["CONTRIBUTING.md", "docs/guidelines.md", "packages/*/AGENTS.md"],
+  "permission": {
+    "default": "ask",
+    "mode": "full",
+    "approval_timeout_seconds": 60,
+    "tools": {
+      "read": "allow"
+    },
+    "bash": {
+      "*": "ask",
+      "git status*": "allow",
+      "rm -rf *": "deny"
+    },
+    "paths": {
+      "~/.ssh/**": "deny",
+      "**/.env": "deny"
+    }
+  },
+  "sandbox": {
+    "mode": "workspace-write",
+    "backend": "auto",
+    "network": "proxy",
+    "read": "all",
+    "allow_domains": ["api.deepseek.com"],
+    "deny_domains": ["*.internal.example"],
+    "writable_paths": ["/tmp/build"],
+    "executable": "/opt/homebrew/bin/bwrap"
+  },
+  "retry": {
+    "enabled": true,
+    "max_retries": 3,
+    "base_delay_ms": 2000,
+    "max_agent_delay_ms": 60000
+  },
+  "compaction": {
+    "enabled": true,
+    "reserve_tokens": 16384,
+    "keep_recent_tokens": 20000,
+    "tool_results": {
+      "enabled": true,
+      "keep_recent": 8,
+      "min_chars": 1000,
+      "trigger_ratio": 0.6
+    }
+  },
+  "agents": {
+    "max_depth": 1,
+    "max_background": 2,
+    "max_concurrent": 8,
+    "timeout_seconds": 300
+  },
+  "web": {
+    "enabled": true,
+    "search_provider": "bing",
+    "search_max_results": 5,
+    "search_endpoint": "",
+    "fetch_max_chars": 20000,
+    "cache_ttl_seconds": 300,
+    "cache_max_entries": 32,
+    "timeout_seconds": 20,
+    "allow_private_hosts": false
+  },
+  "lsp": {
+    "python": {
+      "command": ["pyright-langserver", "--stdio"],
+      "extensions": [".py", ".pyi"],
+      "language_id": "python",
+      "root_markers": ["pyproject.toml", "setup.cfg", ".git"],
+      "timeout_seconds": 15,
+      "env": {"PYTHONPATH": "src"},
+      "initialization_options": {}
+    }
+  },
+  "verify": {
+    "enabled": true,
+    "timeout_seconds": 600,
+    "fail_fast": false,
+    "max_consecutive_failures": 3,
+    "commands": [
+      {"name": "lint", "command": "uv run ruff check ."},
+      {"name": "types", "command": "uv run pyright"},
+      {"name": "tests", "command": "uv run pytest -q"}
+    ]
+  },
+  "format": {
+    "enabled": true,
+    "timeout_seconds": 30,
+    "commands": {
+      ".py": ["ruff", "format", "{path}"]
+    }
+  },
+  "providers": {
+    "deepseek": {
+      "base_url": "https://api.deepseek.com/v1",
+      "env_key": "DEEPSEEK_API_KEY"
+    },
+    "ollama": {
+      "base_url": "http://127.0.0.1:11434/v1",
+      "api_key": "ollama"
+    }
+  },
+  "models": {
+    "deepseek/deepseek-flash": {
+      "name": "DeepSeek V4.1 Flash",
+      "context_window": 1048576,
+      "max_tokens": 393216,
+      "input": ["text", "image"],
+      "reasoning": true,
+      "thinking_levels": ["off", "low", "high", "max"],
+      "cost_input": 0.15,
+      "cost_output": 0.6,
+      "cost_cache_read": 0.003
+    }
+  }
+}
 ```
 
-``[providers.<id>]`` 只描述"怎么连上"——地址、凭证、请求字段名、要不要刷新清单。
-``[models."<provider>/<id>"]`` 描述"这个模型有多能打"——上下文窗口、输出上限、
+``providers.<id>`` 只描述"怎么连上"——地址、凭证、请求字段名、要不要刷新清单。
+``models["<provider>/<id>"]`` 描述"这个模型有多能打"——上下文窗口、输出上限、
 输入模态、思考档位、价格。两张表用 ``provider/id`` 这个键对齐，与 ``--model``
 的写法、``/models`` 的显示、会话里记录的 ``model_change`` 是同一种标识。
 
@@ -136,27 +140,27 @@ cost_cache_read = 0.003
 想把某个模型的 ``max_tokens`` 调小，不必再抄一遍 ``base_url``；两层文件里同一个
 模型只写各自关心的字段。
 
-``[permission]`` 的三张规则表按**键**合并：全局配置写一条 ``~/.ssh/** = deny``，
-项目配置再写一条 ``rm -rf * = deny``，两条都生效。判定时按规则的具体程度排序，
+``permission`` 的三张规则表按**键**合并：全局配置写一条 ``"~/.ssh/**": "deny"``，
+项目配置再写一条 ``"rm -rf *": "deny"``，两条都生效。判定时按规则的具体程度排序，
 最具体的那一组里 deny 优先于 ask、ask 优先于 allow，见
 :mod:`braid_coding_agent.permissions.engine`。
 
 运行时规则写在 ``~/.braid/permissions.toml`` 与 ``<cwd>/.braid/permissions.local.toml``；
 项目信任记录在 ``~/.braid/permission_trust.json``。未信任项目的权限配置只保留 deny
-规则，``mode`` 与 ``default`` 沿用全局设置。信任指纹只覆盖项目 ``config.toml``：
+规则，``mode`` 与 ``default`` 沿用全局设置。信任指纹只覆盖项目 ``settings.json``：
 运行时写入 ``permissions.local.toml`` 是用户的显式动作，不该让项目退出信任。
 
-``[sandbox]`` 是另一条轴：权限回答"要不要问用户"，沙箱回答"放行之后最多能做到什么"。
+``sandbox`` 是另一条轴：权限回答"要不要问用户"，沙箱回答"放行之后最多能做到什么"。
 默认 ``mode = "off"``——沙箱要求系统提供可用的后端（macOS 的 ``sandbox-exec``、
 Linux 的 ``bwrap``），"开箱就起不来"不该是默认体验。显式开启后，后端探测失败会让
 进程退出码 1：静默退回无沙箱执行会让用户以为自己在笼子里。字段语义见
 :mod:`braid_coding_agent.sandbox.policy`。
 
-``[lsp.<name>]`` / ``[verify]`` / ``[format]`` 是三个**可选**的工程能力，各自缺省为空：
+``lsp`` / ``verify`` / ``format`` 是三个**可选**的工程能力，各自缺省为空：
 
-- 没有任何 ``[lsp.*]`` 就不装 ``lsp`` 工具，模型看不到一个没有服务器可用的工具；
-- 没有 ``[[verify.commands]]`` 就不装 ``verify`` 工具；
-- 没有 ``[format.commands]`` 就不装 ``format`` 工具。
+- 没有任何 ``lsp`` 条目就不装 ``lsp`` 工具，模型看不到一个没有服务器可用的工具；
+- 没有 ``verify.commands`` 就不装 ``verify`` 工具；
+- 没有 ``format.commands`` 就不装 ``format`` 工具。
 
 这样"没配置"与"配置了但不启动"是两种可见状态，而不是让模型对着空工具反复尝试。
 三段配置的形状分别在 :mod:`braid_coding_agent.lsp.settings`、
@@ -168,8 +172,8 @@ Linux 的 ``bwrap``），"开箱就起不来"不该是默认体验。显式开�
 从低到高：
 
 1. 内置默认值（``_builtin_providers`` / ``_builtin_models``，只放核对过官方文档的条目）
-2. ``~/.braid/config.toml``（全局）
-3. ``<cwd>/.braid/config.toml``（项目）
+2. ``~/.braid/settings.json``（全局）
+3. ``<cwd>/.braid/settings.json``（项目）
 4. ``--config PATH``（可重复，按给出顺序后者覆盖前者）
 5. 环境变量（``BRAID_MODEL``、``BRAID_THINKING``、``BRAID_RETRY_*``、``BRAID_COMPACTION_*``）
 6. 命令行参数（``--model``、``--thinking``、``--no-retry``、``--max-retries``、``--max-tokens``）
@@ -183,18 +187,15 @@ Linux 的 ``bwrap``），"开箱就起不来"不该是默认体验。显式开�
 
 ## 未知字段一律报错
 
-``[providers.deepseek]`` 里写 ``base_urls``、``[models."x/y"]`` 里写 ``max_token``，
+``providers.deepseek`` 里写 ``base_urls``、``models["x/y"]`` 里写 ``max_token``，
 都会在读取时抛 :class:`ConfigError`，消息带文件路径与字段路径。配置错误留在启动
 阶段修，比留到第一次请求变成 400 便宜得多——尤其是那些"看起来生效了"的错字。
 
 ## 配置版本
 
-``config_version`` 缺失按版本 0 处理，读取时由
-:func:`braid_coding_agent.config_files.migrate_text` 就地迁到当前版本，``AgentConfig``
-把发生迁移的文件记进 ``pending_migrations``。运行中只读内存里的迁移结果，不改用户
-文件；把迁移写回磁盘是 ``braid config migrate`` 的动作，配置状态由 ``braid doctor``
-与 ``braid config path`` 报告——启动路径不往 stderr 写这类提示，RPC 与 JSON 通道的
-诊断输出因此保持干净。
+``config_version`` 缺失按当前版本处理，高于当前版本的文件直接拒绝。``AgentConfig``
+记录文件里读到的版本，状态由 ``braid doctor`` 与 ``braid config path`` 报告——启动
+路径不往 stderr 写这类提示，RPC 与 JSON 通道的诊断输出因此保持干净。
 
 模型条目把 ``context_window`` 与 ``max_tokens`` 定为必填。它们分别喂给压缩阈值
 与请求体的输出预算：给个默认值意味着 8K 输出的模型按 16K 发请求，或者压缩按
@@ -204,13 +205,13 @@ Linux 的 ``bwrap``），"开箱就起不来"不该是默认体验。显式开�
 
 ``api_key`` 允许写在配置里，但 ``base_url`` 的主机必须是 ``127.0.0.1``、
 ``localhost`` 或 ``::1``。远端端点的密钥应当走环境变量或系统钥匙串
-（``braid auth login``）：一份带真 Key 的 ``config.toml`` 很容易被提交进仓库。
+（``braid auth login``）：一份带真 Key 的 ``settings.json`` 很容易被提交进仓库。
 """
 
 from __future__ import annotations
 
+import json
 import os
-import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -238,8 +239,7 @@ from braid_coding_agent.config_files import (
     CURRENT_CONFIG_VERSION,
     PROJECT_CONFIG_DIR,
     ConfigFileError,
-    migrate_text,
-    toml_error_line,
+    document_version,
 )
 from braid_coding_agent.formatting.settings import (
     DEFAULT_FORMAT_TIMEOUT_SECONDS,
@@ -292,11 +292,9 @@ from braid_coding_agent.sandbox.policy import (
     dedupe_domains,
 )
 from braid_coding_agent.settings import (
-    SETTINGS_FILE_NAME,
     McpSettings,
     SettingsError,
-    SettingsFile,
-    read_settings,
+    parse_mcp_settings,
 )
 from braid_coding_agent.statusline import DEFAULT_STATUS_FIELDS, STATUS_FIELD_KEYS
 from braid_coding_agent.subagents.settings import MAX_ALLOWED_DEPTH, SubagentSettings
@@ -309,6 +307,8 @@ from braid_coding_agent.verify.settings import (
 
 # 全局配置文件名与项目配置目录由 :mod:`braid_coding_agent.config_files` 定义，
 # 它们与配置模板、版本迁移放在一起。
+#: 兼容旧导入名；配置文件现在统一叫 ``settings.json``。
+SETTINGS_FILE_NAME = CONFIG_FILE_NAME
 #: 本仓库内置的三种协议适配器。``Model.api`` 决定运行时走哪一个。
 MODEL_API = "openai-completions"
 MODEL_API_RESPONSES = "openai-responses"
@@ -326,6 +326,10 @@ DEFAULT_RETRY_ENABLED = True
 DEFAULT_RETRY_MAX_RETRIES = 3
 DEFAULT_RETRY_BASE_DELAY_MS = 2_000
 DEFAULT_RETRY_MAX_AGENT_DELAY_MS = 60_000
+
+#: 简写供应商没有给出窗口与输出上限时的保守值。
+DEFAULT_CUSTOM_CONTEXT_WINDOW = 128_000
+DEFAULT_CUSTOM_MAX_TOKENS = 16_384
 
 #: 环境变量：模型与思考级别的默认值。
 ENV_MODEL = "BRAID_MODEL"
@@ -392,6 +396,7 @@ _PERMISSION_MODE_BY_NAME: Mapping[str, PermissionMode] = {mode: mode for mode in
 
 _TOP_LEVEL_KEYS = frozenset(
     {
+        "$schema",
         "config_version",
         "default_model",
         "default_thinking",
@@ -410,6 +415,7 @@ _TOP_LEVEL_KEYS = frozenset(
         "verify",
         "format",
         "observability",
+        "mcp",
     }
 )
 _PROVIDER_KEYS = frozenset(
@@ -417,6 +423,7 @@ _PROVIDER_KEYS = frozenset(
         "base_url",
         "env_key",
         "api_key",
+        "apikey",
         "api",
         "max_tokens_field",
         "discover",
@@ -439,7 +446,7 @@ _MODEL_KEYS = frozenset(
 _RETRY_KEYS = frozenset({"enabled", "max_retries", "base_delay_ms", "max_agent_delay_ms"})
 _COMPACTION_KEYS = frozenset({"enabled", "reserve_tokens", "keep_recent_tokens", "tool_results"})
 _STATUSLINE_KEYS = frozenset({"fields"})
-#: ``[compaction.tool_results]``：整段摘要之外那一层按条清理的开关与阈值。
+#: ``compaction.tool_results``：整段摘要之外那一层按条清理的开关与阈值。
 _TOOL_RESULT_KEYS = frozenset({"enabled", "keep_recent", "min_chars", "trigger_ratio"})
 _CHECKPOINT_KEYS = frozenset({"enabled", "max_file_bytes", "exclude"})
 _AGENTS_KEYS = frozenset({"max_depth", "max_background", "max_concurrent", "timeout_seconds"})
@@ -461,7 +468,7 @@ _PERMISSION_KEYS = frozenset(
     {"default", "mode", "approval_timeout_seconds", "tools", "bash", "paths", "domains"}
 )
 _PERMISSION_RULE_TABLES: tuple[RuleTable, ...] = ("tools", "bash", "paths", "domains")
-#: ``[lsp.<name>]`` 的字段。``command`` 与 ``extensions`` 是数组，整体替换。
+#: ``lsp.<name>`` 的字段。``command`` 与 ``extensions`` 是数组，整体替换。
 _LSP_KEYS = frozenset(
     {
         "command",
@@ -482,7 +489,7 @@ _FORMAT_KEYS = frozenset({"enabled", "timeout_seconds", "commands"})
 _OBSERVABILITY_KEYS = frozenset(
     {"enabled", "log_level", "log_format", "otel_enabled", "export_jsonl"}
 )
-#: ``[sandbox]`` 的字段。数组字段整体替换，标量逐字段覆盖。
+#: ``sandbox`` 的字段。数组字段整体替换，标量逐字段覆盖。
 _SANDBOX_KEYS = frozenset(
     {
         "mode",
@@ -610,10 +617,8 @@ class AgentConfig:
     observability: ObservabilitySettings = field(default_factory=ObservabilitySettings)
     #: MCP 的全局加载方式、超时与缓存开关。服务器定义在 mcp.json。
     mcp: McpSettings = field(default_factory=McpSettings)
-    #: 读到的配置格式版本。``config_version`` 缺失的文件按 0 迁移到当前版本。
+    #: 读到的配置格式版本。``config_version`` 缺失的文件按当前版本处理。
     config_version: int = CURRENT_CONFIG_VERSION
-    #: 读取时发生过版本迁移的文件路径。``braid doctor`` 与 ``braid config path`` 据此报告。
-    pending_migrations: tuple[str, ...] = ()
 
     def provider_ids(self) -> list[str]:
         return [entry.id for entry in self.providers]
@@ -672,6 +677,8 @@ class _ProviderDraft:
     env_key: str | None = None
     api_key: str | None = None
     api_key_source: str | None = None
+    #: 静态密钥是否允许用在远端端点。只有全局 ``~/.braid/settings.json`` 打开。
+    allow_remote_key: bool = False
     api: ModelApi = MODEL_API
     cache_breakpoints: tuple[CacheAnchor, ...] = DEFAULT_CACHE_BREAKPOINTS
     max_tokens_field: MaxTokensField = "max_tokens"
@@ -706,7 +713,7 @@ class _LspDraft:
 
 @dataclass(slots=True)
 class _VerifyDraft:
-    """``[verify]`` 的合并草稿。``commands`` 整体替换，不做逐条合并。"""
+    """``verify`` 的合并草稿。``commands`` 整体替换，不做逐条合并。"""
 
     enabled: bool = True
     timeout_seconds: float = DEFAULT_VERIFY_TIMEOUT_SECONDS
@@ -717,7 +724,7 @@ class _VerifyDraft:
 
 @dataclass(slots=True)
 class _FormatDraft:
-    """``[format]`` 的合并草稿。``commands`` 按扩展名逐键合并。"""
+    """``format`` 的合并草稿。``commands`` 按扩展名逐键合并。"""
 
     enabled: bool = True
     timeout_seconds: float = DEFAULT_FORMAT_TIMEOUT_SECONDS
@@ -745,7 +752,7 @@ def load_config(
     :param env: 环境变量表，缺省读 ``os.environ``。测试注入一个普通 dict 即可离线驱动。
     :param trust_project: 本次运行信任当前项目。未信任项目的权限配置只取 deny 规则，
         模式与默认动作沿用全局设置。
-    :raises ConfigError: 文件读不出来、不是合法 TOML、字段非法或必填项缺失。
+    :raises ConfigError: 文件读不出来、不是合法 JSON、字段非法或必填项缺失。
     """
     store = PermissionStore(agent_dir=agent_dir, cwd=cwd)
     project_trusted = trust_project or store.is_project_trusted()
@@ -766,28 +773,21 @@ def load_config(
     observability = ObservabilitySettings()
     instructions: list[str] = []
     sources: list[str] = []
-    pending_migrations: list[str] = []
-
-    # settings.json 在 config.toml 之前：后者可以逐字段改从 settings.json 生成的模型。
     mcp_settings = McpSettings()
-    try:
-        user_settings = read_settings(agent_dir)
-    except SettingsError as exc:
-        raise ConfigError(str(exc)) from exc
-    if user_settings is not None:
-        mcp_settings = user_settings.mcp
-        _merge_settings(
-            user_settings,
-            providers=providers,
-            models=models,
-            defaults=defaults,
-            sources=sources,
-        )
 
     explicit = {str(path.expanduser()) for path in extra_files}
+    global_config = agent_dir / CONFIG_FILE_NAME
     project_config = Path(cwd) / PROJECT_CONFIG_DIR / CONFIG_FILE_NAME
+    for legacy in (
+        agent_dir / "config.toml",
+        Path(cwd) / PROJECT_CONFIG_DIR / "config.toml",
+    ):
+        if legacy.is_file():
+            raise ConfigError(
+                f"{legacy}: TOML 配置支持已移除；把内容写到同目录的 {CONFIG_FILE_NAME}"
+            )
     layers: list[tuple[Path, RuleScope, bool, str]] = [
-        (agent_dir / CONFIG_FILE_NAME, "global", True, "config"),
+        (global_config, "global", True, "config"),
         (store.global_path, "global", True, "rules"),
         (project_config, "project", project_trusted, "config"),
         (store.project_path, "project", project_trusted, "rules"),
@@ -804,11 +804,9 @@ def load_config(
                 sources.append(str(path))
             permission = _merge_rule_file(permission, rule_file)
             continue
-        document, migrated = _read_document(path, required=str(path) in explicit)
+        document = _read_document(path, required=str(path) in explicit)
         if document is None:
             continue
-        if migrated:
-            pending_migrations.append(str(path))
         (
             retry,
             compaction,
@@ -819,6 +817,7 @@ def load_config(
             web,
             observability,
             statusline,
+            mcp_settings,
         ) = _merge_document(
             document,
             where=str(path),
@@ -838,9 +837,11 @@ def load_config(
             formatting=formatting,
             instructions=instructions,
             observability=observability,
+            mcp=mcp_settings,
             permission_trusted=trusted,
             permission_scope=scope,
             permission_source=str(path),
+            allow_remote_key=path == global_config,
         )
         sources.append(str(path))
 
@@ -870,59 +871,7 @@ def load_config(
         formatting=formatting,
         observability=observability,
         mcp=mcp_settings,
-        pending_migrations=tuple(pending_migrations),
     )
-
-
-def _merge_settings(
-    document: SettingsFile,
-    *,
-    providers: dict[str, _ProviderDraft],
-    models: dict[tuple[str, str], _ModelDraft],
-    defaults: _Defaults,
-    sources: list[str],
-) -> None:
-    """把 settings.json 的供应商与默认模型并进草稿，复用 TOML 的合并入口。
-
-    先写 provider、再写模型，顺序与 TOML 一致。``api_key_source`` 单独记下来：
-    settings.json 的凭证允许配置在远端端点上（文件在用户主目录，不进仓库），
-    而 config.toml 的静态密钥仍受"只限本机"的约束。
-    """
-    where = str(document.path)
-    for entry in document.providers:
-        raw: dict[str, JsonValue] = {
-            "base_url": entry.base_url,
-            "api": entry.api,
-            "max_tokens_field": entry.max_tokens_field,
-        }
-        if entry.env_key is not None:
-            raw["env_key"] = entry.env_key
-        if entry.api_key is not None:
-            raw["api_key"] = entry.api_key
-        if entry.cache_breakpoints is not None:
-            raw["cache_breakpoints"] = list(entry.cache_breakpoints)
-        _merge_provider(entry.id, raw, where=where, providers=providers)
-        draft = providers[entry.id]
-        draft.api_key_source = SETTINGS_FILE_NAME if entry.api_key is not None else None
-        for model_id in entry.models:
-            _merge_model(
-                f"{entry.id}/{model_id}",
-                {
-                    "context_window": entry.context_window,
-                    "max_tokens": entry.max_tokens,
-                },
-                where=where,
-                models=models,
-            )
-    if document.default_model is not None:
-        defaults.model = document.default_model
-        defaults.model_source = where
-    if document.default_thinking is not None:
-        defaults.thinking = _as_thinking_level(
-            document.default_thinking, where=f"{where}: default_thinking"
-        )
-        defaults.thinking_source = where
-    sources.append(where)
 
 
 def _builtin_providers() -> dict[str, _ProviderDraft]:
@@ -1051,56 +1000,132 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
     }
 
 
-def _read_document(path: Path, *, required: bool) -> tuple[dict[str, JsonValue] | None, bool]:
-    """读一个 TOML 文件并规范成 JSON 形状的值树，返回 ``(文档, 是否做过版本迁移)``。
-
-    文件不存在时：``required`` 为真就报错（``--config`` 指了一个不存在的路径），
-    否则返回 ``(None, False)``（全局与项目配置都可以没有）。
-
-    迁移在解析之前完成：文件没有 ``config_version`` 时先补上版本戳再读，读到的内容
-    与用户磁盘上的文件因此可以不一致——写回是 ``braid config migrate`` 的动作。
-    """
+def _read_document(path: Path, *, required: bool) -> dict[str, JsonValue] | None:
+    """读一份 JSON 配置，文件不存在时按 ``required`` 决定报错或跳过。"""
     if not path.is_file():
         if required:
             raise ConfigError(f"{path}: 配置文件不存在（--config 指向的路径必须可读）")
-        return None, False
+        return None
+    if path.suffix == ".toml":
+        raise ConfigError(f"{path}: TOML 配置支持已移除，请改用 {CONFIG_FILE_NAME}")
     try:
-        raw = path.read_bytes()
+        text = path.read_bytes().decode("utf-8-sig")
     except OSError as exc:
         raise ConfigError(f"{path}: 无法读取配置文件：{exc}") from exc
-    try:
-        # utf-8-sig：编辑器保存时可能带 BOM，tomllib 不认它。
-        text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise ConfigError(f"{path}: 配置文件不是 UTF-8：{exc}") from exc
     try:
-        text, applied = migrate_text(text, where=str(path))
+        parsed = json.loads(text)
+    except ValueError as exc:
+        raise ConfigError(f"{path}: 不是合法的 JSON：{exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ConfigError(f"{path}: 顶层必须是 JSON 对象")
+    document = cast("dict[str, JsonValue]", parsed)
+    try:
+        document_version(document, where=str(path))
     except ConfigFileError as exc:
         raise ConfigError(str(exc)) from exc
-    try:
-        parsed: JsonValue = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as exc:
-        line = toml_error_line(str(exc), text)
-        raise ConfigError(f"{path}: 第 {line} 行不是合法的 TOML：{exc}") from exc
-    document = _normalize(parsed, where=str(path))
-    if not isinstance(document, dict):
-        raise ConfigError(f"{path}: 顶层必须是表")
-    return document, bool(applied)
+    return _normalize_settings(document, where=str(path))
 
 
-def _normalize(value: JsonValue, *, where: str) -> JsonValue:
-    """把值树收窄成纯 JSON 形状，顺手拒掉 TOML 独有的类型。
+_FLAT_PROVIDER_KEYS = frozenset(
+    {
+        "base_url",
+        "apikey",
+        "api_key",
+        "env_key",
+        "api",
+        "max_tokens_field",
+        "cache_breakpoints",
+    }
+)
 
-    tomllib 会给出 ``datetime`` / ``date`` / ``time``，它们在这份配置里没有任何含义，
-    与其带到下游再判断，不如在这里报错。
+
+def _normalize_settings(document: dict[str, JsonValue], *, where: str) -> dict[str, JsonValue]:
+    """把 settings.json 的简写展开成统一的 providers 与 models 结构。
+
+    同时接受三种写法：顶层扁平供应商、``providers`` 里带 ``models`` 数组的简写、
+    以及完整的 ``providers`` 加 ``models`` 两张表。展开结果只保留最后一种形状，
+    后续合并逻辑因此只有一条路径。
     """
-    if isinstance(value, dict):
-        return {key: _normalize(item, where=f"{where}.{key}") for key, item in value.items()}
-    if isinstance(value, list):
-        return [_normalize(item, where=f"{where}[{index}]") for index, item in enumerate(value)]
-    if isinstance(value, str | bool | int | float) or value is None:
-        return value
-    raise ConfigError(f"{where}: 不支持 TOML 的日期时间类型")
+    normalized = dict(document)
+    normalized.pop("$schema", None)
+
+    flat_present = bool(_FLAT_PROVIDER_KEYS & set(normalized)) or "model" in normalized
+    if flat_present and "providers" in normalized:
+        raise ConfigError(f"{where}: 扁平写法与 providers 二选一，不能同时出现")
+
+    raw_models = normalized.get("models", {})
+    if not isinstance(raw_models, dict):
+        raise ConfigError(f'{where}: models 必须是 JSON 对象，键写成 "provider/模型 id"')
+    models: dict[str, JsonValue] = dict(raw_models)
+
+    if flat_present:
+        provider: dict[str, JsonValue] = {"base_url": normalized.pop("base_url", None)}
+        if provider["base_url"] is None:
+            raise ConfigError(f"{where}: base_url 必填")
+        for key in ("apikey", "api_key", "env_key", "api", "max_tokens_field", "cache_breakpoints"):
+            if key in normalized:
+                provider["api_key" if key == "apikey" else key] = normalized.pop(key)
+        if "api_key" not in provider and "env_key" not in provider:
+            raise ConfigError(f"{where}: api_key 或 env_key 至少要有一个")
+        model_id = normalized.pop("model", None)
+        if not isinstance(model_id, str) or not model_id.strip():
+            raise ConfigError(f"{where}: model 必须是模型 id")
+        context_window = normalized.pop("context_window", DEFAULT_CUSTOM_CONTEXT_WINDOW)
+        max_tokens = normalized.pop("max_tokens", DEFAULT_CUSTOM_MAX_TOKENS)
+        model: dict[str, JsonValue] = {}
+        if context_window is not None:
+            model["context_window"] = context_window
+        if max_tokens is not None:
+            model["max_tokens"] = max_tokens
+        normalized["providers"] = {"custom": provider}
+        models[f"custom/{model_id.strip()}"] = model
+
+    raw_providers = normalized.get("providers")
+    if raw_providers is not None:
+        if not isinstance(raw_providers, dict):
+            raise ConfigError(f"{where}: providers 必须是 JSON 对象")
+        providers: dict[str, JsonValue] = {}
+        for provider_id, raw_entry in raw_providers.items():
+            if not isinstance(raw_entry, dict):
+                raise ConfigError(f"{where}: providers.{provider_id} 必须是 JSON 对象")
+            entry = dict(raw_entry)
+            if "apikey" in entry:
+                entry["api_key"] = entry.pop("apikey")
+            if "models" in entry:
+                model_ids = entry.pop("models")
+                if not isinstance(model_ids, list) or not model_ids:
+                    raise ConfigError(
+                        f"{where}: providers.{provider_id}.models 必须是非空的模型 id 数组"
+                    )
+                context_window = entry.pop("context_window", DEFAULT_CUSTOM_CONTEXT_WINDOW)
+                max_tokens = entry.pop("max_tokens", DEFAULT_CUSTOM_MAX_TOKENS)
+                for index, model_id in enumerate(model_ids):
+                    if not isinstance(model_id, str) or not model_id.strip():
+                        raise ConfigError(
+                            f"{where}: providers.{provider_id}.models[{index}] 必须是非空字符串"
+                        )
+                    model_defaults: dict[str, JsonValue] = {}
+                    if context_window is not None:
+                        model_defaults["context_window"] = context_window
+                    if max_tokens is not None:
+                        model_defaults["max_tokens"] = max_tokens
+                    spec = f"{provider_id}/{model_id.strip()}"
+                    explicit = models.get(spec)
+                    if explicit is not None and not isinstance(explicit, dict):
+                        raise ConfigError(f"{where}: models.{spec} 必须是 JSON 对象")
+                    existing_model = cast("dict[str, JsonValue]", explicit or {})
+                    models[spec] = {**model_defaults, **existing_model}
+                if "api_key" not in entry and "env_key" not in entry:
+                    raise ConfigError(
+                        f"{where}: providers.{provider_id} 的 api_key 或 env_key 至少要有一个"
+                    )
+            providers[provider_id] = entry
+        normalized["providers"] = providers
+
+    normalized["models"] = models
+    return normalized
 
 
 def _merge_document(
@@ -1123,9 +1148,11 @@ def _merge_document(
     formatting: _FormatDraft,
     instructions: list[str],
     observability: ObservabilitySettings,
+    mcp: McpSettings,
     permission_trusted: bool = True,
     permission_scope: RuleScope = "global",
     permission_source: str = "",
+    allow_remote_key: bool = False,
 ) -> tuple[
     RetrySettings,
     CompactionSettings,
@@ -1136,6 +1163,7 @@ def _merge_document(
     WebSettings,
     ObservabilitySettings,
     StatuslineSettings,
+    McpSettings,
 ]:
     """把一份文件并进草稿，返回它带来的各项设置。"""
     unknown = sorted(set(document) - _TOP_LEVEL_KEYS)
@@ -1148,16 +1176,22 @@ def _merge_document(
     raw_providers = document.get("providers")
     if raw_providers is not None:
         if not isinstance(raw_providers, dict):
-            raise ConfigError(f"{where}: providers 必须是一个表")
+            raise ConfigError(f"{where}: providers 必须是 JSON 对象")
         for provider_id, raw in raw_providers.items():
-            _merge_provider(provider_id, raw, where=where, providers=providers)
+            _merge_provider(
+                provider_id,
+                raw,
+                where=where,
+                providers=providers,
+                allow_remote_key=allow_remote_key,
+            )
 
     raw_models = document.get("models")
     if raw_models is not None:
         if not isinstance(raw_models, dict):
             raise ConfigError(
-                f'{where}: models 必须是一个表，键写成 "provider/模型 id"'
-                '（例如 [models."deepseek/deepseek-flash"]）'
+                f'{where}: models 必须是 JSON 对象，键写成 "provider/模型 id"'
+                '（例如 "deepseek/deepseek-flash": {...}）'
             )
         for spec, raw in raw_models.items():
             _merge_model(spec, raw, where=where, models=models)
@@ -1186,6 +1220,10 @@ def _merge_document(
     _merge_lsp(document, where=where, lsp=lsp)
     _merge_verify(document, where=where, verify=verify)
     _merge_format(document, where=where, formatting=formatting)
+    try:
+        merged_mcp = parse_mcp_settings(document.get("mcp"), where=f"{where}: mcp", base=mcp)
+    except SettingsError as exc:
+        raise ConfigError(str(exc)) from exc
 
     return (
         _merge_retry(document, where=where, retry=retry),
@@ -1204,16 +1242,17 @@ def _merge_document(
         _merge_web(document, where=where, web=web),
         _merge_observability(document, where=where, settings=observability),
         _merge_statusline(document, where=where, settings=statusline),
+        merged_mcp,
     )
 
 
 def _merge_subagents(
     document: Mapping[str, JsonValue], *, where: str, subagents: SubagentSettings
 ) -> SubagentSettings:
-    """``[agents]``：嵌套深度、后台并发与超时。逐字段覆盖，取值越界报错。"""
+    """``agents``：嵌套深度、后台并发与超时。逐字段覆盖，取值越界报错。"""
     raw = document.get("agents", {})
     if not isinstance(raw, dict):
-        raise ConfigError(f"{where}: agents 必须是一个表")
+        raise ConfigError(f"{where}: agents 必须是 JSON 对象")
     unknown = sorted(set(raw) - _AGENTS_KEYS)
     if unknown:
         raise ConfigError(
@@ -1255,12 +1294,12 @@ def _merge_subagents(
 def _merge_statusline(
     document: Mapping[str, JsonValue], *, where: str, settings: StatuslineSettings
 ) -> StatuslineSettings:
-    """``[statusline]``：字段清单整体替换，未知字段在启动阶段报错。"""
+    """``statusline``：字段清单整体替换，未知字段在启动阶段报错。"""
     raw = document.get("statusline")
     if raw is None:
         return settings
     if not isinstance(raw, dict):
-        raise ConfigError(f"{where}: statusline 必须是一个表")
+        raise ConfigError(f"{where}: statusline 必须是 JSON 对象")
     unknown = sorted(set(raw) - _STATUSLINE_KEYS)
     if unknown:
         raise ConfigError(
@@ -1291,10 +1330,10 @@ def _merge_statusline(
 
 
 def _merge_web(document: Mapping[str, JsonValue], *, where: str, web: WebSettings) -> WebSettings:
-    """``[web]``：搜索来源、抓取上限、缓存与私网开关。逐字段覆盖。"""
+    """``web``：搜索来源、抓取上限、缓存与私网开关。逐字段覆盖。"""
     raw = document.get("web", {})
     if not isinstance(raw, dict):
-        raise ConfigError(f"{where}: web 必须是一个表")
+        raise ConfigError(f"{where}: web 必须是 JSON 对象")
     unknown = sorted(set(raw) - _WEB_KEYS)
     if unknown:
         raise ConfigError(
@@ -1361,7 +1400,7 @@ def _merge_web(document: Mapping[str, JsonValue], *, where: str, web: WebSetting
 
 
 def _merge_lsp(document: Mapping[str, JsonValue], *, where: str, lsp: dict[str, _LspDraft]) -> None:
-    """``[lsp.<name>]``：一台语言服务器一段。同名的后写覆盖前写的字段。
+    """``lsp.<name>``：一台语言服务器一段。同名的后写覆盖前写的字段。
 
     数组字段（``command`` / ``extensions`` / ``root_markers``）整体替换；两张表
     （``env`` 与 ``initialization_options``）按键合并，这样加一个环境变量不必重抄全部。
@@ -1369,13 +1408,13 @@ def _merge_lsp(document: Mapping[str, JsonValue], *, where: str, lsp: dict[str, 
     """
     raw = document.get("lsp", {})
     if not isinstance(raw, dict):
-        raise ConfigError(f"{where}: lsp 必须是一个表，键是服务器名（[lsp.python]）")
+        raise ConfigError(f'{where}: lsp 必须是 JSON 对象，键是服务器名（例如 "python"）')
     for name, value in raw.items():
         spot = f"{where}: lsp.{name}"
         if not name.strip():
             raise ConfigError(f"{where}: lsp 下的服务器名不能为空")
         if not isinstance(value, dict):
-            raise ConfigError(f"{spot}: 必须是一个表")
+            raise ConfigError(f"{spot}: 必须是 JSON 对象")
         unknown = sorted(set(value) - _LSP_KEYS)
         if unknown:
             raise ConfigError(
@@ -1416,10 +1455,10 @@ def _merge_lsp(document: Mapping[str, JsonValue], *, where: str, lsp: dict[str, 
 
 
 def _merge_verify(document: Mapping[str, JsonValue], *, where: str, verify: _VerifyDraft) -> None:
-    """``[verify]`` 与 ``[[verify.commands]]``。命令数组整体替换。"""
+    """``verify`` 与 ``verify.commands``。命令数组整体替换。"""
     raw = document.get("verify", {})
     if not isinstance(raw, dict):
-        raise ConfigError(f"{where}: verify 必须是一个表")
+        raise ConfigError(f"{where}: verify 必须是 JSON 对象")
     unknown = sorted(set(raw) - _VERIFY_KEYS)
     if unknown:
         raise ConfigError(
@@ -1443,8 +1482,7 @@ def _merge_verify(document: Mapping[str, JsonValue], *, where: str, verify: _Ver
         items = raw["commands"]
         if not isinstance(items, list):
             raise ConfigError(
-                f"{spot}.commands: 必须是数组，每条写成 [[verify.commands]]"
-                "（字段 name / command / timeout_seconds）"
+                f"{spot}.commands: 必须是数组，每条是对象（字段 name / command / timeout_seconds）"
             )
         commands: list[VerifyCommand] = []
         for index, item in enumerate(items, start=1):
@@ -1460,7 +1498,7 @@ def _merge_verify(document: Mapping[str, JsonValue], *, where: str, verify: _Ver
 
 def _verify_command(value: JsonValue, *, where: str, position: int) -> VerifyCommand:
     if not isinstance(value, dict):
-        raise ConfigError(f"{where}: 必须是表（[[verify.commands]]）")
+        raise ConfigError(f"{where}: 必须是 JSON 对象")
     unknown = sorted(set(value) - _VERIFY_COMMAND_KEYS)
     if unknown:
         raise ConfigError(
@@ -1484,10 +1522,10 @@ def _verify_command(value: JsonValue, *, where: str, position: int) -> VerifyCom
 def _merge_format(
     document: Mapping[str, JsonValue], *, where: str, formatting: _FormatDraft
 ) -> None:
-    """``[format]`` 与 ``[format.commands]``。命令表按扩展名逐键合并。"""
+    """``format`` 与 ``format.commands``。命令表按扩展名逐键合并。"""
     raw = document.get("format", {})
     if not isinstance(raw, dict):
-        raise ConfigError(f"{where}: format 必须是一个表")
+        raise ConfigError(f"{where}: format 必须是 JSON 对象")
     unknown = sorted(set(raw) - _FORMAT_KEYS)
     if unknown:
         raise ConfigError(
@@ -1505,9 +1543,7 @@ def _merge_format(
     if commands is None:
         return
     if not isinstance(commands, dict):
-        raise ConfigError(
-            f'{spot}.commands: 必须是一个表，键是扩展名（[format.commands] 里写 ".py" = [...]）'
-        )
+        raise ConfigError(f'{spot}.commands: 必须是 JSON 对象，键是扩展名（例如 ".py": [...]）')
     for extension, value in commands.items():
         key = normalize_extension(extension)
         if not key:
@@ -1524,10 +1560,10 @@ def _merge_format(
 def _merge_observability(
     document: Mapping[str, JsonValue], *, where: str, settings: ObservabilitySettings
 ) -> ObservabilitySettings:
-    """``[observability]``：开关、日志级别与格式、OTel 导出开关。逐字段覆盖。"""
+    """``observability``：开关、日志级别与格式、OTel 导出开关。逐字段覆盖。"""
     raw = document.get("observability", {})
     if not isinstance(raw, dict):
-        raise ConfigError(f"{where}: observability 必须是一个表")
+        raise ConfigError(f"{where}: observability 必须是 JSON 对象")
     unknown = sorted(set(raw) - _OBSERVABILITY_KEYS)
     if unknown:
         raise ConfigError(
@@ -1575,7 +1611,7 @@ def _merge_checkpoint(
     """``[checkpoint]``：一个开关、一个上限与一张排除表。数组整体替换。"""
     raw = document.get("checkpoint", {})
     if not isinstance(raw, dict):
-        raise ConfigError(f"{where}: checkpoint 必须是一个表")
+        raise ConfigError(f"{where}: checkpoint 必须是 JSON 对象")
     unknown = sorted(set(raw) - _CHECKPOINT_KEYS)
     if unknown:
         raise ConfigError(
@@ -1598,14 +1634,14 @@ def _merge_checkpoint(
 def _merge_sandbox(
     document: Mapping[str, JsonValue], *, where: str, sandbox: SandboxSettings
 ) -> SandboxSettings:
-    """``[sandbox]`` 的标量与四个数组。数组整体替换，标量逐字段覆盖。
+    """``sandbox`` 的标量与四个数组。数组整体替换，标量逐字段覆盖。
 
     数组为什么整体替换：``allow_domains`` 想「删掉一条」时，拼接语义会让它删不掉；
     而域名的合并已经在 :meth:`SandboxSettings.network_policy` 里做（模型域名自动并入）。
     """
     raw = document.get("sandbox", {})
     if not isinstance(raw, dict):
-        raise ConfigError(f"{where}: sandbox 必须是一个表")
+        raise ConfigError(f"{where}: sandbox 必须是 JSON 对象")
     unknown = sorted(set(raw) - _SANDBOX_KEYS)
     if unknown:
         raise ConfigError(
@@ -1669,14 +1705,14 @@ def _merge_permission(
     scope: RuleScope = "global",
     source: str = "",
 ) -> PermissionSettings:
-    """``[permission]`` 的标量与三张规则表；规则表按键合并，不整体替换。
+    """``permission`` 的标量与三张规则表；规则表按键合并，不整体替换。
 
     ``trusted=False`` 时只接受 deny 规则，``default``、``mode`` 与超时沿用已有值：
     未信任的项目不能放宽权限。
     """
     raw = document.get("permission", {})
     if not isinstance(raw, dict):
-        raise ConfigError(f"{where}: permission 必须是一个表")
+        raise ConfigError(f"{where}: permission 必须是 JSON 对象")
     unknown = sorted(set(raw) - _PERMISSION_KEYS)
     if unknown:
         raise ConfigError(
@@ -1714,7 +1750,7 @@ def _merge_permission(
         if value is None:
             continue
         if not isinstance(value, dict):
-            raise ConfigError(f"{spot}.{table} 必须是一个表")
+            raise ConfigError(f"{spot}.{table} 必须是 JSON 对象")
         for key, action in value.items():
             if not key:
                 raise ConfigError(f"{spot}.{table}: 规则的模式不能为空")
@@ -1764,10 +1800,10 @@ def _replace_rules(
 def _merge_compaction(
     document: Mapping[str, JsonValue], *, where: str, compaction: CompactionSettings
 ) -> CompactionSettings:
-    """``[compaction]`` 逐字段覆盖。"""
+    """``compaction`` 逐字段覆盖。"""
     raw = document.get("compaction", {})
     if not isinstance(raw, dict):
-        raise ConfigError(f"{where}: compaction 必须是一个表")
+        raise ConfigError(f"{where}: compaction 必须是 JSON 对象")
     unknown = sorted(set(raw) - _COMPACTION_KEYS)
     if unknown:
         raise ConfigError(
@@ -1798,9 +1834,9 @@ def _merge_compaction(
 
 
 def _merge_tool_result_cleanup(raw: JsonValue, *, where: str) -> ToolResultCleanupSettings:
-    """``[compaction.tool_results]`` 逐字段覆盖。"""
+    """``compaction.tool_results`` 逐字段覆盖。"""
     if not isinstance(raw, dict):
-        raise ConfigError(f"{where}: 必须是一个表")
+        raise ConfigError(f"{where}: 必须是 JSON 对象")
     unknown = sorted(set(raw) - _TOOL_RESULT_KEYS)
     if unknown:
         raise ConfigError(
@@ -1828,7 +1864,12 @@ def _merge_tool_result_cleanup(raw: JsonValue, *, where: str) -> ToolResultClean
 
 
 def _merge_provider(
-    provider_id: str, raw: JsonValue, *, where: str, providers: dict[str, _ProviderDraft]
+    provider_id: str,
+    raw: JsonValue,
+    *,
+    where: str,
+    providers: dict[str, _ProviderDraft],
+    allow_remote_key: bool = False,
 ) -> None:
     spot = f"{where}: providers.{provider_id}"
     if not provider_id:
@@ -1838,13 +1879,13 @@ def _merge_provider(
             f"{spot}: faux 是测试专用 provider，由 --script 现场注册，不能在配置里声明"
         )
     if not isinstance(raw, dict):
-        raise ConfigError(f"{spot}: 必须是一个表")
+        raise ConfigError(f"{spot}: 必须是 JSON 对象")
 
     unknown = sorted(set(raw) - _PROVIDER_KEYS)
     if unknown:
         hint = ""
         if "models" in unknown:
-            hint = '；模型现在写在独立的 [models."provider/模型 id"] 表里'
+            hint = '；模型现在写在独立的 models["provider/模型 id"] 对象里'
         raise ConfigError(
             f"{spot}: 未知字段 {', '.join(unknown)}"
             f"（可用: {', '.join(sorted(_PROVIDER_KEYS))}）{hint}"
@@ -1864,6 +1905,8 @@ def _merge_provider(
         draft.env_key = _non_empty_text(raw["env_key"], where=f"{spot}.env_key")
     if "api_key" in raw:
         draft.api_key = _non_empty_text(raw["api_key"], where=f"{spot}.api_key")
+        draft.api_key_source = where
+        draft.allow_remote_key = allow_remote_key
     if "api" in raw:
         name = _non_empty_text(raw["api"], where=f"{spot}.api")
         api = _MODEL_API_BY_NAME.get(name)
@@ -1897,11 +1940,11 @@ def _merge_model(
     if not separator or not provider_id or not model_id:
         raise ConfigError(
             f'{where}: 模型键要写成 "provider/模型 id"，收到 {spec!r}'
-            '（例如 [models."deepseek/deepseek-flash"]）'
+            '（例如 "deepseek/deepseek-flash": {...}）'
         )
     spot = f'{where}: models."{spec}"'
     if not isinstance(raw, dict):
-        raise ConfigError(f"{spot}: 必须是一个表")
+        raise ConfigError(f"{spot}: 必须是 JSON 对象")
     unknown = sorted(set(raw) - _MODEL_KEYS)
     if unknown:
         raise ConfigError(
@@ -1939,10 +1982,10 @@ def _merge_model(
 def _merge_retry(
     document: Mapping[str, JsonValue], *, where: str, retry: RetrySettings
 ) -> RetrySettings:
-    """``[retry]`` 逐字段覆盖。写错的字段在装配之前就报错，不留到第一次请求失败。"""
+    """``retry`` 逐字段覆盖。写错的字段在装配之前就报错，不留到第一次请求失败。"""
     raw = document.get("retry", {})
     if not isinstance(raw, dict):
-        raise ConfigError(f"{where}: retry 必须是一个表")
+        raise ConfigError(f"{where}: retry 必须是 JSON 对象")
     unknown = sorted(set(raw) - _RETRY_KEYS)
     if unknown:
         raise ConfigError(
@@ -2250,7 +2293,7 @@ def _non_negative_int(value: JsonValue, *, where: str) -> int:
 
 
 def _as_bool(value: JsonValue, *, where: str) -> bool:
-    """配置文件里的布尔字段。TOML 有真布尔类型，写成字符串一律报错。"""
+    """配置文件里的布尔字段。JSON 有真布尔类型，写成字符串一律报错。"""
     if not isinstance(value, bool):
         raise ConfigError(f"{where}: 必须是 true 或 false，收到 {value!r}")
     return value
@@ -2424,13 +2467,13 @@ def _as_argv(value: JsonValue, *, where: str) -> tuple[str, ...]:
 
 def _as_mapping(value: JsonValue, *, where: str) -> dict[str, JsonValue]:
     if not isinstance(value, dict):
-        raise ConfigError(f"{where}: 必须是一个表")
+        raise ConfigError(f"{where}: 必须是 JSON 对象")
     return dict(value)
 
 
 def _as_string_mapping(value: JsonValue, *, where: str) -> dict[str, str]:
     if not isinstance(value, dict):
-        raise ConfigError(f"{where}: 必须是一个表，值都是字符串")
+        raise ConfigError(f"{where}: 必须是 JSON 对象，值都是字符串")
     mapping: dict[str, str] = {}
     for key, item in value.items():
         if not isinstance(item, str):
@@ -2463,13 +2506,12 @@ def _build_config(
     formatting: _FormatDraft,
     observability: ObservabilitySettings,
     mcp: McpSettings,
-    pending_migrations: tuple[str, ...] = (),
 ) -> AgentConfig:
     for (provider_id, model_id), draft in models.items():
         if provider_id not in providers:
             raise ConfigError(
                 f'{draft.source}: models."{provider_id}/{model_id}" 的 provider '
-                f"{provider_id} 没有声明（先写 [providers.{provider_id}]）"
+                f"{provider_id} 没有声明（先写 providers.{provider_id}）"
             )
 
     entries: list[ProviderEntry] = []
@@ -2481,14 +2523,14 @@ def _build_config(
             )
         if (
             draft.api_key is not None
-            and draft.api_key_source is None
+            and not draft.allow_remote_key
             and not is_local_endpoint(draft.base_url)
         ):
             raise ConfigError(
                 f"{where}.api_key: 静态密钥只允许用于本机端点"
                 f"（{', '.join(sorted(LOCAL_ENDPOINT_HOSTS))}）；远端端点请改用 env_key，"
                 f"运行 `braid auth login {provider_id}` 把密钥写进系统钥匙串，"
-                f"或在 ~/.braid/settings.json 里声明 api_key"
+                f"或在全局 ~/.braid/settings.json 里声明 api_key"
             )
         provider_models = tuple(
             _build_model(provider_id, model_draft, draft.api)
@@ -2496,11 +2538,11 @@ def _build_config(
             if owner == provider_id
         )
         if not provider_models:
-            raise ConfigError(f'{where}: 至少要声明一个模型（[models."{provider_id}/<模型 id>"]）')
+            raise ConfigError(f'{where}: 至少要声明一个模型（models["{provider_id}/<模型 id>"]）')
         if draft.discover and draft.api == MODEL_API_ANTHROPIC:
             raise ConfigError(
                 f"{where}.discover: 模型发现只接 OpenAI 的两种协议；"
-                f'anthropic-messages 的模型请写在 [models."{provider_id}/<模型 id>"] 里'
+                f'anthropic-messages 的模型请写在 models["{provider_id}/<模型 id>"] 里'
             )
         entries.append(
             ProviderEntry(
@@ -2552,7 +2594,6 @@ def _build_config(
         observability=observability,
         mcp=mcp,
         config_version=CURRENT_CONFIG_VERSION,
-        pending_migrations=pending_migrations,
     )
     _check_default_model(config)
     return config

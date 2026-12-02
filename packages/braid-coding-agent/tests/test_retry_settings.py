@@ -1,6 +1,6 @@
-"""``[retry]``：产品装配的重试设置（纯数据层）。
+"""``retry``：产品装配的重试设置（纯数据层）。
 
-默认值、两份 TOML 的逐字段合并、非法字段的报错路径、端点刷新后的保留，
+默认值、两份 JSON 的逐字段合并、非法字段的报错路径、端点刷新后的保留，
 以及命令行参数压过配置的优先级都在这里钉住。进程级行为见
 ``tests/cli/test_auto_retry.py``；真实端点实测见 ``tests/cli/test_auto_retry_live.py``。
 """
@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import json
-import textwrap
 from pathlib import Path
 
 import pytest
@@ -24,9 +23,9 @@ from braid_coding_agent.config import (
 from braid_coding_agent.discovery import CACHE_VERSION, merge_cached
 
 
-def write(path: Path, body: str) -> Path:
+def write(path: Path, document: dict[str, object]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(textwrap.dedent(body).lstrip(), encoding="utf-8")
+    path.write_text(json.dumps(document), encoding="utf-8")
     return path
 
 
@@ -46,21 +45,18 @@ def test_defaults_match_the_upstream_settings(tmp_path: Path) -> None:
 def test_two_config_files_merge_field_by_field(tmp_path: Path) -> None:
     write(
         tmp_path / "agent" / CONFIG_FILE_NAME,
-        """
-        [retry]
-        enabled = false
-        max_retries = 5
-        base_delay_ms = 7
-        max_agent_delay_ms = 9000
-        """,
+        {
+            "retry": {
+                "enabled": False,
+                "max_retries": 5,
+                "base_delay_ms": 7,
+                "max_agent_delay_ms": 9000,
+            }
+        },
     )
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [retry]
-        enabled = true
-        max_retries = 2
-        """,
+        {"retry": {"enabled": True, "max_retries": 2}},
     )
 
     config = load(tmp_path)
@@ -73,11 +69,7 @@ def test_two_config_files_merge_field_by_field(tmp_path: Path) -> None:
 def test_zero_is_legal_for_retries_and_base_delay(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [retry]
-        max_retries = 0
-        base_delay_ms = 0
-        """,
+        {"retry": {"max_retries": 0, "base_delay_ms": 0}},
     )
 
     config = load(tmp_path)
@@ -86,23 +78,23 @@ def test_zero_is_legal_for_retries_and_base_delay(tmp_path: Path) -> None:
     assert config.retry.base_delay_ms == 0
 
 
-def test_retry_section_must_be_a_table(tmp_path: Path) -> None:
-    write(tmp_path / ".braid" / CONFIG_FILE_NAME, 'retry = "on"\n')
+def test_retry_section_must_be_an_object(tmp_path: Path) -> None:
+    write(tmp_path / ".braid" / CONFIG_FILE_NAME, {"retry": "on"})
 
-    with pytest.raises(ConfigError, match="retry 必须是一个表"):
+    with pytest.raises(ConfigError, match="retry 必须是 JSON 对象"):
         load(tmp_path)
 
 
 def test_unknown_retry_field_names_the_file(tmp_path: Path) -> None:
-    write(tmp_path / ".braid" / CONFIG_FILE_NAME, "[retry]\nretries = 9\n")
+    write(tmp_path / ".braid" / CONFIG_FILE_NAME, {"retry": {"retries": 9}})
 
     with pytest.raises(ConfigError, match="retry 里的未知字段 retries"):
         load(tmp_path)
 
 
-@pytest.mark.parametrize("value", ['"yes"', "1", "[]"])
-def test_enabled_must_be_boolean(tmp_path: Path, value: str) -> None:
-    write(tmp_path / ".braid" / CONFIG_FILE_NAME, f"[retry]\nenabled = {value}\n")
+@pytest.mark.parametrize("value", ["yes", 1, []])
+def test_enabled_must_be_boolean(tmp_path: Path, value: object) -> None:
+    write(tmp_path / ".braid" / CONFIG_FILE_NAME, {"retry": {"enabled": value}})
 
     with pytest.raises(ConfigError, match=r"retry\.enabled: 必须是 true 或 false"):
         load(tmp_path)
@@ -110,23 +102,23 @@ def test_enabled_must_be_boolean(tmp_path: Path, value: str) -> None:
 
 @pytest.mark.parametrize("field", ["max_retries", "base_delay_ms"])
 def test_negative_retry_values_are_rejected(tmp_path: Path, field: str) -> None:
-    write(tmp_path / ".braid" / CONFIG_FILE_NAME, f"[retry]\n{field} = -1\n")
+    write(tmp_path / ".braid" / CONFIG_FILE_NAME, {"retry": {field: -1}})
 
     with pytest.raises(ConfigError, match=rf"retry\.{field}: 必须是非负整数"):
         load(tmp_path)
 
 
-@pytest.mark.parametrize("value", ["true", "1.5", '"3"'])
-def test_numeric_fields_reject_non_integers(tmp_path: Path, value: str) -> None:
-    write(tmp_path / ".braid" / CONFIG_FILE_NAME, f"[retry]\nmax_retries = {value}\n")
+@pytest.mark.parametrize("value", [True, 1.5, "3"])
+def test_numeric_fields_reject_non_integers(tmp_path: Path, value: object) -> None:
+    write(tmp_path / ".braid" / CONFIG_FILE_NAME, {"retry": {"max_retries": value}})
 
     with pytest.raises(ConfigError, match=r"retry\.max_retries: 必须是非负整数"):
         load(tmp_path)
 
 
-@pytest.mark.parametrize("value", ["0", "-1"])
-def test_max_agent_delay_must_be_positive(tmp_path: Path, value: str) -> None:
-    write(tmp_path / ".braid" / CONFIG_FILE_NAME, f"[retry]\nmax_agent_delay_ms = {value}\n")
+@pytest.mark.parametrize("value", [0, -1])
+def test_max_agent_delay_must_be_positive(tmp_path: Path, value: int) -> None:
+    write(tmp_path / ".braid" / CONFIG_FILE_NAME, {"retry": {"max_agent_delay_ms": value}})
 
     with pytest.raises(ConfigError, match=r"retry\.max_agent_delay_ms: 必须是正整数"):
         load(tmp_path)
@@ -136,11 +128,7 @@ def test_endpoint_refresh_keeps_the_retry_settings(tmp_path: Path) -> None:
     """``merge_cached`` 走 ``replace`` 分支时，非模型字段不能被丢掉。"""
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,
-        """
-        [retry]
-        max_retries = 1
-        base_delay_ms = 3
-        """,
+        {"retry": {"max_retries": 1, "base_delay_ms": 3}},
     )
     agent_dir = tmp_path / "agent"
     payload = {
@@ -151,7 +139,7 @@ def test_endpoint_refresh_keeps_the_retry_settings(tmp_path: Path) -> None:
             }
         },
     }
-    write(agent_dir / "models-cache.json", json.dumps(payload, ensure_ascii=False))
+    write(agent_dir / "models-cache.json", payload)
 
     config = load(tmp_path)
     merged = merge_cached(config, agent_dir=agent_dir)
