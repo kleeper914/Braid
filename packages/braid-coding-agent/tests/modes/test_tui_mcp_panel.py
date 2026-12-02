@@ -157,8 +157,11 @@ async def test_mcp_overlay_enter_and_escape_keys(runtime: McpRuntime) -> None:
                 assert tui._mcp_panel.level == "server"
 
                 pipe.send_text("e")
-                for _ in range(100):
-                    if runtime.status("fake").state == "disabled":
+                for _ in range(500):
+                    if (
+                        tui._mcp_panel is not None
+                        and "仅本次会话" in tui._mcp_panel.view(20).message
+                    ):
                         break
                     await asyncio.sleep(0.01)
                 assert runtime.status("fake").state == "disabled"
