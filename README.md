@@ -323,7 +323,7 @@ The commands serve the following purposes:
 | Command                         | Purpose                                                      |
 | ------------------------------- | ------------------------------------------------------------ |
 | `make dist`                     | Build wheels and source archives for the five packages       |
-| `make smoke`                    | Install the five wheels offline in a clean environment and test initialization and a single faux request |
+| `make smoke`                    | Install the five wheels in a clean environment with locked runtime dependencies and test initialization and a single faux request |
 | `make release`                  | Run the full verification, clean-environment installation check, version check, and generate checksum files |
 | `make checksums`                | Generate SHA256 checksum files for release artifacts         |
 | `make release-check TAG=v0.1.0` | Check that the Git tag matches the versions of all five packages |

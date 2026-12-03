@@ -30,11 +30,14 @@ dist: ## 构建五个成员包的 wheel 与 sdist 到 dist/
 	rm -rf dist
 	uv build --all-packages --out-dir dist
 
-# 烟雾测试在 .scratch/smoke-venv 建干净环境，全程离线从 dist/ 解析依赖，
-# 只验证本地产物能装能启动；真实 provider 的联网调用属于手工抽查。
-smoke: dist ## 干净环境离线安装本地产物并验证 braid 可启动
+# 烟雾测试在 .scratch/smoke-venv 建干净环境。第三方依赖按 uv.lock 导出精确版本后
+# 从包索引安装，五个本地产物从 dist/ 显式安装；真实 provider 的联网调用属于手工抽查。
+smoke: dist ## 干净环境安装本地产物并验证 braid 可启动
+	mkdir -p .scratch
+	uv export --frozen --no-dev --no-emit-workspace -o .scratch/smoke-requirements.txt
 	uv venv .scratch/smoke-venv --clear
-	uv pip install --python .scratch/smoke-venv/bin/python --offline \
+	uv pip install --python .scratch/smoke-venv/bin/python \
+		-r .scratch/smoke-requirements.txt \
 		dist/braid_ai-*.whl \
 		dist/braid_agent-*.whl \
 		dist/braid_coding_agent-*.whl \
@@ -64,5 +67,5 @@ release-check: ## 检查五个包版本，TAG=v0.1.0 时同时检查 Git 标签
 	uv run python scripts/check_release_version.py --tag "$(TAG)"
 
 # 发布前的门禁：静态检查与全量测试（含 wheel / sdist 内容契约），
-# 再在干净环境里离线装一遍本地产物并跑一次 faux 单发。
+# 再在干净环境里装一遍本地产物并跑一次 faux 单发。
 release: verify smoke release-check checksums ## 发布前必过：全量检查 + 干净环境安装 + 校验文件

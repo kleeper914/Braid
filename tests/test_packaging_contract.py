@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+MAKEFILE = ROOT / "Makefile"
 
 PACKAGES = (
     "braid-ai",
@@ -107,6 +108,12 @@ def test_package_declares_license_file(package: str) -> None:
 def test_root_declares_cli_entry_point() -> None:
     scripts = _pyproject("braid-coding-agent")["project"].get("scripts", {})
     assert scripts.get("braid") == "braid_coding_agent.cli:main"
+
+
+def test_smoke_installs_locked_dependencies_without_offline_cache() -> None:
+    text = MAKEFILE.read_text(encoding="utf-8")
+    assert "uv export --frozen --no-dev --no-emit-workspace" in text
+    assert "uv pip install --python .scratch/smoke-venv/bin/python --offline" not in text
 
 
 #: 构建产物里不允许出现的路径片段：测试缓存、字节码、仓库里的临时目录与系统垃圾文件。
