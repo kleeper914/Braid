@@ -48,7 +48,7 @@ def test_release_runs_on_version_tags_with_trusted_publishing() -> None:
     release = _jobs(data)["release"]
     assert release["environment"]["name"] == "pypi"
     text = _run_text(release)
-    assert text.count("--trusted-publishing always") == 2
+    assert text.count("--trusted-publishing always") == 5
 
 
 def test_release_can_be_dispatched_for_an_existing_tag() -> None:
@@ -75,16 +75,26 @@ def test_release_can_be_dispatched_for_an_existing_tag() -> None:
 
 
 def test_release_checks_the_tag_and_publishes_dependencies_first() -> None:
-    text = _run_text(_jobs(_workflow())["release"])
+    release = _jobs(_workflow())["release"]
+    text = _run_text(release)
     tag_check = text.index('make release-check TAG="$RELEASE_TAG"')
-    dependencies = text.index("发布四个依赖包")
+    dependencies = text.index("发布 braid-ai")
     top_level = text.index("发布顶层包")
 
     assert tag_check < dependencies < top_level
-    dependency_command = text[dependencies:top_level]
-    for package in ("braid_ai-", "braid_agent-", "braid_mcp-", "braid_tui-"):
-        assert package in dependency_command
-    assert "braid_coding_agent-" in text[top_level:]
+
+    expected = {
+        "braid-ai": "braid_ai-",
+        "braid-agent": "braid_agent-",
+        "braid-mcp": "braid_mcp-",
+        "braid-tui": "braid_tui-",
+    }
+    for package, stem in expected.items():
+        step = next(step for step in release["steps"] if step.get("name") == f"发布 {package}")
+        assert f"dist/{stem}*" in step["run"]
+
+    top = next(step for step in release["steps"] if step.get("name") == "发布顶层包")
+    assert "dist/braid_coding_agent-*" in top["run"]
 
 
 def test_release_uploads_installers_and_checksums() -> None:

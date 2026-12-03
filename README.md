@@ -332,7 +332,7 @@ Run `make install` from the repository root to build the five packages and insta
 
 ### GitHub Release
 
-Pushing a Git tag that matches `v*` triggers `.github/workflows/release.yml`.
+Pushing a Git tag that matches `v*`, or manually dispatching the `Release` workflow, runs `.github/workflows/release.yml`.
 
 The release process publishes the five packages to PyPI and provides the following files in the GitHub Release:
 
@@ -344,4 +344,6 @@ The release process publishes the five packages to PyPI and provides the followi
 
 The installers download the release files from the corresponding GitHub Release and verify their integrity.
 
-Before the first release, configure PyPI Trusted Publishing and the `pypi` environment in GitHub Actions.
+Before the first release, create the `pypi` environment in GitHub Actions and add a PyPI Trusted Publisher for each of the five projects: `braid-ai`, `braid-agent`, `braid-coding-agent`, `braid-mcp`, `braid-tui`. PyPI matches the repository name and workflow filename exactly: use owner `kleeper914`, repository `Braid`, workflow `release.yml`, and environment `pypi`.
+
+PyPI keeps one pending publisher per repository, workflow, and environment combination, so the five new projects are bootstrapped one at a time. Register the pending publisher for `braid-ai` and dispatch the workflow, then register the pending publisher for the next project and dispatch again. `uv publish` runs with `--check-url`, so files already on PyPI are skipped on later runs. The first successful upload converts the pending publisher into a normal trusted publisher for that project.

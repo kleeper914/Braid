@@ -29,6 +29,8 @@ jobs:
     env:
       TERM: xterm-256color
     environment:
+      # PyPI 按 Owner、Repository、Workflow 与 Environment 匹配发布者。
+      # Repository 必须是 Braid，Workflow 必须是 release.yml。
       name: pypi
       url: https://pypi.org/project/braid-coding-agent/
     steps:
@@ -62,13 +64,17 @@ jobs:
       - name: 生成 SHA256SUMS
         run: make checksums
 
-      - name: 发布四个依赖包
-        run: |
-          uv publish --trusted-publishing always --check-url https://pypi.org/simple/ \
-            dist/braid_ai-* \
-            dist/braid_agent-* \
-            dist/braid_mcp-* \
-            dist/braid_tui-*
+      - name: 发布 braid-ai
+        run: uv publish --trusted-publishing always --check-url https://pypi.org/simple/ dist/braid_ai-*
+
+      - name: 发布 braid-agent
+        run: uv publish --trusted-publishing always --check-url https://pypi.org/simple/ dist/braid_agent-*
+
+      - name: 发布 braid-mcp
+        run: uv publish --trusted-publishing always --check-url https://pypi.org/simple/ dist/braid_mcp-*
+
+      - name: 发布 braid-tui
+        run: uv publish --trusted-publishing always --check-url https://pypi.org/simple/ dist/braid_tui-*
 
       - name: 发布顶层包
         run: uv publish --trusted-publishing always --check-url https://pypi.org/simple/ dist/braid_coding_agent-*
