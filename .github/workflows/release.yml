@@ -33,8 +33,6 @@ jobs:
       url: https://pypi.org/project/braid-coding-agent/
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.RELEASE_TAG }}
 
       - name: 安装 uv
         uses: astral-sh/setup-uv@v6
@@ -97,8 +95,6 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.RELEASE_TAG }}
 
       - name: 一句话安装
         shell: bash

@@ -61,10 +61,13 @@ def test_release_can_be_dispatched_for_an_existing_tag() -> None:
     assert data["env"]["RELEASE_TAG"] == (
         "${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}"
     )
-    release = _jobs(data)["release"]
-    assert release["steps"][0]["with"]["ref"] == "${{ env.RELEASE_TAG }}"
-    assert _jobs(data)["install-smoke"]["steps"][0]["with"]["ref"] == "${{ env.RELEASE_TAG }}"
+    jobs = _jobs(data)
+    for name in ("release", "install-smoke"):
+        checkout = jobs[name]["steps"][0]
+        assert checkout["uses"] == "actions/checkout@v4"
+        assert "ref" not in checkout.get("with", {})
 
+    release = jobs["release"]
     text = _run_text(release)
     assert 'make release-check TAG="$RELEASE_TAG"' in text
     assert '--tag "$RELEASE_TAG"' in text
