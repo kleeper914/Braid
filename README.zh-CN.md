@@ -288,9 +288,28 @@ uv run braid serve --port 4096 --token local-dev
 make verify
 ```
 
-该命令依次执行 Ruff 检查、格式检查、Pyright 严格模式检查和离线测试。
+提交阶段的检查按平台拆分：
 
-也可以单独执行：
+```
+make fast-check
+make platform-check
+```
+
+`make fast-check` 在 Linux 上执行 Ruff、格式检查、Pyright、单元与核心逻辑测试和沙箱测试套件。`make platform-check` 在 macOS 上执行 Seatbelt 测试套件。
+
+测试按执行成本分层：
+
+| 命令                      | 范围                                         |
+| ------------------------- | -------------------------------------------- |
+| `make test-fast`          | 单元测试与核心逻辑测试                       |
+| `make test-integration`   | 多模块组合、MCP 生命周期与 CLI 集成          |
+| `make test-slow`          | 构建产物、安装脚本与伪终端测试               |
+| `make test-sandbox-linux` | Linux 沙箱测试                               |
+| `make test-sandbox-macos` | Seatbelt profile 与执行边界                  |
+
+所有测试目标通过 pytest-xdist 运行，分发方式为 `--dist loadfile`。需要调整并行进程数时设置 `PYTEST_WORKERS`。
+
+静态检查也可以分别执行：
 
 ```
 uv run ruff check .
@@ -306,6 +325,8 @@ uv run --env-file .env pytest tests/test_mcp_live.py -m network -q -s
 ```
 
 真实端点测试需要配置对应 Provider 的凭证。不要将 API Key 或个人数据写入测试文件。
+
+分支推送和 pull request 由 `.github/workflows/ci.yml` 处理：Ubuntu 执行 `make fast-check`，macOS 执行 `make platform-check`。`.github/workflows/full-tests.yml` 每天 18:00 UTC 和手动触发时在 Ubuntu 与 macOS 执行 `make verify`。发布标签在发布前复用这套全量工作流。
 
 ### 构建与发布
 
