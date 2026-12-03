@@ -40,7 +40,7 @@ def _run_text(job: dict[str, Any]) -> str:
 def test_release_runs_on_version_tags_with_trusted_publishing() -> None:
     data = _workflow()
     triggers = data.get("on", data.get(True))
-    assert triggers == {"push": {"tags": ["v*"]}}
+    assert triggers["push"] == {"tags": ["v*"]}
     permissions = data.get("permissions")
     assert permissions["contents"] == "write"
     assert permissions["id-token"] == "write"
@@ -51,9 +51,29 @@ def test_release_runs_on_version_tags_with_trusted_publishing() -> None:
     assert text.count("--trusted-publishing always") == 2
 
 
+def test_release_can_be_dispatched_for_an_existing_tag() -> None:
+    data = _workflow()
+    triggers = data.get("on", data.get(True))
+    version = triggers["workflow_dispatch"]["inputs"]["version"]
+    assert version["required"] is True
+    assert version["default"] == "v0.1.0"
+
+    assert data["env"]["RELEASE_TAG"] == (
+        "${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}"
+    )
+    release = _jobs(data)["release"]
+    assert release["steps"][0]["with"]["ref"] == "${{ env.RELEASE_TAG }}"
+    assert _jobs(data)["install-smoke"]["steps"][0]["with"]["ref"] == "${{ env.RELEASE_TAG }}"
+
+    text = _run_text(release)
+    assert 'make release-check TAG="$RELEASE_TAG"' in text
+    assert '--tag "$RELEASE_TAG"' in text
+    assert "GITHUB_REF_NAME" not in text
+
+
 def test_release_checks_the_tag_and_publishes_dependencies_first() -> None:
     text = _run_text(_jobs(_workflow())["release"])
-    tag_check = text.index('make release-check TAG="$GITHUB_REF_NAME"')
+    tag_check = text.index('make release-check TAG="$RELEASE_TAG"')
     dependencies = text.index("发布四个依赖包")
     top_level = text.index("发布顶层包")
 
@@ -69,6 +89,7 @@ def test_release_uploads_installers_and_checksums() -> None:
     upload = next(
         step for step in release["steps"] if step.get("uses") == "softprops/action-gh-release@v2"
     )
+    assert upload["with"]["tag_name"] == "${{ env.RELEASE_TAG }}"
     files = upload["with"]["files"]
 
     for name in ("install.sh", "install.ps1", "SHA256SUMS", "dist/*.whl", "dist/*.tar.gz"):
@@ -81,7 +102,7 @@ def test_clean_runners_use_the_same_one_line_install_and_faux_request() -> None:
     assert smoke["strategy"]["matrix"]["os"] == ["ubuntu-latest", "macos-latest"]
     text = _run_text(smoke)
 
-    assert 'releases/latest/download/install.sh" | bash' in text
+    assert 'releases/download/${RELEASE_TAG}/install.sh" | bash' in text
     assert "braid --version" in text
     assert "braid setup" in text
     assert "braid -p --model faux/faux-1" in text
