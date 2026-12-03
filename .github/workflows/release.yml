@@ -87,9 +87,8 @@ jobs:
 
       - name: 一句话安装
         shell: bash
-        env:
-          BRAID_AGENT_DIR: ${{ runner.temp }}/braid-agent
         run: |
+          export BRAID_AGENT_DIR="$RUNNER_TEMP/braid-agent"
           for attempt in 1 2 3 4 5; do
             if curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install.sh" | bash; then
               exit 0
@@ -117,9 +116,8 @@ jobs:
 
       - name: 验证安装、初始化与 faux 请求
         shell: bash
-        env:
-          BRAID_AGENT_DIR: ${{ runner.temp }}/braid-agent
         run: |
+          export BRAID_AGENT_DIR="$RUNNER_TEMP/braid-agent"
           braid --version
           braid setup
           braid -p --model faux/faux-1 --script fixtures/scripts/hello.json --no-session "你好"

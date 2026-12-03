@@ -23,6 +23,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 HELLO = ROOT / "fixtures" / "scripts" / "hello.json"
 SLOW = ROOT / "fixtures" / "scripts" / "slow.json"
@@ -33,6 +35,12 @@ TEXT_BLOCKS = ROOT / "fixtures" / "scripts" / "text_blocks.json"
 ERROR_SCRIPT = ROOT / "fixtures" / "scripts" / "error.json"
 
 BASE_ARGS = ["--model", "faux/faux-1", "--no-session"]
+
+
+@pytest.fixture(autouse=True)
+def isolated_agent_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """把全局配置目录指到临时位置，避免本机的子代理、MCP 与缓存配置混进断言。"""
+    monkeypatch.setenv("BRAID_AGENT_DIR", str(tmp_path / "agent"))
 
 
 def run_cli(
