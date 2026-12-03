@@ -288,9 +288,28 @@ Run the full checks:
 make verify
 ```
 
-This command runs Ruff checks, the format check, Pyright in strict mode, and the offline test suite.
+The pull request checks use separate Linux and macOS entry points:
 
-You can also run each command separately:
+```
+make fast-check
+make platform-check
+```
+
+`make fast-check` runs Ruff, the format check, Pyright, the unit and core logic tests, and the sandbox suite on Linux. `make platform-check` runs the Seatbelt suite on macOS.
+
+The test suite is split by execution cost:
+
+| Command                    | Scope                                                |
+| -------------------------- | ---------------------------------------------------- |
+| `make test-fast`           | Unit tests and core logic                            |
+| `make test-integration`    | Multi-module flows, MCP lifecycle, and CLI integration |
+| `make test-slow`           | Packaging, installer, and pseudo-terminal tests      |
+| `make test-sandbox-linux`  | Sandbox tests on Linux                               |
+| `make test-sandbox-macos`  | Seatbelt profile and enforcement                     |
+
+All test targets use pytest-xdist with `--dist loadfile`. Set `PYTEST_WORKERS` to override the worker count.
+
+You can also run each static command separately:
 
 ```
 uv run ruff check .
@@ -306,6 +325,8 @@ uv run --env-file .env pytest tests/test_mcp_live.py -m network -q -s
 ```
 
 Real endpoint tests require credentials for the corresponding provider. Do not write API keys or personal data into test files.
+
+Branch pushes and pull requests run `.github/workflows/ci.yml`. Ubuntu runs `make fast-check`; macOS runs `make platform-check`. `.github/workflows/full-tests.yml` runs `make verify` on Ubuntu and macOS every day at 18:00 UTC and on manual dispatch. A release tag waits for this full workflow before publishing.
 
 ### Build and release
 

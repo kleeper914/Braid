@@ -23,8 +23,13 @@ env:
   RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
 
 jobs:
+  full-tests:
+    name: Full tests
+    uses: ./.github/workflows/full-tests.yml
+
   release:
     name: Publish packages
+    needs: full-tests
     runs-on: ubuntu-latest
     env:
       TERM: xterm-256color
@@ -45,9 +50,6 @@ jobs:
 
       - name: 安装 workspace 依赖
         run: uv sync
-
-      - name: 发布前门禁
-        run: make verify
 
       - name: 干净环境安装检查
         run: make smoke

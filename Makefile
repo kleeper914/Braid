@@ -2,25 +2,56 @@
 
 .DEFAULT_GOAL := verify
 
-.PHONY: sync verify test lint fmt dist smoke install uninstall doctor setup checksums release-check release
+.PHONY: sync verify fast-check platform-check test-all test-fast test-integration test-slow test-sandbox-linux test-sandbox-macos test lint fmt-check fmt dist smoke install uninstall doctor setup checksums release-check release
 
 TAG ?=
+PYTEST_WORKERS ?= auto
+PYTEST_DIST ?= loadfile
+PYTEST = uv run pytest -q -n $(PYTEST_WORKERS) --dist $(PYTEST_DIST)
+FAST_TESTS = not slow and not integration and not sandbox and not network
 
 sync: ## 按 uv.lock 安装/更新 workspace 环境
 	uv sync
 
-verify: ## 提交前必过：lint + 格式 + 类型 + 测试
-	uv run ruff check .
-	uv run ruff format --check .
-	uv run pyright
-	uv run pytest -q
+verify: lint fmt-check test-all ## 提交前必过：lint + 格式 + 类型 + 测试
+
+fast-check: lint fmt-check test-fast test-sandbox-linux ## 提交快速检查：静态检查 + 普通测试 + Linux 沙箱
+
+platform-check: test-sandbox-macos ## macOS 平台检查：Seatbelt 沙箱
+
+test-all: ## 只跑离线全量测试
+	$(PYTEST)
+
+test-fast: ## 普通单元测试与核心逻辑测试
+	$(PYTEST) -m "$(FAST_TESTS)"
+
+test-integration: ## 多模块组合、MCP 生命周期与 CLI 端到端
+	$(PYTEST) -m "integration and not slow and not sandbox and not network"
+
+test-slow: ## 构建产物、安装脚本与伪终端等长时间用例
+	$(PYTEST) -m "slow and not network"
+
+test-sandbox-linux: ## Linux 沙箱：bubblewrap、策略与 CLI 边界
+	$(PYTEST) -m "not network" packages/braid-coding-agent/tests/sandbox tests/cli/test_sandbox.py
+
+test-sandbox-macos: ## macOS 沙箱：Seatbelt profile、探测与真实执行
+	$(PYTEST) -m "not network" \
+		packages/braid-coding-agent/tests/sandbox/test_backend.py \
+		packages/braid-coding-agent/tests/sandbox/test_sandbox_enforcement.py \
+		packages/braid-coding-agent/tests/sandbox/test_seatbelt_profile.py
+	$(PYTEST) -m "not network" \
+		packages/braid-coding-agent/tests/sandbox/test_sandbox_operations.py \
+		-k seatbelt
 
 test: ## 只跑测试（默认离线，排除 network 标记）
-	uv run pytest -q
+	$(PYTEST)
 
 lint: ## 只跑静态检查
 	uv run ruff check .
 	uv run pyright
+
+fmt-check: ## 只检查格式
+	uv run ruff format --check .
 
 fmt: ## 自动修复格式与可自动修复的 lint
 	uv run ruff format .
