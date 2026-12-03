@@ -294,10 +294,9 @@ async def test_skills_command_lists_call_hint_and_conflicts(workspace: Path) -> 
     harness = _build(workspace, [], ["/skills", "/quit"])
     assert await harness.repl.run() == 0
     text = harness.out.getvalue()
-    assert "deploy" in text
-    assert "global-one" in text
-    assert "仅显式" in text
-    assert "/deploy" in text
+    assert "deploy [project] 模型可调用" in text
+    assert "global-one [user] 仅显式" in text
+    assert "共 2 个技能：用 /<名字> 直接调用" in text
 
 
 async def test_skills_command_filters_by_keyword(workspace: Path) -> None:
