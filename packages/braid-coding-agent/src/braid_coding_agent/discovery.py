@@ -163,12 +163,10 @@ def _read_cached_model(provider_id: str, raw: JsonValue) -> Model | None:
         return None
     levels = _levels(raw.get("thinking_levels"))
     reasoning = raw.get("reasoning") is True
-    profile = None
-    if not levels and raw.get("reasoning") is not False:
-        profile = known_thinking_profile(model_id)
-        if profile is not None:
-            levels = profile[0]
-            reasoning = True
+    profile = None if raw.get("reasoning") is False else known_thinking_profile(model_id)
+    if profile is not None:
+        levels = _merge_profile_off(levels, profile[0]) if levels else profile[0]
+        reasoning = True
     raw_default = raw.get("default_effort")
     default_effort = (
         _THINKING_LEVEL_BY_NAME.get(raw_default) if isinstance(raw_default, str) else None
@@ -340,9 +338,9 @@ def _build_model(
     max_tokens: int,
 ) -> Model:
     levels = _levels_from_effort(raw.get("effort"))
-    profile = None if levels or raw.get("reasoning") is False else known_thinking_profile(model_id)
+    profile = None if raw.get("reasoning") is False else known_thinking_profile(model_id)
     if profile is not None:
-        levels = profile[0]
+        levels = _merge_profile_off(levels, profile[0]) if levels else profile[0]
     return Model(
         id=model_id,
         name=_text(raw.get("name")) or model_id,
@@ -415,16 +413,24 @@ def _levels(value: JsonValue) -> tuple[ModelThinkingLevel, ...]:
 def _levels_from_effort(value: JsonValue) -> tuple[ModelThinkingLevel, ...]:
     """``effort.supported_levels`` → 本仓库的档位。
 
-    ``off`` 一定要在里面：它表示"请求里不带思考参数"，对任何端点都成立。
+    端点写了什么就保留什么；能否关闭思考由本地档案补充，未知模型不凭空添加 ``off``。
     """
     if not isinstance(value, dict):
         return ()
     supported = _levels(value.get("supported_levels"))
     if not supported:
         return ()
-    if "off" in supported:
-        return supported
-    return ("off", *supported)
+    return supported
+
+
+def _merge_profile_off(
+    levels: Sequence[ModelThinkingLevel],
+    profile_levels: Sequence[ModelThinkingLevel],
+) -> tuple[ModelThinkingLevel, ...]:
+    """端点档位优先；本地档案确认可关闭思考时补上 ``off``。"""
+    if "off" in profile_levels and "off" not in levels:
+        return ("off", *levels)
+    return tuple(levels)
 
 
 def _effort_default(

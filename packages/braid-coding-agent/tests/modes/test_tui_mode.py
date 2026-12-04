@@ -411,6 +411,43 @@ def effort_model() -> Model:
     )
 
 
+def known_effort_model() -> Model:
+    from braid_coding_agent.thinking_profiles import find_thinking_profile
+
+    profile = find_thinking_profile("deepseek-v4-flash")
+    assert profile is not None
+    return Model(
+        id="faux-1",
+        name="DeepSeek V4.1 Flash",
+        api="faux",
+        provider="faux",
+        base_url="http://localhost:0",
+        reasoning=True,
+        thinking_levels=profile.levels,
+        input=["text"],
+        cost=ModelCost(),
+        context_window=128_000,
+        max_tokens=4096,
+        default_effort=profile.default_effort,
+    )
+
+
+async def test_effort_selector_uses_the_known_model_profile() -> None:
+    from prompt_toolkit.output import DummyOutput
+
+    tui = build_tui(DummyOutput(), model_catalog=[known_effort_model()])
+
+    await tui._handle_command(parse_tui_command("/effort"))
+
+    assert tui._effort_options() == ("auto", "off", "low", "high", "max")
+    assert tui._selected_model_index == 3
+    await tui._overlay_confirm()
+    assert tui._session.effort == "high"
+    notices = [entry.text for entry in tui.model.snapshot().transcript if entry.kind == "notice"]
+    assert "思考强度：high" in notices
+    assert not any("切换失败" in notice for notice in notices)
+
+
 async def test_effort_command_opens_the_selector() -> None:
     from prompt_toolkit.output import DummyOutput
 
@@ -503,3 +540,40 @@ async def test_effort_selector_reports_a_switch_failure() -> None:
 
     notices = [entry.text for entry in tui.model.snapshot().transcript if entry.kind == "notice"]
     assert "思考强度切换失败：AgentSession has been disposed" in notices
+
+
+async def test_effort_keyboard_enter_opens_and_confirms_the_selector() -> None:
+    """真实 Enter 链路：命令提交、浮层打开、再次 Enter 确认都走键盘绑定。"""
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    with create_pipe_input() as pipe:
+        tui = build_tui(DummyOutput(), pipe=pipe, model_catalog=[effort_model()])
+        app = tui.build_application()
+
+        async def drive() -> None:
+            pipe.send_text("/effort\r")
+            for _ in range(200):
+                if tui._overlay == "effort":
+                    break
+                await asyncio.sleep(0.01)
+            assert tui._overlay == "effort"
+            assert tui._effort_options() == ("auto", "off", "low", "high")
+
+            pipe.send_text("\r")
+            for _ in range(200):
+                if tui._overlay is None:
+                    break
+                await asyncio.sleep(0.01)
+            assert tui._overlay is None
+            assert tui._session.effort == "low"
+            notices = [
+                entry.text for entry in tui.model.snapshot().transcript if entry.kind == "notice"
+            ]
+            assert "思考强度：low" in notices
+            assert not any("切换失败" in notice for notice in notices)
+            app.exit(result=0)
+
+        app.create_background_task(drive())
+        pipe.send_text("\x04")
+        assert await app.run_async() == 0

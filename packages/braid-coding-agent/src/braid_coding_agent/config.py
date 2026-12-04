@@ -308,6 +308,7 @@ from braid_coding_agent.settings import (
 )
 from braid_coding_agent.statusline import DEFAULT_STATUS_FIELDS, STATUS_FIELD_KEYS
 from braid_coding_agent.subagents.settings import MAX_ALLOWED_DEPTH, SubagentSettings
+from braid_coding_agent.thinking_profiles import find_thinking_profile
 from braid_coding_agent.verify.settings import (
     DEFAULT_MAX_CONSECUTIVE_FAILURES,
     DEFAULT_VERIFY_TIMEOUT_SECONDS,
@@ -1001,8 +1002,8 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
             max_tokens=128_000,
             input=["text", "image"],
             reasoning=True,
-            thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
-            default_effort="high",
+            thinking_levels=["low", "medium", "high", "xhigh", "max"],
+            default_effort="medium",
             cost={"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
         ),
         ("openai", "gpt-6.1-terra"): _ModelDraft(
@@ -1015,7 +1016,7 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
             input=["text", "image"],
             reasoning=True,
             thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
-            default_effort="high",
+            default_effort="medium",
             cost={"input": 1.0, "output": 5.0, "cache_read": 0.05, "cache_write": 1.25},
         ),
         ("openai", "gpt-6-astra"): _ModelDraft(
@@ -1027,7 +1028,7 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
             max_tokens=128_000,
             input=["text", "image"],
             reasoning=True,
-            thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
+            thinking_levels=["low", "medium", "high", "xhigh", "max"],
             default_effort="high",
             cost={"input": 10.0, "output": 50.0, "cache_read": 1.0, "cache_write": 12.5},
         ),
@@ -1041,7 +1042,7 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
             input=["text", "image"],
             reasoning=True,
             thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
-            default_effort="high",
+            default_effort="medium",
             cost={"input": 2.0, "output": 10.0, "cache_read": 0.2, "cache_write": 2.5},
         ),
         ("openai", "gpt-6-luna"): _ModelDraft(
@@ -1054,19 +1055,10 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
             input=["text", "image"],
             reasoning=True,
             thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
-            default_effort="high",
+            default_effort="medium",
             cost={"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
         ),
     }
-
-
-_MODEL_ID_ALIASES: Mapping[str, str] = MappingProxyType(
-    {
-        "deepseek-v4-flash": "deepseek-flash",
-        "deepseek-v4.1-flash": "deepseek-flash",
-        "deepseek-v4-1-flash": "deepseek-flash",
-    }
-)
 
 
 def known_thinking_profile(
@@ -1078,15 +1070,10 @@ def known_thinking_profile(
     这里提供同一组能力，避免自定义端点因为少写一个能力字段就只剩 ``off``。
     显式声明仍然优先，调用方只在没有声明能力时使用这个结果。
     """
-    normalized = model_id.strip().lower()
-    canonical = _MODEL_ID_ALIASES.get(normalized, normalized)
-    for (_, builtin_id), draft in _builtin_models().items():
-        if builtin_id != canonical:
-            continue
-        if not draft.reasoning or draft.thinking_levels is None or draft.default_effort is None:
-            return None
-        return tuple(draft.thinking_levels), draft.default_effort
-    return None
+    profile = find_thinking_profile(model_id)
+    if profile is None:
+        return None
+    return profile.levels, profile.default_effort
 
 
 def _read_document(path: Path, *, required: bool) -> dict[str, JsonValue] | None:

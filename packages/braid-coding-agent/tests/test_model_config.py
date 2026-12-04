@@ -70,7 +70,8 @@ def test_builtin_catalog_needs_no_config_file(tmp_path: Path) -> None:
     openai = config.find("openai", "gpt-6.1-sol")
     assert openai is not None
     assert openai.context_window == 1_050_000
-    assert openai.thinking_levels == ("off", "low", "medium", "high", "xhigh", "max")
+    assert openai.thinking_levels == ("low", "medium", "high", "xhigh", "max")
+    assert openai.default_effort == "medium"
 
 
 def test_project_file_adds_a_provider_and_model(tmp_path: Path) -> None:
