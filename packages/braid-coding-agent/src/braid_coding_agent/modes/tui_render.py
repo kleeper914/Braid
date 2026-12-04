@@ -138,6 +138,8 @@ class TuiRenderState:
     #: 浮层最多显示的候选行数；选中项用居中窗口保证始终可见。
     completion_capacity: int = 6
     model_options: tuple[str, ...] = ()
+    #: 思考强度浮层的候选：``auto`` 加当前模型支持的档位。
+    effort_options: tuple[str, ...] = ()
     session_options: tuple[str, ...] = ()
     #: 回退清单的候选行与窗口容量。选中项居中，超过容量时只显示附近几条。
     rewind_options: tuple[str, ...] = ()
@@ -145,6 +147,8 @@ class TuiRenderState:
     #: 选择浮层（模型 / 会话）的高亮项与当前值。
     selection_selected: int = 0
     selection_current: str = ""
+    #: 选择浮层的附加说明，例如思考强度的实际生效档位。
+    selection_detail: str = ""
     notice: str = ""
     #: 审批 / 提问浮层；非空时优先于补全与选择框显示。
     prompt: PromptView | None = None
@@ -277,6 +281,20 @@ def overlay_blocks(state: TuiRenderState) -> tuple[RenderBlock, ...]:
                 label="选择模型",
                 detail="↑↓ 选择 · Enter 确认 · Esc 取消",
                 lines=state.model_options,
+                selected=state.selection_selected,
+                current=state.selection_current,
+            ),
+        )
+    if state.overlay == "effort":
+        detail = "↑↓ 选择 · Enter 确认 · Esc 取消"
+        if state.selection_detail:
+            detail = f"{state.selection_detail} · {detail}"
+        return (
+            RenderBlock(
+                kind="select",
+                label="选择思考强度",
+                detail=detail,
+                lines=state.effort_options,
                 selected=state.selection_selected,
                 current=state.selection_current,
             ),

@@ -39,9 +39,9 @@ from typing import TYPE_CHECKING
 
 from braid_agent import Agent
 from braid_agent.types import DEFAULT_MAX_TURNS
-from braid_ai import Models, RetryPolicy, SimpleStreamOptions
+from braid_ai import Models, RetryPolicy, SimpleStreamOptions, resolve_effort
 from braid_ai.cancel import CancelToken
-from braid_ai.types import Model, ModelThinkingLevel
+from braid_ai.types import EffortSelection, Model, ModelThinkingLevel
 from braid_ai.utils.clock import Clock
 from braid_coding_agent.checkpoint import CheckpointStore
 from braid_coding_agent.extensions import ExtensionRunner
@@ -142,7 +142,8 @@ class AssemblyOptions:
     config: AgentConfig
     models: Models
     model: Model
-    thinking: ModelThinkingLevel
+    #: 启动时的思考强度选择；``auto`` 由每个会话按自己的模型解析。
+    effort: EffortSelection
     clock: Clock
     retry_policy: RetryPolicy
     permission: PermissionSettings
@@ -169,6 +170,17 @@ class AssemblyOptions:
     secret_values: tuple[str, ...] = ()
     #: 定义扫描阶段被忽略或被跳过的内容，用来在启动提示与 ``/agents`` 里展示。
     definition_diagnostics: tuple[DefinitionDiagnostic, ...] = ()
+
+
+def _resolve_effort(
+    config: AgentConfig, model: Model, selection: EffortSelection
+) -> ModelThinkingLevel:
+    """``auto`` 先取配置里更低的优先级，最后才落到模型自己的默认档位。"""
+    if selection == "auto":
+        configured = config.configured_effort(f"{model.provider}/{model.id}")
+        if configured is not None:
+            return resolve_effort(model, configured)
+    return resolve_effort(model, selection)
 
 
 class SessionAssembler:
@@ -202,6 +214,7 @@ class SessionAssembler:
         *,
         compaction: bool = False,
         spec: SubagentSpec | None = None,
+        effort: EffortSelection | None = None,
         child_cwd: str | None = None,
         depth: int = 0,
         channels: Channels | None = None,
@@ -212,6 +225,7 @@ class SessionAssembler:
         :param compaction: 是否允许自动压缩。长驻入口（REPL、RPC、HTTP）传真，
             一次性单发不启用。
         :param spec: 子代理定义。给出时按定义装一个独立上下文的会话。
+        :param effort: 这次会话的思考强度选择；``None`` 表示使用进程启动值。
         :param child_cwd: 子会话的工作目录；``None`` 表示与主会话相同。
         :param depth: 子代理嵌套深度，到达上限的会话不再拿到 ``task`` 工具。
         :param channels: 批准与提问通道。服务端为每个会话绑一个，默认用进程级那个。
@@ -220,6 +234,7 @@ class SessionAssembler:
             子代理不能还按启动配置的宽松模式跑。
         """
         options = self.options
+        selected_effort = options.effort if effort is None else effort
         session_cwd = child_cwd if child_cwd is not None else options.cwd
         owner = self.subagents.new_owner(depth=depth)
         allowed = options.tools if spec is None else resolve_tools(spec, options.tools)
@@ -339,7 +354,7 @@ class SessionAssembler:
         agent = Agent(
             stream_fn=options.models.stream,
             model=child_model,
-            thinking_level=options.thinking,
+            thinking_level=_resolve_effort(options.config, child_model, selected_effort),
             clock=options.clock,
             convert_to_llm=convert_to_llm,
             # None 表示不设上限：Provider 用模型目录的 max_tokens 填请求体。
@@ -378,6 +393,7 @@ class SessionAssembler:
             # 扩展与 MCP 工具不继承：子代理的工具白名单是唯一的边界。
             extensions=options.extensions if spec is None else None,
             tool_outputs=store,
+            effort=selected_effort,
             retry_policy=options.retry_policy,
             config=options.config,
             credentials=options.credentials,
@@ -431,6 +447,7 @@ class SessionAssembler:
         return self.build(
             manager,
             spec=request.spec,
+            effort=request.effort,
             child_cwd=request.cwd,
             depth=request.depth,
             parent_mode=request.permission_mode,

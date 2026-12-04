@@ -13,7 +13,7 @@
 {
   "config_version": 1,
   "default_model": "deepseek/deepseek-flash",
-  "default_thinking": "off",
+  "effortLevel": "auto",
   "instructions": ["CONTRIBUTING.md", "docs/guidelines.md", "packages/*/AGENTS.md"],
   "permission": {
     "default": "ask",
@@ -176,7 +176,7 @@ Linux 的 ``bwrap``），"开箱就起不来"不该是默认体验。显式开�
 3. ``<cwd>/.braid/settings.json``（项目）
 4. ``--config PATH``（可重复，按给出顺序后者覆盖前者）
 5. 环境变量（``BRAID_MODEL``、``BRAID_THINKING``、``BRAID_RETRY_*``、``BRAID_COMPACTION_*``）
-6. 命令行参数（``--model``、``--thinking``、``--no-retry``、``--max-retries``、``--max-tokens``）
+6. 命令行参数（``--model``、``--effort``、``--no-retry``、``--max-retries``、``--max-tokens``）
 
 前四层在 :func:`load_config` 里完成合并，第 5 层同在这里应用，第 6 层由 CLI 在
 装配时压上去——参数只在``run_cli`` 里可见，把它塞进配置对象只会让"这一次的意图"
@@ -184,6 +184,9 @@ Linux 的 ``bwrap``），"开箱就起不来"不该是默认体验。显式开�
 
 环境变量优先于文件，是为了让"临时换一个模型跑一次"不必编辑配置；命令行优先于
 环境变量，因为一条命令里的显式参数比 shell 里遗留的导出更接近此刻的意图。
+
+``default_thinking`` 继续作为旧字段读取，``effortLevel`` 与模型条目的 ``effort``
+优先于它；``--thinking`` 是 ``--effort`` 的兼容别名。
 
 ## 未知字段一律报错
 
@@ -226,7 +229,14 @@ from braid_ai import (
 )
 from braid_ai.auth import AuthResolver, EnvAuthResolver
 from braid_ai.models import EXTENDED_THINKING_LEVELS
-from braid_ai.types import CACHE_ANCHORS, CacheAnchor, JsonValue, ModelInput, ModelThinkingLevel
+from braid_ai.types import (
+    CACHE_ANCHORS,
+    CacheAnchor,
+    EffortSelection,
+    JsonValue,
+    ModelInput,
+    ModelThinkingLevel,
+)
 from braid_ai.utils.clock import Clock
 from braid_coding_agent.checkpoint.settings import CheckpointSettings
 from braid_coding_agent.compaction.prepare import CompactionSettings
@@ -388,6 +398,10 @@ _MAX_TOKENS_FIELD_BY_NAME: Mapping[str, MaxTokensField] = {
 _THINKING_LEVEL_BY_NAME: Mapping[str, ModelThinkingLevel] = {
     level: level for level in EXTENDED_THINKING_LEVELS
 }
+_EFFORT_BY_NAME: Mapping[str, EffortSelection] = {
+    **{level: level for level in EXTENDED_THINKING_LEVELS},
+    "auto": "auto",
+}
 #: 用查表拿回字面量类型，省掉一次 cast。
 _PERMISSION_ACTION_BY_NAME: Mapping[str, PermissionAction] = {
     action: action for action in PERMISSION_ACTIONS
@@ -400,6 +414,7 @@ _TOP_LEVEL_KEYS = frozenset(
         "config_version",
         "default_model",
         "default_thinking",
+        "effortLevel",
         "instructions",
         "retry",
         "compaction",
@@ -440,6 +455,8 @@ _MODEL_KEYS = frozenset(
         "input",
         "reasoning",
         "thinking_levels",
+        "effort",
+        "default_effort",
         *(f"cost_{part}" for part in _COST_PARTS),
     }
 )
@@ -584,8 +601,17 @@ class AgentConfig:
     providers: tuple[ProviderEntry, ...]
     default_model: str | None = None
     default_thinking: ModelThinkingLevel | None = None
+    #: 配置文件里 ``effortLevel`` 或旧字段 ``default_thinking`` 给出的全局选择。
+    effort: EffortSelection | None = None
+    #: 环境变量 ``BRAID_THINKING`` 给出的选择。``auto`` 表示继续读取文件与模型默认档位。
+    env_effort: EffortSelection | None = None
+    #: 每个 ``provider/id`` 在配置里写的 effort。``auto`` 表示不覆盖全局选择。
+    model_efforts: Mapping[str, EffortSelection] = field(default_factory=dict[str, EffortSelection])
     default_model_source: str = BUILTIN_SOURCE
     default_thinking_source: str = BUILTIN_SOURCE
+    effort_source: str = BUILTIN_SOURCE
+    #: 模型条目里 ``effort`` 来自哪份文件，用于解释选择来源。
+    model_effort_sources: Mapping[str, str] = field(default_factory=dict[str, str])
     retry: RetrySettings = field(default_factory=RetrySettings)
     compaction: CompactionSettings = field(default_factory=CompactionSettings)
     statusline: StatuslineSettings = field(default_factory=StatuslineSettings)
@@ -645,6 +671,25 @@ class AgentConfig:
         """这个模型是端点刷新带进来的，还是目录里写着的。"""
         return f"{provider_id}/{model_id}" in self.discovered
 
+    def model_effort_source(self, spec: str) -> str | None:
+        """这个模型的 ``effort`` 来自哪份配置；没写时返回 ``None``。"""
+        return self.model_effort_sources.get(spec)
+
+    def configured_effort(self, spec: str) -> EffortSelection | None:
+        """``auto`` 在配置层里继续向下取值。
+
+        ``BRAID_THINKING`` 是环境变量层，压过文件里的模型条目与顶层
+        ``effortLevel``；模型条目再压过顶层 ``effortLevel``。
+        """
+        if self.env_effort is not None and self.env_effort != "auto":
+            return self.env_effort
+        model_effort = self.model_efforts.get(spec)
+        if model_effort is not None and model_effort != "auto":
+            return model_effort
+        if self.effort is not None and self.effort != "auto":
+            return self.effort
+        return None
+
 
 # ------------------------------------------------------------- 合并草稿
 
@@ -665,6 +710,11 @@ class _ModelDraft:
     input: list[ModelInput] | None = None
     reasoning: bool | None = None
     thinking_levels: list[ModelThinkingLevel] | None = None
+    #: 内置模型自己的默认档位；配置文件不写 ``effort`` 时保留它。
+    default_effort: ModelThinkingLevel | None = None
+    #: 配置里的选择。具体档位在装配时优先，``auto`` 表示继续使用更低的优先级。
+    effort: EffortSelection | None = None
+    effort_source: str | None = None
     cost: dict[str, float] = field(default_factory=dict[str, float])
 
 
@@ -691,8 +741,11 @@ class _ProviderDraft:
 class _Defaults:
     model: str | None = None
     thinking: ModelThinkingLevel | None = None
+    effort: EffortSelection | None = None
+    env_effort: EffortSelection | None = None
     model_source: str = BUILTIN_SOURCE
     thinking_source: str = BUILTIN_SOURCE
+    effort_source: str = BUILTIN_SOURCE
 
 
 @dataclass(slots=True)
@@ -923,6 +976,7 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
             input=["text", "image"],
             reasoning=True,
             thinking_levels=thinking,
+            default_effort="high",
             cost={"input": 0.15, "output": 0.6, "cache_read": 0.003},
         ),
         ("deepseek", "deepseek-v4-pro"): _ModelDraft(
@@ -935,6 +989,7 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
             input=["text"],
             reasoning=True,
             thinking_levels=thinking,
+            default_effort="high",
             cost={"input": 0.66, "output": 1.98, "cache_read": 0.022},
         ),
         ("openai", "gpt-6.1-sol"): _ModelDraft(
@@ -947,6 +1002,7 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
             input=["text", "image"],
             reasoning=True,
             thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
+            default_effort="high",
             cost={"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
         ),
         ("openai", "gpt-6.1-terra"): _ModelDraft(
@@ -959,6 +1015,7 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
             input=["text", "image"],
             reasoning=True,
             thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
+            default_effort="high",
             cost={"input": 1.0, "output": 5.0, "cache_read": 0.05, "cache_write": 1.25},
         ),
         ("openai", "gpt-6-astra"): _ModelDraft(
@@ -971,6 +1028,7 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
             input=["text", "image"],
             reasoning=True,
             thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
+            default_effort="high",
             cost={"input": 10.0, "output": 50.0, "cache_read": 1.0, "cache_write": 12.5},
         ),
         ("openai", "gpt-6-sol"): _ModelDraft(
@@ -983,6 +1041,7 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
             input=["text", "image"],
             reasoning=True,
             thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
+            default_effort="high",
             cost={"input": 2.0, "output": 10.0, "cache_read": 0.2, "cache_write": 2.5},
         ),
         ("openai", "gpt-6-luna"): _ModelDraft(
@@ -995,9 +1054,39 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
             input=["text", "image"],
             reasoning=True,
             thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
+            default_effort="high",
             cost={"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
         ),
     }
+
+
+_MODEL_ID_ALIASES: Mapping[str, str] = MappingProxyType(
+    {
+        "deepseek-v4-flash": "deepseek-flash",
+        "deepseek-v4.1-flash": "deepseek-flash",
+        "deepseek-v4-1-flash": "deepseek-flash",
+    }
+)
+
+
+def known_thinking_profile(
+    model_id: str,
+) -> tuple[tuple[ModelThinkingLevel, ...], ModelThinkingLevel] | None:
+    """按模型 ID 返回内置目录里已知的思考档位与默认档位。
+
+    端点和配置文件都可以不写 ``thinking_levels``。模型 ID 能对上内置目录时，
+    这里提供同一组能力，避免自定义端点因为少写一个能力字段就只剩 ``off``。
+    显式声明仍然优先，调用方只在没有声明能力时使用这个结果。
+    """
+    normalized = model_id.strip().lower()
+    canonical = _MODEL_ID_ALIASES.get(normalized, normalized)
+    for (_, builtin_id), draft in _builtin_models().items():
+        if builtin_id != canonical:
+            continue
+        if not draft.reasoning or draft.thinking_levels is None or draft.default_effort is None:
+            return None
+        return tuple(draft.thinking_levels), draft.default_effort
+    return None
 
 
 def _read_document(path: Path, *, required: bool) -> dict[str, JsonValue] | None:
@@ -1039,6 +1128,17 @@ _FLAT_PROVIDER_KEYS = frozenset(
         "cache_breakpoints",
     }
 )
+_FLAT_MODEL_KEYS = frozenset(
+    {
+        "context_window",
+        "max_tokens",
+        "input",
+        "reasoning",
+        "thinking_levels",
+        "effort",
+        "default_effort",
+    }
+)
 
 
 def _normalize_settings(document: dict[str, JsonValue], *, where: str) -> dict[str, JsonValue]:
@@ -1072,13 +1172,11 @@ def _normalize_settings(document: dict[str, JsonValue], *, where: str) -> dict[s
         model_id = normalized.pop("model", None)
         if not isinstance(model_id, str) or not model_id.strip():
             raise ConfigError(f"{where}: model 必须是模型 id")
-        context_window = normalized.pop("context_window", DEFAULT_CUSTOM_CONTEXT_WINDOW)
-        max_tokens = normalized.pop("max_tokens", DEFAULT_CUSTOM_MAX_TOKENS)
-        model: dict[str, JsonValue] = {}
-        if context_window is not None:
-            model["context_window"] = context_window
-        if max_tokens is not None:
-            model["max_tokens"] = max_tokens
+        model: dict[str, JsonValue] = {
+            key: normalized.pop(key) for key in _FLAT_MODEL_KEYS if key in normalized
+        }
+        model.setdefault("context_window", DEFAULT_CUSTOM_CONTEXT_WINDOW)
+        model.setdefault("max_tokens", DEFAULT_CUSTOM_MAX_TOKENS)
         normalized["providers"] = {"custom": provider}
         models[f"custom/{model_id.strip()}"] = model
 
@@ -1199,11 +1297,20 @@ def _merge_document(
     if "default_model" in document:
         defaults.model = _non_empty_text(document["default_model"], where=f"{where}: default_model")
         defaults.model_source = where
+    legacy_thinking: ModelThinkingLevel | None = None
     if "default_thinking" in document:
-        defaults.thinking = _as_thinking_level(
+        legacy_thinking = _as_thinking_level(
             document["default_thinking"], where=f"{where}: default_thinking"
         )
+        defaults.thinking = legacy_thinking
         defaults.thinking_source = where
+    if "effortLevel" in document:
+        defaults.effort = _as_effort(document["effortLevel"], where=f"{where}: effortLevel")
+        defaults.effort_source = where
+    elif legacy_thinking is not None:
+        # 旧字段继续可用；同一份文件里 effortLevel 存在时它优先。
+        defaults.effort = legacy_thinking
+        defaults.effort_source = where
 
     if "instructions" in document:
         raw_instructions = document["instructions"]
@@ -1973,6 +2080,13 @@ def _merge_model(
         draft.thinking_levels = _as_thinking_levels(
             raw["thinking_levels"], where=f"{spot}.thinking_levels"
         )
+    if "effort" in raw:
+        draft.effort = _as_effort(raw["effort"], where=f"{spot}.effort")
+        draft.effort_source = where
+    if "default_effort" in raw:
+        draft.default_effort = _as_thinking_level(
+            raw["default_effort"], where=f"{spot}.default_effort"
+        )
     for part in _COST_PARTS:
         field_name = f"cost_{part}"
         if field_name in raw:
@@ -2040,8 +2154,12 @@ def _apply_env(
 
     raw_thinking = _env_text(env, ENV_THINKING)
     if raw_thinking is not None:
-        defaults.thinking = _as_thinking_level(raw_thinking, where=f"环境变量 {ENV_THINKING}")
-        defaults.thinking_source = f"环境变量 {ENV_THINKING}"
+        selection = _as_effort(raw_thinking, where=f"环境变量 {ENV_THINKING}")
+        defaults.env_effort = selection
+        if selection != "auto":
+            # ``default_thinking`` 只能存具体档位；``auto`` 继续读取文件里的值。
+            defaults.thinking = selection
+            defaults.thinking_source = f"环境变量 {ENV_THINKING}"
         applied.append(ENV_THINKING)
 
     raw_retry_enabled = _env_text(env, ENV_RETRY_ENABLED)
@@ -2360,6 +2478,14 @@ def _as_thinking_level(value: JsonValue, *, where: str) -> ModelThinkingLevel:
     return level
 
 
+def _as_effort(value: JsonValue, *, where: str) -> EffortSelection:
+    selection = _EFFORT_BY_NAME.get(value) if isinstance(value, str) else None
+    if selection is None:
+        available = ("auto", *EXTENDED_THINKING_LEVELS)
+        raise ConfigError(f"{where}: 只支持 {'、'.join(available)}，收到 {value!r}")
+    return selection
+
+
 def _as_thinking_levels(value: JsonValue, *, where: str) -> list[ModelThinkingLevel]:
     """一组思考档位。顺序按写进来的顺序保存——``/models`` 直接展示它。"""
     if not isinstance(value, list) or not value:
@@ -2561,12 +2687,30 @@ def _build_config(
             )
         )
 
+    efforts: dict[str, EffortSelection] = {
+        f"{draft.provider_id}/{draft.id}": draft.effort
+        for draft in models.values()
+        if draft.effort is not None
+    }
+    model_efforts = MappingProxyType(efforts)
+    model_effort_sources = MappingProxyType(
+        {
+            f"{draft.provider_id}/{draft.id}": draft.effort_source
+            for draft in models.values()
+            if draft.effort is not None and draft.effort_source is not None
+        }
+    )
     config = AgentConfig(
         providers=tuple(entries),
         default_model=defaults.model,
         default_thinking=defaults.thinking,
+        effort=defaults.effort,
+        env_effort=defaults.env_effort,
+        model_efforts=model_efforts,
         default_model_source=defaults.model_source,
         default_thinking_source=defaults.thinking_source,
+        effort_source=defaults.effort_source,
+        model_effort_sources=model_effort_sources,
         retry=retry,
         compaction=compaction,
         statusline=statusline,
@@ -2640,12 +2784,39 @@ def _build_model(provider_id: str, draft: _ModelDraft, api: ModelApi = MODEL_API
         raise ConfigError(f"{where}.context_window: 必填（这个模型能读多少 token）")
     if draft.max_tokens is None:
         raise ConfigError(f"{where}.max_tokens: 必填（这个模型一次最多写多少 token）")
-    reasoning = draft.reasoning if draft.reasoning is not None else False
-    levels: tuple[ModelThinkingLevel, ...] = (
-        tuple(draft.thinking_levels) if draft.thinking_levels is not None else ()
-    )
-    if levels and not reasoning:
-        raise ConfigError(f"{where}.thinking_levels: reasoning=false 的模型没有思考档位")
+    profile = known_thinking_profile(draft.id)
+    if draft.reasoning is False:
+        if draft.thinking_levels is not None:
+            raise ConfigError(f"{where}.thinking_levels: reasoning=false 的模型没有思考档位")
+        if draft.default_effort is not None:
+            raise ConfigError(f"{where}.default_effort: reasoning=false 的模型没有默认思考档位")
+        reasoning = False
+        levels: tuple[ModelThinkingLevel, ...] = ()
+    else:
+        reasoning = (
+            draft.reasoning is True
+            or draft.thinking_levels is not None
+            or draft.default_effort is not None
+            or profile is not None
+        )
+        if draft.thinking_levels is not None:
+            levels = tuple(draft.thinking_levels)
+        elif profile is not None:
+            levels = profile[0]
+        else:
+            levels = ()
+    default_effort = draft.default_effort
+    if default_effort is None and profile is not None and profile[1] in levels:
+        default_effort = profile[1]
+    if default_effort is not None and levels and default_effort not in levels:
+        raise ConfigError(f"{where}.default_effort: 档位 {default_effort} 不在 thinking_levels 里")
+    if (
+        draft.effort is not None
+        and draft.effort != "auto"
+        and draft.effort != "off"
+        and not reasoning
+    ):
+        raise ConfigError(f"{where}.effort: reasoning=false 的模型只能使用 auto 或 off")
     return Model(
         id=draft.id,
         name=draft.name if draft.name is not None else draft.id,
@@ -2663,6 +2834,7 @@ def _build_model(provider_id: str, draft: _ModelDraft, api: ModelApi = MODEL_API
         context_window=draft.context_window,
         max_tokens=draft.max_tokens,
         thinking_levels=levels,
+        default_effort=default_effort,
     )
 
 
@@ -2767,6 +2939,7 @@ __all__ = [
     "RetrySettings",
     "create_models",
     "is_local_endpoint",
+    "known_thinking_profile",
     "load_config",
     "merge_mcp_permissions",
     "replace_compaction",

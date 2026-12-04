@@ -12,6 +12,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+from braid_ai.types import UserMessage
+from braid_coding_agent.session import SessionManager
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -84,6 +87,35 @@ def run_state(
             env=env,
         )
     )
+
+
+def run_states(
+    project: Path,
+    home: Path,
+    requests: list[dict[str, object]],
+    *args: str,
+) -> list[dict[str, object]]:
+    """按顺序执行多条 RPC 请求，返回每条 ``response`` 的 data。"""
+    result = run_cli(
+        "--mode",
+        "rpc",
+        "--no-context-files",
+        "--model",
+        "deepseek/deepseek-flash",
+        *args,
+        home=home,
+        project=project,
+        stdin="".join(json.dumps(request, ensure_ascii=False) + "\n" for request in requests),
+    )
+    assert result.returncode == 0, result.stderr
+    records = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    states: list[dict[str, object]] = []
+    for record in records:
+        if record["type"] != "response":
+            continue
+        assert record["success"] is True, record
+        states.append(record["data"])
+    return states
 
 
 def test_extra_config_file_overrides_the_project_file(tmp_path: Path) -> None:
@@ -245,3 +277,261 @@ def test_env_var_can_disable_compaction(tmp_path: Path) -> None:
     state = run_state(project, tmp_path / "home", env={"BRAID_COMPACTION_ENABLED": "false"})
 
     assert state["autoCompactionEnabled"] is False
+
+
+def test_effort_level_from_settings_reaches_the_session(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    write(project / ".braid" / "settings.json", {"effortLevel": "low"})
+
+    state = run_state(project, tmp_path / "home")
+
+    assert state["thinkingLevel"] == "low"
+
+
+def test_model_effort_entry_wins_over_effort_level(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    write(
+        project / ".braid" / "settings.json",
+        {
+            "effortLevel": "high",
+            "models": {"deepseek/deepseek-flash": {"effort": "low"}},
+        },
+    )
+
+    state = run_state(project, tmp_path / "home")
+
+    assert state["thinkingLevel"] == "low"
+
+
+def test_model_effort_auto_does_not_hide_effort_level(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    write(
+        project / ".braid" / "settings.json",
+        {
+            "effortLevel": "low",
+            "models": {"deepseek/deepseek-flash": {"effort": "auto"}},
+        },
+    )
+
+    state = run_state(project, tmp_path / "home")
+
+    assert state["thinkingLevel"] == "low"
+
+
+def test_cli_effort_overrides_settings(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    write(project / ".braid" / "settings.json", {"effortLevel": "low"})
+
+    state = run_state(project, tmp_path / "home", "--effort", "max")
+
+    assert state["thinkingLevel"] == "max"
+
+
+def test_cli_effort_auto_falls_through_to_settings(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    write(project / ".braid" / "settings.json", {"effortLevel": "low"})
+
+    state = run_state(project, tmp_path / "home", "--effort", "auto")
+
+    assert state["thinkingLevel"] == "low"
+
+
+def test_cli_effort_auto_prefers_the_model_entry_over_effort_level(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    write(
+        project / ".braid" / "settings.json",
+        {
+            "effortLevel": "high",
+            "models": {"deepseek/deepseek-flash": {"effort": "low"}},
+        },
+    )
+
+    state = run_state(project, tmp_path / "home", "--effort", "auto")
+
+    assert state["thinkingLevel"] == "low"
+
+
+def test_model_switch_re_resolves_the_configured_effort(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    write(
+        project / ".braid" / "settings.json",
+        {
+            "effortLevel": "high",
+            "models": {"deepseek/deepseek-v4-pro": {"effort": "low"}},
+        },
+    )
+
+    states = run_states(
+        project,
+        tmp_path / "home",
+        [
+            {"id": "1", "type": "get_state"},
+            {"id": "2", "type": "set_model", "provider": "deepseek", "modelId": "deepseek-v4-pro"},
+            {"id": "3", "type": "get_state"},
+        ],
+    )
+
+    assert states[0]["thinkingLevel"] == "high"
+    assert states[2]["thinkingLevel"] == "low"
+
+
+def test_env_thinking_overrides_the_model_effort(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    write(
+        project / ".braid" / "settings.json",
+        {
+            "effortLevel": "low",
+            "models": {"deepseek/deepseek-flash": {"effort": "low"}},
+        },
+    )
+
+    state = run_state(
+        project,
+        tmp_path / "home",
+        env={"BRAID_THINKING": "high"},
+    )
+
+    assert state["thinkingLevel"] == "high"
+
+
+def test_env_thinking_auto_falls_through_to_the_model_effort(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    write(
+        project / ".braid" / "settings.json",
+        {
+            "effortLevel": "high",
+            "models": {"deepseek/deepseek-flash": {"effort": "low"}},
+        },
+    )
+
+    state = run_state(
+        project,
+        tmp_path / "home",
+        env={"BRAID_THINKING": "auto"},
+    )
+
+    assert state["thinkingLevel"] == "low"
+
+
+def test_env_thinking_auto_falls_through_to_the_effort_level(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    write(project / ".braid" / "settings.json", {"effortLevel": "low"})
+
+    state = run_state(
+        project,
+        tmp_path / "home",
+        env={"BRAID_THINKING": "auto"},
+    )
+
+    assert state["thinkingLevel"] == "low"
+
+
+def test_default_auto_uses_the_model_default_effort(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+
+    state = run_state(project, tmp_path / "home")
+
+    # deepseek-flash 的内置默认档位是 high；没有任何配置时 auto 取它。
+    assert state["thinkingLevel"] == "high"
+
+
+def test_flat_model_id_profile_reaches_the_session(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    write(
+        project / ".braid" / "settings.json",
+        {
+            "base_url": "http://127.0.0.1:9/v1",
+            "env_key": "LOCAL_API_KEY",
+            "model": "deepseek-v4-flash",
+            "context_window": 256000,
+            "max_tokens": 131072,
+        },
+    )
+
+    state = run_state(
+        project,
+        tmp_path / "home",
+        "--model",
+        "custom/deepseek-v4-flash",
+        explicit_model=False,
+    )
+
+    model = state["model"]
+    assert isinstance(model, dict)
+    assert model["provider"] == "custom"
+    assert model["id"] == "deepseek-v4-flash"
+    assert state["thinkingLevel"] == "high"
+
+
+def test_thinking_is_a_compatibility_alias_for_effort(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+
+    state = run_state(project, tmp_path / "home", "--thinking", "low")
+
+    assert state["thinkingLevel"] == "low"
+
+
+def test_resumed_session_effort_wins_over_the_startup_value(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    manager = SessionManager.create(str(project), str(tmp_path / "sessions"))
+    manager.append_message(UserMessage(timestamp=1_700_000_000_000, content="早先的一问"))
+    manager.append_thinking_level_change("max")
+    session_file = manager.get_session_file()
+    assert session_file is not None
+    manager.release_lock()
+
+    state = run_state(
+        project,
+        tmp_path / "home",
+        "--session",
+        session_file,
+        "--effort",
+        "low",
+    )
+
+    assert state["thinkingLevel"] == "max"
+
+
+def test_resumed_auto_effort_uses_the_startup_value(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    write(project / ".braid" / "settings.json", {"effortLevel": "low"})
+    manager = SessionManager.create(str(project), str(tmp_path / "sessions"))
+    manager.append_message(UserMessage(timestamp=1_700_000_000_000, content="早先的一问"))
+    manager.append_thinking_level_change("auto")
+    session_file = manager.get_session_file()
+    assert session_file is not None
+    manager.release_lock()
+
+    state = run_state(
+        project,
+        tmp_path / "home",
+        "--session",
+        session_file,
+        "--effort",
+        "high",
+    )
+
+    assert state["thinkingLevel"] == "high"
+
+
+def test_resumed_auto_effort_resolves_the_settings(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    write(project / ".braid" / "settings.json", {"effortLevel": "low"})
+    manager = SessionManager.create(str(project), str(tmp_path / "sessions"))
+    manager.append_message(UserMessage(timestamp=1_700_000_000_000, content="早先的一问"))
+    manager.append_thinking_level_change("auto")
+    session_file = manager.get_session_file()
+    assert session_file is not None
+    manager.release_lock()
+
+    state = run_state(
+        project,
+        tmp_path / "home",
+        "--session",
+        session_file,
+    )
+
+    assert state["thinkingLevel"] == "low"

@@ -20,7 +20,7 @@ from collections.abc import Callable, Hashable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from prompt_toolkit.application import Application, get_app
 from prompt_toolkit.buffer import Buffer
@@ -44,6 +44,8 @@ from prompt_toolkit.output import Output as PtOutput
 from prompt_toolkit.widgets import Frame
 
 from braid_ai.cancel import CancelToken
+from braid_ai.models import EXTENDED_THINKING_LEVELS, get_supported_thinking_levels
+from braid_ai.types import EffortSelection
 from braid_ai.utils.clock import Clock, SystemClock
 from braid_coding_agent import __version__
 from braid_coding_agent.checkpoint.git import GitError
@@ -61,7 +63,7 @@ from braid_coding_agent.questions import (
 )
 from braid_coding_agent.render.batch import RenderBatcher
 from braid_coding_agent.render.theme import LIGHT_THEME, Theme
-from braid_coding_agent.session.agent_session import AgentSession
+from braid_coding_agent.session.agent_session import AgentSession, ThinkingLevelChangedEvent
 from braid_coding_agent.session.context_breakdown import ContextBreakdown
 from braid_coding_agent.session.discovery import SessionSummary, list_sessions
 from braid_coding_agent.session.lock import SessionLockedError
@@ -153,6 +155,8 @@ _HELP_MARKDOWN = r"""\
 | `/help` | 列出命令与按键 |
 | `/models` | 打开模型选择框（↑↓ 选择，Enter 确认） |
 | `/model <provider/id>` | 直接切换模型 |
+| `/effort` | 选择当前模型的思考强度（含 auto） |
+| `/effort <auto\|档位>` | 直接设置思考强度 |
 | `/resume [序号]` | 选择要恢复的会话；切换后显示那份会话的记录 |
 | `/sessions` | `/resume` 的别名 |
 | `/rewind` | 从历史提问里选一轮回退过去（可连同文件） |
@@ -361,6 +365,8 @@ class Tui:
         self._exit_code = 0
         self._overlay: str | None = None
         self._selected_model_index = 0
+        #: ``/effort`` 自己输出反馈时，抑制事件通道重复打印同一条切换提示。
+        self._suppress_thinking_notice = False
         self._completion: tuple[CompletionItem, ...] = ()
         self._completion_selected = 0
         #: 记录区的滚动位置；``None`` 表示跟随末尾。``before_render`` 每帧把它
@@ -613,6 +619,7 @@ class Tui:
             completion_selected=self._completion_selected,
             completion_capacity=max(1, self._options.activity_height - 1),
             model_options=tuple(self._model_options()),
+            effort_options=tuple(self._effort_options()),
             session_options=tuple(self._session_options()),
             rewind_options=tuple(self._rewind_options()),
             rewind_capacity=_REWIND_LIST_LIMIT,
@@ -620,8 +627,9 @@ class Tui:
             selection_current=(
                 f"{self._session.model.provider}/{self._session.model.id}"
                 if self._overlay == "models"
-                else ""
+                else (self._session.thinking_level if self._overlay == "effort" else "")
             ),
+            selection_detail=(self._effort_detail() if self._overlay == "effort" else ""),
             prompt=self._prompt_view(),
             mcp=self._mcp_view(),
             banner=self._banner,
@@ -972,14 +980,51 @@ class Tui:
     # ------------------------------------------------------------ 选择浮层
 
     def _overlay_selecting(self) -> bool:
-        return self._overlay in ("models", "sessions", "rewind", "mcp")
+        return self._overlay in ("models", "effort", "sessions", "rewind", "mcp")
 
     def _overlay_options(self) -> tuple[str, ...]:
+        if self._overlay == "effort":
+            return tuple(self._effort_options())
         if self._overlay == "sessions":
             return tuple(self._session_options())
         if self._overlay == "rewind":
             return tuple(self._rewind_options())
         return tuple(self._model_options())
+
+    def _effort_options(self) -> tuple[str, ...]:
+        """``auto`` 加当前模型声明支持的档位。"""
+        return ("auto", *get_supported_thinking_levels(self._session.model))
+
+    def _effort_detail(self) -> str:
+        """选择框顶部同时说明保存的选择与当前实际发送值。"""
+        effort = self._session.effort
+        effective = self._session.thinking_level
+        if effort == effective:
+            return f"实际生效 {effective}"
+        return f"当前选择 {effort} · 实际生效 {effective}"
+
+    def _effort_feedback(self) -> str:
+        """选择后的固定反馈；``auto`` 需要把解析结果一起说出来。"""
+        effort = self._session.effort
+        effective = self._session.thinking_level
+        if effort == "auto":
+            return f"思考强度：auto（当前 {effective}）"
+        if effort == effective:
+            return f"思考强度：{effort}"
+        return f"思考强度：{effort}（当前 {effective}）"
+
+    async def _set_effort(self, selection: EffortSelection) -> None:
+        """设置思考强度并输出一次反馈，事件通道不再重复提示。"""
+        self._suppress_thinking_notice = True
+        try:
+            await self._session.set_effort(selection)
+        except Exception as exc:
+            self._model.on_notice(f"思考强度切换失败：{exc}", role="err")
+            self._invalidate()
+            return
+        finally:
+            self._suppress_thinking_notice = False
+        self._model.on_notice(self._effort_feedback())
 
     def _overlay_move(self, delta: int) -> None:
         """在选择框内循环移动高亮项。"""
@@ -1009,6 +1054,9 @@ class Tui:
         if self._overlay == "models" and options:
             index = min(self._selected_model_index, len(options) - 1)
             await self._switch_model(options[index])
+        elif self._overlay == "effort" and options:
+            index = min(self._selected_model_index, len(options) - 1)
+            await self._set_effort(cast(EffortSelection, options[index]))
         elif self._overlay == "sessions" and self._session_choices:
             index = min(self._selected_model_index, len(self._session_choices) - 1)
             self._overlay = None
@@ -1030,7 +1078,7 @@ class Tui:
 
     def _overlay_confirm_sync(self) -> None:
         """Tab：与 Enter 同义的确认。"""
-        if self._overlay in ("models", "sessions", "rewind", "mcp"):
+        if self._overlay in ("models", "effort", "sessions", "rewind", "mcp"):
             self.application.create_background_task(self._overlay_confirm())
         else:
             self._overlay = None
@@ -1427,6 +1475,8 @@ class Tui:
     # ------------------------------------------------------------ 事件
 
     def _on_event(self, event: Any) -> None:
+        if self._suppress_thinking_notice and isinstance(event, ThinkingLevelChangedEvent):
+            return
         self._model.handle_event(event)
         now = time.monotonic()
         if now - self._status_at >= 0.25:
@@ -1472,6 +1522,20 @@ class Tui:
             else:
                 self._overlay = "models"
                 self._selected_model_index = 0
+        elif name == "effort":
+            if command.args:
+                if command.args != "auto" and command.args not in EXTENDED_THINKING_LEVELS:
+                    self._model.on_notice(
+                        f"不支持的推理强度：{command.args}"
+                        f"（可用：auto / {' / '.join(EXTENDED_THINKING_LEVELS)}）"
+                    )
+                else:
+                    await self._set_effort(command.args)
+            else:
+                self._overlay = "effort"
+                options = self._effort_options()
+                effective = self._session.thinking_level
+                self._selected_model_index = options.index(effective) if effective in options else 0
         elif name in ("sessions", "resume"):
             await self._handle_resume(command.args)
         elif name == "diff":

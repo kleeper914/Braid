@@ -48,7 +48,7 @@ import httpx
 from braid_ai import Model, ModelCost
 from braid_ai.models import EXTENDED_THINKING_LEVELS
 from braid_ai.types import JsonValue, ModelInput, ModelThinkingLevel
-from braid_coding_agent.config import MODEL_API, AgentConfig, ProviderEntry
+from braid_coding_agent.config import MODEL_API, AgentConfig, ProviderEntry, known_thinking_profile
 from braid_coding_agent.credentials import Credentials
 
 #: 缓存文件（相对 agent dir）。
@@ -162,18 +162,32 @@ def _read_cached_model(provider_id: str, raw: JsonValue) -> Model | None:
     if model_id is None or context_window is None or max_tokens is None:
         return None
     levels = _levels(raw.get("thinking_levels"))
+    reasoning = raw.get("reasoning") is True
+    profile = None
+    if not levels and raw.get("reasoning") is not False:
+        profile = known_thinking_profile(model_id)
+        if profile is not None:
+            levels = profile[0]
+            reasoning = True
+    raw_default = raw.get("default_effort")
+    default_effort = (
+        _THINKING_LEVEL_BY_NAME.get(raw_default) if isinstance(raw_default, str) else None
+    )
+    if default_effort is None and profile is not None:
+        default_effort = profile[1]
     return Model(
         id=model_id,
         name=_text(raw.get("name")) or model_id,
         api=MODEL_API,
         provider=provider_id,
         base_url="",
-        reasoning=raw.get("reasoning") is True,
+        reasoning=reasoning,
         input=_modalities(raw.get("input")) or ["text"],
         cost=ModelCost(),
         context_window=context_window,
         max_tokens=max_tokens,
         thinking_levels=levels,
+        default_effort=default_effort if default_effort in levels else None,
     )
 
 
@@ -190,6 +204,7 @@ def _write_cache(path: Path, models: Mapping[str, Sequence[Model]], *, fetched_a
                     "input": list(model.input),
                     "reasoning": model.reasoning,
                     "thinking_levels": list(model.thinking_levels),
+                    "default_effort": model.default_effort,
                 }
                 for model in entries
             ]
@@ -325,19 +340,26 @@ def _build_model(
     max_tokens: int,
 ) -> Model:
     levels = _levels_from_effort(raw.get("effort"))
+    profile = None if levels or raw.get("reasoning") is False else known_thinking_profile(model_id)
+    if profile is not None:
+        levels = profile[0]
     return Model(
         id=model_id,
         name=_text(raw.get("name")) or model_id,
         api=MODEL_API,
         provider=entry.id,
         base_url="",
-        # 端点声明了档位就说明它会思考；没有声明时按"不思考"处理，宁可少发一个参数。
-        reasoning=bool(levels),
+        # 端点声明了档位就说明它会思考；没有声明时先查已知模型 ID，
+        # 仍然查不到才按"不思考"处理，宁可少发一个参数。
+        reasoning=bool(levels) or raw.get("reasoning") is True,
         input=_modalities(raw.get("input_modalities")) or ["text"],
         cost=ModelCost(),
         context_window=context_window,
         max_tokens=max_tokens,
         thinking_levels=levels,
+        default_effort=(
+            profile[1] if profile is not None else _effort_default(raw.get("effort"), levels)
+        ),
     )
 
 
@@ -400,7 +422,22 @@ def _levels_from_effort(value: JsonValue) -> tuple[ModelThinkingLevel, ...]:
     supported = _levels(value.get("supported_levels"))
     if not supported:
         return ()
+    if "off" in supported:
+        return supported
     return ("off", *supported)
+
+
+def _effort_default(
+    value: JsonValue, levels: Sequence[ModelThinkingLevel]
+) -> ModelThinkingLevel | None:
+    """``effort.default`` → 模型默认档位；不在支持列表里就不采纳。"""
+    if not isinstance(value, dict):
+        return None
+    raw = value.get("default")
+    level = _THINKING_LEVEL_BY_NAME.get(raw) if isinstance(raw, str) else None
+    if level is None or level not in levels:
+        return None
+    return level
 
 
 __all__ = [

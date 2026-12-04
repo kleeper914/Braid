@@ -106,7 +106,7 @@ SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("quit", "/quit", "退出 REPL"),
     CommandSpec("branch", "/branch [序号]", "从当前会话的某条消息开新会话", True),
     CommandSpec("export", "/export [路径]", "导出当前对话为 Markdown", True),
-    CommandSpec("effort", "/effort [级别]", "查看或设置推理强度", True),
+    CommandSpec("effort", "/effort [auto|级别]", "选择或直接设置思考强度", True),
     CommandSpec("undo", "/undo", "恢复最近一次用户回合之前的文件状态"),
     CommandSpec("redo", "/redo", "重新应用被撤销的那一回合的改动"),
     CommandSpec(

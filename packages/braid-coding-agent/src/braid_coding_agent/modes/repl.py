@@ -84,6 +84,7 @@ from braid_ai.cancel import CancelToken
 from braid_ai.models import EXTENDED_THINKING_LEVELS, Models, get_supported_thinking_levels
 from braid_ai.types import (
     AssistantMessage,
+    EffortSelection,
     JsonValue,
     Model,
     ToolResultMessage,
@@ -1594,29 +1595,71 @@ class Repl:
             self._renderer.write_line(line)
 
     async def _cmd_effort(self, args: str) -> None:
-        """查看或设置思考级别；钳制由 AgentSession 按模型声明的档位完成。"""
+        """查看或设置思考强度；钳制由 AgentSession 按模型声明的档位完成。"""
         model = self._session.model
         supported = get_supported_thinking_levels(model)
         if not args:
             self._renderer.section(
-                f"推理强度：{self._session.thinking_level} · "
+                f"选择思考强度 · 当前选择：{self._session.effort} · "
+                f"当前推理强度：{self._session.thinking_level} · "
                 f"模型 {_model_label(model)} 支持：{' / '.join(supported)}"
             )
+            options: tuple[EffortSelection, ...] = ("auto", *supported)
+            for index, option in enumerate(options, start=1):
+                markers: list[str] = []
+                if option == self._session.effort:
+                    markers.append("当前选择")
+                if option == self._session.thinking_level:
+                    markers.append("当前生效")
+                suffix = f"（{'，'.join(markers)}）" if markers else ""
+                self._renderer.write_line(f"  {index}. {option}{suffix}")
             self._renderer.notice(
-                f"用 /effort <级别> 切换（可选：{' / '.join(EXTENDED_THINKING_LEVELS)}）"
+                f"输入序号或档位名选择；回车选择当前生效档位 {self._session.thinking_level}"
             )
+            raw = await self._input.read_line("")
+            if raw is None:
+                self._renderer.notice("已取消，思考强度保持不变")
+                return
+            answer = raw.strip()
+            if not answer:
+                await self._session.set_effort(self._session.thinking_level)
+                self._renderer.notice(self._effort_line())
+                return
+            if answer.isdigit():
+                index = int(answer)
+                if not 1 <= index <= len(options):
+                    self._renderer.error(f"序号要在 1 到 {len(options)} 之间，收到：{index}")
+                    return
+                selection = options[index - 1]
+            elif answer in options:
+                selection = answer
+            else:
+                self._renderer.error(f"不支持的推理强度：{answer}（可用：{' / '.join(options)}）")
+                return
+            await self._session.set_effort(selection)
+            self._renderer.notice(self._effort_line())
             return
-        if args not in EXTENDED_THINKING_LEVELS:
+        if args != "auto" and args not in EXTENDED_THINKING_LEVELS:
             self._renderer.error(
-                f"不支持的推理强度：{args}（可用：{' / '.join(EXTENDED_THINKING_LEVELS)}）"
+                f"不支持的推理强度：{args}（可用：auto / {' / '.join(EXTENDED_THINKING_LEVELS)}）"
             )
             return
-        await self._session.set_thinking_level(args)
-        effective = self._session.thinking_level
-        if effective == args:
-            self._renderer.notice(f"推理强度：{effective}")
+        await self._session.set_effort(args)
+        if args == "auto":
+            self._renderer.notice(self._effort_line())
+            return
+        if self._session.thinking_level == args:
+            self._renderer.notice(f"推理强度：{args}")
         else:
-            self._renderer.notice(f"模型 {_model_label(model)} 不支持 {args}，已钳制为 {effective}")
+            self._renderer.notice(
+                f"模型 {_model_label(model)} 不支持 {args}，已钳制为 {self._session.thinking_level}"
+            )
+
+    def _effort_line(self) -> str:
+        """当前选择与实际生效档位放在同一行，``auto`` 的结果才看得见。"""
+        if self._session.effort == "auto":
+            return f"推理强度：auto（当前 {self._session.thinking_level}）"
+        return f"推理强度：{self._session.effort}"
 
     def _cmd_export(self, args: str) -> None:
         """把当前转录导出成 Markdown；系统提示词不进文件，避免把规则当成对话。"""

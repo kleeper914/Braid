@@ -47,6 +47,7 @@ from braid_ai import (
     faux_tool_call,
 )
 from braid_ai.transcript import get_current_system_text
+from braid_coding_agent.config import AgentConfig
 from braid_coding_agent.messages import convert_to_llm
 from braid_coding_agent.session import (
     AgentSession,
@@ -83,7 +84,12 @@ def workdir() -> Iterator[Path]:
         yield Path(tmp)
 
 
-def model(model_id: str, *, reasoning: bool) -> Model:
+def model(
+    model_id: str,
+    *,
+    reasoning: bool,
+    default_effort: str | None = None,
+) -> Model:
     return Model(
         id=model_id,
         name=model_id,
@@ -95,6 +101,7 @@ def model(model_id: str, *, reasoning: bool) -> Model:
         cost=ModelCost(),
         context_window=128_000,
         max_tokens=4096,
+        default_effort=default_effort,  # type: ignore[arg-type]
     )
 
 
@@ -165,12 +172,17 @@ class Harness:
         manager: SessionManager | None = None,
         cwd: str = "/proj",
         append_system_prompt: str = SYSTEM_APPEND,
+        effort: str | None = None,
+        config: AgentConfig | None = None,
     ) -> Harness:
         clock = FakeClock(now=T0, monotonic=0)
         faux = FauxProvider(
             chunk_size=CHUNK,
             clock=clock,
-            models=(model("faux-1", reasoning=False), model("faux-2", reasoning=True)),
+            models=(
+                model("faux-1", reasoning=False),
+                model("faux-2", reasoning=True, default_effort="medium"),
+            ),
         )
         models = Models(auth=EnvAuthResolver({}))
         models.set_provider(faux)
@@ -200,6 +212,8 @@ class Harness:
             models=models,
             prompt_builder=builder,
             clock=clock,
+            effort=effort,  # type: ignore[arg-type]
+            config=config,
         )
         return cls(
             clock=clock,
@@ -416,31 +430,225 @@ async def test_thinking_level_switch_is_clamped_and_recorded(workdir: Path) -> N
     assert levels == ["high"]
     assert harness.requests[0].reasoning == "high"
 
-    # 换回不支持 reasoning 的模型：钳制到 off，并记一笔新的
+    # 换回不支持 reasoning 的模型：实际档位钳制到 off，用户选择 high 仍然保留。
     await harness.session.set_model("faux", "faux-1")
     await harness.prompt("再问一次")
 
     assert harness.session.thinking_level == "off"
+    assert harness.session.effort == "high"
     assert harness.requests[1].reasoning is None
     levels = [
         entry.thinking_level
         for entry in harness.manager.get_entries()
         if isinstance(entry, ThinkingLevelChangeEntry)
     ]
-    assert levels == ["high", "off"]
+    assert levels == ["high", "high"]
 
 
-async def test_thinking_level_without_change_writes_nothing(workdir: Path) -> None:
-    harness = Harness.build(workdir / "sessions")
+async def test_startup_effort_is_not_persisted_on_model_switch(workdir: Path) -> None:
+    """启动参数与配置只影响本次进程；切换模型不能把它们写成会话选择。"""
+    harness = Harness.build(workdir / "sessions", effort="high")
 
-    await harness.session.set_thinking_level("high")  # 当前模型不支持，钳制回 off
+    await harness.session.set_model("faux", "faux-2")
 
-    assert harness.session.thinking_level == "off"
-    assert [
-        entry
+    assert harness.session.effort == "high"
+    assert harness.session.thinking_level == "high"
+    levels = [
+        entry.thinking_level
         for entry in harness.manager.get_entries()
         if isinstance(entry, ThinkingLevelChangeEntry)
-    ] == []
+    ]
+    assert levels == []
+
+
+async def test_effort_without_effective_change_is_still_recorded(workdir: Path) -> None:
+    """用户选择了 high，即使当前模型实际只能 off，会话也要记住这个选择。"""
+    harness = Harness.build(workdir / "sessions")
+
+    await harness.session.set_effort("high")
+
+    assert harness.session.thinking_level == "off"
+    assert harness.session.effort == "high"
+    levels = [
+        entry.thinking_level
+        for entry in harness.manager.get_entries()
+        if isinstance(entry, ThinkingLevelChangeEntry)
+    ]
+    assert levels == ["high"]
+
+
+async def test_auto_effort_uses_the_model_default(workdir: Path) -> None:
+    harness = Harness.build(workdir / "sessions")
+    harness.respond(faux_message("一"))
+
+    await harness.session.set_model("faux", "faux-2")
+    await harness.session.set_effort("auto")
+    await harness.prompt("用默认档位")
+
+    assert harness.session.effort == "auto"
+    assert harness.session.thinking_level == "medium"
+    assert harness.requests[0].reasoning == "medium"
+    levels = [
+        entry.thinking_level
+        for entry in harness.manager.get_entries()
+        if isinstance(entry, ThinkingLevelChangeEntry)
+    ]
+    assert levels == ["auto"]
+
+
+async def test_auto_effort_is_re_resolved_after_a_model_switch(workdir: Path) -> None:
+    harness = Harness.build(workdir / "sessions", effort="auto")
+    events: list[SessionEvent] = []
+    harness.session.subscribe(events.append)
+
+    assert harness.session.effort == "auto"
+    assert harness.session.thinking_level == "off"
+
+    await harness.session.set_model("faux", "faux-2")
+
+    assert harness.session.effort == "auto"
+    assert harness.session.thinking_level == "medium"
+    assert [event.type for event in events] == ["model_changed", "thinking_level_changed"]
+    level = events[1]
+    assert isinstance(level, ThinkingLevelChangedEvent)
+    assert (level.previous, level.level) == ("off", "medium")
+
+    await harness.session.set_model("faux", "faux-1")
+
+    assert harness.session.effort == "auto"
+    assert harness.session.thinking_level == "off"
+
+
+async def test_auto_effort_uses_the_configured_model_effort_after_a_switch(workdir: Path) -> None:
+    config = AgentConfig(providers=(), model_efforts={"faux/faux-2": "low"})
+    harness = Harness.build(workdir / "sessions", effort="auto", config=config)
+
+    await harness.session.set_model("faux", "faux-2")
+
+    assert harness.session.effort == "auto"
+    assert harness.session.thinking_level == "low"
+
+
+async def test_auto_effort_falls_through_to_the_startup_value(workdir: Path) -> None:
+    config = AgentConfig(providers=(), model_efforts={"faux/faux-2": "low"})
+    harness = Harness.build(workdir / "sessions", effort="high", config=config)
+
+    await harness.session.set_model("faux", "faux-2")
+    await harness.session.set_effort("auto")
+
+    assert harness.session.effort == "auto"
+    assert harness.session.thinking_level == "high"
+
+
+async def test_resumed_auto_effort_falls_through_to_the_startup_value(workdir: Path) -> None:
+    config = AgentConfig(providers=(), model_efforts={"faux/faux-2": "low"})
+    harness = Harness.build(workdir / "sessions", effort="low", config=config)
+    harness.respond(faux_message("一"))
+    await harness.prompt("第一句")
+    await harness.session.set_model("faux", "faux-2")
+    await harness.session.set_effort("auto")
+    levels = [
+        entry.thinking_level
+        for entry in harness.manager.get_entries()
+        if isinstance(entry, ThinkingLevelChangeEntry)
+    ]
+    assert levels == ["auto"]
+
+    reopened = harness.reload()
+    assert [
+        entry.thinking_level
+        for entry in reopened.get_branch()
+        if isinstance(entry, ThinkingLevelChangeEntry)
+    ] == ["auto"]
+
+    resumed = Harness.build(
+        workdir / "sessions",
+        manager=reopened,
+        effort="high",
+        config=config,
+    )
+
+    assert resumed.session.effort == "auto"
+    assert resumed.session.thinking_level == "high"
+
+
+async def test_session_effort_is_restored_and_wins_over_the_startup_value(workdir: Path) -> None:
+    harness = Harness.build(workdir / "sessions", effort="low")
+    harness.respond(faux_message("一"))
+    await harness.session.set_model("faux", "faux-2")
+    await harness.session.set_effort("high")
+    await harness.prompt("记住这个档位")
+
+    resumed = Harness.build(
+        workdir / "sessions",
+        manager=harness.reload(),
+        effort="low",
+    )
+
+    assert resumed.session.effort == "high"
+    assert resumed.session.thinking_level == "high"
+
+
+async def test_rewind_restores_the_effort_from_the_new_branch(workdir: Path) -> None:
+    harness = Harness.build(workdir / "sessions", effort="auto")
+    await harness.session.set_model("faux", "faux-2")
+    await harness.session.set_effort("low")
+    harness.respond(faux_message("一"))
+    await harness.prompt("第一句")
+    await harness.session.set_effort("high")
+    assert harness.session.thinking_level == "high"
+
+    target = next(
+        entry.id
+        for entry in harness.manager.get_branch()
+        if isinstance(entry, SessionMessageEntry) and isinstance(entry.message, UserMessage)
+    )
+    harness.session.rewind_conversation(target, summary="回到选择高强度之前")
+
+    assert harness.session.effort == "low"
+    assert harness.session.thinking_level == "low"
+
+
+async def test_rewind_without_an_effort_record_falls_back_to_the_model_default(
+    workdir: Path,
+) -> None:
+    harness = Harness.build(workdir / "sessions", effort="auto")
+    await harness.session.set_model("faux", "faux-2")
+    harness.respond(faux_message("一"))
+    await harness.prompt("第一句")
+    await harness.session.set_effort("high")
+    assert harness.session.thinking_level == "high"
+
+    target = next(
+        entry.id
+        for entry in harness.manager.get_branch()
+        if isinstance(entry, SessionMessageEntry) and isinstance(entry.message, UserMessage)
+    )
+    harness.session.rewind_conversation(target, summary="回到选择高强度之前")
+
+    assert harness.session.effort == "auto"
+    assert harness.session.thinking_level == "medium"
+
+
+async def test_new_session_uses_the_startup_effort(workdir: Path) -> None:
+    harness = Harness.build(workdir / "sessions", effort="auto")
+
+    assert harness.session.effort == "auto"
+    assert harness.session.thinking_level == "off"
+
+
+async def test_unknown_recorded_effort_fails_on_resume(workdir: Path) -> None:
+    harness = Harness.build(workdir / "sessions")
+    harness.manager.append_message(UserMessage(timestamp=T0, content="早先的一问"))
+    harness.manager.append_thinking_level_change("extreme")
+    reloaded = harness.reload()
+    assert any(
+        isinstance(entry, ThinkingLevelChangeEntry) and entry.thinking_level == "extreme"
+        for entry in reloaded.get_branch()
+    )
+
+    with pytest.raises(ValueError, match="未知的思考强度"):
+        Harness.build(workdir / "sessions", manager=reloaded)
 
 
 async def test_unknown_model_is_rejected(workdir: Path) -> None:
@@ -606,7 +814,7 @@ async def test_dispose_is_idempotent_and_blocks_prompt(workdir: Path) -> None:
 
 
 async def test_model_and_thinking_events_are_emitted(workdir: Path) -> None:
-    harness = Harness.build(workdir / "sessions")
+    harness = Harness.build(workdir / "sessions", effort="off")
     events: list[SessionEvent] = []
     harness.session.subscribe(events.append)
 

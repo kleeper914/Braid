@@ -41,7 +41,7 @@ from braid_agent.types import (
     ToolExecutionStartEvent,
 )
 from braid_ai.cancel import CancelToken
-from braid_ai.models import Models, clamp_thinking_level
+from braid_ai.models import Models, resolve_effort
 from braid_ai.overflow import is_context_overflow, is_recoverable_length
 from braid_ai.retry import (
     RetryBackoffCancelled,
@@ -56,6 +56,7 @@ from braid_ai.transcript import get_current_system_message
 from braid_ai.types import (
     AssistantMessage,
     Cost,
+    EffortSelection,
     ImageContent,
     Message,
     Model,
@@ -121,6 +122,7 @@ from braid_coding_agent.session.entries import (
     ProjectedMessage,
     SessionMessageEntry,
     StorableMessage,
+    ThinkingLevelChangeEntry,
     ms_from_iso,
 )
 from braid_coding_agent.session.evidence import RunEvidence
@@ -153,10 +155,17 @@ logger = logging.getLogger(__name__)
 #: 一次输入被接收的方式。``queued`` 表示已排队，等回合边界注入。
 type QueuedDisposition = Literal["queued"]
 
-#: 思考级别的全部合法取值，用于把会话文件里的字符串收窄成类型。
-_THINKING_LEVELS: frozenset[str] = frozenset(
-    {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
-)
+#: 会话文件里的思考强度字符串，用于把记录收窄成类型。
+_EFFORT_BY_NAME: Mapping[str, EffortSelection] = {
+    "auto": "auto",
+    "off": "off",
+    "minimal": "minimal",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "max",
+}
 
 
 # ------------------------------------------------------------------ 用量统计
@@ -698,6 +707,9 @@ class AgentSession:
     :param compaction_settings: 压缩设置。提供后启用三件事：请求前/run 后的
         阈值检查（自动压缩）、溢出时的内建压缩恢复、请求上下文改由会话投影
         提供。``None``（缺省）表示整个压缩系统不参与本会话。
+    :param effort: 启动时的思考强度选择。``auto`` 按配置与模型默认档位自动解析；
+        会话里有 ``thinking_level_change`` 记录时以记录为准。``None``（缺省）
+        表示使用 ``auto``。
     :param extensions: 扩展运行时。提供后启用四件事：扩展注册的工具进入可执行集合、
         ``before_agent_start`` 改提示词、``context`` 改对话、工具执行前后两个钩子
         （阻断/改写）、``session_before_compact`` 取消或接管压缩。``None``（缺省）
@@ -735,6 +747,7 @@ class AgentSession:
         extensions: ExtensionRunner | None = None,
         retry_sleep: RetrySleepFn | None = None,
         tool_outputs: ToolOutputStore | None = None,
+        effort: EffortSelection | None = None,
         config: AgentConfig | None = None,
         credentials: Credentials | None = None,
         project_context: ProjectContext | None = None,
@@ -784,6 +797,14 @@ class AgentSession:
         #: 不该再发一次"新计划"事件。
         self._plan_notified_revision = plan.state.revision if plan is not None else 0
         self._tool_outputs = tool_outputs
+        #: 启动时的选择。会话记录为 ``auto`` 时，这一层继续参与解析。
+        self._startup_effort: EffortSelection = effort if effort is not None else "auto"
+        #: 用户在 ``/effort`` 里的选择。``auto`` 在每次切换模型后重新解析，
+        #: 实际发给模型的档位存在 ``Agent.state.thinking_level``。
+        self._effort: EffortSelection = self._startup_effort
+        #: 这个选择是否来自 ``/effort`` 或会话记录。启动参数与配置只影响本次进程，
+        #: 不写进会话，避免它们在下一次恢复时压过更新的配置。
+        self._effort_recorded = False
         self._clock: Clock = clock if clock is not None else SystemClock()
         self._recorder = SessionRecorder(session)
         self._listeners: list[SessionListener] = []
@@ -934,6 +955,11 @@ class AgentSession:
     def thinking_level(self) -> ModelThinkingLevel:
         """当前思考级别（已钳制到模型支持的档位）。"""
         return self._agent.state.thinking_level
+
+    @property
+    def effort(self) -> EffortSelection:
+        """用户在 ``/effort`` 里的选择；``auto`` 表示按配置与模型默认档位自动解析。"""
+        return self._effort
 
     @property
     def usage(self) -> SessionUsage:
@@ -1350,6 +1376,7 @@ class AgentSession:
             self._plan_mode.reload()
             self._apply_plan_section()
             self._refresh_tools()
+        self._restore_effort()
         self._refresh_finalized_context()
         return entry_id
 
@@ -1374,23 +1401,51 @@ class AgentSession:
         self._agent.state.model = model
         self._session.append_model_change(provider, model_id)
         await self._dispatch(ModelChangedEvent(model=model, previous=previous))
-        # 新模型可能不支持当前档位：钳制并记账，否则恢复时会读回一个发不出去的级别。
-        await self._apply_thinking_level(self._agent.state.thinking_level)
+        # ``auto`` 按新模型的配置与默认档位重新解析，模型切换本身不写思考条目：
+        # 恢复会话时会按记录下来的模型重新算一次。用户选了具体档位时则要记账，
+        # 否则换到不支持的模型后，下一次恢复会把这次选择丢掉。
+        await self._apply_effort(
+            self._effort, record=self._effort_recorded and self._effort != "auto"
+        )
 
     async def set_thinking_level(self, level: ModelThinkingLevel) -> None:
-        """设置思考级别，钳制到模型支持的最近档位，变化时写 session entry。"""
-        self._require_active()
-        await self._apply_thinking_level(level)
+        """兼容入口：把具体档位当作一次 ``/effort`` 选择。"""
+        await self.set_effort(level)
 
-    async def _apply_thinking_level(self, level: ModelThinkingLevel) -> None:
+    async def set_effort(self, selection: EffortSelection) -> None:
+        """设置思考强度选择，并写成 session entry。
+
+        用户选择与模型实际能执行的档位分开保存：选了 ``high`` 但当前模型只能
+        ``off`` 时，会话仍记住 ``high``，换到支持它的模型后继续使用。
+        """
+        self._require_active()
+        self._effort = selection
+        self._effort_recorded = True
+        await self._apply_effort(selection, record=True)
+
+    async def _apply_effort(self, selection: EffortSelection, *, record: bool) -> None:
         model = self._agent.state.model
-        effective = clamp_thinking_level(model, level)
+        effective = self._resolve_effort(model, selection)
         previous = self._agent.state.thinking_level
         if effective == previous:
+            if record:
+                self._session.append_thinking_level_change(selection)
             return
         self._agent.state.thinking_level = effective
-        self._session.append_thinking_level_change(effective)
+        if record:
+            self._session.append_thinking_level_change(selection)
         await self._dispatch(ThinkingLevelChangedEvent(level=effective, previous=previous))
+
+    def _resolve_effort(self, model: Model, selection: EffortSelection) -> ModelThinkingLevel:
+        """``auto`` 先取配置里更低的优先级，最后才落到模型自己的默认档位。"""
+        if selection == "auto":
+            if self._startup_effort != "auto":
+                return resolve_effort(model, self._startup_effort)
+            if self._config is not None:
+                configured = self._config.configured_effort(f"{model.provider}/{model.id}")
+                if configured is not None:
+                    return resolve_effort(model, configured)
+        return resolve_effort(model, selection)
 
     # ---------------------------------------------------------------- 压缩
 
@@ -1511,15 +1566,18 @@ class AgentSession:
             # 投影即事实：压缩、编辑、分支的结果都已经体现在这些消息里，
             # 再"重跑一遍"只会把已经发生过的事重做一次。
             self._agent.state.messages = _as_agent_messages(context.messages)
-            self._restore_selection(context.model, context.thinking_level)
+            self._restore_selection(context.model)
         else:
             baseline = self._prompt.baseline()
             self._session.append_message(baseline)
             self._agent.state.messages = [baseline]
+            self._agent.state.thinking_level = self._resolve_effort(
+                self._agent.state.model, self._effort
+            )
         self._agent.state.tools = self._prompt.tool_list()
 
-    def _restore_selection(self, model_ref: ModelRef | None, thinking_level: str) -> None:
-        """从会话记录恢复模型与思考级别。解析不了模型时保留调用方给的那个。"""
+    def _restore_selection(self, model_ref: ModelRef | None) -> None:
+        """从会话记录恢复模型与思考强度。解析不了模型时保留调用方给的那个。"""
         if model_ref is not None:
             model = self._models.get_model(model_ref.provider, model_ref.model_id)
             if model is None:
@@ -1530,8 +1588,22 @@ class AgentSession:
                 )
             else:
                 self._agent.state.model = model
-        self._agent.state.thinking_level = clamp_thinking_level(
-            self._agent.state.model, _as_thinking_level(thinking_level)
+        self._restore_effort()
+
+    def _restore_effort(self) -> None:
+        """按活动分支恢复 ``/effort`` 选择；没有记录时回到启动选择。"""
+        recorded: str | None = None
+        for entry in self._session.get_branch():
+            if isinstance(entry, ThinkingLevelChangeEntry):
+                recorded = entry.thinking_level
+        if recorded is None:
+            self._effort = self._startup_effort
+            self._effort_recorded = False
+        else:
+            self._effort = _as_effort(recorded)
+            self._effort_recorded = True
+        self._agent.state.thinking_level = self._resolve_effort(
+            self._agent.state.model, self._effort
         )
 
     def _user_message(self, text: str, images: Sequence[ImageContent] | None) -> UserMessage:
@@ -2660,9 +2732,12 @@ class AgentSession:
             raise RuntimeError("AgentSession has been disposed")
 
 
-def _as_thinking_level(value: str) -> ModelThinkingLevel:
-    """会话文件里存的是字符串；不认识的值退回 ``off``。"""
-    return value if value in _THINKING_LEVELS else "off"  # type: ignore[return-value]
+def _as_effort(value: str) -> EffortSelection:
+    """会话文件里的思考强度选择；不认识的值就地失败。"""
+    selection = _EFFORT_BY_NAME.get(value)
+    if selection is None:
+        raise ValueError(f"未知的思考强度：{value}")
+    return selection
 
 
 def _as_agent_messages(messages: Sequence[ProjectedMessage]) -> list[AgentMessage]:

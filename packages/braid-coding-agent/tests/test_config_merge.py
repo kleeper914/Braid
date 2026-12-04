@@ -109,6 +109,156 @@ def test_env_overrides_the_highest_file_layer(tmp_path: Path) -> None:
     assert config.env_overrides == ("BRAID_MODEL", "BRAID_THINKING")
 
 
+def test_effort_level_is_read_from_settings(tmp_path: Path) -> None:
+    path = write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        {"effortLevel": "high"},
+    )
+
+    config = load(tmp_path)
+
+    assert config.effort == "high"
+    assert config.effort_source == str(path)
+
+
+def test_effort_level_wins_over_the_legacy_default_thinking(tmp_path: Path) -> None:
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        {"default_thinking": "low", "effortLevel": "high"},
+    )
+
+    config = load(tmp_path)
+
+    assert config.default_thinking == "low"
+    assert config.effort == "high"
+
+
+def test_model_effort_is_read_into_the_config_without_overwriting_the_model_default(
+    tmp_path: Path,
+) -> None:
+    path = write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        {"models": {"deepseek/deepseek-flash": {"effort": "max"}}},
+    )
+
+    config = load(tmp_path)
+    model = config.find("deepseek", "deepseek-flash")
+
+    assert model is not None
+    assert model.default_effort == "high"
+    assert config.model_efforts == {"deepseek/deepseek-flash": "max"}
+    assert config.model_effort_source("deepseek/deepseek-flash") == str(path)
+
+
+def test_model_effort_auto_keeps_the_builtin_default(tmp_path: Path) -> None:
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        {"models": {"deepseek/deepseek-flash": {"effort": "auto"}}},
+    )
+
+    config = load(tmp_path)
+    model = config.find("deepseek", "deepseek-flash")
+
+    assert model is not None
+    assert model.default_effort == "high"
+    assert config.model_efforts == {"deepseek/deepseek-flash": "auto"}
+
+
+def test_configured_effort_prefers_the_model_entry(tmp_path: Path) -> None:
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        {
+            "effortLevel": "high",
+            "models": {"deepseek/deepseek-flash": {"effort": "low"}},
+        },
+    )
+
+    config = load(tmp_path)
+
+    assert config.configured_effort("deepseek/deepseek-flash") == "low"
+
+
+def test_configured_effort_skips_auto_values(tmp_path: Path) -> None:
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        {
+            "effortLevel": "high",
+            "models": {"deepseek/deepseek-flash": {"effort": "auto"}},
+        },
+    )
+
+    config = load(tmp_path)
+
+    assert config.configured_effort("deepseek/deepseek-flash") == "high"
+
+
+def test_env_effort_overrides_the_file_effort_level(tmp_path: Path) -> None:
+    write(tmp_path / ".braid" / CONFIG_FILE_NAME, {"effortLevel": "high"})
+
+    config = load(tmp_path, env={"BRAID_THINKING": "low"})
+
+    assert config.env_effort == "low"
+    assert config.configured_effort("deepseek/deepseek-flash") == "low"
+
+
+def test_env_auto_keeps_reading_the_file_effort_level(tmp_path: Path) -> None:
+    write(tmp_path / ".braid" / CONFIG_FILE_NAME, {"effortLevel": "high"})
+
+    config = load(tmp_path, env={"BRAID_THINKING": "auto"})
+
+    assert config.env_effort == "auto"
+    assert config.configured_effort("deepseek/deepseek-flash") == "high"
+
+
+def test_effort_level_must_be_a_known_value(tmp_path: Path) -> None:
+    write(tmp_path / ".braid" / CONFIG_FILE_NAME, {"effortLevel": "extreme"})
+
+    with pytest.raises(ConfigError, match="只支持"):
+        load(tmp_path)
+
+
+def test_non_reasoning_model_rejects_a_concrete_effort(tmp_path: Path) -> None:
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        {
+            "providers": {"local": {"base_url": "http://127.0.0.1:8000/v1"}},
+            "models": {
+                "local/plain": {
+                    "context_window": 32768,
+                    "max_tokens": 4096,
+                    "reasoning": False,
+                    "effort": "high",
+                }
+            },
+        },
+    )
+
+    with pytest.raises(ConfigError, match="只能使用 auto 或 off"):
+        load(tmp_path)
+
+
+@pytest.mark.parametrize("effort", ["auto", "off"])
+def test_non_reasoning_model_accepts_auto_or_off(tmp_path: Path, effort: str) -> None:
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        {
+            "providers": {"local": {"base_url": "http://127.0.0.1:8000/v1"}},
+            "models": {
+                "local/plain": {
+                    "context_window": 32768,
+                    "max_tokens": 4096,
+                    "reasoning": False,
+                    "effort": effort,
+                }
+            },
+        },
+    )
+
+    config = load(tmp_path)
+
+    assert config.configured_effort("local/plain") in (None, "off")
+
+
 def test_blank_env_var_means_no_override(tmp_path: Path) -> None:
     write(
         tmp_path / ".braid" / CONFIG_FILE_NAME,

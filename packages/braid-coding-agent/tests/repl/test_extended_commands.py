@@ -250,12 +250,46 @@ async def test_permissions_command_without_an_engine_says_so(workdir: Path) -> N
 
 
 async def test_effort_shows_and_sets_thinking_level(workdir: Path) -> None:
-    repl, out = build_repl(workdir, ["/effort", "/effort high", "/quit"])
+    repl, out = build_repl(workdir, ["/effort", "5", "/effort high", "/quit"])
     assert await repl.run() == 0
     output = out.getvalue()
+    assert "选择思考强度" in output
+    assert "当前选择：auto" in output
+    assert "回车选择当前生效档位 off" in output
     assert "推理强度：off" in output
     assert "推理强度：high" in output
     assert repl.session.thinking_level == "high"
+
+
+async def test_effort_without_arguments_opens_a_selector(workdir: Path) -> None:
+    repl, out = build_repl(workdir, ["/effort", "auto", "/quit"])
+
+    assert await repl.run() == 0
+    output = out.getvalue()
+    assert "选择思考强度" in output
+    assert "auto" in output
+    assert repl.session.effort == "auto"
+    assert repl.session.thinking_level == "off"
+
+
+async def test_effort_selector_enter_accepts_the_effective_level(workdir: Path) -> None:
+    repl, out = build_repl(workdir, ["/effort", "", "/quit"])
+
+    assert await repl.run() == 0
+    output = out.getvalue()
+    assert "回车选择当前生效档位 off" in output
+    assert "推理强度：off" in output
+    assert repl.session.effort == "off"
+    assert repl.session.thinking_level == "off"
+
+
+async def test_effort_selector_eof_cancels(workdir: Path) -> None:
+    repl, out = build_repl(workdir, ["/effort"])
+
+    assert await repl.run() == 0
+    assert "已取消" in out.getvalue()
+    assert repl.session.effort == "auto"
+    assert repl.session.thinking_level == "off"
 
 
 async def test_effort_rejects_unknown_level(workdir: Path) -> None:

@@ -129,7 +129,7 @@ def legacy_dir_has_entries(agent_dir: Path) -> bool:
 CONFIG_TEMPLATE = """\
 {
   "config_version": 1,
-  "default_thinking": "off",
+  "effortLevel": "auto",
   "retry": {
     "enabled": true,
     "max_retries": 3,

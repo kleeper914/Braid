@@ -54,6 +54,9 @@ type StopReason = Literal["pending", "stop", "length", "toolUse", "error", "abor
 # 模型支持的思考级别。``off`` 是"关掉思考"，其余是强度档位。
 type ModelThinkingLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 
+#: 用户在 ``/effort`` 与启动参数里的选择。``auto`` 跟随模型自己的默认档位。
+type EffortSelection = ModelThinkingLevel | Literal["auto"]
+
 # ------------------------------------------------------------------------ 内容块
 
 
@@ -229,6 +232,8 @@ class Model:
     #: 声明之后 ``xhigh``/``max`` 才可能出现在钳制结果里，``minimal``/``medium``
     #: 也会被如实排除。
     thinking_levels: tuple[ModelThinkingLevel, ...] = ()
+    #: 模型自己的默认思考档位。``auto`` 选择与没有用户配置时都以它为基准。
+    default_effort: ModelThinkingLevel | None = None
 
 
 # -------------------------------------------------------------------------- 消息

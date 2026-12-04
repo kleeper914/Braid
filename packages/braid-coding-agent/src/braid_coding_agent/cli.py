@@ -179,7 +179,8 @@ status`` 看每个服务器的传输、信任与令牌状态，``logout`` 删掉
 ``--model`` 接受三种写法：``provider/id`` 直接定位；裸 id 搭配 ``--provider``；
 裸 id 单独给出时在整份目录里查找，命中多家就报错而不是猜。错误消息列出全部可选模型。
 
-``--thinking`` 没给时取配置里的 ``default_thinking``，再没有就是 ``off``；
+``--effort`` 只保存本次进程的显式选择；没给时由会话按配置与模型默认档位解析。
+``--thinking`` 是它的兼容别名。
 ``--model`` 没给时取 ``default_model``，再没有就是 ``faux/faux-1``。
 
 ``--refresh-models`` 访问开了 ``discover`` 的端点的 ``GET /models``，把清单写进
@@ -238,9 +239,9 @@ if TYPE_CHECKING:
     )
     from braid_ai.types import (
         AssistantMessage,
+        EffortSelection,
         ImageContent,
         JsonValue,
-        ModelThinkingLevel,
         StreamOptions,
         TextContent,
         ThinkingContent,
@@ -401,11 +402,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--provider", dest="provider", metavar="NAME", help="提供商名（配合裸模型 id）"
     )
     model.add_argument(
+        "--effort",
         "--thinking",
-        dest="thinking",
-        choices=THINKING_LEVELS,
+        dest="effort",
+        choices=("auto", *THINKING_LEVELS),
         metavar="LEVEL",
-        help=f"思考级别：{', '.join(THINKING_LEVELS)}",
+        help=f"思考强度：auto 按优先级继续取值；也可指定 {', '.join(THINKING_LEVELS)}",
     )
     model.add_argument(
         "--max-tokens",
@@ -660,7 +662,7 @@ class CliArgs:
     mode_explicit: bool = False
     model: str | None = None
     provider: str | None = None
-    thinking: ModelThinkingLevel | None = None
+    effort: EffortSelection | None = None
     max_tokens: int | None = None
     max_turns: int | None = None
     no_retry: bool = False
@@ -1690,9 +1692,10 @@ async def run_cli(argv: Sequence[str]) -> int:
         raise CliError(
             f"--script 只对 faux/* 模型有效，收到了 {agent_model.provider}/{agent_model.id}"
         )
-    thinking: ModelThinkingLevel = (
-        args.thinking if args.thinking is not None else (config.default_thinking or "off")
-    )
+    # 启动参数只保存 --effort。配置文件与模型默认档位由 AgentSession 按当前模型
+    # 动态解析，切换模型后才能读到新模型自己的 effort 条目。会话里的 /effort
+    # 记录由 AgentSession 在恢复时压过这里。
+    effort: EffortSelection = args.effort if args.effort is not None else "auto"
 
     # ---- MCP 服务器：信任确认与缓存目录先完成，连接交给后台调度。
     # 从这里往后所有路径都在 try/finally 里：装配中途的配置错误也要把子进程收掉，
@@ -1841,7 +1844,7 @@ async def run_cli(argv: Sequence[str]) -> int:
                 config=config,
                 models=models,
                 model=agent_model,
-                thinking=thinking,
+                effort=effort,
                 clock=clock,
                 retry_policy=retry_policy,
                 permission=permission_settings,

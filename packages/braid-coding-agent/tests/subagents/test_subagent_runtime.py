@@ -100,6 +100,7 @@ class ChildHarness:
             models=models,
             prompt_builder=builder,
             clock=clock,
+            effort=request.effort,
             permission_engine=PermissionEngine(
                 settings=PermissionSettings(
                     mode=request.spec.permission_mode or "full", default="allow"
@@ -159,7 +160,7 @@ async def test_sync_task_returns_a_summary_in_one_tool_result(tmp_path: Path) ->
     assert details["depth"] == 1
     usage = details["usage"]
     assert isinstance(usage, dict)
-    assert usage["totalTokens"] > 0
+    assert int(str(usage["totalTokens"])) > 0
     assert details["costUsd"] == 0.0
 
     task = runtime.registry.get("task-1")
@@ -412,7 +413,7 @@ def test_child_mode_never_exceeds_the_parent_mode(
     assert clamp_permission_mode(parent, requested) == expected  # type: ignore[arg-type]
 
 
-def make_parent(tmp_path: Path, mode: PermissionMode) -> AgentSession:
+def make_parent(tmp_path: Path, mode: PermissionMode, *, effort: str = "auto") -> AgentSession:
     """一个最小的父会话：只为读出"派生时用的是哪个模式"。"""
     clock = FakeClock(now=CLOCK_NOW, monotonic=0)
     faux = FauxProvider(chunk_size=(4, 4), clock=clock)
@@ -434,6 +435,7 @@ def make_parent(tmp_path: Path, mode: PermissionMode) -> AgentSession:
         models=models,
         prompt_builder=builder,
         clock=clock,
+        effort=effort,  # type: ignore[arg-type]
         permission_engine=PermissionEngine(
             settings=PermissionSettings(mode=mode, default="allow"), cwd=str(tmp_path)
         ),
@@ -458,6 +460,21 @@ async def test_spawn_request_carries_the_live_parent_mode(
     )
 
     assert harness.spawned and harness.spawned[0].permission_mode == mode
+
+
+async def test_spawn_request_carries_the_live_parent_effort(tmp_path: Path) -> None:
+    """父会话在运行中改了 ``/effort``，派生出来的子代理要用同一个选择。"""
+    harness = ChildHarness(tmp_path)
+    runtime = make_runtime(tmp_path, harness)
+    owner = runtime.new_owner(depth=0)
+    owner.session = make_parent(tmp_path, "full", effort="high")
+
+    await runtime.execute(
+        agent="explore", prompt="找认证代码", background=False, owner=owner, signal=None
+    )
+
+    assert harness.spawned and harness.spawned[0].effort == "high"
+    assert harness.children[0].effort == "high"
 
 
 def test_task_tool_declares_the_child_run_budget(tmp_path: Path) -> None:
