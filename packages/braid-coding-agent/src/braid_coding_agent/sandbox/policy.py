@@ -52,6 +52,19 @@ KERNEL_MODES: frozenset[SandboxMode] = frozenset({"workspace-write", "read-only"
 #: ``TMPDIR`` 注入，这里只放无条件成立的几条。
 DEV_WRITE_PATHS: tuple[str, ...] = ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty")
 
+#: 全盘可读时仍然拒绝的凭据路径。写与网络是主要边界，凭据泄漏是另一条独立的
+#: 风险：``cat ~/.ssh/id_ed25519`` 不需要写权限，也不能送进模型上下文。
+PROTECTED_READ_PATHS: tuple[str, ...] = (
+    "~/.ssh",
+    "~/.aws",
+    "~/.config/gcloud",
+    "~/.gnupg",
+    "~/.git-credentials",
+    "~/.netrc",
+    "~/.docker/config.json",
+    "~/.kube/config",
+)
+
 
 @dataclass(slots=True, frozen=True)
 class SandboxSettings:
@@ -74,6 +87,8 @@ class SandboxSettings:
     deny_domains: tuple[str, ...] = ()
     writable_paths: tuple[str, ...] = ()
     readable_paths: tuple[str, ...] = ()
+    #: 全盘可读时仍然拒绝读取的路径。默认覆盖常见凭据目录与文件。
+    deny_read_paths: tuple[str, ...] = PROTECTED_READ_PATHS
     #: 后端可执行文件的显式路径。空表示按平台在 PATH 上找（``sandbox-exec`` / ``bwrap``）。
     #: 有的机器把 bwrap 装在 PATH 之外，有的发行版只提供打包版路径。
     executable: str | None = None
@@ -131,8 +146,7 @@ class NetworkPolicy:
         if self.mode == "allow":
             return None
         if not self.allow:
-            # 没有允许列表时按放行处理：空表加 deny 才是「全关」，两者由 mode 区分。
-            return None
+            return f"允许列表为空，拒绝 {normalized}:{port}（失败关闭）"
         for pattern in self.allow:
             if host_matches(pattern, normalized):
                 return None
@@ -205,6 +219,7 @@ __all__ = [
     "DEV_WRITE_PATHS",
     "KERNEL_MODES",
     "NETWORK_MODES",
+    "PROTECTED_READ_PATHS",
     "READ_SCOPES",
     "SANDBOX_MODES",
     "BackendName",

@@ -4,7 +4,7 @@
 行为：
 
 1. 域名规则的 deny 优先于 default 的 ask，也优先于更宽的 allow；
-2. ``read-only`` / ``plan`` 不因为「网络工具不写工作区」就跳过询问；
+2. ``read-only`` / ``plan`` 限制不因为「网络工具不写工作区」就跳过询问；
 3. 批准「本会话同类操作」之后，同一主机的后续抓取不再询问。
 """
 
@@ -58,6 +58,7 @@ def test_domain_deny_beats_default_ask() -> None:
 
 def test_domain_ask_beats_a_more_specific_allow() -> None:
     rules = settings(
+        mode="default",
         default="ask",
         domains=MappingProxyType({"*.example.com": "ask", "docs.example.com": "allow"}),
     )
@@ -71,8 +72,8 @@ def test_websearch_follows_tool_rules() -> None:
     assert verdict.action == "deny"
 
 
-def test_read_only_mode_keeps_the_ask_level_for_network_tools() -> None:
-    rules = settings(mode="read-only")
+def test_read_only_restriction_keeps_the_ask_level_for_network_tools() -> None:
+    rules = settings(mode="default", restriction="read-only")
     engine = PermissionEngine(settings=rules, cwd=CWD)
     decision = _authorize(engine, "webfetch", "https://example.com")
     # 没有批准通道时 ask 按拒绝处理：失败关闭。
@@ -80,15 +81,23 @@ def test_read_only_mode_keeps_the_ask_level_for_network_tools() -> None:
     assert "没有批准通道" in decision.reason
 
 
-async def test_read_only_mode_allows_a_pre_approved_domain() -> None:
-    rules = settings(mode="read-only", domains=MappingProxyType({"example.com": "allow"}))
+async def test_read_only_restriction_allows_a_pre_approved_domain() -> None:
+    rules = settings(
+        mode="default",
+        restriction="read-only",
+        domains=MappingProxyType({"example.com": "allow"}),
+    )
     engine = PermissionEngine(settings=rules, cwd=CWD)
     decision = await engine.authorize("webfetch", "call_1", {"url": "https://example.com"}, None)
     assert decision.action == "allow"
 
 
-async def test_plan_mode_allows_network_tools_by_rule() -> None:
-    rules = settings(mode="plan", domains=MappingProxyType({"example.com": "allow"}))
+async def test_plan_restriction_allows_network_tools_by_rule() -> None:
+    rules = settings(
+        mode="default",
+        restriction="plan",
+        domains=MappingProxyType({"example.com": "allow"}),
+    )
     engine = PermissionEngine(settings=rules, cwd=CWD)
     decision = await engine.authorize("webfetch", "call_1", {"url": "https://example.com"}, None)
     assert decision.action == "allow"
@@ -102,7 +111,7 @@ async def test_session_approval_remembers_the_host() -> None:
         calls.append("asked")
         return ApprovalAnswer(scope="session")
 
-    engine = PermissionEngine(settings=settings(mode="accept-edits"), cwd=CWD, approval=approve)
+    engine = PermissionEngine(settings=settings(mode="default"), cwd=CWD, approval=approve)
     first = await engine.authorize("webfetch", "call_1", {"url": "https://example.com/a"}, None)
     second = await engine.authorize("webfetch", "call_2", {"url": "https://example.com/b"}, None)
     other = await engine.authorize("webfetch", "call_3", {"url": "https://other.example/a"}, None)

@@ -402,7 +402,7 @@ async def test_plan_command_enters_and_reports_state() -> None:
         assert response["success"] is True
         assert response["data"]["planMode"]["active"] is True
         assert response["data"]["planMode"]["goal"] == "加 MCP"
-        assert harness.engine.settings.mode == "plan"
+        assert harness.engine.settings.restriction == "plan"
         events = pipe.records_of("plan_mode")
         assert events and events[0]["reason"] == "entered"
 
@@ -422,7 +422,7 @@ async def test_plan_command_approve_reports_a_missing_plan() -> None:
 
         assert response["success"] is False
         assert "没有可批准" in response["error"]
-        assert harness.engine.settings.mode == "plan"
+        assert harness.engine.settings.restriction == "plan"
 
 
 async def test_plan_command_leave_restores_the_mode() -> None:

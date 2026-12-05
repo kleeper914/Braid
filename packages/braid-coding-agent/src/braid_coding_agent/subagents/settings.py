@@ -20,7 +20,13 @@ from dataclasses import dataclass, field
 from typing import Final, Literal
 
 from braid_ai.types import JsonValue
-from braid_coding_agent.permissions.engine import PERMISSION_MODES, PermissionMode
+from braid_coding_agent.permissions.model import (
+    LEGACY_PERMISSION_MODES,
+    PERMISSION_MODES,
+    PERMISSION_RESTRICTIONS,
+    PermissionMode,
+    PermissionRestriction,
+)
 
 DEFAULT_MAX_DEPTH: Final[int] = 1
 MAX_ALLOWED_DEPTH: Final[int] = 2
@@ -33,12 +39,18 @@ type TaskStatus = Literal["running", "completed", "failed", "cancelled"]
 type MemoryScope = Literal["none", "user", "project", "session"]
 type IsolationMode = Literal["inherit", "none", "worktree"]
 
-#: 权限模式的宽松程度。子代理的模式永远不能超过派生它的那个会话。
+#: 审批模式的宽松程度。子代理的模式永远不能超过派生它的那个会话。
 _PERMISSION_RANK: Final[dict[PermissionMode, int]] = {
-    "read-only": 0,
+    "default": 0,
+    "auto": 1,
+    "full": 2,
+}
+
+#: 只读限制的严格程度。数字越大，限制越强。
+_RESTRICTION_RANK: Final[dict[PermissionRestriction, int]] = {
+    "normal": 0,
     "plan": 1,
-    "accept-edits": 2,
-    "full": 3,
+    "read-only": 2,
 }
 
 
@@ -73,6 +85,10 @@ class SubagentSpec:
     disallowed_tools: tuple[str, ...] = ()
     #: ``None`` 表示继承父会话当前的权限模式。
     permission_mode: PermissionMode | None = None
+    #: ``None`` 表示继承父会话当前的只读限制。
+    restriction: PermissionRestriction | None = None
+    #: 定义文件里写的原始标签，供界面与 wire 展示。
+    permission_label: str | None = None
     model: str | None = None
     max_turns: int = DEFAULT_MAX_TURNS
     #: 预加载正文的 Skills。名字在装配期解析，找不到就直接失败。
@@ -94,7 +110,7 @@ class SubagentSpec:
             "description": self.description,
             "tools": list(self.tools) if self.tools is not None else None,
             "disallowedTools": list(self.disallowed_tools),
-            "permissionMode": self.permission_mode or "inherit",
+            "permissionMode": self.permission_label or self.permission_mode or "inherit",
             "maxTurns": self.max_turns,
             "skills": list(self.skills),
             "mcpServers": list(self.mcp_servers),
@@ -108,15 +124,26 @@ class SubagentSpec:
         return wire
 
 
-def clamp_permission_mode(
-    parent: PermissionMode, requested: PermissionMode | None
-) -> PermissionMode:
-    """取两者里更严的那个，堵住"父会话只读、子代理可写"这类越权。"""
-    if requested is None:
-        return parent
-    if _PERMISSION_RANK[parent] < _PERMISSION_RANK[requested]:
-        return parent
-    return requested
+def clamp_permission(
+    parent_mode: PermissionMode,
+    parent_restriction: PermissionRestriction,
+    requested_mode: PermissionMode | None,
+    requested_restriction: PermissionRestriction | None,
+) -> tuple[PermissionMode, PermissionRestriction]:
+    """取两者里更严的审批模式与限制，堵住子代理越权。"""
+    mode = parent_mode
+    if (
+        requested_mode is not None
+        and _PERMISSION_RANK[requested_mode] < _PERMISSION_RANK[parent_mode]
+    ):
+        mode = requested_mode
+    restriction = parent_restriction
+    if (
+        requested_restriction is not None
+        and _RESTRICTION_RANK[requested_restriction] > _RESTRICTION_RANK[parent_restriction]
+    ):
+        restriction = requested_restriction
+    return mode, restriction
 
 
 def resolve_tools(spec: SubagentSpec, inherited: tuple[str, ...]) -> tuple[str, ...]:
@@ -132,10 +159,29 @@ def resolve_tools(spec: SubagentSpec, inherited: tuple[str, ...]) -> tuple[str, 
 
 
 def as_permission_mode(value: str, *, where: str) -> PermissionMode:
+    """解析新的审批模式；旧名只用于迁移定义文件里的写法。"""
     for mode in PERMISSION_MODES:
         if mode == value:
             return mode
-    raise ValueError(f"{where}: 只支持 {', '.join(PERMISSION_MODES)}，收到 {value!r}")
+    legacy = LEGACY_PERMISSION_MODES.get(value)
+    if legacy is not None:
+        return legacy[0]
+    available = (*PERMISSION_MODES, *tuple(LEGACY_PERMISSION_MODES))
+    raise ValueError(f"{where}: 只支持 {', '.join(available)}，收到 {value!r}")
+
+
+def as_permission_restriction(value: str, *, where: str) -> PermissionRestriction | None:
+    """把技能或定义里的权限名折算成限制层；新审批模式没有额外限制。"""
+    for restriction in PERMISSION_RESTRICTIONS:
+        if restriction == value:
+            return restriction
+    for mode in PERMISSION_MODES:
+        if mode == value:
+            return None
+    legacy = LEGACY_PERMISSION_MODES.get(value)
+    if legacy is not None:
+        return legacy[1]
+    raise ValueError(f"{where}: 只支持 {', '.join(PERMISSION_RESTRICTIONS)}，收到 {value!r}")
 
 
 __all__ = [
@@ -151,6 +197,7 @@ __all__ = [
     "SubagentSpec",
     "TaskStatus",
     "as_permission_mode",
-    "clamp_permission_mode",
+    "as_permission_restriction",
+    "clamp_permission",
     "resolve_tools",
 ]

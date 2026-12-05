@@ -84,7 +84,10 @@ async def test_skill_tool_checks_permission(workspace: Path) -> None:
         body="SHOULD_NOT_APPEAR",
     )
     loader = SkillsLoader(cwd=workspace, agent_dir=workspace / "agent")
-    engine = PermissionEngine(settings=PermissionSettings(mode="read-only"), cwd=str(workspace))
+    engine = PermissionEngine(
+        settings=PermissionSettings(mode="default", restriction="read-only"),
+        cwd=str(workspace),
+    )
     tool = create_skill_tool(loader, engine, cwd=str(workspace))
     result = await _run(tool, {"name": "needs-write"})
     assert result.is_error is True  # type: ignore[attr-defined]

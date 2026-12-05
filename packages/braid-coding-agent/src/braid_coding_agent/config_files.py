@@ -153,10 +153,15 @@ CONFIG_TEMPLATE = """\
     ]
   },
   "permission": {
-    "mode": "full"
+    "mode": "default",
+    "reviewer": {
+      "enabled": true,
+      "model": null,
+      "thinking_level": "minimal"
+    }
   },
   "sandbox": {
-    "mode": "off"
+    "mode": "workspace-write"
   },
   "mcp": {
     "loading": "lazy",

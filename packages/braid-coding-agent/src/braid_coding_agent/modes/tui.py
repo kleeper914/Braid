@@ -56,10 +56,13 @@ from braid_coding_agent.permissions.command import (
     parse_permission_command,
 )
 from braid_coding_agent.permissions.engine import ApprovalAnswer, PermissionPrompt
+from braid_coding_agent.permissions.model import PERMISSION_MODES, PermissionMode
 from braid_coding_agent.permissions.panel import (
     PermissionRulesError,
     PermissionRulesPanel,
 )
+from braid_coding_agent.permissions.policy import mode_display, mode_label, restriction_label
+from braid_coding_agent.permissions.presentation import prompt_lines
 from braid_coding_agent.questions import (
     QuestionAnswer,
     QuestionOption,
@@ -180,6 +183,7 @@ _HELP_MARKDOWN = r"""\
 | `/mcp` | 打开 MCP 管理面板；`/mcp <子命令>` 直接查看服务器、工具、Schema 与调用历史 |
 | `/statusline [字段,...\|reset]` | 查看或修改底部状态栏字段；不带参数列出全部可选字段 |
 | `/permission [子命令]` | 查看或管理权限模式、规则与项目信任 |
+| `/permission-mode [default\|auto\|full]` | 选择请求批准、自动审核或完全访问；无参数时打开选择框 |
 | `/agents [list\|reload\|create\|show\|switch]` | 查看、创建、重载子代理定义，或切换到子会话 |
 | `/tasks [list\|show\|cancel\|send\|clear]` | 查看与管理子代理任务 |
 | `/background <任务描述>` | 把当前会话分离成后台 Agent，继续完成一项独立任务 |
@@ -418,7 +422,7 @@ class Tui:
         engine = self._session.permission_engine
         if engine is None:
             return "off"
-        return str(getattr(engine.settings, "mode", "off"))
+        return mode_display(engine.settings.mode, engine.settings.restriction)
 
     def _banner_lines(self) -> tuple[str, ...]:
         model = f"{self._session.model.provider}/{self._session.model.id}"
@@ -634,6 +638,7 @@ class Tui:
             completion_capacity=max(1, self._options.activity_height - 1),
             model_options=tuple(self._model_options()),
             effort_options=tuple(self._effort_options()),
+            permission_mode_options=tuple(self._permission_mode_options()),
             session_options=tuple(self._session_options()),
             rewind_options=tuple(self._rewind_options()),
             rewind_capacity=_REWIND_LIST_LIMIT,
@@ -641,9 +646,21 @@ class Tui:
             selection_current=(
                 f"{self._session.model.provider}/{self._session.model.id}"
                 if self._overlay == "models"
-                else (self._session.thinking_level if self._overlay == "effort" else "")
+                else (
+                    self._session.thinking_level
+                    if self._overlay == "effort"
+                    else (
+                        self._permission_mode_current()
+                        if self._overlay == "permission-mode"
+                        else ""
+                    )
+                )
             ),
-            selection_detail=(self._effort_detail() if self._overlay == "effort" else ""),
+            selection_detail=(
+                self._effort_detail()
+                if self._overlay == "effort"
+                else (self._permission_mode_detail() if self._overlay == "permission-mode" else "")
+            ),
             prompt=self._prompt_view(),
             mcp=self._mcp_view(),
             rules=self._rules_view(),
@@ -654,19 +671,10 @@ class Tui:
     def _prompt_view(self) -> PromptView | None:
         if self._approval is not None:
             pending = self._approval
-            request = pending.prompt.request
-            target = ", ".join(request.paths) or request.command or request.host or "（无目标）"
-            lines = [
-                f"工具 {request.tool_name}：{pending.prompt.reason}",
-                f"命中规则 {pending.prompt.rule}",
-                f"目标 {target}",
-            ]
-            if pending.prompt.proposal is not None:
-                lines.append(f"写入项目规则：{pending.prompt.proposal.describe()} = allow")
             return PromptView(
                 kind="approval",
                 title="权限请求",
-                lines=tuple(lines),
+                lines=prompt_lines(pending.prompt),
                 options=tuple(_APPROVAL_LABELS.get(scope, scope) for scope in pending.options),
                 selected=pending.selected,
                 hint="↑↓ 选择 · Enter 确认 · y 一次 / s 本会话 / p 项目规则 / n 拒绝 · Esc 拒绝",
@@ -1025,11 +1033,20 @@ class Tui:
     # ------------------------------------------------------------ 选择浮层
 
     def _overlay_selecting(self) -> bool:
-        return self._overlay in ("models", "effort", "sessions", "rewind", "mcp")
+        return self._overlay in (
+            "models",
+            "effort",
+            "permission-mode",
+            "sessions",
+            "rewind",
+            "mcp",
+        )
 
     def _overlay_options(self) -> tuple[str, ...]:
         if self._overlay == "effort":
             return tuple(self._effort_options())
+        if self._overlay == "permission-mode":
+            return tuple(self._permission_mode_options())
         if self._overlay == "sessions":
             return tuple(self._session_options())
         if self._overlay == "rewind":
@@ -1057,6 +1074,40 @@ class Tui:
         if effort == effective:
             return f"思考强度：{effort}"
         return f"思考强度：{effort}（当前 {effective}）"
+
+    def _permission_mode_options(self) -> tuple[str, ...]:
+        """模式名与一句话说明；确认时按同一顺序取回模式名。"""
+        return tuple(f"{mode:<8} {mode_label(mode)}" for mode in PERMISSION_MODES)
+
+    def _permission_mode_current(self) -> str:
+        engine = self._session.permission_engine
+        if engine is None:
+            return ""
+        return f"{engine.settings.mode:<8} {mode_label(engine.settings.mode)}"
+
+    def _permission_mode_detail(self) -> str:
+        engine = self._session.permission_engine
+        if engine is None:
+            return ""
+        return f"当前限制：{restriction_label(engine.settings.restriction)}"
+
+    def _open_permission_mode_overlay(self) -> None:
+        engine = self._session.permission_engine
+        if engine is None:
+            self._model.on_notice("本次运行没有装配权限引擎", role="err")
+            return
+        current = engine.settings.mode
+        self._overlay = "permission-mode"
+        self._selected_model_index = (
+            PERMISSION_MODES.index(current) if current in PERMISSION_MODES else 0
+        )
+        self._completion = ()
+        self._completion_selected = 0
+
+    def _set_permission_mode(self, mode: PermissionMode) -> None:
+        """切换模式并刷新状态栏；失败信息由命令层统一给出。"""
+        self._run_permission_command(f"mode {mode}")
+        self._refresh_status()
 
     async def _set_effort(self, selection: EffortSelection) -> None:
         """设置思考强度并输出一次反馈，事件通道不再重复提示。"""
@@ -1106,6 +1157,13 @@ class Tui:
         elif self._overlay == "effort" and options:
             index = min(self._selected_model_index, len(options) - 1)
             await self._set_effort(cast(EffortSelection, options[index]))
+        elif self._overlay == "permission-mode" and options:
+            index = min(self._selected_model_index, len(PERMISSION_MODES) - 1)
+            self._overlay = None
+            self._selected_model_index = 0
+            self._set_permission_mode(PERMISSION_MODES[index])
+            self._invalidate()
+            return
         elif self._overlay == "sessions" and self._session_choices:
             index = min(self._selected_model_index, len(self._session_choices) - 1)
             self._overlay = None
@@ -1127,7 +1185,7 @@ class Tui:
 
     def _overlay_confirm_sync(self) -> None:
         """Tab：与 Enter 同义的确认。"""
-        if self._overlay in ("models", "effort", "sessions", "rewind", "mcp"):
+        if self._overlay in ("models", "effort", "permission-mode", "sessions", "rewind", "mcp"):
             self.application.create_background_task(self._overlay_confirm())
         else:
             self._overlay = None
@@ -1322,7 +1380,7 @@ class Tui:
                 self._model.on_notice("当前不在规划模式")
                 return
             state = await self._session.leave_plan_mode()
-            self._model.on_notice(f"已退出规划模式，权限恢复为 {state.restore_mode}")
+            self._model.on_notice(f"已退出规划模式，只读限制恢复为 {state.restore_mode}")
             return
         if action in ("approve", "ok"):
             if not mode.state.has_plan:
@@ -1330,7 +1388,7 @@ class Tui:
                 return
             state = await self._session.approve_plan()
             self._model.on_notice(
-                f"已批准第 {state.revision} 版计划，权限恢复为 {state.restore_mode}", role="ok"
+                f"已批准第 {state.revision} 版计划，只读限制恢复为 {state.restore_mode}", role="ok"
             )
             self.application.create_background_task(self._turn("计划已获批准，按计划开始实施。"))
             return
@@ -1384,14 +1442,14 @@ class Tui:
         if intent == "approve" or PLAN_APPROVAL_APPROVE in answer.selected:
             approved = await self._session.approve_plan()
             self._model.on_notice(
-                f"已批准第 {approved.revision} 版计划，权限恢复为 {approved.restore_mode}",
+                f"已批准第 {approved.revision} 版计划，只读限制恢复为 {approved.restore_mode}",
                 role="ok",
             )
             await self._turn("计划已获批准，按计划开始实施。")
             return
         if intent == "off" or PLAN_APPROVAL_EXIT in answer.selected:
             left = await self._session.leave_plan_mode()
-            self._model.on_notice(f"已退出规划模式，权限恢复为 {left.restore_mode}")
+            self._model.on_notice(f"已退出规划模式，只读限制恢复为 {left.restore_mode}")
             return
         if answer.custom.strip().startswith("/"):
             self._model.on_notice(
@@ -1629,6 +1687,13 @@ class Tui:
             self._run_statusline_command(command.args)
         elif name == "permission":
             self._run_permission_command(command.args)
+        elif name == "permission-mode":
+            text = command.args.strip()
+            if text:
+                self._run_permission_command(f"mode {text}")
+                self._refresh_status()
+            else:
+                self._open_permission_mode_overlay()
         elif name == "permission-rules":
             self._run_permission_rules_command(command.args)
         elif name == "agents":
@@ -1950,10 +2015,8 @@ class Tui:
             if spec.isolation != "inherit":
                 extras.append(f"隔离 {spec.isolation}")
             description = spec.description.replace("|", "\\|")
-            lines.append(
-                f"| `{spec.name}` | {' · '.join(extras)} | "
-                f"{spec.permission_mode or 'inherit'} | {description} |"
-            )
+            permission = spec.permission_label or spec.permission_mode or "inherit"
+            lines.append(f"| `{spec.name}` | {' · '.join(extras)} | {permission} | {description} |")
         return "\n".join(lines)
 
     def _diagnostics_markdown(self, runtime: SubagentRuntime) -> str:

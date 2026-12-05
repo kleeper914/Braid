@@ -41,8 +41,12 @@ import yaml
 
 from braid_ai.types import JsonValue
 from braid_coding_agent.config import PROJECT_CONFIG_DIR
-from braid_coding_agent.permissions.engine import PERMISSION_MODES
-from braid_coding_agent.permissions.model import PermissionMode
+from braid_coding_agent.permissions.model import (
+    LEGACY_PERMISSION_MODES,
+    PERMISSION_MODES,
+    PermissionMode,
+    PermissionRestriction,
+)
 from braid_coding_agent.subagents.settings import (
     DEFAULT_MAX_TURNS,
     IsolationMode,
@@ -113,7 +117,8 @@ description: 一句话说明什么时候该派这个子代理
 # tools: [read, grep, find, ls]   # 省略时继承父会话的全部工具；[] 表示不给任何工具
 # disallowedTools: [bash]         # 从继承结果或白名单里排除的工具
 # model: provider/model-id        # 省略时用主会话的模型
-# permissionMode: inherit         # inherit | read-only | plan | accept-edits | full
+# permissionMode: inherit         # inherit | default | auto | full
+#                                 # 旧名 read-only | plan | accept-edits | full
 # maxTurns: 20
 # skills: []                      # 预加载正文的技能名
 # mcpServers: []                  # 指定 MCP Server（当前只保留接口）
@@ -143,7 +148,9 @@ BUILTIN_SPECS: tuple[SubagentSpec, ...] = (
             "结论是什么、关键文件在哪里。"
         ),
         tools=("read", "grep", "find", "ls"),
-        permission_mode="read-only",
+        permission_mode="default",
+        restriction="read-only",
+        permission_label="read-only",
         max_turns=16,
         source="builtin",
     ),
@@ -160,6 +167,8 @@ BUILTIN_SPECS: tuple[SubagentSpec, ...] = (
         ),
         tools=("read", "write", "edit", "bash", "grep", "find", "ls"),
         permission_mode="full",
+        restriction="normal",
+        permission_label="full",
         max_turns=24,
         source="builtin",
     ),
@@ -249,7 +258,7 @@ def parse_definition(
             )
             tools = tuple(item for item in tools if item not in conflict)
 
-    permission_mode = _permission_mode(raw, where, reported)
+    permission_mode, restriction, permission_label = _permission_mode(raw, where, reported)
     model = _model(raw, where, reported)
     max_turns = _max_turns(raw, where, reported)
     skills = _string_list(raw, "skills", where, reported)
@@ -265,6 +274,8 @@ def parse_definition(
         tools=tools,
         disallowed_tools=disallowed,
         permission_mode=permission_mode,
+        restriction=restriction,
+        permission_label=permission_label,
         model=model,
         max_turns=max_turns,
         skills=skills,
@@ -409,21 +420,25 @@ def _string_list(
 
 def _permission_mode(
     raw: Mapping[str, JsonValue], where: str, diagnostics: list[DefinitionDiagnostic]
-) -> PermissionMode | None:
+) -> tuple[PermissionMode | None, PermissionRestriction | None, str | None]:
     value = raw.get("permissionMode")
     if value is None:
-        return None
+        return None, None, None
     if isinstance(value, str) and value == "inherit":
-        return None
+        return None, None, None
     if isinstance(value, str) and value in PERMISSION_MODES:
-        return value
+        return value, None, value
+    if isinstance(value, str) and value in LEGACY_PERMISSION_MODES:
+        mode, restriction = LEGACY_PERMISSION_MODES[value]
+        return mode, restriction, value
     _report(
         diagnostics,
         where,
-        f"permissionMode 只支持 inherit, {', '.join(PERMISSION_MODES)}，"
+        f"permissionMode 只支持 inherit, {', '.join(PERMISSION_MODES)}, "
+        f"{', '.join(LEGACY_PERMISSION_MODES)}，"
         f"收到 {value!r}，已按 inherit 处理",
     )
-    return None
+    return None, None, None
 
 
 def _model(

@@ -146,6 +146,7 @@ TUI_COMMAND_NAMES = (
     "mcp",
     "statusline",
     "permission",
+    "permission-mode",
     "permission-rules",
     "agents",
     "tasks",
@@ -209,6 +210,11 @@ _COMPLETION_ITEMS: tuple[CompletionItem, ...] = (
     CompletionItem("mcp", "/mcp [子命令]", "打开 MCP 管理面板或查看服务器、工具与历史"),
     CompletionItem("statusline", "/statusline [字段,...|reset]", "查看或修改底部状态栏字段"),
     CompletionItem("permission", "/permission [子命令]", "查看或管理权限模式与规则"),
+    CompletionItem(
+        "permission-mode",
+        "/permission-mode [default|auto|full]",
+        "选择权限模式：请求批准、Reviewer 批准或完全访问",
+    ),
     CompletionItem(
         "permission-rules",
         "/permission-rules [allow|ask|deny <规则>|remove <规则>]",

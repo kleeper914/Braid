@@ -33,10 +33,11 @@ def test_rule_file_round_trip(tmp_path: Path) -> None:
         rule("Read(./secrets/**)", "deny", "project", str(current.project_path)),
     )
 
-    write_rule_file(current.project_path, mode="accept-edits", rules=rules)
+    write_rule_file(current.project_path, mode="auto", restriction="read-only", rules=rules)
     loaded = current.load_project(trusted=True)
 
-    assert loaded.mode == "accept-edits"
+    assert loaded.mode == "auto"
+    assert loaded.restriction == "read-only"
     assert [(item.effect, item.text) for item in loaded.rules] == [
         ("allow", "Bash(git status *)"),
         ("deny", "Read(./secrets/**)"),
@@ -146,13 +147,13 @@ def test_project_trust_follows_the_config_fingerprint(tmp_path: Path) -> None:
     current = store(tmp_path)
     config = tmp_path / "repo" / ".braid" / "settings.json"
     config.parent.mkdir(parents=True)
-    config.write_text('{"permission": {"mode": "accept-edits"}}', encoding="utf-8")
+    config.write_text('{"permission": {"mode": "auto"}}', encoding="utf-8")
 
     assert current.is_project_trusted() is False
     current.remember_project()
     assert current.is_project_trusted() is True
 
-    config.write_text('{"permission": {"mode": "read-only"}}', encoding="utf-8")
+    config.write_text('{"permission": {"mode": "full"}}', encoding="utf-8")
     assert current.is_project_trusted() is False
 
     current.remember_project()

@@ -27,7 +27,7 @@ from braid_ai.cancel import CancelToken
 from braid_ai.types import AssistantMessage, EffortSelection, JsonValue, TextContent
 from braid_ai.utils.clock import Clock, SystemClock
 from braid_coding_agent.checkpoint import GitError, GitWorkspaceError
-from braid_coding_agent.permissions.model import PermissionMode
+from braid_coding_agent.permissions.model import PermissionMode, PermissionRestriction
 from braid_coding_agent.session.agent_session import (
     AgentEndWithRetryEvent,
     AgentSession,
@@ -78,6 +78,7 @@ class SpawnRequest:
     session_dir: str
     parent_session_file: str | None
     permission_mode: PermissionMode | None = None
+    permission_restriction: PermissionRestriction | None = None
     #: 派生时父会话正在使用的思考强度选择。``auto`` 由子代理模型重新解析。
     effort: EffortSelection = "auto"
     #: 后台会话分离时传入已经克隆好的会话树；``None`` 表示新建一份空会话。
@@ -332,6 +333,9 @@ class SubagentRuntime:
         parent_file = parent.session.get_session_file() if parent is not None else None
         parent_engine = parent.permission_engine if parent is not None else None
         parent_mode = parent_engine.settings.mode if parent_engine is not None else None
+        parent_restriction = (
+            parent_engine.settings.restriction if parent_engine is not None else None
+        )
         parent_effort: EffortSelection = parent.effort if parent is not None else "auto"
         try:
             task = self._registry.create(
@@ -379,7 +383,14 @@ class SubagentRuntime:
                 location = f"工作树 {handle.path}"
             runner = asyncio.create_task(
                 self._background(
-                    task, spec, prompt, handle, parent_file, parent_mode, parent_effort
+                    task,
+                    spec,
+                    prompt,
+                    handle,
+                    parent_file,
+                    parent_mode,
+                    parent_restriction,
+                    parent_effort,
                 )
             )
             self._registry.attach(task.id, runner)
@@ -397,7 +408,15 @@ class SubagentRuntime:
             )
 
         await self._execute_task(
-            task, spec, prompt, signal, None, parent_file, parent_mode, parent_effort
+            task,
+            spec,
+            prompt,
+            signal,
+            None,
+            parent_file,
+            parent_mode,
+            parent_restriction,
+            parent_effort,
         )
         if task.status != "completed":
             return _error_result(task.result_text(), details=task.wire())
@@ -429,6 +448,9 @@ class SubagentRuntime:
         parent_file = session.session.get_session_file()
         parent_engine = session.permission_engine
         parent_mode = parent_engine.settings.mode if parent_engine is not None else None
+        parent_restriction = (
+            parent_engine.settings.restriction if parent_engine is not None else None
+        )
         parent_effort = session.effort
         task = self._registry.create(
             agent=spec.name,
@@ -446,6 +468,7 @@ class SubagentRuntime:
                 clone,
                 parent_file,
                 parent_mode,
+                parent_restriction,
                 parent_effort,
                 notify,
             )
@@ -461,6 +484,7 @@ class SubagentRuntime:
         clone: SessionManager,
         parent_file: str | None,
         parent_mode: PermissionMode | None,
+        parent_restriction: PermissionRestriction | None,
         parent_effort: EffortSelection,
         notify: Callable[[SubagentTask], Awaitable[None]] | None,
     ) -> None:
@@ -472,6 +496,7 @@ class SubagentRuntime:
             None,
             parent_file,
             parent_mode,
+            parent_restriction,
             parent_effort,
             fork=clone,
         )
@@ -488,10 +513,19 @@ class SubagentRuntime:
         handle: WorktreeHandle | None,
         parent_file: str | None,
         parent_mode: PermissionMode | None,
+        parent_restriction: PermissionRestriction | None,
         parent_effort: EffortSelection,
     ) -> None:
         await self._execute_task(
-            task, spec, prompt, None, handle, parent_file, parent_mode, parent_effort
+            task,
+            spec,
+            prompt,
+            None,
+            handle,
+            parent_file,
+            parent_mode,
+            parent_restriction,
+            parent_effort,
         )
 
     async def _execute_task(
@@ -503,6 +537,7 @@ class SubagentRuntime:
         handle: WorktreeHandle | None,
         parent_file: str | None,
         parent_mode: PermissionMode | None,
+        parent_restriction: PermissionRestriction | None,
         parent_effort: EffortSelection,
         *,
         fork: SessionManager | None = None,
@@ -522,6 +557,7 @@ class SubagentRuntime:
                     session_dir=os.path.join(self._session_root, task.id),
                     parent_session_file=parent_file,
                     permission_mode=parent_mode,
+                    permission_restriction=parent_restriction,
                     effort=parent_effort,
                     fork=fork,
                 )

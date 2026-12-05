@@ -226,17 +226,27 @@ async def test_subagent_commands_report_the_missing_runtime(workdir: Path, name:
 
 
 async def test_permissions_command_reports_the_mode(workdir: Path) -> None:
-    engine = PermissionEngine(settings=PermissionSettings(mode="read-only"), cwd=str(workdir))
+    engine = PermissionEngine(
+        settings=PermissionSettings(mode="default", restriction="read-only"),
+        cwd=str(workdir),
+    )
 
     repl, out = build_repl(
         workdir,
-        ["/permissions", "/permissions reset", "/permissions nonsense", "/quit"],
+        [
+            "/permissions",
+            "/permission-mode auto",
+            "/permissions reset",
+            "/permissions nonsense",
+            "/quit",
+        ],
         permission_engine=engine,
     )
 
     assert await repl.run() == 0
     output = out.getvalue()
-    assert "权限模式 read-only" in output
+    assert "权限模式 default（read-only）" in output
+    assert "权限模式已切换：default → auto" in output
     assert "规则" in output
     assert "已清空本会话批准" in output
     assert "未知子命令 nonsense" in output
@@ -247,6 +257,43 @@ async def test_permissions_command_without_an_engine_says_so(workdir: Path) -> N
 
     assert await repl.run() == 0
     assert "本次运行没有装配权限引擎" in out.getvalue()
+
+
+async def test_permission_mode_without_args_offers_numbered_selection(workdir: Path) -> None:
+    engine = PermissionEngine(
+        settings=PermissionSettings(mode="default"),
+        cwd=str(workdir),
+    )
+    repl, out = build_repl(
+        workdir,
+        ["/permission-mode", "2", "/quit"],
+        permission_engine=engine,
+    )
+
+    assert await repl.run() == 0
+    output = out.getvalue()
+    assert "选择权限模式" in output
+    assert "1. default（当前）" in output
+    assert "2. auto" in output
+    assert engine.settings.mode == "auto"
+    assert "权限模式已切换：default → auto" in output
+
+
+async def test_permission_mode_selection_rejects_an_invalid_index(workdir: Path) -> None:
+    engine = PermissionEngine(
+        settings=PermissionSettings(mode="default"),
+        cwd=str(workdir),
+    )
+    repl, out = build_repl(
+        workdir,
+        ["/permission-mode", "9", "/quit"],
+        permission_engine=engine,
+    )
+
+    assert await repl.run() == 0
+    output = out.getvalue()
+    assert "序号要在 1 到 3 之间" in output
+    assert engine.settings.mode == "default"
 
 
 async def test_effort_shows_and_sets_thinking_level(workdir: Path) -> None:

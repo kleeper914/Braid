@@ -81,9 +81,11 @@ def test_deny_list_wins_over_allow_list() -> None:
     assert "拒绝列表" in reason
 
 
-def test_proxy_mode_without_allow_list_lets_everything_through() -> None:
-    # 空允许表不等于全关：全关由 ``mode = "deny"`` 表达，两者不能混成一个状态。
-    assert NetworkPolicy(mode="proxy").check("example.com", 443) is None
+def test_proxy_mode_without_allow_list_denies_everything() -> None:
+    # 空允许表按失败关闭处理；要全通就显式写 ``mode = "allow"``。
+    reason = NetworkPolicy(mode="proxy").check("example.com", 443)
+    assert reason is not None
+    assert "允许列表为空" in reason
 
 
 def test_proxy_mode_reports_the_host_it_blocked() -> None:

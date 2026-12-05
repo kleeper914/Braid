@@ -28,11 +28,13 @@ from braid_coding_agent.permissions.matching import (
 from braid_coding_agent.permissions.model import (
     BUILTIN_BASH_RULES,
     BUILTIN_PATH_RULES,
+    WRITE_TOOLS,
     PermissionAction,
     PermissionContext,
     PermissionDecision,
     PermissionMode,
     PermissionRequest,
+    PermissionRestriction,
     PermissionSettings,
     RuleRef,
     RuleSet,
@@ -89,6 +91,7 @@ def evaluate_rules(settings: PermissionSettings, request: PermissionRequest) -> 
         request=request,
         mode=settings.mode,
         workspace=request.cwd,
+        restriction=settings.restriction,
         default=settings.default,
         project_trusted=settings.project_trusted,
     )
@@ -100,10 +103,11 @@ def evaluate(ruleset: RuleSet, context: PermissionContext) -> PermissionDecision
     request = context.request
     mode = context.mode
 
-    if mode in ("read-only", "plan"):
-        blocked = mode_block_reason(mode, request)
+    restriction = context.restriction
+    if restriction != "normal":
+        blocked = mode_block_reason(restriction, request)
         if blocked is not None:
-            label = f"mode:{mode}"
+            label = f"restriction:{restriction}"
             return PermissionDecision(
                 action="deny",
                 reason=(
@@ -118,7 +122,13 @@ def evaluate(ruleset: RuleSet, context: PermissionContext) -> PermissionDecision
                 matched=(),
             )
 
-    hits = collect_hits(ruleset, request, mode=mode, default=context.default)
+    hits = collect_hits(
+        ruleset,
+        request,
+        mode=mode,
+        restriction=restriction,
+        default=context.default,
+    )
     action = _strictest(hits)
     winner = next(
         (hit for hit in hits if hit.action == action and hit.rule is not None),
@@ -151,6 +161,7 @@ def collect_hits(
     request: PermissionRequest,
     *,
     mode: PermissionMode,
+    restriction: PermissionRestriction,
     default: PermissionAction,
 ) -> list[RuleHit]:
     """收集全部命中与兜底，交给 :func:`_strictest` 合并。"""
@@ -169,9 +180,10 @@ def collect_hits(
         if key in seen:
             return
         seen.add(key)
+        action = _effective_effect(rule.effect, mode)
         hits.append(
             RuleHit(
-                action=rule.effect,
+                action=action,
                 label=rule.text
                 or rule_text(rule.table, rule.pattern, tool=rule.tool, param=rule.param),
                 rule=rule,
@@ -183,7 +195,15 @@ def collect_hits(
             add(rule)
 
     if request.command is not None:
-        _collect_bash_hits(ruleset, request, mode=mode, default=default, hits=hits, add=add)
+        _collect_bash_hits(
+            ruleset,
+            request,
+            mode=mode,
+            restriction=restriction,
+            default=default,
+            hits=hits,
+            add=add,
+        )
 
     path_hits: list[ScopedRule] = []
     for path in _path_variants(request):
@@ -201,11 +221,19 @@ def collect_hits(
             if match_domain(rule.pattern, request.host):
                 add(rule)
 
-    if request.external and not any(rule.effect == "allow" for rule in path_hits):
+    if (
+        request.external
+        and request.tool_name in WRITE_TOOLS
+        and mode != "full"
+        and not any(rule.effect == "allow" for rule in path_hits)
+    ):
         hits.append(RuleHit(action="ask", label="external_directory:工作目录之外的路径"))
 
+    if request.escalation and mode != "full":
+        hits.append(RuleHit(action="ask", label="sandbox:require_escalated"))
+
     if not hits:
-        action = mode_default(mode, request.tool_name, default)
+        action = mode_default(mode, restriction, request.tool_name, default)
         hits.append(RuleHit(action=action, label="default:*"))
     return hits
 
@@ -215,6 +243,7 @@ def _collect_bash_hits(
     request: PermissionRequest,
     *,
     mode: PermissionMode,
+    restriction: PermissionRestriction,
     default: PermissionAction,
     hits: list[RuleHit],
     add: Callable[[ScopedRule], None],
@@ -222,6 +251,7 @@ def _collect_bash_hits(
     """逐段匹配命令；没有命中的段按模式兜底。"""
     fallback = mode_default(
         mode,
+        restriction,
         "bash",
         "deny" if default == "deny" else "ask",
     )
@@ -236,12 +266,19 @@ def _collect_bash_hits(
                 add(rule)
         if not matched:
             hits.append(RuleHit(action=fallback, label="bash:*"))
-    if request.dynamic:
+    if request.dynamic and mode != "full":
         hits.append(RuleHit(action="ask", label="dynamic_command:命令包含动态求值"))
 
 
 def _strictest(hits: list[RuleHit]) -> PermissionAction:
     return max((hit.action for hit in hits), key=lambda action: _ACTION_STRENGTH[action])
+
+
+def _effective_effect(action: PermissionAction, mode: PermissionMode) -> PermissionAction:
+    """``full`` 不再依赖常规审批：显式 ``ask`` 规则按允许处理，``deny`` 保持拒绝。"""
+    if mode == "full" and action == "ask":
+        return "allow"
+    return action
 
 
 def _tool_rule_matches(rule: ScopedRule, request: PermissionRequest) -> bool:

@@ -49,6 +49,15 @@ def test_read_only_mode_has_no_writable_subpaths() -> None:
     assert '(literal "/dev/null")' in profile
 
 
+def test_deny_read_paths_blocks_reads_and_writes() -> None:
+    profile = seatbelt_profile(
+        workspace="/tmp/ws",
+        deny_read_paths=["/Users/example/.ssh"],
+    )
+    assert '(deny file-read* (subpath "/Users/example/.ssh"))' in profile
+    assert '(deny file-write* (subpath "/Users/example/.ssh"))' in profile
+
+
 def test_deny_network_closes_every_outbound_rule() -> None:
     profile = seatbelt_profile(workspace="/tmp/ws", deny_network=True)
     assert "(deny network*)" in profile
@@ -64,9 +73,16 @@ def test_proxy_mode_only_opens_the_local_proxy_port() -> None:
     assert "(allow network-outbound)\n" not in profile
 
 
-def test_network_allow_mode_leaves_network_untouched() -> None:
+def test_network_allow_mode_allows_network() -> None:
+    profile = seatbelt_profile(workspace="/tmp/ws", allow_network=True)
+    assert "(allow network*)" in profile
+    assert "(deny network*)" not in profile
+
+
+def test_network_without_a_proxy_or_allow_marker_stays_closed() -> None:
     profile = seatbelt_profile(workspace="/tmp/ws")
     assert "network-outbound" not in profile
+    assert "(allow network*)" not in profile
     assert "(deny network*)" not in profile
 
 

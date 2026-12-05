@@ -41,8 +41,8 @@ def test_compound_command_denies_when_any_segment_denies() -> None:
 
 def test_compound_command_asks_when_a_segment_has_no_allow() -> None:
     settings = rules(
-        mode="accept-edits",
-        bash=MappingProxyType({"git status*": "allow"}),
+        mode="default",
+        bash=MappingProxyType({"git status*": "allow", "*": "ask"}),
     )
 
     decision = decide("bash", {"command": "git status && echo hi"}, settings)
@@ -60,8 +60,8 @@ def test_absolute_program_matches_deny_by_basename() -> None:
 
 def test_allow_does_not_fall_back_to_basename() -> None:
     settings = rules(
-        mode="accept-edits",
-        bash=MappingProxyType({"git status*": "allow"}),
+        mode="default",
+        bash=MappingProxyType({"git status*": "allow", "*": "ask"}),
     )
 
     decision = decide("bash", {"command": "/tmp/evil/git status"}, settings)
@@ -70,25 +70,25 @@ def test_allow_does_not_fall_back_to_basename() -> None:
 
 
 def test_dynamic_command_asks_even_with_a_broad_allow() -> None:
-    settings = rules(bash=MappingProxyType({"bash*": "allow"}))
+    settings = rules(mode="default", bash=MappingProxyType({"bash*": "allow"}))
 
     decision = decide("bash", {"command": "bash -c 'git status'"}, settings)
 
     assert decision.action == "ask"
 
 
-def test_full_mode_does_not_relax_an_explicit_ask() -> None:
+def test_full_mode_relaxes_an_explicit_ask() -> None:
     settings = rules(mode="full", default="ask", bash=MappingProxyType({"*": "ask"}))
 
     decision = decide("bash", {"command": "echo hi"}, settings)
 
-    assert decision.action == "ask"
+    assert decision.action == "allow"
     assert decision.rule == "Bash"
 
 
-def test_accept_edits_does_not_relax_an_explicit_ask_on_a_write() -> None:
+def test_default_mode_does_not_relax_an_explicit_ask_on_a_write() -> None:
     settings = rules(
-        mode="accept-edits",
+        mode="default",
         default="ask",
         paths=MappingProxyType({"src/**": "ask"}),
     )
@@ -98,8 +98,8 @@ def test_accept_edits_does_not_relax_an_explicit_ask_on_a_write() -> None:
     assert decision.action == "ask"
 
 
-def test_accept_edits_relaxes_the_default_write() -> None:
-    settings = rules(mode="accept-edits", default="ask")
+def test_default_mode_relaxes_the_default_write() -> None:
+    settings = rules(mode="default", default="ask")
 
     decision = decide("write", {"path": "a.py", "content": "x"}, settings)
 
@@ -117,13 +117,12 @@ def test_tool_deny_cannot_be_overridden_by_a_specific_bash_allow() -> None:
     assert decision.action == "deny"
 
 
-def test_external_read_asks_even_when_the_tool_is_allowed() -> None:
-    settings = rules(default="allow", tools=MappingProxyType({"read": "allow"}))
+def test_external_read_is_allowed_when_the_tool_is_allowed() -> None:
+    settings = rules(mode="default", default="allow", tools=MappingProxyType({"read": "allow"}))
 
     decision = decide("read", {"path": "/etc/hosts"}, settings)
 
-    assert decision.action == "ask"
-    assert "external_directory" in decision.rule
+    assert decision.action == "allow"
 
 
 def test_symlink_target_is_checked_against_path_rules(tmp_path: Path) -> None:

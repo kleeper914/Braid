@@ -151,6 +151,8 @@ Each `permissions.json` uses three arrays with Claude Code rule syntax:
 
 `braid setup` writes default rules to the global file. Use `/permission-rules` in the REPL or TUI to list rules, add a rule, remove a rule, or move one between `allow`, `ask`, and `deny`. The fixed precedence is `deny > ask > allow`; a narrower `allow` rule cannot override a broader `deny` or `ask` rule.
 
+`/permission-mode` switches between `default`, `auto`, and `full`. `default` keeps the workspace sandbox and asks the user before an operation crosses the boundary. `auto` keeps the same sandbox and sends approval requests to an independent reviewer. `full` removes the default sandbox and stops routine approval prompts; explicit `deny` rules still apply. Use `--project` or `--global` to persist the mode, or `braid --permission-mode <mode>` at startup.
+
 ### Custom provider
 
 The following example adds an OpenAI-compatible provider and model:

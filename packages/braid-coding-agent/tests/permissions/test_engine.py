@@ -31,10 +31,24 @@ from braid_coding_agent.permissions.rules import parse_rule
 from braid_coding_agent.permissions.store import PermissionStore
 
 CWD = "/workspace/project"
+LEGACY_MODES = {
+    "read-only": ("default", "read-only"),
+    "plan": ("default", "plan"),
+    "accept-edits": ("default", "normal"),
+    "full": ("full", "normal"),
+}
 
 
 def rules(**kwargs: Any) -> PermissionSettings:
+    mode = kwargs.get("mode")
+    if isinstance(mode, str) and mode in LEGACY_MODES:
+        kwargs["mode"], kwargs["restriction"] = LEGACY_MODES[mode]
     return PermissionSettings(**kwargs)
+
+
+def asking(**kwargs: Any) -> PermissionSettings:
+    kwargs.setdefault("bash", MappingProxyType({"*": "ask"}))
+    return rules(**kwargs)
 
 
 def decide(tool: str, args: dict[str, JsonValue], cfg: PermissionSettings) -> PermissionDecision:
@@ -42,7 +56,7 @@ def decide(tool: str, args: dict[str, JsonValue], cfg: PermissionSettings) -> Pe
 
 
 def test_default_action_applies_when_no_rule_matches() -> None:
-    decision = decide("grep", {"pattern": "x"}, rules(default="ask", mode="accept-edits"))
+    decision = decide("mcp__demo__run", {}, rules(default="ask", mode="default"))
 
     assert decision.action == "ask"
     assert decision.rule == "default:*"
@@ -95,14 +109,18 @@ def test_dotenv_example_is_allowed() -> None:
 
 
 def test_external_directory_asks() -> None:
-    decision = decide("read", {"path": "/etc/hosts"}, rules(default="allow", mode="accept-edits"))
+    decision = decide(
+        "write",
+        {"path": "/etc/hosts", "content": "x"},
+        rules(default="allow", mode="default"),
+    )
 
     assert decision.action == "ask"
     assert "external_directory" in decision.rule
 
 
 def test_read_only_denies_all_writes_and_commands() -> None:
-    cfg = rules(mode="read-only", default="allow")
+    cfg = rules(mode="default", restriction="read-only", default="allow")
     cases: tuple[tuple[str, dict[str, JsonValue]], ...] = (
         ("write", {"path": "a.txt", "content": "x"}),
         ("edit", {"path": "a.txt", "edits": []}),
@@ -112,33 +130,33 @@ def test_read_only_denies_all_writes_and_commands() -> None:
     for tool, args in cases:
         decision = decide(tool, args, cfg)
         assert decision.action == "deny", tool
-        assert decision.rule == "mode:read-only", tool
+        assert decision.rule == "restriction:read-only", tool
 
     assert decide("read", {"path": "a.txt"}, cfg).action == "allow"
 
 
 def test_read_only_falls_back_to_allow_even_when_default_is_ask() -> None:
-    cfg = rules(mode="read-only", default="ask")
+    cfg = rules(mode="default", restriction="read-only", default="ask")
 
     assert decide("read", {"path": "a.txt"}, cfg).action == "allow"
     assert decide("read", {"path": ".env"}, cfg).action == "deny"
 
 
-def test_accept_edits_allows_edit_and_asks_for_bash() -> None:
-    cfg = rules(mode="accept-edits", default="ask")
+def test_default_mode_allows_edit_and_bash() -> None:
+    cfg = rules(mode="default", default="ask")
 
     assert decide("edit", {"path": "a.txt", "edits": []}, cfg).action == "allow"
-    assert decide("bash", {"command": "echo hi"}, cfg).action == "ask"
+    assert decide("bash", {"command": "echo hi"}, cfg).action == "allow"
 
 
 def test_accept_edits_still_honours_a_deny_rule() -> None:
-    cfg = rules(mode="accept-edits", default="allow")
+    cfg = rules(mode="default", default="allow")
 
     assert decide("write", {"path": ".env", "content": "x"}, cfg).action == "deny"
 
 
 def test_plan_allows_only_plan_file_writes() -> None:
-    cfg = rules(mode="plan", default="allow")
+    cfg = rules(mode="default", restriction="plan", default="allow")
 
     assert decide("write", {"path": "plan.md", "content": "x"}, cfg).action == "allow"
     assert decide("write", {"path": "src/a.py", "content": "x"}, cfg).action == "deny"
@@ -181,7 +199,7 @@ async def test_full_mode_never_starts_an_approval() -> None:
 
 
 async def test_missing_approval_channel_denies() -> None:
-    engine = PermissionEngine(settings=rules(mode="accept-edits", default="ask"), cwd=CWD)
+    engine = PermissionEngine(settings=asking(default="ask"), cwd=CWD)
 
     decision = await engine.authorize("bash", "call_1", {"command": "echo hi"})
 
@@ -211,9 +229,7 @@ async def test_session_approval_reuses_the_fingerprint() -> None:
         asked.append(prompt)
         return ApprovalAnswer(scope="session")
 
-    engine = PermissionEngine(
-        settings=rules(mode="accept-edits", default="ask"), cwd=CWD, approval=approval
-    )
+    engine = PermissionEngine(settings=asking(default="ask"), cwd=CWD, approval=approval)
 
     first = await engine.authorize("bash", "call_1", {"command": "echo same"})
     second = await engine.authorize("bash", "call_2", {"command": "echo same"})
@@ -232,9 +248,7 @@ async def test_once_approval_asks_again() -> None:
         asked.append(prompt)
         return ApprovalAnswer(scope="once")
 
-    engine = PermissionEngine(
-        settings=rules(mode="accept-edits", default="ask"), cwd=CWD, approval=approval
-    )
+    engine = PermissionEngine(settings=asking(default="ask"), cwd=CWD, approval=approval)
 
     await engine.authorize("bash", "call_1", {"command": "echo same"})
     await engine.authorize("bash", "call_2", {"command": "echo same"})
@@ -251,9 +265,7 @@ async def test_denied_approval_blocks_and_is_not_remembered() -> None:
         asked.append(prompt)
         return ApprovalAnswer(scope="deny", note="用户拒绝")
 
-    engine = PermissionEngine(
-        settings=rules(mode="accept-edits", default="ask"), cwd=CWD, approval=approval
-    )
+    engine = PermissionEngine(settings=asking(default="ask"), cwd=CWD, approval=approval)
 
     first = await engine.authorize("bash", "call_1", {"command": "echo same"})
     await engine.authorize("bash", "call_2", {"command": "echo same"})
@@ -271,9 +283,7 @@ async def test_clear_approvals_forces_a_new_question() -> None:
         asked.append(prompt)
         return ApprovalAnswer(scope="session")
 
-    engine = PermissionEngine(
-        settings=rules(mode="accept-edits", default="ask"), cwd=CWD, approval=approval
-    )
+    engine = PermissionEngine(settings=asking(default="ask"), cwd=CWD, approval=approval)
 
     await engine.authorize("bash", "call_1", {"command": "echo same"})
     engine.clear_approvals()
@@ -288,7 +298,7 @@ async def test_approval_timeout_denies() -> None:
         await asyncio.sleep(10.0)
         return ApprovalAnswer(scope="once")
 
-    settings = replace(rules(mode="accept-edits", default="ask"), approval_timeout_seconds=0.01)
+    settings = replace(asking(default="ask"), approval_timeout_seconds=0.01)
     engine = PermissionEngine(settings=settings, cwd=CWD, approval=slow)
 
     decision = await engine.authorize("bash", "call_1", {"command": "echo hi"})
@@ -305,9 +315,7 @@ async def test_cancelled_signal_denies_before_asking() -> None:
         asked.append(prompt)
         return ApprovalAnswer(scope="once")
 
-    engine = PermissionEngine(
-        settings=rules(mode="accept-edits", default="ask"), cwd=CWD, approval=approval
-    )
+    engine = PermissionEngine(settings=asking(default="ask"), cwd=CWD, approval=approval)
     signal = CancelToken(cancelled=True, reason="abort")
 
     decision = await engine.authorize("bash", "call_1", {"command": "echo hi"}, signal=signal)
@@ -326,24 +334,24 @@ async def test_recent_decisions_keep_the_call_order() -> None:
     assert [item.action for item in engine.recent] == ["allow", "deny"]
 
 
-def test_set_mode_returns_previous_and_updates_settings() -> None:
+def test_set_restriction_returns_previous_and_updates_settings() -> None:
     engine = PermissionEngine(settings=rules(mode="full", default="allow"), cwd=CWD)
 
-    previous = engine.set_mode("plan")
+    previous = engine.set_restriction("plan")
 
-    assert previous == "full"
-    assert engine.settings.mode == "plan"
+    assert previous == "normal"
+    assert engine.settings.restriction == "plan"
 
 
-async def test_set_mode_takes_effect_for_later_authorization() -> None:
-    """钩子持有的是引擎对象引用：原地改 mode 后，下一次判定立刻按新 mode 走。"""
+async def test_set_restriction_takes_effect_for_later_authorization() -> None:
+    """钩子持有的是引擎对象引用：原地改限制后，下一次判定立刻按新限制走。"""
     engine = PermissionEngine(settings=rules(mode="full", default="allow"), cwd=CWD)
 
-    # full 模式下"问"直接放行；切到 plan 后同样的调用变成模式级拒绝。
+    # full 模式放行写入；切到 plan 限制后同样的调用变成限制级拒绝。
     write_args = {"path": "src/main.py", "content": "x"}
     assert (await engine.authorize("write", "c1", write_args)).action == "allow"
 
-    engine.set_mode("plan")
+    engine.set_restriction("plan")
     plan_decision = await engine.authorize("write", "c2", write_args)
     assert plan_decision.action == "deny"
     assert "plan" in plan_decision.reason
@@ -351,8 +359,8 @@ async def test_set_mode_takes_effect_for_later_authorization() -> None:
     # 计划工具在 plan 模式下放行。
     assert (await engine.authorize("update_plan", "c3", {"steps": []})).action == "allow"
 
-    # 恢复原 mode 后写操作重新放行。
-    engine.set_mode("full")
+    # 恢复限制后写操作重新放行。
+    engine.set_restriction("normal")
     assert (await engine.authorize("write", "c4", write_args)).action == "allow"
 
 
@@ -361,6 +369,8 @@ def test_set_mode_rejects_unknown_mode() -> None:
 
     with pytest.raises(ValueError):
         engine.set_mode("yolo")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        engine.set_restriction("yolo")  # type: ignore[arg-type]
     assert engine.settings.mode == "full"
 
 
@@ -379,7 +389,7 @@ async def test_project_approval_writes_an_exact_rule(tmp_path: Path) -> None:
 
     engine = PermissionEngine(
         settings=rules(
-            mode="accept-edits",
+            mode="default",
             default="ask",
             project_trusted=True,
             bash=MappingProxyType({"*": "ask"}),
@@ -412,7 +422,7 @@ async def test_untrusted_project_does_not_offer_persistence(tmp_path: Path) -> N
 
     engine = PermissionEngine(
         settings=rules(
-            mode="accept-edits",
+            mode="default",
             default="ask",
             project_trusted=False,
             bash=MappingProxyType({"*": "ask"}),
@@ -490,10 +500,10 @@ def test_domain_rule_is_scoped_to_webfetch() -> None:
 
 def test_explicit_path_allow_can_permit_an_external_read() -> None:
     cfg = rules(
-        mode="accept-edits",
-        default="allow",
+        mode="default",
+        default="deny",
         rules=_scoped_rules(("Read(//etc/hosts)", "allow")),
     )
 
     assert decide("read", {"path": "/etc/hosts"}, cfg).action == "allow"
-    assert decide("read", {"path": "/etc/passwd"}, cfg).action == "ask"
+    assert decide("read", {"path": "/etc/passwd"}, cfg).action == "deny"

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from urllib.parse import urlsplit
 
@@ -42,6 +42,7 @@ from braid_coding_agent.permissions.model import (
     NETWORK_TOOLS,
     PERMISSION_ACTIONS,
     PERMISSION_MODES,
+    PERMISSION_RESTRICTIONS,
     PLAN_FILE_NAMES,
     PLAN_TOOLS,
     READ_ONLY_TOOLS,
@@ -58,12 +59,21 @@ from braid_coding_agent.permissions.model import (
     PermissionMode,
     PermissionPrompt,
     PermissionRequest,
+    PermissionRestriction,
+    PermissionSandboxSummary,
     PermissionSettings,
+    ReviewerSettings,
+    ReviewHandler,
+    ReviewOutcome,
+    RiskAssessment,
     RuleProposal,
     RuleScope,
     RuleSet,
+    SandboxSummaryProvider,
     ScopedRule,
 )
+from braid_coding_agent.permissions.presentation import request_work
+from braid_coding_agent.permissions.risk import assess_request
 from braid_coding_agent.permissions.rules import display_tool
 from braid_coding_agent.permissions.store import PermissionStore, PermissionStoreError
 from braid_coding_agent.tools.path_utils import relative_posix, resolve_to_cwd, to_posix
@@ -100,6 +110,10 @@ def build_request(
     command = raw_command.strip() if isinstance(raw_command, str) and raw_command.strip() else None
     shell = split_shell_command(command) if command is not None else None
     host = _target_host(tool_name, args)
+    escalation = args.get("sandbox_permissions") == "require_escalated"
+    justification = args.get("justification")
+    if not isinstance(justification, str):
+        justification = ""
     external = any(is_external(path, root) for path in paths) or any(
         is_external(path, real_root) for path in resolved_paths
     )
@@ -112,10 +126,12 @@ def build_request(
         command=command,
         external=external,
         host=host,
-        fingerprint=_fingerprint(tool_name, command, tuple(paths), host, shell),
+        fingerprint=_fingerprint(tool_name, command, tuple(paths), host, shell, escalation),
         segments=shell.segments if shell is not None else (),
         dynamic=shell.dynamic if shell is not None else False,
         real_paths=tuple(real_paths),
+        escalation=escalation,
+        justification=justification.strip(),
     )
 
 
@@ -125,6 +141,8 @@ def proposal_for(request: PermissionRequest) -> RuleProposal | None:
     复合命令与动态命令没有可保存的单条规则：命令规则按段匹配，整条命令的规则
     不会命中任何一段。这类调用只提供一次、本会话与拒绝。
     """
+    if request.escalation:
+        return None
     if request.command is not None:
         if len(request.segments) > 1 or request.dynamic:
             return None
@@ -166,19 +184,31 @@ def _fingerprint(
     paths: tuple[str, ...],
     host: str | None,
     shell: ShellCommand | None,
+    escalation: bool,
 ) -> str:
     """同类操作的键：命令按段数分组，文件工具按目标路径，网络工具按主机。"""
+    prefix = "escalated:" if escalation else ""
     if command is not None:
-        return command_fingerprint(
+        return prefix + command_fingerprint(
             command,
             shell.segments if shell is not None else (),
             shell.dynamic if shell is not None else False,
         )
     if host is not None:
-        return f"{tool_name}:{host}"
+        return f"{prefix}{tool_name}:{host}"
     if paths:
-        return f"{tool_name}:{paths[0]}"
-    return tool_name
+        return f"{prefix}{tool_name}:{paths[0]}"
+    return f"{prefix}{tool_name}"
+
+
+def _approval_reason(answer: ApprovalAnswer, base: str) -> str:
+    review = answer.review
+    if review is not None:
+        return (
+            f"权限允许：Reviewer 批准（风险 {review.risk}，授权 {review.authorization}）；"
+            f"{review.reason}；{base}"
+        )
+    return f"权限允许：用户批准（{answer.scope}）；{base}"
 
 
 class PermissionEngine:
@@ -198,6 +228,9 @@ class PermissionEngine:
         self._approval = approval
         self._store = store
         self._session_id = session_id
+        self._review: ReviewHandler | None = None
+        self._sandbox_summary: SandboxSummaryProvider | None = None
+        self._mode_listener: Callable[[PermissionMode, PermissionRestriction], None] | None = None
         self._approved: set[str] = set()
         self._recent: list[PermissionDecision] = []
         self._approval_lock = asyncio.Lock()
@@ -236,6 +269,24 @@ class PermissionEngine:
     def set_approval_handler(self, handler: ApprovalHandler | None) -> None:
         self._approval = handler
 
+    def set_review_handler(self, handler: ReviewHandler | None) -> None:
+        """绑定 auto 模式的 Reviewer。没有绑定时 ``auto`` 按失败关闭处理。"""
+        self._review = handler
+
+    def bind_sandbox_summary(self, provider: SandboxSummaryProvider | None) -> None:
+        """让审批提示能展示当前生效的沙箱边界。"""
+        self._sandbox_summary = provider
+
+    def sandbox_summary(self) -> PermissionSandboxSummary | None:
+        """当前生效的执行边界；没有绑定沙箱时返回 ``None``。"""
+        return self._sandbox_summary() if self._sandbox_summary is not None else None
+
+    def bind_mode_listener(
+        self, listener: Callable[[PermissionMode, PermissionRestriction], None] | None
+    ) -> None:
+        """模式或限制变化时同步调整执行边界。"""
+        self._mode_listener = listener
+
     def clear_approvals(self) -> None:
         self._approved.clear()
 
@@ -244,7 +295,19 @@ class PermissionEngine:
         if mode not in PERMISSION_MODES:
             raise ValueError(f"未知权限模式：{mode}")
         previous = self._settings.mode
+        if self._mode_listener is not None:
+            self._mode_listener(mode, self._settings.restriction)
         self._settings = replace(self._settings, mode=mode)
+        return previous
+
+    def set_restriction(self, restriction: PermissionRestriction) -> PermissionRestriction:
+        """原地切换只读限制，返回切换前的限制。"""
+        if restriction not in PERMISSION_RESTRICTIONS:
+            raise ValueError(f"未知只读限制：{restriction}")
+        previous = self._settings.restriction
+        if self._mode_listener is not None:
+            self._mode_listener(self._settings.mode, restriction)
+        self._settings = replace(self._settings, restriction=restriction)
         return previous
 
     def add_rule(self, rule: ScopedRule) -> None:
@@ -337,11 +400,13 @@ class PermissionEngine:
             request=request,
             mode=self._settings.mode,
             workspace=self._cwd,
+            restriction=self._settings.restriction,
             default=self._settings.default,
             project_trusted=self._settings.project_trusted,
             session_id=self._session_id,
         )
-        verdict = evaluate(self._ruleset, context)
+        risk = assess_request(request)
+        verdict = replace(evaluate(self._ruleset, context), risk=risk)
         if verdict.action != "ask":
             self._record(verdict)
             return verdict
@@ -381,9 +446,8 @@ class PermissionEngine:
         verdict: PermissionDecision,
         signal: CancelToken | None,
     ) -> ApprovalAnswer:
-        if self._approval is None:
-            return ApprovalAnswer(scope="deny", note="当前运行模式没有批准通道")
         proposal = proposal_for(request)
+        sandbox = self.sandbox_summary()
         prompt = PermissionPrompt(
             request=request,
             reason=verdict.reason,
@@ -391,14 +455,40 @@ class PermissionEngine:
             mode=self._settings.mode,
             options=self._approval_options(proposal),
             proposal=proposal,
+            work=request_work(request),
+            risk=verdict.risk or RiskAssessment(level="medium"),
+            sandbox=sandbox,
+            justification=request.justification,
         )
+        reviewer = self._settings.mode == "auto"
+        handler = self._review if reviewer else self._approval
+        if handler is None:
+            note = "auto 模式没有可用的 Reviewer" if reviewer else "当前运行模式没有批准通道"
+            return ApprovalAnswer(scope="deny", note=note)
         try:
-            return await asyncio.wait_for(
-                self._approval(prompt, signal),
-                timeout=self._settings.approval_timeout_seconds,
+            timeout = (
+                self._settings.reviewer.timeout_seconds
+                if reviewer
+                else self._settings.approval_timeout_seconds
+            )
+            answer = await asyncio.wait_for(
+                handler(prompt, signal),
+                timeout=timeout,
             )
         except TimeoutError:
-            return ApprovalAnswer(scope="deny", note="等待批准超时")
+            note = "等待 Reviewer 审核超时" if reviewer else "等待批准超时"
+            return ApprovalAnswer(scope="deny", note=note)
+        if reviewer:
+            # Reviewer 只能给单次授权；会话级、项目级授权必须由用户亲自给出。
+            if answer.scope in ("session", "project"):
+                return replace(answer, scope="once")
+            if answer.scope not in ("once", "deny"):
+                return ApprovalAnswer(
+                    scope="deny",
+                    note=f"Reviewer 返回了不可用的授权范围：{answer.scope}",
+                    review=answer.review,
+                )
+        return answer
 
     def _from_answer(
         self,
@@ -413,8 +503,9 @@ class PermissionEngine:
                 verdict,
                 action="allow",
                 scope=answer.scope,
-                reason=f"权限允许：用户批准（{answer.scope}）；{verdict.reason}",
+                reason=_approval_reason(answer, verdict.reason),
                 rule=f"approval:{verdict.rule}",
+                review=answer.review,
             )
         note = answer.note or "用户拒绝这次调用"
         return replace(
@@ -423,6 +514,7 @@ class PermissionEngine:
             scope=answer.scope,
             reason=(f"权限拒绝：{note}；{verdict.reason}。请改用只读工具，或请用户放宽规则。"),
             rule=f"approval:{verdict.rule}",
+            review=answer.review,
         )
 
     def _persist_project(
@@ -525,7 +617,12 @@ __all__ = [
     "PermissionMode",
     "PermissionPrompt",
     "PermissionRequest",
+    "PermissionRestriction",
+    "PermissionSandboxSummary",
     "PermissionSettings",
+    "ReviewOutcome",
+    "ReviewerSettings",
+    "RiskAssessment",
     "RuleProposal",
     "RuleScope",
     "RuleSet",

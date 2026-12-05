@@ -41,9 +41,12 @@ from braid_ai.types import JsonValue
 from braid_coding_agent.config_files import CONFIG_FILE_NAME, PROJECT_CONFIG_DIR
 from braid_coding_agent.permissions.defaults import default_rules
 from braid_coding_agent.permissions.model import (
+    LEGACY_PERMISSION_MODES,
     PERMISSION_MODES,
+    PERMISSION_RESTRICTIONS,
     PermissionAction,
     PermissionMode,
+    PermissionRestriction,
     RuleScope,
     ScopedRule,
 )
@@ -58,7 +61,7 @@ PROJECT_PERMISSIONS_FILE_NAME = "permissions.json"
 TRUST_FILE_NAME = "permission_trust.json"
 PERMISSIONS_VERSION = 1
 
-_FILE_KEYS = frozenset({"version", "mode", "allow", "ask", "deny"})
+_FILE_KEYS = frozenset({"version", "mode", "restriction", "allow", "ask", "deny"})
 _EFFECTS: tuple[PermissionAction, ...] = ("allow", "ask", "deny")
 
 
@@ -72,6 +75,7 @@ class RuleFile:
 
     mode: PermissionMode | None
     rules: tuple[ScopedRule, ...]
+    restriction: PermissionRestriction | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -153,8 +157,17 @@ class PermissionStore:
                 text=text,
             )
         )
-        write_rule_file(path, mode=current.mode, rules=tuple(merged))
-        return RuleFile(mode=current.mode, rules=tuple(merged))
+        write_rule_file(
+            path,
+            mode=current.mode,
+            restriction=current.restriction,
+            rules=tuple(merged),
+        )
+        return RuleFile(
+            mode=current.mode,
+            rules=tuple(merged),
+            restriction=current.restriction,
+        )
 
     def move_rule(self, rule: ScopedRule, effect: PermissionAction) -> RuleFile:
         """把同一条规则换到另一类；不存在时按新规则写入。"""
@@ -180,13 +193,23 @@ class PermissionStore:
         kept = [item for item in current.rules if _rule_key(item) != text]
         if len(kept) == len(current.rules):
             return False
-        write_rule_file(path, mode=current.mode, rules=tuple(kept))
+        write_rule_file(
+            path,
+            mode=current.mode,
+            restriction=current.restriction,
+            rules=tuple(kept),
+        )
         return True
 
     def write_mode(self, mode: PermissionMode, *, scope: RuleScope) -> None:
         path = self._path_for(scope)
         current = load_rule_file(path, scope=scope, source=str(path))
-        write_rule_file(path, mode=mode, rules=current.rules)
+        write_rule_file(
+            path,
+            mode=mode,
+            restriction=current.restriction,
+            rules=current.rules,
+        )
 
     def reset(self, *, scope: RuleScope) -> int:
         """清空一份运行时规则文件，返回删除的规则数。"""
@@ -245,7 +268,7 @@ def load_rule_file(
 ) -> RuleFile:
     """读一份运行时规则文件。``trusted=False`` 时只保留 deny 规则与丢弃模式。"""
     if not path.is_file():
-        return RuleFile(mode=None, rules=())
+        return RuleFile(mode=None, rules=(), restriction=None)
     try:
         text = path.read_text(encoding="utf-8-sig")
     except OSError as exc:
@@ -271,13 +294,30 @@ def load_rule_file(
         )
 
     mode: PermissionMode | None = None
+    restriction: PermissionRestriction | None = None
     raw_mode = document.get("mode")
     if raw_mode is not None:
-        if not isinstance(raw_mode, str) or raw_mode not in PERMISSION_MODES:
+        if not isinstance(raw_mode, str):
             raise PermissionStoreError(
                 f"{path}: mode 只支持 {', '.join(PERMISSION_MODES)}，收到 {raw_mode!r}"
             )
-        mode = raw_mode
+        if raw_mode in PERMISSION_MODES:
+            mode = raw_mode
+        elif raw_mode in LEGACY_PERMISSION_MODES:
+            mode, legacy_restriction = LEGACY_PERMISSION_MODES[raw_mode]
+            restriction = legacy_restriction
+        else:
+            raise PermissionStoreError(
+                f"{path}: mode 只支持 {', '.join(PERMISSION_MODES)}，收到 {raw_mode!r}"
+            )
+    raw_restriction = document.get("restriction")
+    if raw_restriction is not None:
+        if not isinstance(raw_restriction, str) or raw_restriction not in PERMISSION_RESTRICTIONS:
+            raise PermissionStoreError(
+                f"{path}: restriction 只支持 {', '.join(PERMISSION_RESTRICTIONS)}，"
+                f"收到 {raw_restriction!r}"
+            )
+        restriction = raw_restriction
 
     rules: list[ScopedRule] = []
     seen: set[str] = set()
@@ -303,13 +343,15 @@ def load_rule_file(
 
     if not trusted:
         mode = None
-    return RuleFile(mode=mode, rules=tuple(rules))
+        restriction = None
+    return RuleFile(mode=mode, rules=tuple(rules), restriction=restriction)
 
 
 def write_rule_file(
     path: Path,
     *,
     mode: PermissionMode | None,
+    restriction: PermissionRestriction | None = None,
     rules: tuple[ScopedRule, ...],
 ) -> None:
     """整份重写运行时规则文件。先写临时文件再替换，失败时旧文件不变。"""
@@ -321,6 +363,8 @@ def write_rule_file(
     document: dict[str, JsonValue] = {"version": PERMISSIONS_VERSION}
     if mode is not None:
         document["mode"] = mode
+    if restriction is not None:
+        document["restriction"] = restriction
     for effect in _EFFECTS:
         document[effect] = cast("list[JsonValue]", grouped[effect])
     text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"

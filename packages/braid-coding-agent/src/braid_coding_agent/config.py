@@ -17,8 +17,13 @@
   "instructions": ["CONTRIBUTING.md", "docs/guidelines.md", "packages/*/AGENTS.md"],
   "permission": {
     "default": "ask",
-    "mode": "full",
+    "mode": "default",
     "approval_timeout_seconds": 60,
+    "reviewer": {
+      "enabled": true,
+      "model": null,
+      "thinking_level": "minimal"
+    },
     "allow": ["Read", "Bash(git status *)"],
     "ask": ["Bash(git push *)"],
     "deny": ["Read(./.env)", "Bash(rm -rf *)"]
@@ -144,9 +149,10 @@
 退出信任。
 
 ``sandbox`` 是另一条轴：权限回答"要不要问用户"，沙箱回答"放行之后最多能做到什么"。
-默认 ``mode = "off"``——沙箱要求系统提供可用的后端（macOS 的 ``sandbox-exec``、
-Linux 的 ``bwrap``），"开箱就起不来"不该是默认体验。显式开启后，后端探测失败会让
-进程退出码 1：静默退回无沙箱执行会让用户以为自己在笼子里。字段语义见
+权限模式 ``default`` 与 ``auto`` 要求工作区沙箱，CLI 会把配置里的 ``sandbox.mode``
+覆盖成 ``workspace-write``（只读限制收紧成 ``read-only``）；``full`` 才允许关闭沙箱。
+沙箱要求系统提供可用的后端（macOS 的 ``sandbox-exec``、Linux 的 ``bwrap``），后端
+探测失败会让进程退出码 1：静默退回无沙箱执行会让用户以为自己在笼子里。字段语义见
 :mod:`braid_coding_agent.sandbox.policy`。
 
 ``lsp`` / ``verify`` / ``format`` 是三个**可选**的工程能力，各自缺省为空：
@@ -273,9 +279,16 @@ from braid_coding_agent.permissions.engine import (
     PERMISSION_MODES,
     PermissionAction,
     PermissionMode,
+    PermissionRestriction,
     PermissionSettings,
 )
-from braid_coding_agent.permissions.model import RuleScope, ScopedRule
+from braid_coding_agent.permissions.model import (
+    LEGACY_PERMISSION_MODES,
+    PERMISSION_RESTRICTIONS,
+    ReviewerSettings,
+    RuleScope,
+    ScopedRule,
+)
 from braid_coding_agent.permissions.rules import PermissionRuleError, parse_rule
 from braid_coding_agent.permissions.store import (
     PermissionStore,
@@ -477,7 +490,28 @@ _WEB_KEYS = frozenset(
     }
 )
 _PERMISSION_KEYS = frozenset(
-    {"default", "mode", "approval_timeout_seconds", "allow", "ask", "deny"}
+    {
+        "default",
+        "mode",
+        "restriction",
+        "approval_timeout_seconds",
+        "allow",
+        "ask",
+        "deny",
+        "reviewer",
+    }
+)
+_REVIEWER_KEYS = frozenset(
+    {
+        "enabled",
+        "model",
+        "thinking_level",
+        "timeout_seconds",
+        "context_messages",
+        "max_context_chars",
+        "max_evidence_files",
+        "max_evidence_bytes",
+    }
 )
 #: ``lsp.<name>`` 的字段。``command`` 与 ``extensions`` 是数组，整体替换。
 _LSP_KEYS = frozenset(
@@ -511,6 +545,7 @@ _SANDBOX_KEYS = frozenset(
         "deny_domains",
         "writable_paths",
         "readable_paths",
+        "deny_read_paths",
         "executable",
     }
 )
@@ -1748,6 +1783,7 @@ def _merge_sandbox(
     deny_domains = sandbox.deny_domains
     writable_paths = sandbox.writable_paths
     readable_paths = sandbox.readable_paths
+    deny_read_paths = sandbox.deny_read_paths
     executable = sandbox.executable
 
     if "mode" in raw:
@@ -1766,6 +1802,8 @@ def _merge_sandbox(
         writable_paths = _as_string_list(raw["writable_paths"], where=f"{spot}.writable_paths")
     if "readable_paths" in raw:
         readable_paths = _as_string_list(raw["readable_paths"], where=f"{spot}.readable_paths")
+    if "deny_read_paths" in raw:
+        deny_read_paths = _as_string_list(raw["deny_read_paths"], where=f"{spot}.deny_read_paths")
     if "executable" in raw:
         executable = _non_empty_text(raw["executable"], where=f"{spot}.executable")
 
@@ -1783,6 +1821,7 @@ def _merge_sandbox(
         deny_domains=deny_domains,
         writable_paths=writable_paths,
         readable_paths=readable_paths,
+        deny_read_paths=deny_read_paths,
         executable=executable,
     )
 
@@ -1813,21 +1852,37 @@ def _merge_permission(
     spot = f"{where}: permission"
     default = permission.default
     mode = permission.mode
+    restriction = permission.restriction
     timeout = permission.approval_timeout_seconds
+    reviewer = permission.reviewer
     if "default" in raw:
         parsed_default = _as_permission_action(raw["default"], where=f"{spot}.default")
         if trusted:
             default = parsed_default
     if "mode" in raw:
-        parsed_mode = _as_permission_mode(raw["mode"], where=f"{spot}.mode")
+        parsed_mode, legacy_restriction = _as_permission_mode(raw["mode"], where=f"{spot}.mode")
         if trusted:
             mode = parsed_mode
+            if legacy_restriction is not None:
+                restriction = legacy_restriction
+    if "restriction" in raw:
+        parsed_restriction = _as_permission_restriction(
+            raw["restriction"], where=f"{spot}.restriction"
+        )
+        if trusted:
+            restriction = parsed_restriction
     if "approval_timeout_seconds" in raw:
         parsed_timeout = _as_positive_float(
             raw["approval_timeout_seconds"], where=f"{spot}.approval_timeout_seconds"
         )
         if trusted:
             timeout = parsed_timeout
+    if "reviewer" in raw:
+        parsed_reviewer = _parse_reviewer_settings(
+            raw["reviewer"], where=f"{spot}.reviewer", base=reviewer
+        )
+        if trusted:
+            reviewer = parsed_reviewer
 
     new_rules: list[ScopedRule] = []
     for effect in ("allow", "ask", "deny"):
@@ -1851,6 +1906,7 @@ def _merge_permission(
     return PermissionSettings(
         default=default,
         mode=mode,
+        restriction=restriction,
         approval_timeout_seconds=timeout,
         tools=permission.tools,
         bash=permission.bash,
@@ -1858,15 +1914,20 @@ def _merge_permission(
         domains=permission.domains,
         rules=_replace_rules(permission.rules, new_rules),
         project_trusted=permission.project_trusted,
+        reviewer=reviewer,
     )
 
 
 def _merge_rule_file(settings: PermissionSettings, rule_file: RuleFile) -> PermissionSettings:
     """把一份运行时规则文件并进设置。文件没有 ``mode`` 时保留已有模式。"""
     mode = rule_file.mode if rule_file.mode is not None else settings.mode
+    restriction = (
+        rule_file.restriction if rule_file.restriction is not None else settings.restriction
+    )
     return replace(
         settings,
         mode=mode,
+        restriction=restriction,
         rules=_replace_rules(settings.rules, rule_file.rules),
     )
 
@@ -2259,12 +2320,14 @@ def replace_permission(
     settings: PermissionSettings,
     *,
     mode: PermissionMode | None = None,
+    restriction: PermissionRestriction | None = None,
     project_trusted: bool | None = None,
 ) -> PermissionSettings:
     """按字段替换权限设置。``--permission-mode`` 只改模式，规则保持不动。"""
     return PermissionSettings(
         default=settings.default,
         mode=settings.mode if mode is None else mode,
+        restriction=settings.restriction if restriction is None else restriction,
         approval_timeout_seconds=settings.approval_timeout_seconds,
         tools=settings.tools,
         bash=settings.bash,
@@ -2272,6 +2335,7 @@ def replace_permission(
         domains=settings.domains,
         rules=settings.rules,
         project_trusted=(settings.project_trusted if project_trusted is None else project_trusted),
+        reviewer=settings.reviewer,
     )
 
 
@@ -2347,6 +2411,7 @@ def replace_sandbox(
         deny_domains=settings.deny_domains,
         writable_paths=settings.writable_paths,
         readable_paths=settings.readable_paths,
+        deny_read_paths=settings.deny_read_paths,
         executable=settings.executable,
     )
 
@@ -2502,12 +2567,85 @@ def _as_permission_action(value: JsonValue, *, where: str) -> PermissionAction:
     raise ConfigError(f"{where}: 必须是 {', '.join(PERMISSION_ACTIONS)} 之一，收到 {value!r}")
 
 
-def _as_permission_mode(value: JsonValue, *, where: str) -> PermissionMode:
+def _as_permission_mode(
+    value: JsonValue, *, where: str
+) -> tuple[PermissionMode, PermissionRestriction | None]:
+    """解析审批模式。旧模式名折成新模式与限制层的组合。"""
     if isinstance(value, str):
         mode = _PERMISSION_MODE_BY_NAME.get(value)
         if mode is not None:
-            return mode
-    raise ConfigError(f"{where}: 必须是 {', '.join(PERMISSION_MODES)} 之一，收到 {value!r}")
+            return mode, None
+        legacy = LEGACY_PERMISSION_MODES.get(value)
+        if legacy is not None:
+            return legacy
+    available = (*PERMISSION_MODES, *tuple(LEGACY_PERMISSION_MODES))
+    raise ConfigError(f"{where}: 必须是 {', '.join(available)} 之一，收到 {value!r}")
+
+
+def _as_permission_restriction(value: JsonValue, *, where: str) -> PermissionRestriction:
+    if isinstance(value, str) and value in PERMISSION_RESTRICTIONS:
+        return value
+    raise ConfigError(f"{where}: 必须是 {', '.join(PERMISSION_RESTRICTIONS)} 之一，收到 {value!r}")
+
+
+def _parse_reviewer_settings(
+    value: JsonValue, *, where: str, base: ReviewerSettings
+) -> ReviewerSettings:
+    """``permission.reviewer``。未写的字段沿用上一层的值。"""
+    if not isinstance(value, dict):
+        raise ConfigError(f"{where}: 必须是 JSON 对象")
+    unknown = sorted(set(value) - _REVIEWER_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"{where}: 未知字段 {', '.join(unknown)}（可用: {', '.join(sorted(_REVIEWER_KEYS))}）"
+        )
+    enabled = base.enabled
+    model = base.model
+    thinking_level = base.thinking_level
+    timeout_seconds = base.timeout_seconds
+    context_messages = base.context_messages
+    max_context_chars = base.max_context_chars
+    max_evidence_files = base.max_evidence_files
+    max_evidence_bytes = base.max_evidence_bytes
+    if "enabled" in value:
+        enabled = _as_bool(value["enabled"], where=f"{where}.enabled")
+    if "model" in value:
+        raw_model = value["model"]
+        model = None if raw_model is None else _non_empty_text(raw_model, where=f"{where}.model")
+    if "thinking_level" in value:
+        thinking_level = _as_thinking_level(
+            value["thinking_level"], where=f"{where}.thinking_level"
+        )
+    if "timeout_seconds" in value:
+        timeout_seconds = _as_positive_float(
+            value["timeout_seconds"], where=f"{where}.timeout_seconds"
+        )
+    if "context_messages" in value:
+        context_messages = _positive_int(
+            value["context_messages"], where=f"{where}.context_messages"
+        )
+    if "max_context_chars" in value:
+        max_context_chars = _positive_int(
+            value["max_context_chars"], where=f"{where}.max_context_chars"
+        )
+    if "max_evidence_files" in value:
+        max_evidence_files = _positive_int(
+            value["max_evidence_files"], where=f"{where}.max_evidence_files"
+        )
+    if "max_evidence_bytes" in value:
+        max_evidence_bytes = _positive_int(
+            value["max_evidence_bytes"], where=f"{where}.max_evidence_bytes"
+        )
+    return ReviewerSettings(
+        enabled=enabled,
+        model=model,
+        thinking_level=thinking_level,
+        timeout_seconds=timeout_seconds,
+        context_messages=context_messages,
+        max_context_chars=max_context_chars,
+        max_evidence_files=max_evidence_files,
+        max_evidence_bytes=max_evidence_bytes,
+    )
 
 
 def _as_sandbox_mode(value: JsonValue, *, where: str) -> SandboxMode:

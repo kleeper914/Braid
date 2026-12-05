@@ -12,6 +12,9 @@ import time
 from tui_helpers import build_tui
 
 from braid_ai import TextContent, faux_message
+from braid_coding_agent.modes.tui_model import parse_tui_command
+from braid_coding_agent.permissions.engine import PermissionEngine, PermissionSettings
+from braid_coding_agent.sandbox.backend import SandboxUnavailableError
 
 
 async def test_application_builds_with_headless_io() -> None:
@@ -229,3 +232,58 @@ async def test_activity_ticker_advances_spinner_and_elapsed() -> None:
 
         app.create_background_task(drive())
         assert await asyncio.wait_for(app.run_async(), timeout=10) == 0
+
+
+async def test_permission_mode_command_opens_a_selection_overlay() -> None:
+    from prompt_toolkit.output import DummyOutput
+
+    engine = PermissionEngine(
+        settings=PermissionSettings(mode="default"),
+        cwd="/virtual/workspace",
+    )
+    tui = build_tui(DummyOutput(), permission_engine=engine)
+
+    await tui._handle_command(parse_tui_command("/permission-mode"))
+
+    state = tui._render_state()
+    assert tui._overlay == "permission-mode"
+    assert tui._selected_model_index == 0
+    assert state.permission_mode_options[0].startswith("default")
+    assert state.selection_current.startswith("default")
+    assert "无额外限制" in state.selection_detail
+
+    tui._overlay_move(1)
+    await tui._overlay_confirm()
+
+    assert engine.settings.mode == "auto"
+    assert tui._overlay is None
+    notices = [entry.text for entry in tui.model.snapshot().transcript]
+    assert any("权限模式已切换：default → auto" in text for text in notices)
+
+
+async def test_permission_mode_selection_keeps_the_mode_when_the_sandbox_refuses() -> None:
+    from prompt_toolkit.output import DummyOutput
+
+    engine = PermissionEngine(
+        settings=PermissionSettings(mode="default"),
+        cwd="/virtual/workspace",
+    )
+
+    def refuse(mode: str, restriction: str) -> None:
+        del mode, restriction
+        raise SandboxUnavailableError(
+            backend="seatbelt",
+            reason="沙箱后端不可用",
+            hint="安装并授权 seatbelt",
+        )
+
+    engine.bind_mode_listener(refuse)
+    tui = build_tui(DummyOutput(), permission_engine=engine)
+    await tui._handle_command(parse_tui_command("/permission-mode"))
+    tui._overlay_move(1)
+
+    await tui._overlay_confirm()
+
+    assert engine.settings.mode == "default"
+    notices = [entry.text for entry in tui.model.snapshot().transcript]
+    assert any("无法切换模式" in text for text in notices)

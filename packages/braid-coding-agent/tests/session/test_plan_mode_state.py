@@ -37,11 +37,22 @@ def workdir() -> Iterator[Path]:
 
 
 def make_mode(
-    root: Path, *, mode: str = "full", with_engine: bool = True
+    root: Path,
+    *,
+    mode: str = "full",
+    restriction: str = "normal",
+    with_engine: bool = True,
 ) -> tuple[PlanMode, SessionManager, PermissionEngine | None]:
     manager = SessionManager.in_memory(str(root), clock=FakeClock(now=T0))
     engine = (
-        PermissionEngine(settings=PermissionSettings(mode=mode, default="allow"), cwd=str(root))
+        PermissionEngine(
+            settings=PermissionSettings(
+                mode=mode,  # type: ignore[arg-type]
+                restriction=restriction,  # type: ignore[arg-type]
+                default="allow",
+            ),
+            cwd=str(root),
+        )
         if with_engine
         else None
     )
@@ -67,7 +78,8 @@ async def test_enter_switches_permission_mode_and_prompt(workdir: Path) -> None:
 
     assert state.active is True
     assert state.goal == "给项目加 MCP 支持"
-    assert engine.settings.mode == "plan"
+    assert engine.settings.mode == "full"
+    assert engine.settings.restriction == "plan"
     section = plan_mode.prompt_section()
     assert "只读" in section
     assert "submit_plan" in section
@@ -92,7 +104,7 @@ async def test_enter_twice_only_updates_the_goal(workdir: Path) -> None:
 
     assert state.active is True
     assert state.goal == "第二版目标"
-    assert engine.settings.mode == "plan"
+    assert engine.settings.restriction == "plan"
 
 
 # ------------------------------------------------------------------ 提交
@@ -134,17 +146,18 @@ async def test_submit_outside_plan_mode_is_rejected(workdir: Path) -> None:
 
 
 async def test_approve_restores_the_previous_mode(workdir: Path) -> None:
-    plan_mode, manager, engine = make_mode(workdir, mode="accept-edits")
+    plan_mode, manager, engine = make_mode(workdir, mode="default")
     assert engine is not None
     await plan_mode.enter("加功能")
-    assert engine.settings.mode == "plan"
+    assert engine.settings.restriction == "plan"
     await plan_mode.submit("# 计划\n\n1. 改配置")
 
     state = await plan_mode.approve()
 
     assert state.active is False
     assert state.approved is True
-    assert engine.settings.mode == "accept-edits"
+    assert engine.settings.mode == "default"
+    assert engine.settings.restriction == "normal"
     section = plan_mode.prompt_section()
     assert "<approved_plan" in section
     assert "1. 改配置" in section
@@ -158,7 +171,7 @@ async def test_approve_without_a_plan_fails(workdir: Path) -> None:
 
     with pytest.raises(RuntimeError, match="没有可批准"):
         await plan_mode.approve()
-    assert engine.settings.mode == "plan"
+    assert engine.settings.restriction == "plan"
 
 
 async def test_leave_clears_approval_and_restores_mode(workdir: Path) -> None:
@@ -185,7 +198,7 @@ async def test_revise_keeps_plan_mode(workdir: Path) -> None:
     state = await plan_mode.revise()
 
     assert state.active is True
-    assert engine.settings.mode == "plan"
+    assert engine.settings.restriction == "plan"
 
 
 # ------------------------------------------------------------------ 恢复
@@ -203,7 +216,7 @@ async def test_restore_reactivates_plan_mode_on_the_engine(workdir: Path) -> Non
 
     assert restored.state.active is True
     assert restored.state.revision == 1
-    assert engine.settings.mode == "plan"
+    assert engine.settings.restriction == "plan"
     assert "第 1 版" in restored.prompt_section()
 
 
@@ -276,7 +289,7 @@ def test_plan_mode_to_wire_shape() -> None:
     assert wire["plan"] == "# 计划"
     assert wire["revision"] == 2
     assert wire["approved"] is False
-    assert wire["restoreMode"] == "full"
+    assert wire["restoreMode"] == "normal"
 
 
 def test_plan_mode_from_data_rejects_bad_shapes() -> None:
@@ -286,7 +299,7 @@ def test_plan_mode_from_data_rejects_bad_shapes() -> None:
         plan_mode_from_data({"active": True})
     with pytest.raises(ValueError, match="版本号"):
         plan_mode_from_data({"active": True, "approved": False, "revision": -1})
-    with pytest.raises(ValueError, match="恢复权限模式"):
+    with pytest.raises(ValueError, match="恢复只读限制"):
         plan_mode_from_data(
             {"active": True, "approved": False, "revision": 0, "restoreMode": "root"}
         )

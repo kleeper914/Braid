@@ -195,6 +195,12 @@ SPECS: tuple[CommandSpec, ...] = (
         True,
     ),
     CommandSpec(
+        "permission-mode",
+        "/permission-mode [default|auto|full] [--project|--global]",
+        "切换权限模式：请求批准、自动审核或完全访问",
+        True,
+    ),
+    CommandSpec(
         "permission-rules",
         "/permission-rules [allow|ask|deny <规则>|remove <规则>]",
         "进入权限规则面板，调节 allow / ask / deny 三类规则",

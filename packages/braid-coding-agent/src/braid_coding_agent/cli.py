@@ -259,9 +259,14 @@ if TYPE_CHECKING:
     from braid_coding_agent.modes.repl import ReplInput
     from braid_coding_agent.observability.exporter import SpanExporter
     from braid_coding_agent.observability.settings import ObservabilitySettings
-    from braid_coding_agent.permissions.engine import ApprovalHandler, PermissionMode
+    from braid_coding_agent.permissions.engine import (
+        ApprovalHandler,
+        PermissionMode,
+        PermissionRestriction,
+    )
     from braid_coding_agent.questions import QuestionHandler
     from braid_coding_agent.sandbox import SandboxMode
+    from braid_coding_agent.sandbox.operations import SandboxOperations
     from braid_coding_agent.session import AgentSession
     from braid_coding_agent.settings import McpSettings
     from braid_coding_agent.startup.monitor import StartupMonitor
@@ -891,6 +896,35 @@ def _provider_hosts(config: AgentConfig) -> tuple[str, ...]:
         if host and host not in hosts:
             hosts.append(host)
     return tuple(hosts)
+
+
+def _sandbox_mode_for(
+    permission_mode: PermissionMode,
+    restriction: PermissionRestriction,
+    explicit: SandboxMode | None,
+    configured: SandboxMode,
+) -> SandboxMode:
+    """审批模式决定必须存在的执行边界。
+
+    ``default`` 与 ``auto`` 要求工作区沙箱；``read-only`` 限制把它收紧到只读。
+    ``full`` 关闭沙箱；只有显式的 ``--sandbox`` 能在这次运行里重新加上边界。
+    配置里的 ``sandbox.mode`` 是常驻默认值，不能把用户显式选择的 ``full`` 变成
+    一个仍然受内核沙箱限制的会话。
+    """
+    if restriction == "read-only":
+        return "read-only"
+    if restriction == "plan":
+        return "workspace-write"
+    if permission_mode == "full":
+        return explicit if explicit is not None else "off"
+    if explicit in ("off", "network-only"):
+        raise CliError(
+            f"--permission-mode {permission_mode} 需要工作区沙箱，"
+            f"不能使用 --sandbox {explicit}；要关闭沙箱请切换到 --permission-mode full"
+        )
+    if explicit == "read-only" or configured == "read-only":
+        return "read-only"
+    return "workspace-write"
 
 
 def _names_faux(spec: str, provider: str | None) -> bool:
@@ -1607,17 +1641,27 @@ async def run_cli(argv: Sequence[str]) -> int:
     # ---- 沙箱：权限回答「要不要问用户」，沙箱回答「放行之后最多能做到什么」。
     # 请求了内核沙箱而后端不可用时直接失败：静默退回无沙箱执行会让用户以为自己在
     # 笼子里。network-only 不需要后端，只需要出口代理。
+    sandbox_mode = _sandbox_mode_for(
+        permission_settings.mode,
+        permission_settings.restriction,
+        args.sandbox,
+        config.sandbox.mode,
+    )
     sandbox_settings = replace_sandbox(
         config.sandbox,
-        mode=args.sandbox,
+        mode=sandbox_mode,
         allow_domains=tuple(args.sandbox_allow_domains) if args.sandbox_allow_domains else None,
     )
     try:
         sandbox_operations = await build_sandbox_operations(
-            sandbox_settings, workspace=cwd, model_hosts=_provider_hosts(config)
+            sandbox_settings,
+            workspace=cwd,
+            model_hosts=_provider_hosts(config),
+            lazy=permission_settings.mode == "full",
         )
     except SandboxUnavailableError as exc:
         raise CliError(exc.message()) from exc
+    sandbox_sessions: list[SandboxOperations] = []
     if sandbox_operations is not None:
         info = sandbox_operations.info
         # 生效的边界与被削弱的边界都写在 stderr：stdout 是协议通道，但"你现在其实
@@ -1865,6 +1909,7 @@ async def run_cli(argv: Sequence[str]) -> int:
                 known_tools=known_tools,
                 definition_diagnostics=definition_diagnostics,
                 channels=channels,
+                sandbox_sessions=sandbox_sessions,
                 observability=observability_settings,
                 span_exporter=span_exporter,
                 secret_values=secret_values,
@@ -2136,6 +2181,8 @@ async def run_cli(argv: Sequence[str]) -> int:
         await lsp_manager.close()
         if mcp_runtime is not None:
             await mcp_runtime.close()
+        for session_sandbox in sandbox_sessions:
+            await session_sandbox.close()
         if sandbox_operations is not None:
             # 代理端口随进程结束一起收；显式关掉是为了让测试不必等事件循环退出。
             await sandbox_operations.close()

@@ -1,13 +1,13 @@
 """规划模式：会话级的只读工作方式，以及它产出的实施计划。
 
-## 与 ``plan`` 权限模式、``update_plan`` 的分工
+## 与 ``plan`` 限制、``update_plan`` 的分工
 
 三样东西名字里都有 plan，管的是不同的事：
 
 - **规划模式**（本模块）决定"这一段会话怎么工作"：只读探索、产出计划、等用户批准。
-  它持有状态、写会话树、控制权限模式，是 ``/plan`` 背后的对象。
-- **``plan`` 权限模式**（``permissions/model.py``）是工具层的硬边界：拒绝一切写操作。
-  规划模式进入时把权限引擎切到它，退出时切回进入前的模式。
+  它持有状态、写会话树、控制只读限制，是 ``/plan`` 背后的对象。
+- **``plan`` 限制**（``permissions/model.py``）是工具层的硬边界：拒绝写入，只放行
+  计划文件。规划模式进入时切换限制，退出时恢复进入前的限制。
 - **``update_plan``** 记录执行阶段的步骤表与进度，与规划模式无关：批准之后照样用。
 
 ## 状态为什么写在会话树上
@@ -38,12 +38,12 @@ from typing import TYPE_CHECKING, Literal
 
 from braid_agent.tools import AgentTool
 from braid_ai.types import JsonValue
-from braid_coding_agent.permissions.model import PermissionMode
+from braid_coding_agent.permissions.model import PermissionRestriction
 from braid_coding_agent.session.entries import CustomEntry
 from braid_coding_agent.session.manager import SessionManager
 
 if TYPE_CHECKING:
-    # 只为类型标注导入：运行期只调用引擎上的 ``settings`` 与 ``set_mode``，
+    # 只为类型标注导入：运行期只调用引擎上的 ``settings`` 与 ``set_restriction``，
     # 不 import 具体类，避免 session 包与 permissions 包互相拖进对方的初始化。
     from braid_coding_agent.permissions.engine import PermissionEngine
 
@@ -113,7 +113,7 @@ class PlanModeState:
     """某个时刻的规划模式状态。
 
     ``revision`` 是计划文档提交过几版（0 表示还没有提交过）。``restore_mode`` 记着
-    进入规划模式之前用户所处的权限模式：退出时恢复的就是它，不是某个"更宽松"的默认值。
+    进入规划模式之前的只读限制：退出时恢复的就是它。
     """
 
     active: bool = False
@@ -121,7 +121,7 @@ class PlanModeState:
     plan: str = ""
     revision: int = 0
     approved: bool = False
-    restore_mode: PermissionMode = "full"
+    restore_mode: PermissionRestriction = "normal"
     updated_at: str | None = None
 
     @property
@@ -152,7 +152,7 @@ def plan_mode_from_data(data: JsonValue) -> PlanModeState:
     active = data.get("active")
     approved = data.get("approved")
     revision = data.get("revision")
-    restore = data.get("restoreMode", "full")
+    restore = data.get("restoreMode", "normal")
     plan = data.get("plan", "")
     goal = data.get("goal", "")
     if not isinstance(active, bool) or not isinstance(approved, bool):
@@ -161,8 +161,10 @@ def plan_mode_from_data(data: JsonValue) -> PlanModeState:
         raise ValueError(f"非法的规划模式版本号: {revision!r}")
     if not isinstance(plan, str) or not isinstance(goal, str):
         raise ValueError("规划模式条目的 plan/goal 必须是字符串")
-    if restore not in ("read-only", "plan", "accept-edits", "full"):
-        raise ValueError(f"非法的恢复权限模式: {restore!r}")
+    if restore in ("accept-edits", "full", "plan"):
+        restore = "normal"
+    if restore not in ("normal", "read-only"):
+        raise ValueError(f"非法的恢复只读限制: {restore!r}")
     return PlanModeState(
         active=active,
         goal=goal,
@@ -259,8 +261,8 @@ class PlanMode:
                 self._persist()
                 await self._emit("entered")
             return self._state
-        restore = engine.settings.mode
-        engine.set_mode("plan")
+        restore = engine.settings.restriction
+        engine.set_restriction("plan")
         self._state = PlanModeState(
             active=True,
             goal=text,
@@ -306,7 +308,7 @@ class PlanMode:
         engine = self._require_engine()
         self._state = replace(self._state, active=False, approved=True)
         self._persist()
-        engine.set_mode(self._state.restore_mode)
+        engine.set_restriction(self._state.restore_mode)
         await self._emit("approved")
         return self._state
 
@@ -324,7 +326,7 @@ class PlanMode:
         self._state = replace(self._state, active=False, approved=False)
         self._persist()
         if restore is not None and self._engine is not None:
-            self._engine.set_mode(restore)
+            self._engine.set_restriction(restore)
         await self._emit("left")
         return self._state
 
@@ -342,8 +344,8 @@ class PlanMode:
             self._restore_engine()
         elif was_active:
             engine = self._engine
-            if engine is not None and engine.settings.mode == "plan":
-                engine.set_mode(restore_mode)
+            if engine is not None and engine.settings.restriction == "plan":
+                engine.set_restriction(restore_mode)
         return self._state
 
     def prompt_section(self) -> str:
@@ -387,7 +389,7 @@ class PlanMode:
             self._state = replace(self._state, active=False, approved=False)
             self._persist()
             return
-        engine.set_mode("plan")
+        engine.set_restriction("plan")
 
     async def _emit(self, reason: PlanModeReason) -> None:
         notify = self._notify

@@ -141,6 +141,8 @@ class TuiRenderState:
     model_options: tuple[str, ...] = ()
     #: 思考强度浮层的候选：``auto`` 加当前模型支持的档位。
     effort_options: tuple[str, ...] = ()
+    #: 权限模式浮层的候选：模式名加一行说明。
+    permission_mode_options: tuple[str, ...] = ()
     session_options: tuple[str, ...] = ()
     #: 回退清单的候选行与窗口容量。选中项居中，超过容量时只显示附近几条。
     rewind_options: tuple[str, ...] = ()
@@ -310,6 +312,20 @@ def overlay_blocks(state: TuiRenderState) -> tuple[RenderBlock, ...]:
                 label="选择思考强度",
                 detail=detail,
                 lines=state.effort_options,
+                selected=state.selection_selected,
+                current=state.selection_current,
+            ),
+        )
+    if state.overlay == "permission-mode":
+        detail = "↑↓ 选择 · Enter 确认 · Esc 取消"
+        if state.selection_detail:
+            detail = f"{state.selection_detail} · {detail}"
+        return (
+            RenderBlock(
+                kind="select",
+                label="选择权限模式",
+                detail=detail,
+                lines=state.permission_mode_options,
                 selected=state.selection_selected,
                 current=state.selection_current,
             ),

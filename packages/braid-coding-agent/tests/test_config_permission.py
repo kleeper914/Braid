@@ -31,8 +31,13 @@ def test_defaults_need_no_permission_table(tmp_path: Path) -> None:
     settings = load(tmp_path)
 
     assert settings.default == "ask"
-    assert settings.mode == "full"
+    assert settings.mode == "default"
+    assert settings.restriction == "normal"
     assert settings.rules == ()
+    assert settings.reviewer.enabled is True
+    assert settings.reviewer.model is None
+    assert settings.reviewer.thinking_level == "minimal"
+    assert settings.reviewer.max_evidence_files == 4
 
 
 def test_permission_arrays_are_parsed(tmp_path: Path) -> None:
@@ -41,7 +46,7 @@ def test_permission_arrays_are_parsed(tmp_path: Path) -> None:
         {
             "permission": {
                 "default": "deny",
-                "mode": "accept-edits",
+                "mode": "auto",
                 "approval_timeout_seconds": 12.5,
                 "allow": ["Read", "mcp__github__*"],
                 "ask": ["Bash(git push *)"],
@@ -53,7 +58,7 @@ def test_permission_arrays_are_parsed(tmp_path: Path) -> None:
     settings = load(tmp_path, extra)
 
     assert settings.default == "deny"
-    assert settings.mode == "accept-edits"
+    assert settings.mode == "auto"
     assert settings.approval_timeout_seconds == 12.5
     assert [(rule.effect, rule.text, rule.table, rule.tool) for rule in settings.rules] == [
         ("allow", "Read", "tools", None),
@@ -78,11 +83,11 @@ def test_rules_accumulate_across_files(tmp_path: Path) -> None:
             }
         },
     )
-    extra = write(tmp_path / "extra.json", {"permission": {"mode": "read-only"}})
+    extra = write(tmp_path / "extra.json", {"permission": {"mode": "auto"}})
 
     settings = load(tmp_path, extra)
 
-    assert settings.mode == "read-only"
+    assert settings.mode == "auto"
     assert {rule.text for rule in settings.rules} == {
         "Bash(git status *)",
         "Bash(git diff *)",
@@ -93,7 +98,7 @@ def test_rules_accumulate_across_files(tmp_path: Path) -> None:
 def test_untrusted_project_keeps_only_deny_rules(tmp_path: Path) -> None:
     write(
         tmp_path / "agent" / "settings.json",
-        {"permission": {"mode": "accept-edits", "default": "ask"}},
+        {"permission": {"mode": "auto", "default": "ask"}},
     )
     write(
         tmp_path / ".braid" / "settings.json",
@@ -111,7 +116,7 @@ def test_untrusted_project_keeps_only_deny_rules(tmp_path: Path) -> None:
     settings = load(tmp_path, trust_project=False)
 
     assert settings.project_trusted is False
-    assert settings.mode == "accept-edits"
+    assert settings.mode == "auto"
     assert settings.default == "ask"
     assert [(rule.effect, rule.text) for rule in settings.rules] == [("deny", "Read(./secrets/**)")]
 
@@ -130,6 +135,71 @@ def test_unknown_permission_field_names_the_file_and_key(tmp_path: Path) -> None
     extra = write(tmp_path / "rules.json", {"permission": {"defaults": "deny"}})
 
     with pytest.raises(ConfigError, match=r"rules\.json.*permission.*defaults"):
+        load(tmp_path, extra)
+
+
+def test_legacy_mode_names_fold_into_the_restriction_layer(tmp_path: Path) -> None:
+    read_only = write(tmp_path / "read-only.json", {"permission": {"mode": "read-only"}})
+    plan = write(tmp_path / "plan.json", {"permission": {"mode": "plan"}})
+
+    read_only_settings = load(tmp_path, read_only)
+    plan_settings = load(tmp_path, plan)
+
+    assert (read_only_settings.mode, read_only_settings.restriction) == ("default", "read-only")
+    assert (plan_settings.mode, plan_settings.restriction) == ("default", "plan")
+
+
+def test_explicit_restriction_can_be_set_without_a_legacy_mode(tmp_path: Path) -> None:
+    extra = write(
+        tmp_path / "restricted.json",
+        {"permission": {"mode": "auto", "restriction": "read-only"}},
+    )
+
+    settings = load(tmp_path, extra)
+
+    assert settings.mode == "auto"
+    assert settings.restriction == "read-only"
+
+
+def test_reviewer_settings_are_parsed(tmp_path: Path) -> None:
+    extra = write(
+        tmp_path / "reviewer.json",
+        {
+            "permission": {
+                "mode": "auto",
+                "reviewer": {
+                    "enabled": True,
+                    "model": "faux/faux-1",
+                    "thinking_level": "low",
+                    "timeout_seconds": 12.5,
+                    "context_messages": 8,
+                    "max_context_chars": 9000,
+                    "max_evidence_files": 2,
+                    "max_evidence_bytes": 4096,
+                },
+            }
+        },
+    )
+
+    reviewer = load(tmp_path, extra).reviewer
+
+    assert reviewer.enabled is True
+    assert reviewer.model == "faux/faux-1"
+    assert reviewer.thinking_level == "low"
+    assert reviewer.timeout_seconds == 12.5
+    assert reviewer.context_messages == 8
+    assert reviewer.max_context_chars == 9000
+    assert reviewer.max_evidence_files == 2
+    assert reviewer.max_evidence_bytes == 4096
+
+
+def test_unknown_reviewer_field_is_rejected(tmp_path: Path) -> None:
+    extra = write(
+        tmp_path / "reviewer.json",
+        {"permission": {"reviewer": {"max_turns": 3}}},
+    )
+
+    with pytest.raises(ConfigError, match=r"reviewer.*max_turns"):
         load(tmp_path, extra)
 
 

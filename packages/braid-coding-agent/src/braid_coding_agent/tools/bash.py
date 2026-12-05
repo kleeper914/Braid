@@ -30,7 +30,7 @@ from braid_agent.tools import AgentTool, AgentToolResult, ToolUpdateSink, resolv
 from braid_ai.cancel import CancelToken
 from braid_ai.types import JsonValue, TextContent
 from braid_coding_agent.sandbox.proxy import NetworkDenial
-from braid_coding_agent.tools.args import optional_number_arg, string_arg
+from braid_coding_agent.tools.args import optional_number_arg, optional_string_arg, string_arg
 from braid_coding_agent.tools.operations import (
     CommandTimedOut,
     LocalShellOperations,
@@ -66,6 +66,19 @@ BASH_PARAMETERS: dict[str, JsonValue] = {
                 f"Timeout in seconds. Defaults to {DEFAULT_TIMEOUT_SECONDS:g}; "
                 f"the maximum is {MAX_TIMEOUT_SECONDS:g}."
             ),
+        },
+        "sandbox_permissions": {
+            "type": "string",
+            "enum": ["inherit", "require_escalated"],
+            "description": (
+                "Use require_escalated when the command must access paths outside the "
+                "workspace sandbox. In default and auto modes this asks for approval "
+                "before running without the sandbox."
+            ),
+        },
+        "justification": {
+            "type": "string",
+            "description": "One sentence explaining why the sandbox boundary must be crossed.",
         },
     },
     "required": ["command"],
@@ -108,6 +121,13 @@ def create_bash_tool(
         on_update: ToolUpdateSink,
     ) -> AgentToolResult:
         command = string_arg(args, "command")
+        sandbox_permission = optional_string_arg(args, "sandbox_permissions") or "inherit"
+        if sandbox_permission not in ("inherit", "require_escalated"):
+            raise ValueError(
+                'sandbox_permissions 只支持 "inherit" 与 "require_escalated"，'
+                f"收到 {sandbox_permission!r}"
+            )
+        escalated = sandbox is not None and sandbox_permission == "require_escalated"
         timeout = resolve_tool_timeout(
             requested=optional_number_arg(args, "timeout"),
             default_s=DEFAULT_TIMEOUT_SECONDS,
@@ -127,14 +147,25 @@ def create_bash_tool(
         await on_update(AgentToolResult())
         await reporter.start()
         try:
-            exit_code = await ops.exec(
-                resolved_command,
-                os.path.abspath(cwd),
-                on_data=on_data,
-                timeout=timeout,
-                signal=signal,
-                env=env,
-            )
+            if sandbox is not None:
+                exit_code = await sandbox.exec(
+                    resolved_command,
+                    os.path.abspath(cwd),
+                    on_data=on_data,
+                    timeout=timeout,
+                    signal=signal,
+                    env=env,
+                    escalated=escalated,
+                )
+            else:
+                exit_code = await ops.exec(
+                    resolved_command,
+                    os.path.abspath(cwd),
+                    on_data=on_data,
+                    timeout=timeout,
+                    signal=signal,
+                    env=env,
+                )
         except CommandTimedOut as error:
             raise RuntimeError(
                 _failure_text(output, f"Command timed out after {error.seconds:g} seconds")
@@ -169,6 +200,7 @@ def create_bash_tool(
             structured["sandbox"] = {
                 **sandbox.info.to_json(),
                 "network_denials": [denial.to_json() for denial in denials],
+                "escalated": escalated,
             }
 
         if exit_code != 0:
@@ -195,11 +227,20 @@ def create_bash_tool(
     )
     if sandbox is not None:
         info = sandbox.info
-        description += (
-            f" Sandbox: {info.mode} (filesystem {info.filesystem}, network {info.network})."
-            " Writes outside the workspace and temp dirs are denied; network egress is"
-            " filtered by policy and denied hosts are reported in the result."
-        )
+        if info.mode == "off":
+            description += (
+                " Sandbox: off. Commands run with the current user's full local access;"
+                " no workspace or network boundary is applied."
+            )
+        else:
+            description += (
+                f" Sandbox: {info.mode} (filesystem {info.filesystem}, network {info.network})."
+                " Writes outside the workspace and temp dirs are denied; network egress is"
+                " filtered by policy and denied hosts are reported in the result."
+                " If a command needs a path outside this boundary, retry it with"
+                ' sandbox_permissions="require_escalated" and a short justification;'
+                " default mode asks the user and auto mode asks the reviewer."
+            )
 
     return AgentTool(
         name="bash",
