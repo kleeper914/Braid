@@ -190,6 +190,6 @@ def test_permission_denial_is_audited_with_rule_and_path() -> None:
         h.collector.record_permission(decision, request)
 
         errors = h.collector.audit.recent_errors()
-        assert any(record.rule == "paths:**/.env" for record in errors)
+        assert any(record.rule == "Read(**/.env)" for record in errors)
         assert any("/proj/.env" in record.paths for record in errors)
         assert any("权限拒绝" in record.reason for record in errors)

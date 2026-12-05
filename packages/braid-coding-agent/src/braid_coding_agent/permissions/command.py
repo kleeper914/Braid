@@ -39,6 +39,7 @@ from braid_coding_agent.permissions.model import (
     ScopedRule,
 )
 from braid_coding_agent.permissions.policy import mode_label
+from braid_coding_agent.permissions.rules import rule_text
 from braid_coding_agent.permissions.store import PermissionStore, PermissionStoreError
 
 type CommandVerb = Literal[
@@ -285,10 +286,11 @@ def _show(engine: PermissionEngine, target: str) -> PermissionCommandResult:
         lines.append(("notice", header))
         for rule in subset:
             source = f"  ← {rule.source}" if rule.source and scope != "builtin" else ""
+            display = rule.text or f'{rule.table} "{rule.pattern}"'
             lines.append(
                 (
                     "plain",
-                    f'  {rule.table}  "{rule.pattern}"  {rule.effect}{source}',
+                    f"  {display}  {rule.effect}{source}",
                 )
             )
     return PermissionCommandResult(tuple(lines))
@@ -359,20 +361,20 @@ def _add_rule(
         str(store.project_path)
         if scope == "project" and store is not None
         else (str(store.global_path) if scope == "global" and store is not None else "session"),
+        text=rule_text(table, pattern),
     )
 
     if scope == "session":
         deny = _exact_deny(engine, table, pattern)
         if effect == "allow" and deny is not None:
-            return PermissionCommandResult(
-                (
-                    (
-                        "error",
-                        f"同一模式已有 deny（来源 {_SCOPE_LABELS[deny.scope]}）；"
-                        "这条 allow 不会生效。先 remove 那条 deny，或写更具体的模式。",
-                    ),
+            if deny.scope == "builtin":
+                note = f"同一模式已被内置 deny 规则拒绝（{deny.text}）；这条 allow 不会生效。"
+            else:
+                note = (
+                    f"同一模式已有 deny（来源 {_SCOPE_LABELS[deny.scope]}）；"
+                    "这条 allow 不会生效。先移除那条 deny。"
                 )
-            )
+            return PermissionCommandResult((("error", note),))
         engine.add_rule(rule)
         return PermissionCommandResult(
             (("notice", f'已添加会话规则：{table} "{pattern}" = {effect}'),),
@@ -426,7 +428,7 @@ def _remove_rule(
             (
                 (
                     "error",
-                    f'不能删除内置规则 {table} "{pattern}"；可以添加一条更具体的 allow 覆盖它。',
+                    f'内置规则 {table} "{pattern}" 由代码固定，不能在运行时删除。',
                 ),
             )
         )
@@ -446,7 +448,7 @@ def _remove_rule(
                 (
                     "error",
                     f"这条规则来自 {rule.source}，请直接编辑该配置文件；"
-                    "运行时命令只删除 permissions.toml / permissions.local.toml 里的规则。",
+                    "运行时命令只删除 permissions.json 里的规则。",
                 ),
             )
         )

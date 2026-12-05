@@ -27,6 +27,7 @@ from braid_coding_agent.permissions.engine import (
     build_request,
     evaluate_rules,
 )
+from braid_coding_agent.permissions.rules import parse_rule
 from braid_coding_agent.permissions.store import PermissionStore
 
 CWD = "/workspace/project"
@@ -53,13 +54,13 @@ def test_deny_wins_over_allow_at_the_same_specificity() -> None:
     assert decide("bash", {"command": "echo x"}, cfg).action == "deny"
 
 
-def test_specific_rule_overrides_wildcard() -> None:
+def test_ask_wins_over_allow_regardless_of_specificity() -> None:
     cfg = rules(default="deny", mode="accept-edits", bash={"*": "deny", "git status*": "allow"})
 
     decision = decide("bash", {"command": "git status --short"}, cfg)
 
-    assert decision.action == "allow"
-    assert "git status*" in decision.rule
+    assert decision.action == "deny"
+    assert "Bash" in decision.rule
 
 
 def test_wildcard_allow_does_not_override_builtin_rm_deny() -> None:
@@ -72,10 +73,10 @@ def test_wildcard_allow_does_not_override_builtin_rm_deny() -> None:
     assert "rm -rf" in decision.rule
 
 
-def test_a_more_specific_user_rule_can_override_a_builtin_deny() -> None:
+def test_a_more_specific_allow_cannot_override_a_builtin_deny() -> None:
     cfg = rules(default="allow", mode="full", bash={"rm -rf build": "allow"})
 
-    assert decide("bash", {"command": "rm -rf build"}, cfg).action == "allow"
+    assert decide("bash", {"command": "rm -rf build"}, cfg).action == "deny"
 
 
 def test_dotenv_is_denied_by_default() -> None:
@@ -426,3 +427,73 @@ async def test_untrusted_project_does_not_offer_persistence(tmp_path: Path) -> N
     assert "project" not in asked[0].options
     assert decision.action == "deny"
     assert "尚未信任" in decision.reason
+
+
+def _scoped_rules(*items: tuple[str, str]) -> tuple[Any, ...]:
+    return tuple(parse_rule(text).to_scoped(effect, "session", "test") for text, effect in items)
+
+
+def test_path_rule_is_scoped_to_the_named_tool() -> None:
+    cfg = rules(
+        mode="full",
+        default="allow",
+        rules=_scoped_rules(("Read(./src/**)", "deny")),
+    )
+
+    assert decide("read", {"path": "src/a.py"}, cfg).action == "deny"
+    assert decide("write", {"path": "src/a.py", "content": "x"}, cfg).action == "allow"
+
+
+def test_parameter_rule_matches_a_top_level_argument() -> None:
+    cfg = rules(
+        mode="full",
+        default="allow",
+        rules=_scoped_rules(("Bash(run_in_background:true)", "deny")),
+    )
+
+    assert decide("bash", {"command": "sleep 1", "run_in_background": True}, cfg).action == "deny"
+    assert decide("bash", {"command": "sleep 1", "run_in_background": False}, cfg).action == "allow"
+
+
+def test_task_parameter_rule_matches_the_agent_field() -> None:
+    cfg = rules(
+        mode="full",
+        default="allow",
+        rules=_scoped_rules(("Task(agent:explore)", "deny")),
+    )
+
+    assert decide("task", {"agent": "explore", "prompt": "find it"}, cfg).action == "deny"
+    assert decide("task", {"agent": "general", "prompt": "fix it"}, cfg).action == "allow"
+
+
+def test_mcp_tool_pattern_matches_provider_names() -> None:
+    cfg = rules(
+        mode="full",
+        default="allow",
+        rules=_scoped_rules(("mcp__github__*", "deny")),
+    )
+
+    assert decide("mcp__github__create_issue", {}, cfg).action == "deny"
+    assert decide("mcp__fs__read_file", {}, cfg).action == "allow"
+
+
+def test_domain_rule_is_scoped_to_webfetch() -> None:
+    cfg = rules(
+        mode="full",
+        default="allow",
+        rules=_scoped_rules(("WebFetch(domain:*.example.com)", "deny")),
+    )
+
+    assert decide("webfetch", {"url": "https://api.example.com/a"}, cfg).action == "deny"
+    assert decide("websearch", {"query": "x"}, cfg).action == "allow"
+
+
+def test_explicit_path_allow_can_permit_an_external_read() -> None:
+    cfg = rules(
+        mode="accept-edits",
+        default="allow",
+        rules=_scoped_rules(("Read(//etc/hosts)", "allow")),
+    )
+
+    assert decide("read", {"path": "/etc/hosts"}, cfg).action == "allow"
+    assert decide("read", {"path": "/etc/passwd"}, cfg).action == "ask"

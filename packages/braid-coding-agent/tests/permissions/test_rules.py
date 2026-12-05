@@ -83,7 +83,7 @@ def test_full_mode_does_not_relax_an_explicit_ask() -> None:
     decision = decide("bash", {"command": "echo hi"}, settings)
 
     assert decision.action == "ask"
-    assert decision.rule == "bash:*"
+    assert decision.rule == "Bash"
 
 
 def test_accept_edits_does_not_relax_an_explicit_ask_on_a_write() -> None:

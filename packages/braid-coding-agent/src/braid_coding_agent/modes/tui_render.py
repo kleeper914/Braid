@@ -14,6 +14,7 @@ from .tui_model import CompletionItem, StatusView, TuiSnapshot
 
 if TYPE_CHECKING:
     from braid_coding_agent.mcp.tui_panel import McpPanelView
+    from braid_coding_agent.permissions.panel import PermissionRulesView
 
 __all__ = [
     "ActivityView",
@@ -154,6 +155,8 @@ class TuiRenderState:
     prompt: PromptView | None = None
     #: MCP 管理面板的当前一帧；``overlay == "mcp"`` 时使用。
     mcp: McpPanelView | None = None
+    #: 权限规则面板的当前一帧；``overlay == "rules"`` 时使用。
+    rules: PermissionRulesView | None = None
     #: 启动横幅（版本、模型、快捷键），只在会话开始时的记录顶部出现。
     banner: tuple[str, ...] = ()
     #: 正在执行任务的标识；空闲时为 ``None``，对应的一行不占高度。
@@ -264,6 +267,18 @@ def overlay_blocks(state: TuiRenderState) -> tuple[RenderBlock, ...]:
         )
     if state.overlay == "mcp" and state.mcp is not None:
         panel = state.mcp
+        return (
+            RenderBlock(
+                kind="mcp",
+                label=panel.title,
+                lines=panel.lines,
+                selected=panel.selected,
+                detail=panel.hint,
+                text=panel.message,
+            ),
+        )
+    if state.overlay == "rules" and state.rules is not None:
+        panel = state.rules
         return (
             RenderBlock(
                 kind="mcp",

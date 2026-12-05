@@ -137,12 +137,12 @@ def test_untrusted_project_refuses_writes(tmp_path: Path) -> None:
 
 def test_remove_session_rule_shadowing_a_builtin(tmp_path: Path) -> None:
     engine, store = build(tmp_path)
-    engine.add_rule(ScopedRule("bash", "git status*", "ask", "session", "session"))
+    engine.add_rule(ScopedRule("bash", "rm -rf *", "ask", "session", "session"))
 
-    result = run('remove bash "git status*"', engine, store)
+    result = run('remove bash "rm -rf *"', engine, store)
 
     assert "已删除会话规则" in text(result)
-    assert any(rule.scope == "builtin" and rule.pattern == "git status*" for rule in engine.rules)
+    assert any(rule.scope == "builtin" and rule.pattern == "rm -rf *" for rule in engine.rules)
 
 
 def test_remove_refuses_a_config_file_rule(tmp_path: Path) -> None:

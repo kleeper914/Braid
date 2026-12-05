@@ -56,6 +56,10 @@ from braid_coding_agent.permissions.command import (
     parse_permission_command,
 )
 from braid_coding_agent.permissions.engine import ApprovalAnswer, PermissionPrompt
+from braid_coding_agent.permissions.panel import (
+    PermissionRulesError,
+    PermissionRulesPanel,
+)
 from braid_coding_agent.questions import (
     QuestionAnswer,
     QuestionOption,
@@ -126,6 +130,8 @@ from .tui_style import build_style
 if TYPE_CHECKING:
     from braid_coding_agent.mcp import McpRuntime
     from braid_coding_agent.mcp.tui_panel import McpPanel, McpPanelAction, McpPanelView
+    from braid_coding_agent.permissions.model import PermissionAction
+    from braid_coding_agent.permissions.panel import PermissionRulesView
     from braid_coding_agent.startup.monitor import StartupMonitor
     from braid_coding_agent.startup.scheduler import BackgroundScheduler
 
@@ -137,6 +143,13 @@ _APPROVAL_LABELS: dict[str, str] = {
     "session": "本会话内允许",
     "project": "写入项目规则并允许",
     "deny": "拒绝",
+}
+
+#: 规则面板里数字键对应的新规则类别。
+_RULE_EFFECT_KEYS: dict[str, PermissionAction] = {
+    "1": "allow",
+    "2": "ask",
+    "3": "deny",
 }
 
 #: 执行中标识的 spinner 帧。与 Codex CLI、opencode 用的是同一组盲文点阵。
@@ -321,6 +334,7 @@ class Tui:
         self._models = models
         self._mcp = mcp
         self._mcp_panel: McpPanel | None = None
+        self._rules_panel: PermissionRulesPanel | None = None
         self._subagents = subagents
         self._monitor = monitor
         self._scheduler = scheduler
@@ -632,6 +646,7 @@ class Tui:
             selection_detail=(self._effort_detail() if self._overlay == "effort" else ""),
             prompt=self._prompt_view(),
             mcp=self._mcp_view(),
+            rules=self._rules_view(),
             banner=self._banner,
             activity=self._activity_view(),
         )
@@ -689,6 +704,11 @@ class Tui:
         if self._overlay != "mcp" or self._mcp_panel is None:
             return None
         return self._mcp_panel.view(self._mcp_page_size())
+
+    def _rules_view(self) -> PermissionRulesView | None:
+        if self._overlay != "rules" or self._rules_panel is None:
+            return None
+        return self._rules_panel.view(self._mcp_page_size())
 
     def _mcp_page_size(self) -> int:
         """浮层去掉边框、提示与消息行之后可用的正文行数。"""
@@ -920,6 +940,28 @@ class Tui:
             del event
             self._mcp_shortcut("L")
 
+        @kb.add("D", filter=Condition(self._rules_open), eager=True)
+        def rules_delete(event: KeyPressEvent) -> None:
+            del event
+            self._rules_shortcut("D")
+
+        @kb.add("M", filter=Condition(self._rules_open), eager=True)
+        def rules_move(event: KeyPressEvent) -> None:
+            del event
+            self._rules_shortcut("M")
+
+        @kb.add("S", filter=Condition(self._rules_open), eager=True)
+        def rules_scope(event: KeyPressEvent) -> None:
+            del event
+            self._rules_shortcut("S")
+
+        for key in ("1", "2", "3"):
+
+            @kb.add(key, filter=Condition(self._rules_open), eager=True)
+            def rules_effect(event: KeyPressEvent, pressed: str = key) -> None:
+                del event
+                self._rules_shortcut(pressed)
+
         @kb.add("c-t", eager=True)
         def toggle_thinking(event: KeyPressEvent) -> None:
             del event
@@ -951,6 +993,9 @@ class Tui:
                     self._invalidate()
                     return
                 self._close_mcp_panel()
+                return
+            if self._rules_open():
+                self._close_rules_panel()
                 return
             self._overlay = None
             self._selected_model_index = 0
@@ -1028,6 +1073,10 @@ class Tui:
 
     def _overlay_move(self, delta: int) -> None:
         """在选择框内循环移动高亮项。"""
+        if self._overlay == "rules" and self._rules_panel is not None:
+            self._rules_panel.move(delta)
+            self._invalidate()
+            return
         if self._mcp_open():
             if self._mcp_panel is not None:
                 self._mcp_panel.move(delta)
@@ -1186,6 +1235,15 @@ class Tui:
             return True
         if self._question is not None:
             self._resolve_question(text)
+            return True
+        if self._rules_open():
+            if text.startswith("/"):
+                self._close_rules_panel()
+                self.application.create_background_task(
+                    self._handle_command(parse_tui_command(text))
+                )
+                return True
+            self._run_rules_text(text)
             return True
         if text.strip():
             self.application.create_background_task(self._submit(text))
@@ -1571,6 +1629,8 @@ class Tui:
             self._run_statusline_command(command.args)
         elif name == "permission":
             self._run_permission_command(command.args)
+        elif name == "permission-rules":
+            self._run_permission_rules_command(command.args)
         elif name == "agents":
             await self._show_agents(command.args)
         elif name == "tasks":
@@ -1680,6 +1740,64 @@ class Tui:
                 self._model.on_notice(text, role="muted")
             else:
                 self._model.on_notice(text)
+
+    def _run_permission_rules_command(self, args: str) -> None:
+        engine = self._session.permission_engine
+        if engine is None:
+            self._model.on_notice("本次运行没有装配权限引擎", role="err")
+            return
+        if self._rules_panel is None:
+            self._rules_panel = PermissionRulesPanel(engine)
+        if args.strip():
+            self._run_rules_text(args)
+        self._overlay = "rules"
+        self._completion = ()
+        self._completion_selected = 0
+        self._invalidate()
+
+    def _rules_open(self) -> bool:
+        return self._overlay == "rules" and self._rules_panel is not None
+
+    def _close_rules_panel(self) -> None:
+        self._rules_panel = None
+        self._overlay = None
+        if self._input_window is not None:
+            self.application.layout.focus(self._input_window)
+        self._invalidate()
+
+    def _rules_shortcut(self, key: str) -> None:
+        panel = self._rules_panel
+        if panel is None:
+            return
+        try:
+            if key == "D":
+                panel.remove()
+            elif key == "M":
+                panel.move_selected(panel.effect)
+            elif key == "S":
+                panel.cycle_scope()
+            elif key in ("1", "2", "3"):
+                panel.set_effect(_RULE_EFFECT_KEYS[key])
+        except PermissionRulesError as exc:
+            panel.set_message(str(exc))
+        self._invalidate()
+
+    def _run_rules_text(self, text: str) -> None:
+        panel = self._rules_panel
+        if panel is None:
+            return
+        stripped = text.strip()
+        if not stripped:
+            return
+        try:
+            verb = stripped.split(maxsplit=1)[0].lower()
+            if verb in ("allow", "ask", "deny", "remove", "move", "scope", "effect", "list"):
+                panel.command(stripped)
+            else:
+                panel.add(stripped)
+        except PermissionRulesError as exc:
+            panel.set_message(str(exc))
+        self._invalidate()
 
     def _status_markdown(self) -> str:
         status = self._session.context_status()

@@ -39,7 +39,7 @@ def test_lsp_is_allowed_in_plan_and_read_only_modes() -> None:
 def test_lsp_still_respects_path_rules() -> None:
     decision = decide("lsp", {"action": "diagnostics", "path": ".env"}, "read-only")
     assert decision.action == "deny"
-    assert "paths" in decision.rule
+    assert ".env" in decision.rule
 
 
 def test_verify_is_a_command_tool_so_plan_mode_refuses_it() -> None:
@@ -54,7 +54,7 @@ async def test_verify_asks_in_accept_edits_and_is_allowed_in_full() -> None:
     engine = PermissionEngine(settings=PermissionSettings(default="ask", mode="full"), cwd=CWD)
     decision = await engine.authorize("verify", "call_1", {})
     assert decision.action == "allow"
-    assert decision.rule.startswith("mode:full/")
+    assert decision.rule == "default:*"
 
 
 def test_format_is_a_write_tool() -> None:

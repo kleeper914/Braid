@@ -6,9 +6,9 @@
 
 ## 规则胜负
 
-所有命中的规则按具体度排队，具体度是模式里非 ``*``、``?`` 字符的数量。取最具体
-的一组，组内按 deny > ask > allow 取最严。``default`` 的具体度固定为 -1，只在
-没有别的规则命中时生效。
+所有命中的规则按固定顺序合并：``deny > ask > allow``。更具体的 allow 不能覆盖
+更宽泛的 deny 或 ask，跨配置来源也一样。``default`` 只在没有别的规则命中时
+提供兜底动作。
 
 ## 模式与规则
 
@@ -60,31 +60,28 @@ PLAN_FILE_NAMES = frozenset({"plan.md", "PLAN.md"})
 
 DEFAULT_APPROVAL_TIMEOUT_SECONDS = 60.0
 
-#: 内置命令规则。``*`` 不作为规则出现：没有别的命令规则命中时，由判定层按
-#: ``default`` 给出 ``bash:*`` 兜底（``default = "deny"`` 时为 deny，其余为 ask）。
-#: 这样 ``full`` 可以放宽兜底，而用户显式写的 ``* = ask`` 仍然询问。
+#: 内置命令规则。这里只保留删除、提权一类破坏性动作；git、包管理器等常用命令
+#: 由初始化生成的 ``permissions.json`` 提供，用户可以删改。
 BUILTIN_BASH_RULES: Mapping[str, PermissionAction] = MappingProxyType(
     {
-        "git status*": "allow",
-        "git diff*": "allow",
-        "git log*": "allow",
-        "git show*": "allow",
-        "git branch*": "allow",
-        "git rev-parse*": "allow",
-        "ls*": "allow",
-        "pwd*": "allow",
         "rm -rf *": "deny",
         "rm -fr *": "deny",
+        "sudo": "deny",
+        "sudo *": "deny",
+        "chmod 777 *": "deny",
     }
 )
 
-#: 内置凭证规则。``.env.example`` 与 ``.env.sample`` 用更具体的 allow 放行。
+#: 内置凭证规则。``.env.example`` 与 ``.env.sample`` 不在拒绝范围内；通配
+#: ``.env.*`` 会把示例文件一起拒绝，而 Claude Code 的规则里 allow 不能覆盖 deny。
 BUILTIN_PATH_RULES: Mapping[str, PermissionAction] = MappingProxyType(
     {
         "**/.env": "deny",
-        "**/.env.*": "deny",
-        "**/.env.example": "allow",
-        "**/.env.sample": "allow",
+        "**/.env.local": "deny",
+        "**/.env.development": "deny",
+        "**/.env.production": "deny",
+        "**/.env.staging": "deny",
+        "**/.env.test": "deny",
         "**/id_rsa*": "deny",
         "**/id_ed25519*": "deny",
         "**/*.pem": "deny",
@@ -101,13 +98,21 @@ BUILTIN_PATH_RULES: Mapping[str, PermissionAction] = MappingProxyType(
 
 @dataclass(slots=True, frozen=True)
 class ScopedRule:
-    """一条带来源的规则。``scope`` 用于展示、信任过滤与持久化，不参与胜负。"""
+    """一条带来源的规则。``scope`` 用于展示、信任过滤与持久化，不参与胜负。
+
+    ``tool`` 把路径与参数规则限制到某个工具；为空表示适用于同类全部工具。
+    ``param`` 非空时，``pattern`` 匹配该工具参数的值而不是工具名。``text`` 是
+    用户看到的 Claude Code 风格规则原文，持久化与面板按它去重。
+    """
 
     table: RuleTable
     pattern: str
     effect: PermissionAction
     scope: RuleScope
     source: str = ""
+    tool: str | None = None
+    param: str | None = None
+    text: str = ""
 
 
 #: 判定结果里携带的规则引用。字段与 :class:`ScopedRule` 相同，单独命名是为了让
@@ -135,9 +140,9 @@ class RuleSet:
 class PermissionSettings:
     """一份合并完成的权限配置。
 
-    ``rules`` 是带来源的完整规则列表，判定以它为准；四张表保留为配置层的派生
-    视图，供 ``replace_permission``、``/permission show`` 与旧测试使用。``rules``
-    为空时，判定会从四张表现编译一份，来源记为 ``global``。
+    ``rules`` 是带来源的完整规则列表，判定以它为准；四张映射保留为内部兼容
+    视图，供 ``replace_permission`` 与 MCP 默认策略合并使用。``rules`` 为空时，
+    判定会从这四张映射现编译一份，来源记为 ``global``。
     """
 
     default: PermissionAction = "ask"
@@ -148,7 +153,7 @@ class PermissionSettings:
     paths: Mapping[str, PermissionAction] = field(default_factory=dict[str, PermissionAction])
     #: 网络工具的目标域名规则（``*.example.com`` / ``example.com``）。
     domains: Mapping[str, PermissionAction] = field(default_factory=dict[str, PermissionAction])
-    #: 带来源的规则。为空表示从四张表现编译。
+    #: 带来源的规则。为空表示从上面四张映射现编译。
     rules: tuple[ScopedRule, ...] = ()
     #: 当前项目配置是否已信任。未信任时只加载项目来源的 deny 规则。
     project_trusted: bool = False
@@ -182,9 +187,10 @@ class RuleProposal:
 
     table: RuleTable
     pattern: str
+    text: str = ""
 
     def describe(self) -> str:
-        return f'{self.table} "{self.pattern}"'
+        return self.text or f'{self.table} "{self.pattern}"'
 
 
 @dataclass(slots=True, frozen=True)
@@ -200,7 +206,7 @@ class PermissionDecision:
     scope: ApprovalScope | None = None
     #: 命中规则所在的层级；模式级拒绝与兜底也有来源。
     origin: RuleScope | None = None
-    #: 所有命中的规则，按具体度从高到低排列，供展示与审计使用。
+    #: 所有命中的规则，按动作强度从高到低排列，供展示与审计使用。
     matched: tuple[RuleRef, ...] = ()
 
 

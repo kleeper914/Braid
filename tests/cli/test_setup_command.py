@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -53,6 +54,13 @@ def test_setup_creates_the_global_layout_and_a_loadable_config(tmp_path: Path) -
     assert result.returncode == 0, result.stderr
     assert agent_dir.is_dir()
     assert (agent_dir / CONFIG_FILE_NAME).is_file()
+    permissions = agent_dir / "permissions.json"
+    assert permissions.is_file()
+    document = json.loads(permissions.read_text(encoding="utf-8"))
+    assert document["version"] == 1
+    assert document["allow"]
+    assert document["ask"]
+    assert document["deny"]
     for name in ("agents", "sessions", "skills"):
         assert (agent_dir / name).is_dir()
     config = load_config(agent_dir=agent_dir, cwd=str(project), env={})
@@ -75,6 +83,7 @@ def test_setup_keeps_an_existing_config_byte_for_byte(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert config.read_text(encoding="utf-8") == original
     assert "保留原内容" in result.stdout
+    assert (agent_dir / "permissions.json").is_file()
     for name in ("agents", "sessions", "skills"):
         assert (agent_dir / name).is_dir()
 

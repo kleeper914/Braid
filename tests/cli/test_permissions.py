@@ -180,7 +180,7 @@ def test_config_can_tighten_a_bash_rule() -> None:
                 {
                     "permission": {
                         "mode": "full",
-                        "bash": {"echo S36-BASH-OK": "deny"},
+                        "deny": ["Bash(echo S36-BASH-OK)"],
                     }
                 }
             ),
@@ -364,7 +364,7 @@ def test_trust_project_enables_project_permission_rules() -> None:
         prepare(project)
         write(
             project / ".braid" / "settings.json",
-            json.dumps({"permission": {"bash": {"echo S51-PERMISSION-OK": "allow"}}}),
+            json.dumps({"permission": {"allow": ["Bash(echo S51-PERMISSION-OK)"]}}),
         )
 
         untrusted = run_cli(

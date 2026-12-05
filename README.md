@@ -131,10 +131,25 @@ Braid uses JSON for global and project-level configuration.
 | `~/.braid/settings.json`      | Global configuration           |
 | `<project>/.braid/settings.json` | Project-level configuration |
 | `mcp.json`                    | MCP server definitions         |
-| `permissions.toml`            | Tool runtime permission rules  |
-| `permissions.local.toml`      | Local permission rules         |
+| `~/.braid/permissions.json`   | Global permission rules        |
+| `<project>/.braid/permissions.json` | Project permission rules |
 
 Global configuration applies to every project. Project configuration overrides the values needed for the current project.
+
+### Permission rules
+
+Each `permissions.json` uses three arrays with Claude Code rule syntax:
+
+```json
+{
+  "version": 1,
+  "allow": ["Read", "Bash(git status *)"],
+  "ask": ["Bash(git push *)", "WebFetch"],
+  "deny": ["Read(./.env)", "Bash(rm -rf *)"]
+}
+```
+
+`braid setup` writes default rules to the global file. Use `/permission-rules` in the REPL or TUI to list rules, add a rule, remove a rule, or move one between `allow`, `ask`, and `deny`. The fixed precedence is `deny > ask > allow`; a narrower `allow` rule cannot override a broader `deny` or `ask` rule.
 
 ### Custom provider
 
@@ -195,11 +210,12 @@ Braid's product CLI does not provide an `--api-key` argument, which keeps keys o
 
 ### Global directory
 
-`braid setup` creates the following global directories and configuration file:
+`braid setup` creates the following global directories and configuration files:
 
 | Path                     | Purpose                                      |
 | ------------------------ | -------------------------------------------- |
 | `~/.braid/settings.json` | Global JSON configuration                    |
+| `~/.braid/permissions.json` | Global permission rules                   |
 | `~/.braid/agents/`       | Global subagent definitions                  |
 | `~/.braid/sessions/`     | Session files, grouped by working directory  |
 | `~/.braid/skills/`       | Global skills, one subdirectory per skill    |

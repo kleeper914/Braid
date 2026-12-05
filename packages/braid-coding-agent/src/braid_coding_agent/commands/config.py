@@ -2,7 +2,7 @@
 
 ```text
 braid config path            列出全局、项目与 --config 路径及版本状态
-braid config init            写一份默认 settings.json
+braid config init            写一份默认 settings.json，并生成全局 permissions.json
 braid config migrate         把 ~/.braid/agent/ 里的条目搬到 ~/.braid/
 ```
 
@@ -30,13 +30,14 @@ from braid_coding_agent.config_files import (
     plan_legacy_moves,
     template_text,
 )
+from braid_coding_agent.permissions.store import PermissionStore
 
 USAGE = """braid config <子命令> [选项]
   查看配置路径、创建模板与搬迁旧目录
 
 子命令:
   path                   列出全局、项目与 --config 路径及其版本
-  init                   写一份默认 settings.json
+  init                   写一份默认 settings.json 与全局默认权限规则
   migrate                把旧布局（~/.braid/agent/）搬到 ~/.braid/
 
 选项:
@@ -100,7 +101,9 @@ def config_paths(agent_dir: Path, cwd: str, extra: Sequence[Path]) -> list[tuple
     """``(标签, 路径)``。顺序就是 ``load_config`` 的读取顺序。"""
     paths: list[tuple[str, Path]] = [
         ("全局配置", agent_dir / CONFIG_FILE_NAME),
+        ("全局权限规则", agent_dir / "permissions.json"),
         ("项目配置", Path(cwd) / PROJECT_CONFIG_DIR / CONFIG_FILE_NAME),
+        ("项目权限规则", Path(cwd) / PROJECT_CONFIG_DIR / "permissions.json"),
     ]
     paths.extend(("额外配置", path.expanduser()) for path in extra)
     return paths
@@ -136,6 +139,12 @@ def _init_command(agent_dir: Path, options: _Options, out: TextIO) -> int:
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(template_text(), encoding="utf-8")
     print(f"已写入配置模板：{target}", file=out)
+    if target == agent_dir / CONFIG_FILE_NAME:
+        store = PermissionStore(agent_dir=agent_dir, cwd=options.cwd)
+        created = not store.global_path.exists()
+        store.ensure_defaults()
+        state = "已写入默认规则" if created else "已有规则，保留原内容"
+        print(f"{state}：{store.global_path}", file=out)
     print("下一步：braid auth login <provider> 配置密钥，braid doctor 检查整机状态", file=out)
     return 0
 

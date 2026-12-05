@@ -131,6 +131,7 @@ def test_specs_cover_every_command_the_repl_dispatches() -> None:
         "plugin",
         "hooks",
         "permission",
+        "permission-rules",
         "sandbox",
     }
     assert len(SPECS) == len({spec.name for spec in SPECS})

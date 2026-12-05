@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -51,6 +52,12 @@ def test_init_writes_a_loadable_template(tmp_path: Path) -> None:
     path = global_config(agent_dir)
     assert path.is_file()
     assert '"config_version": 1' in path.read_text(encoding="utf-8")
+    permissions = agent_dir / "permissions.json"
+    assert permissions.is_file()
+    document = json.loads(permissions.read_text(encoding="utf-8"))
+    assert document["allow"]
+    assert document["ask"]
+    assert document["deny"]
     config = load_config(agent_dir=agent_dir, cwd=str(tmp_path), env={})
     assert config.config_version == CURRENT_CONFIG_VERSION
 
@@ -91,6 +98,8 @@ def test_path_lists_versions_and_flags_the_legacy_directory(tmp_path: Path) -> N
     assert result.returncode == 0
     assert "（版本 1）" in result.stdout
     assert "（不存在）" in result.stdout
+    assert "权限规则" in result.stdout
+    assert "permissions.json" in result.stdout
     assert "旧布局" in result.stdout
 
 

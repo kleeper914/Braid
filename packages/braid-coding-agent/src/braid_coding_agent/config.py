@@ -19,18 +19,9 @@
     "default": "ask",
     "mode": "full",
     "approval_timeout_seconds": 60,
-    "tools": {
-      "read": "allow"
-    },
-    "bash": {
-      "*": "ask",
-      "git status*": "allow",
-      "rm -rf *": "deny"
-    },
-    "paths": {
-      "~/.ssh/**": "deny",
-      "**/.env": "deny"
-    }
+    "allow": ["Read", "Bash(git status *)"],
+    "ask": ["Bash(git push *)"],
+    "deny": ["Read(./.env)", "Bash(rm -rf *)"]
   },
   "sandbox": {
     "mode": "workspace-write",
@@ -140,15 +131,17 @@
 想把某个模型的 ``max_tokens`` 调小，不必再抄一遍 ``base_url``；两层文件里同一个
 模型只写各自关心的字段。
 
-``permission`` 的三张规则表按**键**合并：全局配置写一条 ``"~/.ssh/**": "deny"``，
-项目配置再写一条 ``"rm -rf *": "deny"``，两条都生效。判定时按规则的具体程度排序，
-最具体的那一组里 deny 优先于 ask、ask 优先于 allow，见
-:mod:`braid_coding_agent.permissions.engine`。
+``permission`` 用 ``allow`` / ``ask`` / ``deny`` 三张字符串数组，写法与 Claude Code
+的规则语法一致。全局配置与项目配置的规则按文本累加：全局写一条
+``"~/.ssh/**"``，项目再写一条 ``"Bash(rm -rf *)"``，两条都生效。判定时按固定顺序
+``deny > ask > allow`` 合并，更具体的 allow 不能覆盖更宽泛的 deny 或 ask，见
+:mod:`braid_coding_agent.permissions.evaluate`。
 
-运行时规则写在 ``~/.braid/permissions.toml`` 与 ``<cwd>/.braid/permissions.local.toml``；
+运行时规则写在 ``~/.braid/permissions.json`` 与 ``<cwd>/.braid/permissions.json``；
 项目信任记录在 ``~/.braid/permission_trust.json``。未信任项目的权限配置只保留 deny
-规则，``mode`` 与 ``default`` 沿用全局设置。信任指纹只覆盖项目 ``settings.json``：
-运行时写入 ``permissions.local.toml`` 是用户的显式动作，不该让项目退出信任。
+规则，``mode``、``default`` 与 allow / ask 规则沿用全局设置。信任指纹只覆盖项目
+``settings.json``：运行时写入 ``permissions.json`` 是用户的显式动作，不该让项目
+退出信任。
 
 ``sandbox`` 是另一条轴：权限回答"要不要问用户"，沙箱回答"放行之后最多能做到什么"。
 默认 ``mode = "off"``——沙箱要求系统提供可用的后端（macOS 的 ``sandbox-exec``、
@@ -282,7 +275,8 @@ from braid_coding_agent.permissions.engine import (
     PermissionMode,
     PermissionSettings,
 )
-from braid_coding_agent.permissions.model import RuleScope, RuleTable, ScopedRule
+from braid_coding_agent.permissions.model import RuleScope, ScopedRule
+from braid_coding_agent.permissions.rules import PermissionRuleError, parse_rule
 from braid_coding_agent.permissions.store import (
     PermissionStore,
     PermissionStoreError,
@@ -483,9 +477,8 @@ _WEB_KEYS = frozenset(
     }
 )
 _PERMISSION_KEYS = frozenset(
-    {"default", "mode", "approval_timeout_seconds", "tools", "bash", "paths", "domains"}
+    {"default", "mode", "approval_timeout_seconds", "allow", "ask", "deny"}
 )
-_PERMISSION_RULE_TABLES: tuple[RuleTable, ...] = ("tools", "bash", "paths", "domains")
 #: ``lsp.<name>`` 的字段。``command`` 与 ``extensions`` 是数组，整体替换。
 _LSP_KEYS = frozenset(
     {
@@ -835,11 +828,15 @@ def load_config(
     for legacy in (
         agent_dir / "config.toml",
         Path(cwd) / PROJECT_CONFIG_DIR / "config.toml",
+        agent_dir / "permissions.toml",
+        Path(cwd) / PROJECT_CONFIG_DIR / "permissions.toml",
+        Path(cwd) / PROJECT_CONFIG_DIR / "permissions.local.toml",
     ):
         if legacy.is_file():
-            raise ConfigError(
-                f"{legacy}: TOML 配置支持已移除；把内容写到同目录的 {CONFIG_FILE_NAME}"
+            target = (
+                "permissions.json" if legacy.name.startswith("permissions") else CONFIG_FILE_NAME
             )
+            raise ConfigError(f"{legacy}: TOML 配置支持已移除；把内容改写为同目录的 {target}")
     layers: list[tuple[Path, RuleScope, bool, str]] = [
         (global_config, "global", True, "config"),
         (store.global_path, "global", True, "rules"),
@@ -1799,7 +1796,7 @@ def _merge_permission(
     scope: RuleScope = "global",
     source: str = "",
 ) -> PermissionSettings:
-    """``permission`` 的标量与三张规则表；规则表按键合并，不整体替换。
+    """``permission`` 的标量与三张规则列表；规则按文本累加，不整体替换。
 
     ``trusted=False`` 时只接受 deny 规则，``default``、``mode`` 与超时沿用已有值：
     未信任的项目不能放宽权限。
@@ -1832,35 +1829,33 @@ def _merge_permission(
         if trusted:
             timeout = parsed_timeout
 
-    tables: dict[RuleTable, dict[str, PermissionAction]] = {
-        "tools": dict(permission.tools),
-        "bash": dict(permission.bash),
-        "paths": dict(permission.paths),
-        "domains": dict(permission.domains),
-    }
     new_rules: list[ScopedRule] = []
-    for table in _PERMISSION_RULE_TABLES:
-        value = raw.get(table)
+    for effect in ("allow", "ask", "deny"):
+        value = raw.get(effect)
         if value is None:
             continue
-        if not isinstance(value, dict):
-            raise ConfigError(f"{spot}.{table} 必须是 JSON 对象")
-        for key, action in value.items():
-            if not key:
-                raise ConfigError(f"{spot}.{table}: 规则的模式不能为空")
-            effect = _as_permission_action(action, where=f"{spot}.{table}.{key}")
+        if not isinstance(value, list):
+            raise ConfigError(f"{spot}.{effect} 必须是字符串数组")
+        for index, item in enumerate(cast("list[object]", value)):
+            where = f"{spot}.{effect}[{index}]"
+            if not isinstance(item, str):
+                raise ConfigError(f"{where} 必须是字符串")
+            try:
+                parsed = parse_rule(item)
+                rule = parsed.to_scoped(effect, scope, source)
+            except PermissionRuleError as exc:
+                raise ConfigError(f"{where}: {exc}") from exc
             if not trusted and effect != "deny":
                 continue
-            tables[table][key] = effect
-            new_rules.append(ScopedRule(table, key, effect, scope, source))
+            new_rules.append(rule)
     return PermissionSettings(
         default=default,
         mode=mode,
         approval_timeout_seconds=timeout,
-        tools=MappingProxyType(tables["tools"]),
-        bash=MappingProxyType(tables["bash"]),
-        paths=MappingProxyType(tables["paths"]),
-        domains=MappingProxyType(tables["domains"]),
+        tools=permission.tools,
+        bash=permission.bash,
+        paths=permission.paths,
+        domains=permission.domains,
         rules=_replace_rules(permission.rules, new_rules),
         project_trusted=permission.project_trusted,
     )
@@ -1879,13 +1874,14 @@ def _merge_rule_file(settings: PermissionSettings, rule_file: RuleFile) -> Permi
 def _replace_rules(
     existing: tuple[ScopedRule, ...], incoming: Sequence[ScopedRule]
 ) -> tuple[ScopedRule, ...]:
-    """同一 ``(table, pattern, scope)`` 只保留最后一条。"""
+    """同一 ``(table, pattern, effect, scope, tool, param)`` 只保留最后一条。"""
     merged = list(existing)
     for rule in incoming:
         merged = [
             item
             for item in merged
-            if (item.table, item.pattern, item.scope) != (rule.table, rule.pattern, rule.scope)
+            if (item.table, item.pattern, item.effect, item.scope, item.tool, item.param)
+            != (rule.table, rule.pattern, rule.effect, rule.scope, rule.tool, rule.param)
         ]
         merged.append(rule)
     return tuple(merged)
@@ -2286,14 +2282,14 @@ def merge_mcp_permissions(
 
     配置里已经写过的同名工具规则优先：服务器条目给的是默认值，用户为某个工具
     显式写下的 allow / ask / deny 覆盖它。没有现有规则时，先把四张规则表展开成
-    带来源的规则，再加入 MCP 规则；否则 ``rules`` 一旦非空就会让其余三张表失效。
+    带来源的规则，再加入 MCP 规则；否则 ``rules`` 一旦非空就会让兼容映射失效。
     """
     if not rules:
         return settings
     existing = settings.rules or tuple(_rules_from_tables(settings))
     taken = {(rule.table, rule.pattern, rule.scope) for rule in existing}
     incoming = [
-        ScopedRule("tools", name, action, "global", "mcp")
+        ScopedRule("tools", name, action, "global", "mcp", text=name)
         for name, action in rules.items()
         if ("tools", name, "global") not in taken
     ]
@@ -2311,7 +2307,7 @@ def _rules_from_tables(settings: PermissionSettings) -> list[ScopedRule]:
     """把四张规则表展开成带来源的规则，来源记为 ``settings``。"""
     return [
         *(
-            ScopedRule("tools", pattern, action, "global", "settings")
+            ScopedRule("tools", pattern, action, "global", "settings", text=pattern)
             for pattern, action in settings.tools.items()
         ),
         *(

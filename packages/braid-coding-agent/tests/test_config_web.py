@@ -124,28 +124,33 @@ def test_non_positive_numbers_are_rejected(tmp_path: Path) -> None:
 def test_domain_rules_are_parsed(tmp_path: Path) -> None:
     extra = write(
         tmp_path / "domains.json",
-        {"permission": {"domains": {"example.com": "allow", "*.internal.example": "deny"}}},
+        {
+            "permission": {
+                "allow": ["WebFetch(domain:example.com)"],
+                "deny": ["WebFetch(domain:*.internal.example)"],
+            }
+        },
     )
     permission = load_config(
         agent_dir=tmp_path / "agent", cwd=str(tmp_path), extra_files=(extra,), env={}
     ).permission
-    assert permission.domains == {
-        "example.com": "allow",
-        "*.internal.example": "deny",
-    }
+    assert [(rule.text, rule.effect) for rule in permission.rules] == [
+        ("WebFetch(domain:example.com)", "allow"),
+        ("WebFetch(domain:*.internal.example)", "deny"),
+    ]
 
 
 def test_domain_rules_merge_across_files(tmp_path: Path) -> None:
     write(
         tmp_path / "agent" / "settings.json",
-        {"permission": {"domains": {"example.com": "allow"}}},
+        {"permission": {"allow": ["WebFetch(domain:example.com)"]}},
     )
     write(
         tmp_path / ".braid" / "settings.json",
-        {"permission": {"domains": {"*.internal.example": "deny"}}},
+        {"permission": {"deny": ["WebFetch(domain:*.internal.example)"]}},
     )
     permission = load_config(agent_dir=tmp_path / "agent", cwd=str(tmp_path), env={}).permission
-    assert permission.domains == {
-        "example.com": "allow",
-        "*.internal.example": "deny",
+    assert {rule.text for rule in permission.rules} == {
+        "WebFetch(domain:example.com)",
+        "WebFetch(domain:*.internal.example)",
     }

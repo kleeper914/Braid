@@ -108,6 +108,10 @@ from braid_coding_agent.permissions.command import (
     parse_permission_command,
 )
 from braid_coding_agent.permissions.engine import ApprovalAnswer, PermissionPrompt
+from braid_coding_agent.permissions.panel import (
+    PermissionRulesError,
+    PermissionRulesPanel,
+)
 from braid_coding_agent.project_init import (
     INIT_TIMEOUT_SECONDS,
     InitError,
@@ -886,6 +890,8 @@ class Repl:
                 await self._cmd_skill(command.args)
             case "permission":
                 self._cmd_permissions(command.args)
+            case "permission-rules":
+                await self._cmd_permission_rules(command.args)
             case "sandbox":
                 self._cmd_sandbox()
             case "quit":
@@ -1388,6 +1394,57 @@ class Repl:
                 self._renderer.write_line(text, "dim")
             else:
                 self._renderer.write_line(text)
+
+    async def _cmd_permission_rules(self, args: str) -> None:
+        """``/permission-rules``：进入三类规则面板，或直接执行一条面板命令。"""
+        engine = self._session.permission_engine
+        if engine is None:
+            self._renderer.notice("本次运行没有装配权限引擎")
+            return
+        panel = PermissionRulesPanel(engine)
+        if args.strip():
+            try:
+                panel.command(args)
+            except PermissionRulesError as exc:
+                self._renderer.error(str(exc))
+                return
+            self._render_panel(panel)
+            return
+
+        self._renderer.section("权限规则")
+        while True:
+            self._render_panel(panel, capacity=20)
+            line = await self._input.read_line("规则> ")
+            if line is None:
+                return
+            text = line.strip()
+            if not text:
+                continue
+            if text.startswith("/"):
+                try:
+                    command = parse_slash_command(text, self._command_specs())
+                except CommandError as exc:
+                    self._renderer.error(str(exc))
+                    continue
+                assert command is not None
+                if not await self._handle_command(command):
+                    self._exit_requested = True
+                return
+            if text.lower() in ("q", "quit", "exit"):
+                return
+            try:
+                panel.command(text)
+            except PermissionRulesError as exc:
+                self._renderer.error(str(exc))
+
+    def _render_panel(self, panel: PermissionRulesPanel, *, capacity: int = 12) -> None:
+        view = panel.view(capacity)
+        self._renderer.notice(view.title)
+        for line in view.lines:
+            self._renderer.write_line(line)
+        self._renderer.write_line(view.hint, "dim")
+        if view.message:
+            self._renderer.notice(view.message)
 
     def _cmd_sandbox(self) -> None:
         """展示命令执行的技术边界：模式、后端、网络策略与最近的拒绝记录。

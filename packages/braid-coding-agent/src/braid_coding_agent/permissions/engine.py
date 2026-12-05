@@ -12,7 +12,7 @@
 
 ``once`` 只对本次调用有效；``session`` 把请求的 ``fingerprint`` 记在内存里，
 同一会话内同类操作不再询问；``project`` 把一条精确的 allow 规则写进
-``.braid/permissions.local.toml``，跨会话有效。子代理没有批准通道，``ask``
+``.braid/permissions.json``，跨会话有效。子代理没有批准通道，``ask``
 一律按拒绝处理。
 """
 
@@ -64,6 +64,7 @@ from braid_coding_agent.permissions.model import (
     RuleSet,
     ScopedRule,
 )
+from braid_coding_agent.permissions.rules import display_tool
 from braid_coding_agent.permissions.store import PermissionStore, PermissionStoreError
 from braid_coding_agent.tools.path_utils import relative_posix, resolve_to_cwd, to_posix
 
@@ -127,17 +128,25 @@ def proposal_for(request: PermissionRequest) -> RuleProposal | None:
     if request.command is not None:
         if len(request.segments) > 1 or request.dynamic:
             return None
-        return RuleProposal("bash", " ".join(request.command.split()))
+        command = " ".join(request.command.split())
+        return RuleProposal("bash", command, f"Bash({command})")
     if request.host is not None:
-        return RuleProposal("domains", request.host)
+        return RuleProposal(
+            "domains",
+            request.host,
+            f"{display_tool(request.tool_name)}(domain:{request.host})",
+        )
     if request.paths:
         path = request.paths[0]
         relative = relative_posix(path, request.cwd)
-        if relative in (".", ""):
-            return RuleProposal("paths", path)
-        return RuleProposal("paths", relative)
+        pattern = path if relative in (".", "") else relative
+        return RuleProposal(
+            "paths",
+            pattern,
+            f"{display_tool(request.tool_name)}({pattern})",
+        )
     if request.tool_name:
-        return RuleProposal("tools", request.tool_name)
+        return RuleProposal("tools", request.tool_name, request.tool_name)
     return None
 
 
@@ -244,7 +253,8 @@ class PermissionEngine:
             self._session_rules = [
                 item
                 for item in self._session_rules
-                if (item.table, item.pattern, item.scope) != (rule.table, rule.pattern, rule.scope)
+                if (item.table, item.pattern, item.effect, item.scope, item.tool, item.param)
+                != (rule.table, rule.pattern, rule.effect, rule.scope, rule.tool, rule.param)
             ]
             self._session_rules.append(rule)
         else:
@@ -260,7 +270,8 @@ class PermissionEngine:
             self._session_rules = [
                 item
                 for item in self._session_rules
-                if (item.table, item.pattern, item.scope) != (rule.table, rule.pattern, rule.scope)
+                if (item.table, item.pattern, item.effect, item.scope, item.tool, item.param)
+                != (rule.table, rule.pattern, rule.effect, rule.scope, rule.tool, rule.param)
             ]
             self._ruleset = self._compile()
             return len(self._session_rules) != before
@@ -271,7 +282,8 @@ class PermissionEngine:
         self._base_rules = [
             item
             for item in self._base_rules
-            if (item.table, item.pattern, item.scope) != (rule.table, rule.pattern, rule.scope)
+            if (item.table, item.pattern, item.effect, item.scope, item.tool, item.param)
+            != (rule.table, rule.pattern, rule.effect, rule.scope, rule.tool, rule.param)
         ]
         self._base_rules.append(rule)
         self._ruleset = self._compile()
@@ -281,7 +293,8 @@ class PermissionEngine:
         self._base_rules = [
             item
             for item in self._base_rules
-            if (item.table, item.pattern, item.scope) != (rule.table, rule.pattern, rule.scope)
+            if (item.table, item.pattern, item.effect, item.scope, item.tool, item.param)
+            != (rule.table, rule.pattern, rule.effect, rule.scope, rule.tool, rule.param)
         ]
         self._ruleset = self._compile()
         return len(self._base_rules) != before
@@ -432,6 +445,7 @@ class PermissionEngine:
             "allow",
             "project",
             str(self._store.project_path),
+            text=proposal.text,
         )
         try:
             self._store.append_rule(rule)

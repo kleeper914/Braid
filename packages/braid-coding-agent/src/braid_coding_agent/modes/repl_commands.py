@@ -194,6 +194,12 @@ SPECS: tuple[CommandSpec, ...] = (
         "查看或管理权限模式、规则与本会话批准；/permissions 是别名",
         True,
     ),
+    CommandSpec(
+        "permission-rules",
+        "/permission-rules [allow|ask|deny <规则>|remove <规则>]",
+        "进入权限规则面板，调节 allow / ask / deny 三类规则",
+        True,
+    ),
     CommandSpec("sandbox", "/sandbox", "查看沙箱模式、后端、网络策略与最近的拒绝记录"),
 )
 

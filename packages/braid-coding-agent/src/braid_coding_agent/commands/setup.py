@@ -13,9 +13,10 @@ from typing import TextIO
 
 from braid_coding_agent.commands import CommandError
 from braid_coding_agent.config_files import CONFIG_FILE_NAME, template_text
+from braid_coding_agent.permissions.store import PermissionStore
 
 USAGE = """braid setup [选项]
-  创建全局目录、settings.json 与会话/技能/子代理目录
+  创建全局目录、settings.json、permissions.json 与会话/技能/子代理目录
 
 选项:
   -h, --help       显示本帮助
@@ -37,7 +38,6 @@ def _status_line(label: str, path: Path, *, created: bool, kind: str = "目录")
 
 def run(argv: Sequence[str], *, agent_dir: Path, cwd: str, out: TextIO | None = None) -> int:
     """准备 ``agent_dir``，返回进程退出码。``cwd`` 保留给统一的子命令接口。"""
-    del cwd
     stream = sys.stdout if out is None else out
     if argv and argv[0] in ("-h", "--help"):
         print(USAGE, file=stream)
@@ -66,6 +66,18 @@ def run(argv: Sequence[str], *, agent_dir: Path, cwd: str, out: TextIO | None = 
         changes.append(_status_line("settings.json", config_path, created=True, kind="文件"))
     else:
         changes.append(_status_line("settings.json", config_path, created=False, kind="文件"))
+
+    store = PermissionStore(agent_dir=agent_dir, cwd=cwd)
+    permissions_created = not store.global_path.exists()
+    store.ensure_defaults()
+    changes.append(
+        _status_line(
+            "permissions.json",
+            store.global_path,
+            created=permissions_created,
+            kind="文件",
+        )
+    )
 
     for name in LAYOUT_DIRECTORIES:
         path = agent_dir / name

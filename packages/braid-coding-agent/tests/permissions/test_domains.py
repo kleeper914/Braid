@@ -3,7 +3,7 @@
 ``webfetch`` 的目标按主机判定，``websearch`` 没有 URL、按工具名判定。三条必须成立的
 行为：
 
-1. ``permission.domains`` 的 deny 优先于 default 的 ask，也优先于更宽的 allow；
+1. 域名规则的 deny 优先于 default 的 ask，也优先于更宽的 allow；
 2. ``read-only`` / ``plan`` 不因为「网络工具不写工作区」就跳过询问；
 3. 批准「本会话同类操作」之后，同一主机的后续抓取不再询问。
 """
@@ -53,16 +53,16 @@ def test_domain_deny_beats_default_ask() -> None:
     rules = settings(domains=MappingProxyType({"*.internal.example": "deny"}))
     verdict = evaluate_rules(rules, request("webfetch", "https://api.internal.example/x"))
     assert verdict.action == "deny"
-    assert "domains" in verdict.rule
+    assert "WebFetch" in verdict.rule
 
 
-def test_domain_allow_overrides_a_wider_deny_from_a_more_specific_rule() -> None:
+def test_domain_ask_beats_a_more_specific_allow() -> None:
     rules = settings(
         default="ask",
         domains=MappingProxyType({"*.example.com": "ask", "docs.example.com": "allow"}),
     )
     verdict = evaluate_rules(rules, request("webfetch", "https://docs.example.com/guide"))
-    assert verdict.action == "allow"
+    assert verdict.action == "ask"
 
 
 def test_websearch_follows_tool_rules() -> None:
