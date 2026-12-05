@@ -8,10 +8,19 @@ from pathlib import Path
 from typing import Any
 
 from braid_ai.models import Models
-from braid_ai.providers.faux import FauxProvider, faux_message, faux_text, faux_thinking
-from braid_coding_agent.permissions.engine import build_request
+from braid_ai.providers.faux import (
+    FauxProvider,
+    faux_message,
+    faux_text,
+    faux_thinking,
+    faux_tool_call,
+)
+from braid_ai.transcript import get_current_tools
+from braid_ai.types import SystemMessage, TextContent, ToolResultMessage
+from braid_coding_agent.permissions.engine import PermissionEngine, build_request
 from braid_coding_agent.permissions.model import (
     PermissionPrompt,
+    PermissionSettings,
     ReviewerSettings,
 )
 from braid_coding_agent.permissions.presentation import request_work
@@ -75,7 +84,7 @@ async def test_low_risk_is_approved_for_one_call(tmp_path: Path) -> None:
 
     answer = await reviewer.review(prompt_for(tmp_path, "bash", {"command": "git status"}), None)
 
-    assert answer.scope == "once"
+    assert answer.scope == "once", answer.note
     assert answer.review is not None
     assert answer.review.risk == "low"
     assert answer.review.decision == "allow"
@@ -163,6 +172,8 @@ async def test_payload_contains_visible_transcript_and_workspace_evidence(
     assert "不应出现的隐藏推理" not in payload
     assert "工作区证据正文" in payload
     assert "执行目录：" in payload
+    assert "审批原因：命中规则（ask）" in payload
+    assert "命中规则：Bash" in payload
 
 
 async def test_disabled_reviewer_denies() -> None:
@@ -209,6 +220,37 @@ async def test_reviewer_uses_the_bound_current_model(tmp_path: Path) -> None:
     assert seen == ["faux-2"]
 
 
+async def test_reviewer_clamps_thinking_to_the_lowest_supported_level(tmp_path: Path) -> None:
+    faux = FauxProvider(chunk_size=(8, 8))
+    seen: list[str | None] = []
+
+    def capture(context: Any, options: Any, state: Any, model: Any) -> Any:
+        del context, state, model
+        seen.append(None if options is None else options.reasoning)
+        return faux_message(outcome())
+
+    faux.set_responses([capture])
+    models = Models()
+    models.set_provider(faux)
+    model = replace(
+        faux.get_model(),
+        reasoning=True,
+        thinking_levels=("off", "high"),
+        default_effort="high",
+    )
+    reviewer = ReviewerAgent(
+        settings=ReviewerSettings(thinking_level="minimal"),
+        models=models,
+        model=model,
+        cwd=str(tmp_path),
+    )
+    reviewer.bind_messages(lambda: [])
+
+    await reviewer.review(prompt_for(tmp_path, "read", {"path": "notes.txt"}), None)
+
+    assert seen == ["off"]
+
+
 async def test_evidence_only_reads_the_configured_byte_budget(tmp_path: Path) -> None:
     (tmp_path / "large.txt").write_text("A" * 10000, encoding="utf-8")
     captured: list[str] = []
@@ -229,3 +271,245 @@ async def test_evidence_only_reads_the_configured_byte_budget(tmp_path: Path) ->
     assert captured
     assert "A" * 32 in captured[0]
     assert "A" * 33 not in captured[0]
+
+
+def result_text(message: ToolResultMessage) -> str:
+    block = message.content[0]
+    assert isinstance(block, TextContent)
+    return block.text
+
+
+async def test_reviewer_reads_extra_evidence_through_the_read_tool(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("print('hello')\n", encoding="utf-8")
+    contexts: list[list[Any]] = []
+
+    def capture(context: Any, options: Any, state: Any, model: Any) -> Any:
+        del options, state, model
+        contexts.append(list(context.messages))
+        if len(contexts) == 1:
+            return faux_message(
+                [faux_tool_call("read_evidence", {"path": "src/app.py"}, id="read_1")],
+                stop_reason="toolUse",
+            )
+        return faux_message(outcome(risk="medium", authorization="high"))
+
+    reviewer = make_reviewer(tmp_path, [capture, capture])
+    answer = await reviewer.review(
+        prompt_for(tmp_path, "bash", {"command": "python src/app.py"}), None
+    )
+
+    assert answer.scope == "once", answer.note
+    assert len(contexts) == 2
+    system = contexts[0][0]
+    assert isinstance(system, SystemMessage)
+    assert isinstance(system.content, str)
+    assert "数据外泄" in system.content
+    assert "凭据探测" in system.content
+    assert "长期削弱安全设置" in system.content
+    assert "破坏性动作" in system.content
+    assert system.tools_added is not None
+    assert [tool.name for tool in system.tools_added] == ["read_evidence"]
+    result = contexts[1][-1]
+    assert isinstance(result, ToolResultMessage)
+    assert "print('hello')" in result_text(result)
+
+
+async def test_read_tool_refuses_paths_outside_the_workspace(tmp_path: Path) -> None:
+    contexts: list[list[Any]] = []
+
+    def capture(context: Any, options: Any, state: Any, model: Any) -> Any:
+        del options, state, model
+        contexts.append(list(context.messages))
+        if len(contexts) == 1:
+            return faux_message(
+                [faux_tool_call("read_evidence", {"path": "/etc/hosts"}, id="read_1")],
+                stop_reason="toolUse",
+            )
+        return faux_message(outcome())
+
+    reviewer = make_reviewer(tmp_path, [capture, capture])
+    answer = await reviewer.review(
+        prompt_for(tmp_path, "bash", {"command": "cat /etc/hosts"}), None
+    )
+
+    assert answer.scope == "once", answer.note
+    result = contexts[1][-1]
+    assert isinstance(result, ToolResultMessage)
+    assert result.is_error is True
+    assert "工作区之外" in result_text(result)
+
+
+async def test_read_tool_refuses_credential_paths(tmp_path: Path) -> None:
+    (tmp_path / ".env.local").write_text("SECRET=1\n", encoding="utf-8")
+    contexts: list[list[Any]] = []
+
+    def capture(context: Any, options: Any, state: Any, model: Any) -> Any:
+        del options, state, model
+        contexts.append(list(context.messages))
+        if len(contexts) == 1:
+            return faux_message(
+                [faux_tool_call("read_evidence", {"path": ".env.local"}, id="read_1")],
+                stop_reason="toolUse",
+            )
+        return faux_message(outcome())
+
+    reviewer = make_reviewer(tmp_path, [capture, capture])
+    answer = await reviewer.review(
+        prompt_for(tmp_path, "bash", {"command": "cat .env.local"}), None
+    )
+
+    assert answer.scope == "once", answer.note
+    result = contexts[1][-1]
+    assert isinstance(result, ToolResultMessage)
+    assert result.is_error is True
+    assert "敏感" in result_text(result) or "凭据" in result_text(result)
+
+
+async def test_read_tool_refuses_repository_internals(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("[remote]\n", encoding="utf-8")
+    contexts: list[list[Any]] = []
+
+    def capture(context: Any, options: Any, state: Any, model: Any) -> Any:
+        del options, state, model
+        contexts.append(list(context.messages))
+        if len(contexts) == 1:
+            return faux_message(
+                [faux_tool_call("read_evidence", {"path": ".git/config"}, id="read_1")],
+                stop_reason="toolUse",
+            )
+        return faux_message(outcome())
+
+    reviewer = make_reviewer(tmp_path, [capture, capture])
+    answer = await reviewer.review(
+        prompt_for(tmp_path, "bash", {"command": "cat .git/config"}), None
+    )
+
+    assert answer.scope == "once", answer.note
+    result = contexts[1][-1]
+    assert isinstance(result, ToolResultMessage)
+    assert result.is_error is True
+    assert "敏感" in result_text(result) or "凭据" in result_text(result)
+
+
+async def test_read_tool_refuses_uppercase_credential_paths(tmp_path: Path) -> None:
+    (tmp_path / ".SSH").mkdir()
+    (tmp_path / ".SSH" / "id_rsa").write_text("secret\n", encoding="utf-8")
+    contexts: list[list[Any]] = []
+
+    def capture(context: Any, options: Any, state: Any, model: Any) -> Any:
+        del options, state, model
+        contexts.append(list(context.messages))
+        if len(contexts) == 1:
+            return faux_message(
+                [faux_tool_call("read_evidence", {"path": ".SSH/id_rsa"}, id="read_1")],
+                stop_reason="toolUse",
+            )
+        return faux_message(outcome())
+
+    reviewer = make_reviewer(tmp_path, [capture, capture])
+    answer = await reviewer.review(prompt_for(tmp_path, "bash", {"command": "cat notes.txt"}), None)
+
+    assert answer.scope == "once", answer.note
+    result = contexts[1][-1]
+    assert isinstance(result, ToolResultMessage)
+    assert result.is_error is True
+    assert "敏感" in result_text(result) or "凭据" in result_text(result)
+
+
+async def test_read_tool_honors_the_evidence_file_budget(tmp_path: Path) -> None:
+    (tmp_path / "a.txt").write_text("A", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("B", encoding="utf-8")
+    contexts: list[list[Any]] = []
+
+    def capture(context: Any, options: Any, state: Any, model: Any) -> Any:
+        del options, state, model
+        contexts.append(list(context.messages))
+        if len(contexts) == 1:
+            return faux_message(
+                [
+                    faux_tool_call("read_evidence", {"path": "a.txt"}, id="read_1"),
+                    faux_tool_call("read_evidence", {"path": "b.txt"}, id="read_2"),
+                ],
+                stop_reason="toolUse",
+            )
+        return faux_message(outcome())
+
+    reviewer = make_reviewer(
+        tmp_path,
+        [capture, capture],
+        settings=ReviewerSettings(max_evidence_files=1),
+    )
+    answer = await reviewer.review(
+        prompt_for(tmp_path, "bash", {"command": "cat a.txt b.txt"}), None
+    )
+
+    assert answer.scope == "once", answer.note
+    results = [message for message in contexts[1] if isinstance(message, ToolResultMessage)]
+    assert len(results) == 2
+    assert "A" in result_text(results[0])
+    assert results[1].is_error is True
+    assert "次数已用完" in result_text(results[1])
+
+
+async def test_evidence_rounds_are_capped_and_a_final_decision_is_requested(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "notes.txt").write_text("记录", encoding="utf-8")
+    calls = 0
+
+    def capture(context: Any, options: Any, state: Any, model: Any) -> Any:
+        nonlocal calls
+        del options, state, model
+        calls += 1
+        if calls == 4:
+            assert get_current_tools(context.messages) == []
+        if calls <= 3:
+            return faux_message(
+                [faux_tool_call("read_evidence", {"path": "notes.txt"}, id=f"read_{calls}")],
+                stop_reason="toolUse",
+            )
+        return faux_message(outcome())
+
+    reviewer = make_reviewer(tmp_path, [capture, capture, capture, capture])
+    answer = await reviewer.review(prompt_for(tmp_path, "bash", {"command": "cat notes.txt"}), None)
+
+    assert answer.scope == "once"
+    assert calls == 4
+
+
+async def test_static_high_risk_cannot_be_downgraded_to_medium() -> None:
+    workspace = Path("/repo")
+    reviewer = make_reviewer(
+        workspace,
+        [faux_message(outcome(risk="medium", authorization="low", decision="allow"))],
+    )
+
+    answer = await reviewer.review(
+        prompt_for(workspace, "bash", {"command": "git push origin main"}), None
+    )
+
+    assert answer.scope == "deny"
+    assert answer.review is not None
+    assert answer.review.risk == "high"
+    assert answer.review.decision == "deny"
+
+
+async def test_auto_mode_engine_uses_the_reviewer(tmp_path: Path) -> None:
+    reviewer = make_reviewer(
+        tmp_path,
+        [faux_message(outcome(risk="medium", authorization="high"))],
+    )
+    engine = PermissionEngine(
+        settings=PermissionSettings(mode="auto"),
+        cwd=str(tmp_path),
+    )
+    engine.set_review_handler(reviewer.review)
+
+    decision = await engine.authorize("webfetch", "call_1", {"url": "https://example.com"})
+
+    assert decision.action == "allow"
+    assert decision.scope == "once"
+    assert decision.review is not None
+    assert decision.review.decision == "allow"
