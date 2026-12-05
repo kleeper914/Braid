@@ -42,7 +42,8 @@ async def test_seatbelt_prefix_carries_the_profile() -> None:
     assert prefix[0] == "/usr/bin/sandbox-exec"
     assert prefix[1] == "-p"
     assert '(subpath "/repo")' in prefix[2]
-    assert f"127.0.0.1:{proxy.port}" in prefix[2]
+    assert f"localhost:{proxy.port}" in prefix[2]
+    assert "127.0.0.1:" not in prefix[2]
 
 
 async def test_seatbelt_deny_mode_still_reaches_the_proxy_for_a_reason() -> None:
@@ -61,7 +62,8 @@ async def test_seatbelt_deny_mode_still_reaches_the_proxy_for_a_reason() -> None
     )
     prefix = operations.command_prefix()
     await proxy.close()
-    assert f"127.0.0.1:{proxy.port}" in prefix[2]
+    assert f"localhost:{proxy.port}" in prefix[2]
+    assert "127.0.0.1:" not in prefix[2]
     assert "(deny network*)" not in prefix[2]
 
 

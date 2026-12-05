@@ -7,7 +7,7 @@ profile 是 SBPL（Sandbox Profile Language），一份 ``(deny default)`` 开�
    都会让最普通的 ``ls`` 或 ``python3`` 起不来，而症状是「命令莫名失败」，很难查。
 2. **文件**：默认全盘可读（``file-read*``），写只放工作区、临时目录与用户额外
    声明的目录，``read-only`` 模式连工作区都不放。
-3. **网络**：``deny default`` 已经断掉网络；代理模式额外只放行 ``127.0.0.1:<port>``。
+3. **网络**：``deny default`` 已经断掉网络；代理模式额外只放行 ``localhost:<port>``。
 
 ## 为什么默认全盘可读
 
@@ -143,7 +143,7 @@ def seatbelt_profile(
     :param writable_paths: 工作区之外额外可写的目录（配置里的 ``writable_paths``）。
     :param readable_paths: ``read_scope="workspace"`` 时额外可读的目录。
     :param deny_read_paths: 即使全盘可读也要拒绝的凭据路径。
-    :param proxy_port: 代理端口。给了就只放行到 ``127.0.0.1:<port>`` 的出站连接。
+    :param proxy_port: 代理端口。给了就只放行到 ``localhost:<port>`` 的出站连接。
     :param deny_network: 显式断网（``network = "deny"``）。``deny default`` 已经断了，
         这条只是一个可读的标记。
     :param allow_network: 显式放开网络（``network = "allow"``）。没有代理端口也没有
@@ -194,8 +194,9 @@ def seatbelt_profile(
     elif proxy_port is not None:
         lines.extend(_NETWORK_SERVICE_LINES)
         lines.append("; 网络：只允许连本机代理端口，其余出站一律拒绝")
-        for host in ("127.0.0.1", "localhost"):
-            lines.append(f'(allow network-outbound (remote ip "{host}:{proxy_port}"))')
+        # sandbox-exec 的 remote ip 只接受 * 或 localhost 作为 host。数字地址会让
+        # 整份 profile 编译失败，连不访问网络的命令也无法启动。
+        lines.append(f'(allow network-outbound (remote ip "localhost:{proxy_port}"))')
     elif allow_network:
         lines.append('; 网络：只做文件边界（network = "allow"）')
         lines.append("(allow network*)")

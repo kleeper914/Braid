@@ -67,8 +67,11 @@ def test_deny_network_closes_every_outbound_rule() -> None:
 def test_proxy_mode_only_opens_the_local_proxy_port() -> None:
     profile = seatbelt_profile(workspace="/tmp/ws", proxy_port=54321)
     assert "network-outbound" in profile
-    assert '(allow network-outbound (remote ip "127.0.0.1:54321"))' in profile
     assert '(allow network-outbound (remote ip "localhost:54321"))' in profile
+    # sandbox-exec 只接受 * 或 localhost 作为 remote ip 的 host。写入数字地址会让
+    # 整份 profile 编译失败，连不访问网络的命令也起不来。
+    assert "127.0.0.1:" not in profile
+    assert profile.count("network-outbound") == 1
     # 不能出现无条件的出站放行：那等于把边界交还给应用层。
     assert "(allow network-outbound)\n" not in profile
 
