@@ -13,7 +13,12 @@ from tui_helpers import build_tui
 
 from braid_ai import TextContent, faux_message
 from braid_coding_agent.modes.tui_model import parse_tui_command
-from braid_coding_agent.permissions.engine import PermissionEngine, PermissionSettings
+from braid_coding_agent.permissions.engine import (
+    PermissionEngine,
+    PermissionPrompt,
+    PermissionRequest,
+    PermissionSettings,
+)
 from braid_coding_agent.sandbox.backend import SandboxUnavailableError
 
 
@@ -100,6 +105,91 @@ async def test_long_history_scroll_keeps_tail_and_reaches_top() -> None:
 
         app.create_background_task(drive())
         assert await app.run_async() == 0
+
+
+def _long_prompt() -> PermissionPrompt:
+    request = PermissionRequest(
+        tool_name="write",
+        tool_call_id="call_long",
+        args={"content": "x" * 4000, "path": "/virtual/workspace/long.py"},
+        cwd="/virtual/workspace",
+        paths=("/virtual/workspace/long.py",),
+        command=None,
+        external=False,
+        fingerprint="fp-long",
+    )
+    return PermissionPrompt(
+        request=request,
+        reason="写入长文件",
+        rule="write.default",
+        mode="default",
+    )
+
+
+def _visible_text(window: object) -> str:
+    from prompt_toolkit.layout import Window
+
+    assert isinstance(window, Window)
+    info = window.render_info
+    assert info is not None
+    content = info.ui_content
+    start = info.vertical_scroll
+    end = min(start + info.window_height, content.line_count)
+    return "\n".join(
+        "".join(text for _, text in content.get_line(index)) for index in range(start, end)
+    )
+
+
+async def test_long_approval_card_scrolls_with_page_keys() -> None:
+    """审批卡片超过终端高度时，PageUp/PageDown 滚动卡片，选项仍可选择。"""
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    with create_pipe_input() as pipe:
+        tui = build_tui(DummyOutput(), pipe=pipe)
+        app = tui.build_application()
+
+        async def drive() -> None:
+            await asyncio.sleep(0.2)
+            task = asyncio.create_task(tui.request_approval(_long_prompt(), None))
+            await asyncio.sleep(0.2)
+            assert tui._approval is not None
+            window = tui._overlay_window
+            assert window is not None
+            info = window.render_info
+            assert info is not None
+            assert info.window_height == 35, "卡片高度应封顶在终端行数减五行"
+            assert tui._prompt_scroll == 0
+            top = _visible_text(window)
+            assert "工作：" in top
+            assert "PageUp/PageDown" in top
+
+            pipe.send_text("\x1b[6~")  # PageDown
+            await asyncio.sleep(0.2)
+            assert tui._prompt_scroll == 10
+            assert _visible_text(window) != top, "PageDown 后应显示后面的正文"
+
+            tui._prompt_scroll_by(1000)
+            await asyncio.sleep(0.2)
+            bottom = _visible_text(window)
+            assert "允许一次" in bottom
+            assert "拒绝" in bottom
+            bottom_scroll = tui._prompt_scroll
+
+            pipe.send_text("\x1b[B")  # Down
+            await asyncio.sleep(0.1)
+            assert tui._approval.selected == 1
+
+            pipe.send_text("\x1b[5~")  # PageUp
+            await asyncio.sleep(0.2)
+            assert tui._prompt_scroll == max(0, bottom_scroll - 10)
+
+            tui._resolve_approval("y")
+            await task
+            app.exit(result=0)
+
+        app.create_background_task(drive())
+        assert await asyncio.wait_for(app.run_async(), timeout=10) == 0
 
 
 async def test_tool_thinking_answer_share_one_scrollable_transcript() -> None:

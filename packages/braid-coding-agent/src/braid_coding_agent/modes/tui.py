@@ -18,7 +18,7 @@ import re
 import time
 from collections.abc import Callable, Hashable, Iterator
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -390,6 +390,8 @@ class Tui:
         #: 记录区的滚动位置；``None`` 表示跟随末尾。``before_render`` 每帧把它
         #: 写进窗口与内容控件的光标行，避免 prompt_toolkit 把位置拉回顶部。
         self._scroll_top: int | None = None
+        #: 审批或提问浮层的滚动位置。卡片高度超过终端时，PageUp/PageDown 调整它。
+        self._prompt_scroll = 0
         self._faux = getattr(session.agent, "_faux", None)
         self._approval: _ApprovalPending | None = None
         self._question: _QuestionPending | None = None
@@ -412,6 +414,7 @@ class Tui:
         self._history_window: Window | None = None
         self._history_control: RichControl | None = None
         self._overlay_window: Window | None = None
+        self._overlay_control: RichControl | None = None
         self._input_window: Window | None = None
         self._activity_control: RichControl | None = None
         self._app: Application[int] | None = None
@@ -503,8 +506,9 @@ class Tui:
             title=" 消息 ",
             height=3,
         )
+        self._overlay_control = RichControl(self._overlay_source, focusable=True)
         overlay_window = Window(
-            RichControl(self._overlay_source, focusable=True),
+            self._overlay_control,
             wrap_lines=False,
         )
         self._overlay_window = overlay_window
@@ -671,13 +675,17 @@ class Tui:
     def _prompt_view(self) -> PromptView | None:
         if self._approval is not None:
             pending = self._approval
-            return PromptView(
-                kind="approval",
-                title="权限请求",
-                lines=prompt_lines(pending.prompt),
-                options=tuple(_APPROVAL_LABELS.get(scope, scope) for scope in pending.options),
-                selected=pending.selected,
-                hint="↑↓ 选择 · Enter 确认 · y 一次 / s 本会话 / p 项目规则 / n 拒绝 · Esc 拒绝",
+            return self._with_prompt_note(
+                PromptView(
+                    kind="approval",
+                    title="权限请求",
+                    lines=prompt_lines(pending.prompt),
+                    options=tuple(_APPROVAL_LABELS.get(scope, scope) for scope in pending.options),
+                    selected=pending.selected,
+                    hint=(
+                        "↑↓ 选择 · Enter 确认 · y 一次 / s 本会话 / p 项目规则 / n 拒绝 · Esc 拒绝"
+                    ),
+                )
             )
         if self._question is not None:
             pending = self._question
@@ -696,17 +704,32 @@ class Tui:
                 if request.multiple
                 else "↑↓ 选择 · Enter 确认 · 直接输入文字回答 · Esc 取消"
             )
-            return PromptView(
-                kind="question",
-                title="提问",
-                lines=tuple(lines),
-                options=tuple(options),
-                selected=pending.selected,
-                checked=tuple(sorted(pending.checked)),
-                multiple=request.multiple,
-                hint=hint,
+            return self._with_prompt_note(
+                PromptView(
+                    kind="question",
+                    title="提问",
+                    lines=tuple(lines),
+                    options=tuple(options),
+                    selected=pending.selected,
+                    checked=tuple(sorted(pending.checked)),
+                    multiple=request.multiple,
+                    hint=hint,
+                )
             )
         return None
+
+    def _with_prompt_note(self, view: PromptView) -> PromptView:
+        """卡片超出可用高度时，在正文顶部写明滚动方式。"""
+        if not self._prompt_overflows(view):
+            return view
+        return replace(view, note="内容超出屏幕，PageUp/PageDown 滚动")
+
+    def _prompt_overflows(self, view: PromptView) -> bool:
+        _, rows = self._terminal_size()
+        limit = max(1, rows - 5)
+        probe = TuiRenderState(color=self._options.color, prompt=view)
+        count = overlay_line_count(probe, width=self._overlay_width(), theme=self._options.theme)
+        return count > limit
 
     def _mcp_view(self) -> McpPanelView | None:
         if self._overlay != "mcp" or self._mcp_panel is None:
@@ -755,12 +778,16 @@ class Tui:
         return max(1, min(count, max(1, rows - 5)))
 
     def _before_render(self, app: Application[int]) -> None:
-        """每帧把记录区的滚动位置写进窗口与内容控件。
+        """每帧把记录区与浮层的滚动位置写进对应窗口与内容控件。
 
         跟随末尾时取当前内容的最后一行；否则用用户指定的位置。内容行数从
         控件当前帧取，窗口高度沿用上一帧：流式输出在同一帧里增长几十行时，
         只用上一帧的 ``content_height`` 会让视口停在旧底部。
         """
+        self._sync_history_scroll(app)
+        self._sync_prompt_scroll(app)
+
+    def _sync_history_scroll(self, app: Application[int]) -> None:
         window = self._history_window
         control = self._history_control
         if window is None or control is None:
@@ -779,6 +806,46 @@ class Tui:
                 self._scroll_top = None
         window.vertical_scroll = target
         control.scroll_hint = target
+
+    def _sync_prompt_scroll(self, app: Application[int]) -> None:
+        """审批或提问卡片超过窗口高度时，把用户指定的位置写进浮层。"""
+        window = self._overlay_window
+        control = self._overlay_control
+        if window is None or control is None:
+            return
+        if self._approval is None and self._question is None:
+            self._prompt_scroll = 0
+            window.vertical_scroll = 0
+            control.scroll_hint = 0
+            return
+        info = window.render_info
+        if info is None:
+            app.invalidate()
+            return
+        content_height = control.line_count(info.window_width)
+        max_scroll = max(0, content_height - info.window_height)
+        self._prompt_scroll = max(0, min(self._prompt_scroll, max_scroll))
+        window.vertical_scroll = self._prompt_scroll
+        control.scroll_hint = self._prompt_scroll
+
+    def _prompt_scroll_by(self, delta: int) -> bool:
+        """审批或提问等待中，PageUp/PageDown 滚动卡片。返回是否消费了按键。"""
+        if self._approval is None and self._question is None:
+            return False
+        window = self._overlay_window
+        control = self._overlay_control
+        if window is None or control is None:
+            return True
+        info = window.render_info
+        if info is None:
+            return True
+        content_height = control.line_count(info.window_width)
+        max_scroll = max(0, content_height - info.window_height)
+        self._prompt_scroll = max(0, min(max_scroll, self._prompt_scroll + delta))
+        window.vertical_scroll = self._prompt_scroll
+        control.scroll_hint = self._prompt_scroll
+        self._invalidate()
+        return True
 
     def _scroll_by(self, delta: int) -> None:
         window = self._history_window
@@ -905,6 +972,8 @@ class Tui:
         @kb.add("pageup", eager=True)
         def page_up(event: KeyPressEvent) -> None:
             del event
+            if self._prompt_scroll_by(-10):
+                return
             if self._mcp_open():
                 self._mcp_page(-1)
                 return
@@ -913,6 +982,8 @@ class Tui:
         @kb.add("pagedown", eager=True)
         def page_down(event: KeyPressEvent) -> None:
             del event
+            if self._prompt_scroll_by(10):
+                return
             if self._mcp_open():
                 self._mcp_page(1)
                 return
@@ -1476,6 +1547,7 @@ class Tui:
         loop = asyncio.get_running_loop()
         pending = _ApprovalPending(prompt=prompt, future=loop.create_future())
         self._approval = pending
+        self._prompt_scroll = 0
         self._overlay = "approval"
         self._invalidate()
         watcher = asyncio.create_task(self._watch_cancel(signal, lambda: pending.resolve("deny")))
@@ -1486,6 +1558,7 @@ class Tui:
             await asyncio.gather(watcher, return_exceptions=True)
             if self._approval is pending:
                 self._approval = None
+            self._prompt_scroll = 0
             self._overlay = None
             self._invalidate()
 
@@ -1496,6 +1569,7 @@ class Tui:
         loop = asyncio.get_running_loop()
         pending = _QuestionPending(request=request, future=loop.create_future())
         self._question = pending
+        self._prompt_scroll = 0
         self._overlay = "question"
         self._invalidate()
         watcher = asyncio.create_task(
@@ -1508,6 +1582,7 @@ class Tui:
             await asyncio.gather(watcher, return_exceptions=True)
             if self._question is pending:
                 self._question = None
+            self._prompt_scroll = 0
             self._overlay = None
             self._invalidate()
 
@@ -1536,6 +1611,7 @@ class Tui:
             scope = pending.options[pending.selected] if pending.options else "once"
         pending.resolve(scope)
         self._approval = None
+        self._prompt_scroll = 0
         self._overlay = None
         self._invalidate()
 
@@ -1546,6 +1622,7 @@ class Tui:
         answer = self._parse_question(pending, text)
         pending.resolve(answer)
         self._question = None
+        self._prompt_scroll = 0
         self._overlay = None
         self._invalidate()
 
@@ -1555,6 +1632,7 @@ class Tui:
             return
         pending.resolve(QuestionAnswer(cancelled=True))
         self._question = None
+        self._prompt_scroll = 0
         self._overlay = None
         self._invalidate()
 

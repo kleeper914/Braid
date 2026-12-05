@@ -70,6 +70,7 @@ class RenderBlock:
     text: str = ""
     label: str = ""
     detail: str = ""
+    note: str = ""
     level: str = "muted"
     state: str = ""
     duration_ms: int | None = None
@@ -104,6 +105,7 @@ class PromptView:
     checked: tuple[int, ...] = ()
     multiple: bool = False
     hint: str = ""
+    note: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -265,6 +267,7 @@ def overlay_blocks(state: TuiRenderState) -> tuple[RenderBlock, ...]:
                 selected=prompt.selected,
                 checked=prompt.checked,
                 multiple=prompt.multiple,
+                note=prompt.note,
             ),
         )
     if state.overlay == "mcp" and state.mcp is not None:
