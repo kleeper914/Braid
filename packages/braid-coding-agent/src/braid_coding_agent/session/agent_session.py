@@ -100,6 +100,12 @@ from braid_coding_agent.extensions import (
     SessionShutdownEvent,
     render_prompt_sections,
 )
+from braid_coding_agent.memory import (
+    MemoryContext,
+    MemoryInjection,
+    MemorySessionRef,
+    MemoryStatus,
+)
 from braid_coding_agent.observability.collector import ObservabilityCollector
 from braid_coding_agent.permissions.engine import PermissionEngine
 from braid_coding_agent.permissions.engine import build_request as build_permission_request
@@ -286,6 +292,8 @@ class PromptBuilder:
     tool_guidelines: Mapping[str, Sequence[str]]
     context_files: Sequence[ContextFile] = ()
     skills: Sequence[Skill] = ()
+    #: 会话在运行时维护的额外分节。记忆分节在每次提问前按当前任务重算。
+    extra_sections: Mapping[str, str] = field(default_factory=dict[str, str])
     custom_prompt: str | None = None
     append_system_prompt: str = ""
     clock: Clock = field(default_factory=SystemClock)
@@ -305,6 +313,7 @@ class PromptBuilder:
             skills=self.skills,
             custom_prompt=self.custom_prompt,
             append_system_prompt=self.append_system_prompt,
+            sections=self.extra_sections,
         )
 
     def snippets(self) -> dict[str, str]:
@@ -759,6 +768,7 @@ class AgentSession:
         plan: PlanStore | None = None,
         verify: VerifyBudget | None = None,
         observability: ObservabilityCollector | None = None,
+        memory: MemoryContext | None = None,
     ) -> None:
         self._agent = agent
         self._session = session
@@ -793,6 +803,9 @@ class AgentSession:
         self._verify = verify
         #: 观测收集器。``None`` 表示本会话不采集任何可观测性数据。
         self._observability = observability
+        #: Core Memory。``None`` 表示本次会话没有装配记忆；提问流程按原样工作。
+        self._memory = memory
+        self._memory_injection: MemoryInjection | None = None
         #: 已经通知过界面的计划版本。构造时取当前版本：``/resume`` 恢复出的旧计划
         #: 不该再发一次"新计划"事件。
         self._plan_notified_revision = plan.state.revision if plan is not None else 0
@@ -918,6 +931,26 @@ class AgentSession:
     def observability(self) -> ObservabilityCollector | None:
         """本次运行的观测收集器。``None`` 表示未启用。``/status`` 从这里读 trace id。"""
         return self._observability
+
+    @property
+    def memory(self) -> MemoryContext | None:
+        """本次会话的记忆上下文。``None`` 表示未装配或已被禁止访问。"""
+        return self._memory
+
+    def memory_status(self) -> MemoryStatus | None:
+        """记忆范围、条数与最近一次注入的占用。"""
+        return None if self._memory is None else self._memory.status()
+
+    def memory_ref(self) -> MemorySessionRef | None:
+        """交给子代理的记忆位置与父会话授权范围。"""
+        context = self._memory
+        if context is None:
+            return None
+        return MemorySessionRef(
+            session_id=self._session.get_session_id(),
+            session_dir=context.store.session_dir,
+            scopes=context.store.access.scopes,
+        )
 
     @property
     def model(self) -> Model:
@@ -1081,6 +1114,9 @@ class AgentSession:
             subagent_names=subagent_names,
             skill_names=skill_names,
             mcp_servers=mcp_servers,
+            memory_count=(
+                len(self._memory_injection.entries) if self._memory_injection is not None else 0
+            ),
         )
 
     def get_steering_messages(self) -> list[str]:
@@ -2517,6 +2553,23 @@ class AgentSession:
         self._base_prompt = replace(self._base_prompt, skills=skills)
         self._prompt = replace(self._prompt, skills=skills)
 
+    def _refresh_memory(self, text: str) -> None:
+        """按本次输入重算记忆分节；没有匹配条目时把该分节删掉。"""
+        context = self._memory
+        if context is None:
+            return
+        injection = context.render(text)
+        self._memory_injection = injection
+        sections = dict(self._base_prompt.extra_sections)
+        if injection.section:
+            sections["memory"] = injection.section
+        else:
+            sections.pop("memory", None)
+        if sections == self._base_prompt.extra_sections:
+            return
+        self._base_prompt = replace(self._base_prompt, extra_sections=sections)
+        self._prompt = replace(self._prompt, extra_sections=sections)
+
     async def _prepare_prompts(
         self,
         text: str,
@@ -2533,6 +2586,7 @@ class AgentSession:
         self._refresh_tools()
         self._refresh_project_context()
         self._refresh_skills()
+        self._refresh_memory(text)
         sections: Mapping[str, str] | None = None
         extra: Sequence[AgentMessage] = ()
         if self._extensions is not None and self._extensions.has_handlers("before_agent_start"):

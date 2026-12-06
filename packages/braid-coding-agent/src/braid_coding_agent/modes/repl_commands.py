@@ -133,10 +133,8 @@ SPECS: tuple[CommandSpec, ...] = (
     CommandSpec(
         "memory",
         "/memory [子命令]",
-        "管理项目记忆",
+        "管理用户、项目与会话记忆",
         True,
-        "reserved",
-        "项目记忆功能尚未实现，当前只保留管理入口",
     ),
     CommandSpec(
         "btw",

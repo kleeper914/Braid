@@ -101,6 +101,25 @@ from braid_coding_agent.checkpoint import (
     UndoResult,
 )
 from braid_coding_agent.checkpoint.git import GitError
+from braid_coding_agent.memory import (
+    MEMORY_KINDS,
+    STORED_MEMORY_SCOPES,
+    MemoryDiagnostic,
+    MemoryError,
+    MemoryKind,
+    MemoryScope,
+    MemoryValidationError,
+)
+from braid_coding_agent.memory.presentation import (
+    KIND_LABELS,
+    SCOPE_LABELS,
+    format_detail_lines,
+    format_entry_line,
+    format_scope_line,
+    parse_add_args,
+    parse_float,
+    parse_tags,
+)
 from braid_coding_agent.models_view import catalog_lines
 from braid_coding_agent.permissions.command import (
     PermissionCommandError,
@@ -841,6 +860,8 @@ class Repl:
                 await self._cmd_status()
             case "context":
                 self._cmd_context()
+            case "memory":
+                await self._cmd_memory(command.args)
             case "statusline":
                 self._cmd_statusline(command.args)
             case "init":
@@ -2216,6 +2237,7 @@ class Repl:
         )
         self._renderer.section("上下文状态：")
         self._show_project_context()
+        self._show_memory_context()
         self._renderer.section("上下文明细：")
         rows = self._breakdown_rows(breakdown)
         self._renderer.key_value(rows)
@@ -2225,6 +2247,250 @@ class Repl:
             self._renderer.progress(
                 "占用", status.percent, f"{status.tokens} / {status.context_window} tokens"
             )
+
+    async def _cmd_memory(self, args: str) -> None:
+        """``/memory``：管理用户、项目与会话范围的长期记忆。"""
+        context = self._session.memory
+        if context is None:
+            self._renderer.notice("本次运行没有装配 Core Memory（可用 --no-memory 关闭）")
+            return
+        store = context.store
+        text = args.strip()
+        if not text:
+            self._show_memory_help(store.access.scopes, store.access.writable)
+            return
+        action, _, rest = text.partition(" ")
+        action = action.lower()
+        rest = rest.strip()
+        try:
+            match action:
+                case "list":
+                    self._memory_list(rest)
+                case "show":
+                    self._memory_show(rest)
+                case "add":
+                    await self._memory_add(rest)
+                case "edit":
+                    await self._memory_edit(rest)
+                case "delete":
+                    await self._memory_delete(rest)
+                case "search":
+                    self._memory_search(rest)
+                case "reload":
+                    self._memory_reload()
+                case "scope":
+                    self._memory_scope()
+                case _:
+                    self._renderer.error(f"未知的 /memory 子命令：{action}")
+                    self._show_memory_help(store.access.scopes, store.access.writable)
+        except MemoryError as exc:
+            self._renderer.error(str(exc))
+
+    def _show_memory_help(self, scopes: tuple[MemoryScope, ...], writable: bool) -> None:
+        labels = "、".join(SCOPE_LABELS[scope] for scope in scopes)
+        self._renderer.section("记忆")
+        self._renderer.notice(f"可用范围：{labels} · {'可写' if writable else '只读'}")
+        self._renderer.notice("/memory list [user|project|session]")
+        self._renderer.notice("/memory show <id>")
+        self._renderer.notice(
+            "/memory add [user|project|session] [类别] <内容> [--tags a,b] [--importance 0.8]"
+        )
+        self._renderer.notice("/memory edit <id> [新内容]")
+        self._renderer.notice("/memory delete <id> [--yes]")
+        self._renderer.notice("/memory search <查询>")
+        self._renderer.notice("/memory reload")
+        self._renderer.notice("/memory scope")
+        self._renderer.notice(
+            "类别：" + " / ".join(f"{kind}={KIND_LABELS[kind]}" for kind in MEMORY_KINDS)
+        )
+
+    def _memory_list(self, args: str) -> None:
+        context = self._session.memory
+        assert context is not None
+        scope = self._memory_scope_arg(args)
+        entries = context.store.list_entries(scope)
+        self._renderer.section(f"记忆（{len(entries)} 条）：")
+        if not entries:
+            self._renderer.notice("没有记忆")
+        for entry in entries:
+            self._renderer.write_line(format_entry_line(entry))
+        self._show_memory_diagnostics(context.store.diagnostics)
+
+    def _memory_show(self, args: str) -> None:
+        context = self._session.memory
+        assert context is not None
+        memory_id = args.strip()
+        if not memory_id:
+            raise MemoryValidationError("用法：/memory show <id>")
+        entry = context.store.get(memory_id)
+        path = context.store.path_for(entry.scope) / f"{entry.id}.md"
+        self._renderer.section(f"记忆 {entry.id}：")
+        for line in format_detail_lines(entry, path=str(path)):
+            self._renderer.write_line(line)
+
+    async def _memory_add(self, args: str) -> None:
+        context = self._session.memory
+        assert context is not None
+        if not context.store.access.writable:
+            raise MemoryError("当前会话只能读取记忆，不能新增")
+        if args:
+            scope, kind, content, tags, importance = parse_add_args(args)
+        else:
+            content = await self._read_memory_line("记忆内容：", "")
+            if not content:
+                raise MemoryValidationError("记忆内容不能为空")
+            kind = self._memory_kind_arg(await self._read_memory_line("类别 [fact]：", "fact"))
+            scope = (
+                self._memory_scope_arg(await self._read_memory_line("范围 [project]：", "project"))
+                or "project"
+            )
+            tags = parse_tags(await self._read_memory_line("标签（逗号分隔，可空）：", ""))
+            importance = parse_float(
+                await self._read_memory_line("重要性 0-1 [0.6]：", "0.6"),
+                name="重要性",
+            )
+        entry = context.store.add(
+            content=content,
+            kind=kind,
+            scope=scope,
+            tags=tags,
+            importance=importance,
+            confidence=1.0,
+        )
+        self._renderer.notice(f"已新增记忆 {entry.id}（{SCOPE_LABELS[entry.scope]}）")
+
+    async def _memory_edit(self, args: str) -> None:
+        context = self._session.memory
+        assert context is not None
+        memory_id, _, inline = args.partition(" ")
+        memory_id = memory_id.strip()
+        if not memory_id:
+            raise MemoryValidationError("用法：/memory edit <id> [新内容]")
+        entry = context.store.get(memory_id)
+        if not context.store.access.writable:
+            raise MemoryError("当前会话只能读取记忆，不能修改")
+        if inline.strip():
+            updated = context.store.update(entry.id, content=inline.strip())
+            self._renderer.notice(f"已更新记忆 {updated.id}")
+            return
+        self._renderer.section(f"编辑记忆 {entry.id}（回车保留当前值）：")
+        for line in format_detail_lines(entry):
+            self._renderer.write_line(line)
+        content = await self._read_memory_line("新内容：", entry.content)
+        kind = self._memory_kind_arg(
+            await self._read_memory_line(f"类别 [{entry.kind}]：", entry.kind)
+        )
+        tags = parse_tags(
+            await self._read_memory_line(
+                f"标签 [{', '.join(entry.tags) if entry.tags else '无'}]：",
+                ",".join(entry.tags),
+            )
+        )
+        importance = parse_float(
+            await self._read_memory_line(
+                f"重要性 [{entry.importance:.2f}]：", f"{entry.importance:.2f}"
+            ),
+            name="重要性",
+        )
+        confidence = parse_float(
+            await self._read_memory_line(
+                f"置信度 [{entry.confidence:.2f}]：", f"{entry.confidence:.2f}"
+            ),
+            name="置信度",
+        )
+        updated = context.store.update(
+            entry.id,
+            content=content,
+            kind=kind,
+            tags=tags,
+            importance=importance,
+            confidence=confidence,
+        )
+        self._renderer.notice(f"已更新记忆 {updated.id}")
+
+    async def _memory_delete(self, args: str) -> None:
+        context = self._session.memory
+        assert context is not None
+        text = args.strip()
+        confirm = text.endswith("--yes")
+        memory_id = text.removesuffix("--yes").strip()
+        if not memory_id:
+            raise MemoryValidationError("用法：/memory delete <id> [--yes]")
+        entry = context.store.get(memory_id)
+        if not context.store.access.writable:
+            raise MemoryError("当前会话只能读取记忆，不能删除")
+        if not confirm:
+            self._renderer.notice(f"将删除：{format_entry_line(entry)}")
+            answer = (await self._read_memory_line("确认删除？[y/N]：", "")).lower()
+            if answer not in ("y", "yes", "是", "删除"):
+                self._renderer.notice("已取消删除")
+                return
+        deleted = context.store.delete(entry.id)
+        self._renderer.notice(f"已删除记忆 {deleted.id}")
+
+    def _memory_search(self, args: str) -> None:
+        context = self._session.memory
+        assert context is not None
+        query = args.strip()
+        if not query:
+            raise MemoryValidationError("用法：/memory search <查询>")
+        hits = context.store.search(query, limit=20)
+        self._renderer.section(f"记忆检索（{len(hits)} 条）：")
+        if not hits:
+            self._renderer.notice(f"没有匹配 {query!r} 的记忆")
+            return
+        for hit in hits:
+            self._renderer.write_line(format_entry_line(hit.entry, score=hit.score))
+
+    def _memory_reload(self) -> None:
+        context = self._session.memory
+        assert context is not None
+        report = context.store.reload()
+        self._renderer.notice(f"已重新加载 {report.total} 条记忆")
+        self._show_memory_diagnostics(report.diagnostics)
+
+    def _memory_scope(self) -> None:
+        context = self._session.memory
+        assert context is not None
+        status = context.status()
+        self._renderer.section("记忆范围：")
+        for item in status.scopes:
+            self._renderer.notice(format_scope_line(item))
+        self._renderer.notice(
+            f"当前注入：{status.injected_count} 条 · {status.injected_chars} 字符"
+            + ("（已按预算截断）" if status.truncated else "")
+        )
+        self._show_memory_diagnostics(status.diagnostics)
+
+    def _show_memory_diagnostics(self, diagnostics: tuple[MemoryDiagnostic, ...]) -> None:
+        if not diagnostics:
+            return
+        self._renderer.notice(f"跳过 {len(diagnostics)} 个异常记忆文件（用 /memory reload 复检）")
+        for item in diagnostics[:3]:
+            self._renderer.notice(f"  {item.path}：{item.message}")
+
+    async def _read_memory_line(self, prompt: str, default: str) -> str:
+        answer = await self._input.read_line(prompt)
+        if answer is None:
+            raise MemoryError("已取消")
+        text = answer.strip()
+        return text if text else default
+
+    @staticmethod
+    def _memory_scope_arg(text: str) -> MemoryScope | None:
+        value = text.strip()
+        if not value:
+            return None
+        if value not in STORED_MEMORY_SCOPES:
+            raise MemoryValidationError(f"未知的记忆范围：{value}")
+        return value
+
+    @staticmethod
+    def _memory_kind_arg(text: str) -> MemoryKind:
+        value = text.strip()
+        if value not in MEMORY_KINDS:
+            raise MemoryValidationError(f"未知的记忆类别：{value}")
+        return value
 
     def _breakdown_rows(self, breakdown: ContextBreakdown) -> list[tuple[str, str]]:
         """把上下文明细翻成两列：分项名与 token、占窗口百分比及出处。"""
@@ -2251,6 +2517,18 @@ class Repl:
             )
         )
         return rows
+
+    def _show_memory_context(self) -> None:
+        status = self._session.memory_status()
+        if status is None:
+            self._renderer.notice("记忆：本次运行未装配")
+            return
+        counts = " · ".join(f"{SCOPE_LABELS[item.scope]} {item.count}" for item in status.scopes)
+        self._renderer.notice(f"记忆：{counts}")
+        self._renderer.notice(
+            f"注入：{status.injected_count} 条 · {status.injected_chars} 字符"
+            + ("（已按预算截断）" if status.truncated else "")
+        )
 
     def _cmd_statusline(self, args: str) -> None:
         """查看可选字段，或把当前会话的字段改成给定顺序。"""

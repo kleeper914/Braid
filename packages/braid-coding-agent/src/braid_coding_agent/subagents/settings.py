@@ -95,7 +95,7 @@ class SubagentSpec:
     skills: tuple[str, ...] = ()
     #: 指定 MCP Server。当前版本只保留接口，不改变子代理可见的工具。
     mcp_servers: tuple[str, ...] = ()
-    #: 持久记忆作用域。当前版本只保留接口。
+    #: 子代理可读取的记忆范围；``none`` 表示不装配记忆。
     memory: MemoryScope = "none"
     #: ``inherit`` 跟随后台任务默认策略，``worktree`` 强制独立工作树，
     #: ``none`` 表示与父会话共享工作目录。

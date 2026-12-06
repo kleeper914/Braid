@@ -50,6 +50,20 @@ from braid_ai.utils.clock import Clock, SystemClock
 from braid_coding_agent import __version__
 from braid_coding_agent.checkpoint.git import GitError
 from braid_coding_agent.checkpoint.store import CheckpointError
+from braid_coding_agent.memory import (
+    MEMORY_KINDS,
+    STORED_MEMORY_SCOPES,
+    MemoryDiagnostic,
+    MemoryError,
+    MemoryScope,
+    MemoryValidationError,
+)
+from braid_coding_agent.memory.presentation import (
+    KIND_LABELS,
+    SCOPE_LABELS,
+    format_detail_lines,
+    parse_add_args,
+)
 from braid_coding_agent.permissions.command import (
     PermissionCommandError,
     execute_permission_command,
@@ -180,6 +194,7 @@ _HELP_MARKDOWN = r"""\
 | `/plan [目标]` | 进入规划模式；`/plan show` 看计划，`/plan approve` 批准，`/plan off` 退出 |
 | `/status` | 模型、上下文、费用与权限 |
 | `/context` | 上下文明细：系统提示词、工具、MCP、技能、子代理、对话与压缩摘要 |
+| `/memory [子命令]` | 查看、检索、新增、修改与删除用户、项目与会话记忆 |
 | `/mcp` | 打开 MCP 管理面板；`/mcp <子命令>` 直接查看服务器、工具、Schema 与调用历史 |
 | `/statusline [字段,...\|reset]` | 查看或修改底部状态栏字段；不带参数列出全部可选字段 |
 | `/permission [子命令]` | 查看或管理权限模式、规则与项目信任 |
@@ -1761,6 +1776,8 @@ class Tui:
         elif name == "context":
             self._refresh_status()
             self._model.on_markdown(self._context_markdown())
+        elif name == "memory":
+            self._run_memory_command(command.args)
         elif name == "statusline":
             self._run_statusline_command(command.args)
         elif name == "permission":
@@ -1979,9 +1996,168 @@ class Tui:
             rows.append(("自动压缩", f"触发线 {status.threshold} · 剩余 {status.remaining_tokens}"))
         if status.queue_length:
             rows.append(("待注入消息", str(status.queue_length)))
+        memory_status = self._session.memory_status()
+        if memory_status is not None:
+            counts = " · ".join(
+                f"{SCOPE_LABELS[item.scope]} {item.count}" for item in memory_status.scopes
+            )
+            rows.append(
+                (
+                    "记忆加载",
+                    f"{counts} · 注入 {memory_status.injected_count} 条"
+                    f" · {memory_status.injected_chars} 字符",
+                )
+            )
         lines = ["| 项目 | 值 |", "|---|---|"]
         lines.extend(f"| {name} | {value} |" for name, value in rows)
         return "\n".join(lines)
+
+    def _run_memory_command(self, args: str) -> None:
+        """``/memory``：TUI 里用非交互参数执行同一套存储操作。"""
+        context = self._session.memory
+        if context is None:
+            self._model.on_notice("本次运行没有装配 Core Memory", role="warn")
+            return
+        store = context.store
+        text = args.strip()
+        if not text:
+            self._model.on_markdown(self._memory_help_markdown())
+            return
+        action, _, rest = text.partition(" ")
+        action = action.lower()
+        rest = rest.strip()
+        try:
+            match action:
+                case "list":
+                    scope = self._memory_scope_arg(rest)
+                    entries = store.list_entries(scope)
+                    if not entries:
+                        self._model.on_notice("没有记忆")
+                        return
+                    lines = ["| 记忆 | 范围 | 类别 | 内容 |", "|---|---|---|---|"]
+                    for entry in entries:
+                        content = entry.first_line.replace("|", "\\|")
+                        lines.append(
+                            f"| `{entry.id}` | {SCOPE_LABELS[entry.scope]} | "
+                            f"{KIND_LABELS[entry.kind]} | {content} |"
+                        )
+                    self._model.on_markdown("\n".join(lines))
+                    self._show_memory_diagnostics(store.diagnostics)
+                case "show":
+                    if not rest:
+                        raise MemoryValidationError("用法：/memory show <id>")
+                    entry = store.get(rest)
+                    path = store.path_for(entry.scope) / f"{entry.id}.md"
+                    self._model.on_markdown(
+                        "\n".join(
+                            f"- {line}" if line else ""
+                            for line in format_detail_lines(entry, path=str(path))
+                        )
+                    )
+                case "add":
+                    if not store.access.writable:
+                        raise MemoryError("当前会话只能读取记忆，不能新增")
+                    scope, kind, content, tags, importance = parse_add_args(rest)
+                    entry = store.add(
+                        content=content,
+                        kind=kind,
+                        scope=scope,
+                        tags=tags,
+                        importance=importance,
+                        confidence=1.0,
+                    )
+                    self._model.on_notice(f"已新增记忆 {entry.id}（{SCOPE_LABELS[entry.scope]}）")
+                case "edit":
+                    if not store.access.writable:
+                        raise MemoryError("当前会话只能读取记忆，不能修改")
+                    memory_id, _, content = rest.partition(" ")
+                    if not memory_id or not content.strip():
+                        raise MemoryValidationError("用法：/memory edit <id> <新内容>")
+                    updated = store.update(memory_id, content=content.strip())
+                    self._model.on_notice(f"已更新记忆 {updated.id}")
+                case "delete":
+                    if not store.access.writable:
+                        raise MemoryError("当前会话只能读取记忆，不能删除")
+                    confirm = rest.endswith("--yes")
+                    memory_id = rest.removesuffix("--yes").strip()
+                    if not memory_id:
+                        raise MemoryValidationError("用法：/memory delete <id> --yes")
+                    if not confirm:
+                        raise MemoryValidationError("删除需要确认：/memory delete <id> --yes")
+                    deleted = store.delete(memory_id)
+                    self._model.on_notice(f"已删除记忆 {deleted.id}")
+                case "search":
+                    if not rest:
+                        raise MemoryValidationError("用法：/memory search <查询>")
+                    hits = store.search(rest, limit=20)
+                    if not hits:
+                        self._model.on_notice(f"没有匹配 {rest!r} 的记忆")
+                        return
+                    lines = ["| 分数 | 记忆 | 范围 | 内容 |", "|---|---|---|---|"]
+                    for hit in hits:
+                        content = hit.entry.first_line.replace("|", "\\|")
+                        lines.append(
+                            f"| {hit.score:.2f} | `{hit.entry.id}` | "
+                            f"{SCOPE_LABELS[hit.entry.scope]} | {content} |"
+                        )
+                    self._model.on_markdown("\n".join(lines))
+                case "reload":
+                    report = store.reload()
+                    self._model.on_notice(f"已重新加载 {report.total} 条记忆")
+                    self._show_memory_diagnostics(report.diagnostics)
+                case "scope":
+                    status = context.status()
+                    lines = ["| 范围 | 条数 | 权限 | 路径 |", "|---|---|---|---|"]
+                    for item in status.scopes:
+                        lines.append(
+                            f"| {SCOPE_LABELS[item.scope]} | {item.count} | "
+                            f"{'可写' if item.writable else '只读'} | `{item.path}` |"
+                        )
+                    self._model.on_markdown("\n".join(lines))
+                    self._model.on_notice(
+                        f"当前注入：{status.injected_count} 条 · {status.injected_chars} 字符"
+                    )
+                    self._show_memory_diagnostics(status.diagnostics)
+                case _:
+                    raise MemoryValidationError(f"未知的 /memory 子命令：{action}")
+        except MemoryError as exc:
+            self._model.on_notice(str(exc), role="err")
+
+    def _show_memory_diagnostics(self, diagnostics: tuple[MemoryDiagnostic, ...]) -> None:
+        if not diagnostics:
+            return
+        self._model.on_notice(
+            f"跳过 {len(diagnostics)} 个异常记忆文件（用 /memory reload 复检）",
+            role="warn",
+        )
+        for item in diagnostics[:3]:
+            self._model.on_notice(f"{item.path}：{item.message}", role="warn")
+
+    @staticmethod
+    def _memory_help_markdown() -> str:
+        kinds = " / ".join(f"`{kind}`={KIND_LABELS[kind]}" for kind in MEMORY_KINDS)
+        return (
+            "| 命令 | 说明 |\n|---|---|\n"
+            "| `/memory list [范围]` | 列出记忆 |\n"
+            "| `/memory show <id>` | 查看详情 |\n"
+            "| `/memory add [范围] [类别] <内容>` | 新增记忆，可加 "
+            "`--tags a,b`、`--importance 0.8` |\n"
+            "| `/memory edit <id> <内容>` | 修改内容 |\n"
+            "| `/memory delete <id> --yes` | 删除记忆 |\n"
+            "| `/memory search <查询>` | 按内容与标签检索 |\n"
+            "| `/memory reload` | 重新读取磁盘 |\n"
+            "| `/memory scope` | 查看范围与路径 |\n\n"
+            f"类别：{kinds}"
+        )
+
+    @staticmethod
+    def _memory_scope_arg(text: str) -> MemoryScope | None:
+        value = text.strip()
+        if not value:
+            return None
+        if value not in STORED_MEMORY_SCOPES:
+            raise MemoryValidationError(f"未知的记忆范围：{value}")
+        return value
 
     @staticmethod
     def _breakdown_rows(breakdown: ContextBreakdown) -> list[tuple[str, str]]:

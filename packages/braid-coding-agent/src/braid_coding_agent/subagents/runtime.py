@@ -27,6 +27,7 @@ from braid_ai.cancel import CancelToken
 from braid_ai.types import AssistantMessage, EffortSelection, JsonValue, TextContent
 from braid_ai.utils.clock import Clock, SystemClock
 from braid_coding_agent.checkpoint import GitError, GitWorkspaceError
+from braid_coding_agent.memory import MemorySessionRef
 from braid_coding_agent.permissions.model import PermissionMode, PermissionRestriction
 from braid_coding_agent.session.agent_session import (
     AgentEndWithRetryEvent,
@@ -83,6 +84,8 @@ class SpawnRequest:
     effort: EffortSelection = "auto"
     #: 后台会话分离时传入已经克隆好的会话树；``None`` 表示新建一份空会话。
     fork: SessionManager | None = None
+    #: 父会话的记忆位置与授权范围。子代理只拿定义允许的那个范围。
+    memory_parent: MemorySessionRef | None = None
 
 
 type SpawnFactory = Callable[[SpawnRequest], AgentSession]
@@ -337,6 +340,7 @@ class SubagentRuntime:
             parent_engine.settings.restriction if parent_engine is not None else None
         )
         parent_effort: EffortSelection = parent.effort if parent is not None else "auto"
+        parent_memory = parent.memory_ref() if parent is not None else None
         try:
             task = self._registry.create(
                 agent=agent,
@@ -391,6 +395,7 @@ class SubagentRuntime:
                     parent_mode,
                     parent_restriction,
                     parent_effort,
+                    parent_memory,
                 )
             )
             self._registry.attach(task.id, runner)
@@ -417,6 +422,7 @@ class SubagentRuntime:
             parent_mode,
             parent_restriction,
             parent_effort,
+            memory_parent=parent_memory,
         )
         if task.status != "completed":
             return _error_result(task.result_text(), details=task.wire())
@@ -452,6 +458,7 @@ class SubagentRuntime:
             parent_engine.settings.restriction if parent_engine is not None else None
         )
         parent_effort = session.effort
+        parent_memory = session.memory_ref()
         task = self._registry.create(
             agent=spec.name,
             prompt=prompt,
@@ -471,6 +478,7 @@ class SubagentRuntime:
                 parent_restriction,
                 parent_effort,
                 notify,
+                parent_memory,
             )
         )
         self._registry.attach(task.id, runner, detached=True)
@@ -487,6 +495,7 @@ class SubagentRuntime:
         parent_restriction: PermissionRestriction | None,
         parent_effort: EffortSelection,
         notify: Callable[[SubagentTask], Awaitable[None]] | None,
+        parent_memory: MemorySessionRef | None,
     ) -> None:
         await self._execute_task(
             task,
@@ -499,6 +508,7 @@ class SubagentRuntime:
             parent_restriction,
             parent_effort,
             fork=clone,
+            memory_parent=parent_memory,
         )
         # 结果已经直接交给原会话，``agent_end`` 汇合时不能再注入一次。
         self._notified.add(task.id)
@@ -515,6 +525,7 @@ class SubagentRuntime:
         parent_mode: PermissionMode | None,
         parent_restriction: PermissionRestriction | None,
         parent_effort: EffortSelection,
+        parent_memory: MemorySessionRef | None,
     ) -> None:
         await self._execute_task(
             task,
@@ -526,6 +537,7 @@ class SubagentRuntime:
             parent_mode,
             parent_restriction,
             parent_effort,
+            memory_parent=parent_memory,
         )
 
     async def _execute_task(
@@ -541,6 +553,7 @@ class SubagentRuntime:
         parent_effort: EffortSelection,
         *,
         fork: SessionManager | None = None,
+        memory_parent: MemorySessionRef | None = None,
     ) -> None:
         """跑一个子代理并把结果写进登记记录。异常一律变成 failed 状态。"""
         child: AgentSession | None = None
@@ -560,6 +573,7 @@ class SubagentRuntime:
                     permission_restriction=parent_restriction,
                     effort=parent_effort,
                     fork=fork,
+                    memory_parent=memory_parent,
                 )
             )
             task.session_file = child.session.get_session_file()

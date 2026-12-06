@@ -47,6 +47,12 @@ from braid_coding_agent.checkpoint import CheckpointStore
 from braid_coding_agent.extensions import ExtensionRunner
 from braid_coding_agent.formatting import create_format_tool
 from braid_coding_agent.lsp import LspManager, create_lsp_tool
+from braid_coding_agent.memory import (
+    MemoryContext,
+    MemoryOptions,
+    MemorySessionRef,
+    build_session_memory,
+)
 from braid_coding_agent.messages import convert_to_llm
 from braid_coding_agent.observability.collector import ObservabilityCollector
 from braid_coding_agent.observability.exporter import SpanExporter
@@ -181,6 +187,8 @@ class AssemblyOptions:
     definition_diagnostics: tuple[DefinitionDiagnostic, ...] = ()
     #: 子代理按自己的权限建立出来的执行边界。进程退出时与主沙箱一起关闭。
     sandbox_sessions: list[SandboxOperations] = field(default_factory=list[SandboxOperations])
+    #: Core Memory 的进程级参数。``None`` 表示本次运行不加载记忆。
+    memory: MemoryOptions | None = None
 
 
 def _resolve_effort(
@@ -231,6 +239,7 @@ class SessionAssembler:
         channels: Channels | None = None,
         parent_mode: PermissionMode | None = None,
         parent_restriction: PermissionRestriction | None = None,
+        memory_parent: MemorySessionRef | None = None,
     ) -> AgentSession:
         """按装配参数为新会话造一个 Agent。
 
@@ -245,6 +254,7 @@ class SessionAssembler:
             定义里的模式取更严的一个——父会话在运行时进了规划模式或改成只读时，
             子代理不能还按启动配置的宽松模式跑。
         :param parent_restriction: 父会话当前的只读限制，与 ``parent_mode`` 一起钳制。
+        :param memory_parent: 父会话的记忆位置与授权范围。子代理按定义范围与它取交集。
         """
         options = self.options
         selected_effort = options.effort if effort is None else effort
@@ -455,6 +465,11 @@ class SessionAssembler:
             plan=plan_store,
             verify=None if verify_runner is None else verify_runner.budget,
             observability=observability,
+            memory=self._build_memory(
+                target,
+                spec=spec,
+                parent=memory_parent,
+            ),
         )
         owner.session = session
         if reviewer is not None:
@@ -504,6 +519,36 @@ class SessionAssembler:
             depth=request.depth,
             parent_mode=request.permission_mode,
             parent_restriction=request.permission_restriction,
+            memory_parent=request.memory_parent,
+        )
+
+    def _build_memory(
+        self,
+        target: SessionManager,
+        *,
+        spec: SubagentSpec | None,
+        parent: MemorySessionRef | None,
+    ) -> MemoryContext | None:
+        """按会话类型建立记忆上下文。
+
+        主会话可以读写三个范围；子代理只拿定义里的那一个范围，并且只读。子代理请求
+        的范围还要与父会话已有的授权范围取交集，避免通过派生绕过父会话的限制。
+        """
+        options = self.options.memory
+        if options is None:
+            return None
+        session_id = target.get_session_id()
+        if target.is_persisted():
+            session_dir = Path(target.get_session_dir()) / session_id / "memory"
+        else:
+            session_dir = options.agent_dir / "memory" / "sessions" / session_id
+        return build_session_memory(
+            options=options,
+            session_id=session_id,
+            session_dir=session_dir,
+            requested=None if spec is None else spec.memory,
+            parent=parent,
+            clock=self.options.clock,
         )
 
     @staticmethod
