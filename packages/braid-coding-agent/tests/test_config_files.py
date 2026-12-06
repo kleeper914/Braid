@@ -47,6 +47,11 @@ def test_template_is_json_and_declares_current_version() -> None:
     parsed = json.loads(template_text())
 
     assert parsed["config_version"] == CURRENT_CONFIG_VERSION
+    reviewer = parsed["permission"]["reviewer"]
+    assert reviewer["enabled"] is True
+    assert reviewer["model"] is None
+    assert reviewer["thinking_level"] == "minimal"
+    assert parsed["sandbox"]["mode"] == "workspace-write"
 
 
 def test_template_loads_through_the_config_loader(tmp_path: Path) -> None:
@@ -58,6 +63,9 @@ def test_template_loads_through_the_config_loader(tmp_path: Path) -> None:
 
     assert config.config_version == CURRENT_CONFIG_VERSION
     assert config.default_model is None
+    assert config.permission.mode == "default"
+    assert config.permission.reviewer.enabled is True
+    assert config.permission.reviewer.thinking_level == "minimal"
 
 
 def test_loader_refuses_future_config_version(tmp_path: Path) -> None:

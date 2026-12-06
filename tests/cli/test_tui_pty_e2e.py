@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import pty
 import select
@@ -38,6 +39,7 @@ def _run_tui_in_pty(
     timeout: float = 15.0,
     permission_mode: str | None = None,
     resume_path: str | None = None,
+    extra_args: tuple[str, ...] = (),
 ) -> tuple[int, bytes]:
     """进入 alternate screen 后发 first_keys。
 
@@ -68,6 +70,7 @@ def _run_tui_in_pty(
             command.extend(["--session", resume_path])
         if permission_mode is not None:
             command.extend(["--permission-mode", permission_mode])
+        command.extend(extra_args)
         process = subprocess.Popen(
             command,
             stdin=slave,
@@ -220,13 +223,19 @@ def test_tui_shows_input_prompt_and_submit_with_enter() -> None:
     assert code == 0
 
 
-def test_tui_approval_prompt_allows_once_and_runs_tool() -> None:
+def test_tui_approval_prompt_allows_once_and_runs_tool(tmp_path: Path) -> None:
     """权限请求以浮层出现，按 y 批准后工具真正执行。"""
+    config = tmp_path / "ask.json"
+    config.write_text(
+        json.dumps({"permission": {"ask": ["Bash(echo braid-ok)"]}}),
+        encoding="utf-8",
+    )
     code, output = _run_tui_in_pty(
         first_keys="运行命令\r".encode(),
         steps=(("权限请求".encode(), b"y"),),
         script="fixtures/scripts/tui_approval.json",
-        permission_mode="accept-edits",
+        permission_mode="default",
+        extra_args=("--config", str(config)),
         exit_after=b"braid-ok",
         hold_seconds=1.0,
     )

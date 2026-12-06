@@ -131,10 +131,25 @@ Braid 使用 JSON 管理全局和项目级配置。
 | `~/.braid/settings.json`      | 全局配置           |
 | `<项目>/.braid/settings.json` | 项目级配置         |
 | `mcp.json`                    | MCP 服务器定义     |
-| `permissions.toml`            | 工具运行时权限规则 |
-| `permissions.local.toml`      | 本地权限规则       |
+| `~/.braid/permissions.json`   | 全局权限规则       |
+| `<项目>/.braid/permissions.json` | 项目权限规则    |
 
 全局配置适用于所有项目，项目配置用于覆盖当前项目所需的配置项。
+
+### 权限规则
+
+两份 `permissions.json` 都使用三张字符串数组，规则语法与 Claude Code 一致：
+
+```json
+{
+  "version": 1,
+  "allow": ["Read", "Bash(git status *)"],
+  "ask": ["Bash(git push *)", "WebFetch"],
+  "deny": ["Read(./.env)", "Bash(rm -rf *)"]
+}
+```
+
+`braid setup` 会在全局文件里写入默认规则。在 REPL 或 TUI 中使用 `/permission-rules` 查看规则、添加规则、删除规则，或在 `allow`、`ask`、`deny` 三类之间移动规则。固定优先级是 `deny > ask > allow`，更具体的 `allow` 规则不能覆盖更宽泛的 `deny` 或 `ask` 规则。
 
 ### 自定义 Provider
 
@@ -200,6 +215,7 @@ Braid 的产品命令行不提供 `--api-key` 参数，避免密钥出现在进�
 | 路径                     | 用途                             |
 | ------------------------ | -------------------------------- |
 | `~/.braid/settings.json` | 全局 JSON 配置                   |
+| `~/.braid/permissions.json` | 全局权限规则                  |
 | `~/.braid/agents/`       | 全局子代理定义                   |
 | `~/.braid/sessions/`     | 会话文件，按工作目录分组存放     |
 | `~/.braid/skills/`       | 全局技能，每个技能使用一个子目录 |

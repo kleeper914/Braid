@@ -49,6 +49,15 @@ def test_read_only_mode_has_no_writable_subpaths() -> None:
     assert '(literal "/dev/null")' in profile
 
 
+def test_deny_read_paths_blocks_reads_and_writes() -> None:
+    profile = seatbelt_profile(
+        workspace="/tmp/ws",
+        deny_read_paths=["/Users/example/.ssh"],
+    )
+    assert '(deny file-read* (subpath "/Users/example/.ssh"))' in profile
+    assert '(deny file-write* (subpath "/Users/example/.ssh"))' in profile
+
+
 def test_deny_network_closes_every_outbound_rule() -> None:
     profile = seatbelt_profile(workspace="/tmp/ws", deny_network=True)
     assert "(deny network*)" in profile
@@ -58,15 +67,25 @@ def test_deny_network_closes_every_outbound_rule() -> None:
 def test_proxy_mode_only_opens_the_local_proxy_port() -> None:
     profile = seatbelt_profile(workspace="/tmp/ws", proxy_port=54321)
     assert "network-outbound" in profile
-    assert '(allow network-outbound (remote ip "127.0.0.1:54321"))' in profile
     assert '(allow network-outbound (remote ip "localhost:54321"))' in profile
+    # sandbox-exec 只接受 * 或 localhost 作为 remote ip 的 host。写入数字地址会让
+    # 整份 profile 编译失败，连不访问网络的命令也起不来。
+    assert "127.0.0.1:" not in profile
+    assert profile.count("network-outbound") == 1
     # 不能出现无条件的出站放行：那等于把边界交还给应用层。
     assert "(allow network-outbound)\n" not in profile
 
 
-def test_network_allow_mode_leaves_network_untouched() -> None:
+def test_network_allow_mode_allows_network() -> None:
+    profile = seatbelt_profile(workspace="/tmp/ws", allow_network=True)
+    assert "(allow network*)" in profile
+    assert "(deny network*)" not in profile
+
+
+def test_network_without_a_proxy_or_allow_marker_stays_closed() -> None:
     profile = seatbelt_profile(workspace="/tmp/ws")
     assert "network-outbound" not in profile
+    assert "(allow network*)" not in profile
     assert "(deny network*)" not in profile
 
 

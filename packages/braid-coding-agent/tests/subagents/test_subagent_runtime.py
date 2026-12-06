@@ -14,7 +14,7 @@ from braid_ai.models import Models
 from braid_ai.providers.faux import FauxProvider, FauxResponse, faux_message, faux_tool_call
 from braid_ai.utils.clock import FakeClock
 from braid_coding_agent.permissions.engine import PermissionEngine, PermissionSettings
-from braid_coding_agent.permissions.model import PermissionMode
+from braid_coding_agent.permissions.model import PermissionMode, PermissionRestriction
 from braid_coding_agent.session.agent_session import AgentSession, PromptBuilder
 from braid_coding_agent.session.manager import SessionManager
 from braid_coding_agent.subagents.definitions import BUILTIN_SPECS
@@ -100,9 +100,12 @@ class ChildHarness:
             models=models,
             prompt_builder=builder,
             clock=clock,
+            effort=request.effort,
             permission_engine=PermissionEngine(
                 settings=PermissionSettings(
-                    mode=request.spec.permission_mode or "full", default="allow"
+                    mode=request.spec.permission_mode or "full",
+                    restriction=request.spec.restriction or "normal",
+                    default="allow",
                 ),
                 cwd=request.cwd,
             ),
@@ -159,7 +162,7 @@ async def test_sync_task_returns_a_summary_in_one_tool_result(tmp_path: Path) ->
     assert details["depth"] == 1
     usage = details["usage"]
     assert isinstance(usage, dict)
-    assert usage["totalTokens"] > 0
+    assert int(str(usage["totalTokens"])) > 0
     assert details["costUsd"] == 0.0
 
     task = runtime.registry.get("task-1")
@@ -255,7 +258,9 @@ async def test_read_only_child_edit_is_denied_by_the_permission_engine(tmp_path:
         description="只读但声明了 write 的自定义代理",
         system_prompt="你是只读审阅者。",
         tools=("read", "write"),
-        permission_mode="read-only",
+        permission_mode="default",
+        restriction="read-only",
+        permission_label="read-only",
         source="reader.md",
     )
     harness = ChildHarness(
@@ -395,24 +400,42 @@ def test_task_tool_description_carries_each_definition_description(tmp_path: Pat
 
 
 @pytest.mark.parametrize(
-    ("parent", "requested", "expected"),
+    ("parent_mode", "parent_restriction", "requested_mode", "requested_restriction", "expected"),
     [
-        ("read-only", "full", "read-only"),
-        ("plan", "full", "plan"),
-        ("accept-edits", "full", "accept-edits"),
-        ("full", "read-only", "read-only"),
-        ("full", "full", "full"),
+        ("default", "read-only", "full", "normal", ("default", "read-only")),
+        ("default", "plan", "full", "normal", ("default", "plan")),
+        ("default", "normal", "full", "normal", ("default", "normal")),
+        ("full", "normal", "default", "read-only", ("default", "read-only")),
+        ("full", "normal", "full", "normal", ("full", "normal")),
     ],
 )
 def test_child_mode_never_exceeds_the_parent_mode(
-    parent: str, requested: str, expected: str
+    parent_mode: str,
+    parent_restriction: str,
+    requested_mode: str,
+    requested_restriction: str,
+    expected: tuple[str, str],
 ) -> None:
-    from braid_coding_agent.subagents.settings import clamp_permission_mode
+    from braid_coding_agent.subagents.settings import clamp_permission
 
-    assert clamp_permission_mode(parent, requested) == expected  # type: ignore[arg-type]
+    assert (
+        clamp_permission(
+            parent_mode,  # type: ignore[arg-type]
+            parent_restriction,  # type: ignore[arg-type]
+            requested_mode,  # type: ignore[arg-type]
+            requested_restriction,  # type: ignore[arg-type]
+        )
+        == expected
+    )
 
 
-def make_parent(tmp_path: Path, mode: PermissionMode) -> AgentSession:
+def make_parent(
+    tmp_path: Path,
+    mode: PermissionMode,
+    *,
+    restriction: PermissionRestriction = "normal",
+    effort: str = "auto",
+) -> AgentSession:
     """一个最小的父会话：只为读出"派生时用的是哪个模式"。"""
     clock = FakeClock(now=CLOCK_NOW, monotonic=0)
     faux = FauxProvider(chunk_size=(4, 4), clock=clock)
@@ -434,15 +457,24 @@ def make_parent(tmp_path: Path, mode: PermissionMode) -> AgentSession:
         models=models,
         prompt_builder=builder,
         clock=clock,
+        effort=effort,  # type: ignore[arg-type]
         permission_engine=PermissionEngine(
-            settings=PermissionSettings(mode=mode, default="allow"), cwd=str(tmp_path)
+            settings=PermissionSettings(mode=mode, restriction=restriction, default="allow"),
+            cwd=str(tmp_path),
         ),
     )
 
 
-@pytest.mark.parametrize("mode", ["plan", "read-only", "accept-edits"])
+@pytest.mark.parametrize(
+    ("mode", "restriction"),
+    [
+        ("default", "plan"),
+        ("default", "read-only"),
+        ("default", "normal"),
+    ],
+)
 async def test_spawn_request_carries_the_live_parent_mode(
-    tmp_path: Path, mode: PermissionMode
+    tmp_path: Path, mode: PermissionMode, restriction: PermissionRestriction
 ) -> None:
     """子代理拿到的模式基准是父会话**当前**的模式，不是启动配置里的那份。
 
@@ -451,13 +483,29 @@ async def test_spawn_request_carries_the_live_parent_mode(
     harness = ChildHarness(tmp_path)
     runtime = make_runtime(tmp_path, harness)
     owner = runtime.new_owner(depth=0)
-    owner.session = make_parent(tmp_path, mode)
+    owner.session = make_parent(tmp_path, mode, restriction=restriction)
 
     await runtime.execute(
         agent="explore", prompt="找认证代码", background=False, owner=owner, signal=None
     )
 
     assert harness.spawned and harness.spawned[0].permission_mode == mode
+    assert harness.spawned[0].permission_restriction == restriction
+
+
+async def test_spawn_request_carries_the_live_parent_effort(tmp_path: Path) -> None:
+    """父会话在运行中改了 ``/effort``，派生出来的子代理要用同一个选择。"""
+    harness = ChildHarness(tmp_path)
+    runtime = make_runtime(tmp_path, harness)
+    owner = runtime.new_owner(depth=0)
+    owner.session = make_parent(tmp_path, "full", effort="high")
+
+    await runtime.execute(
+        agent="explore", prompt="找认证代码", background=False, owner=owner, signal=None
+    )
+
+    assert harness.spawned and harness.spawned[0].effort == "high"
+    assert harness.children[0].effort == "high"
 
 
 def test_task_tool_declares_the_child_run_budget(tmp_path: Path) -> None:

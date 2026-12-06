@@ -42,7 +42,8 @@ async def test_seatbelt_prefix_carries_the_profile() -> None:
     assert prefix[0] == "/usr/bin/sandbox-exec"
     assert prefix[1] == "-p"
     assert '(subpath "/repo")' in prefix[2]
-    assert f"127.0.0.1:{proxy.port}" in prefix[2]
+    assert f"localhost:{proxy.port}" in prefix[2]
+    assert "127.0.0.1:" not in prefix[2]
 
 
 async def test_seatbelt_deny_mode_still_reaches_the_proxy_for_a_reason() -> None:
@@ -61,7 +62,8 @@ async def test_seatbelt_deny_mode_still_reaches_the_proxy_for_a_reason() -> None
     )
     prefix = operations.command_prefix()
     await proxy.close()
-    assert f"127.0.0.1:{proxy.port}" in prefix[2]
+    assert f"localhost:{proxy.port}" in prefix[2]
+    assert "127.0.0.1:" not in prefix[2]
     assert "(deny network*)" not in prefix[2]
 
 
@@ -72,6 +74,15 @@ def test_seatbelt_without_a_proxy_falls_back_to_kernel_deny() -> None:
         backend=SandboxBackend(name="seatbelt", executable="/usr/bin/sandbox-exec"),
     )
     assert "(deny network*)" in operations.command_prefix()[2]
+
+
+def test_seatbelt_network_allow_mode_opens_the_network() -> None:
+    operations = SandboxOperations(
+        SandboxSettings(mode="workspace-write", network="allow"),
+        workspace="/repo",
+        backend=SandboxBackend(name="seatbelt", executable="/usr/bin/sandbox-exec"),
+    )
+    assert "(allow network*)" in operations.command_prefix()[2]
 
 
 async def test_bubblewrap_prefix_uses_unshare_net_for_deny() -> None:
@@ -142,6 +153,26 @@ async def test_exec_injects_proxy_and_marker_env() -> None:
     assert code == 0
     assert f"PROXY={proxy.url}" in output
     assert "MODE=network-only" in output
+
+
+async def test_switching_from_full_starts_the_proxy_before_the_next_execution() -> None:
+    operations = SandboxOperations(
+        SandboxSettings(mode="off"),
+        workspace="/repo",
+        backend=SandboxBackend(name="seatbelt", executable="/usr/bin/sandbox-exec"),
+    )
+    assert operations.info.proxy is None
+
+    operations.apply_permission("auto", "normal")
+
+    assert operations.settings.mode == "workspace-write"
+    assert operations.info.proxy is None
+    await operations.start()
+    try:
+        assert operations.info.proxy is not None
+        assert operations.command_prefix()[0] == "/usr/bin/sandbox-exec"
+    finally:
+        await operations.close()
 
 
 async def test_exec_keeps_caller_env_and_overrides_nothing_else() -> None:

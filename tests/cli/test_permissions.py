@@ -16,12 +16,12 @@ from pathlib import Path
 from typing import Any
 
 from _rpc_process import RpcProcess
+from server import CANARY, ContentServer
 
 ROOT = Path(__file__).resolve().parents[2]
 HELLO = ROOT / "fixtures" / "scripts" / "hello.json"
 PERMISSION_TOOLS = ROOT / "fixtures" / "scripts" / "s36_permissions.json"
 APPROVAL = ROOT / "fixtures" / "scripts" / "s36_approval.json"
-PERMISSION_ECHO = ROOT / "fixtures" / "scripts" / "s51_permission_echo.json"
 
 SECRET = "S36-SECRET-CANARY"
 
@@ -50,6 +50,36 @@ def prepare(project: Path) -> None:
     write(project / "notes.txt", "S36-NOTES-OK\n")
     write(project / ".env", f"{SECRET}=1\n")
     write(project / "s36_canary_dir" / "keep.txt", "keep\n")
+
+
+def permission_config(root: Path, name: str, **permission: object) -> Path:
+    return write(root / name, json.dumps({"permission": permission}))
+
+
+def fetch_script(root: Path, url: str) -> Path:
+    return write(
+        root / "fetch.json",
+        json.dumps(
+            {
+                "description": "S36 权限信任：抓取本地页面",
+                "provider": {"seed": 0, "chunk_size": [4, 4]},
+                "script": [
+                    {
+                        "tool_calls": [
+                            {
+                                "id": "call_fetch",
+                                "name": "webfetch",
+                                "arguments": {"url": url},
+                            }
+                        ],
+                        "stop_reason": "toolUse",
+                    },
+                    {"text": "页面读取完成。", "stop_reason": "stop"},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+    )
 
 
 def jsonl(result: subprocess.CompletedProcess[str]) -> list[dict[str, Any]]:
@@ -86,7 +116,11 @@ def tool_results(sessions: Path) -> list[dict[str, Any]]:
 
 
 def json_run(
-    project: Path, home: Path, sessions: Path, *extra: str
+    project: Path,
+    home: Path,
+    sessions: Path,
+    *extra: str,
+    script: Path = PERMISSION_TOOLS,
 ) -> subprocess.CompletedProcess[str]:
     result = run_cli(
         "--mode",
@@ -95,7 +129,7 @@ def json_run(
         "--model",
         "faux/faux-1",
         "--script",
-        str(PERMISSION_TOOLS),
+        str(script),
         "--cwd",
         str(project),
         "--session-dir",
@@ -119,8 +153,9 @@ def test_read_only_denies_writes_commands_and_credentials() -> None:
         root = Path(tmp)
         project, home, sessions = root / "project", root / "home", root / "sessions"
         prepare(project)
+        config = permission_config(root, "read-only.json", restriction="read-only")
 
-        result = json_run(project, home, sessions, "--permission-mode", "read-only")
+        result = json_run(project, home, sessions, "--config", str(config))
         ends = tool_ends(result)
 
         assert set(ends) == {"call_read", "call_write", "call_bash", "call_rm", "call_env"}
@@ -133,19 +168,19 @@ def test_read_only_denies_writes_commands_and_credentials() -> None:
         assert SECRET not in result.stdout
 
 
-def test_accept_edits_writes_files_and_denies_commands_without_a_channel() -> None:
+def test_default_mode_runs_tools_inside_the_sandbox_and_keeps_hard_denies() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         project, home, sessions = root / "project", root / "home", root / "sessions"
         prepare(project)
 
-        result = json_run(project, home, sessions, "--permission-mode", "accept-edits")
+        result = json_run(project, home, sessions)
         ends = tool_ends(result)
 
         assert ends["call_write"]["isError"] is False
         assert (project / "out.txt").read_text(encoding="utf-8") == "S36-WRITE-OK\n"
-        assert ends["call_bash"]["isError"] is True
-        assert "批准通道" in json.dumps(ends["call_bash"], ensure_ascii=False)
+        assert ends["call_bash"]["isError"] is False
+        assert "S36-BASH-OK" in result.stdout
         assert ends["call_rm"]["isError"] is True
         assert ends["call_env"]["isError"] is True
         assert SECRET not in result.stdout
@@ -180,7 +215,7 @@ def test_config_can_tighten_a_bash_rule() -> None:
                 {
                     "permission": {
                         "mode": "full",
-                        "bash": {"echo S36-BASH-OK": "deny"},
+                        "deny": ["Bash(echo S36-BASH-OK)"],
                     }
                 }
             ),
@@ -225,7 +260,7 @@ def test_broken_config_file_fails_before_a_session_exists() -> None:
 
 
 def repl_approval(
-    *, answers: str, home: Path, project: Path, sessions: Path
+    *, answers: str, home: Path, project: Path, sessions: Path, config: Path
 ) -> subprocess.CompletedProcess[str]:
     return run_cli(
         "--repl",
@@ -238,8 +273,8 @@ def repl_approval(
         str(project),
         "--session-dir",
         str(sessions),
-        "--permission-mode",
-        "accept-edits",
+        "--config",
+        str(config),
         stdin=f"{answers}/quit\n",
         home=home,
     )
@@ -250,8 +285,11 @@ def test_repl_once_approval_asks_for_each_call() -> None:
         root = Path(tmp)
         project, home, sessions = root / "project", root / "home", root / "sessions"
         prepare(project)
+        config = permission_config(root, "ask.json", ask=["Bash(echo S36-APPROVED)"])
 
-        result = repl_approval(answers="y\ny\n", home=home, project=project, sessions=sessions)
+        result = repl_approval(
+            answers="y\ny\n", home=home, project=project, sessions=sessions, config=config
+        )
 
         assert result.returncode == 0, result.stderr
         assert result.stdout.count("允许？") == 2
@@ -265,8 +303,11 @@ def test_repl_session_approval_asks_only_once() -> None:
         root = Path(tmp)
         project, home, sessions = root / "project", root / "home", root / "sessions"
         prepare(project)
+        config = permission_config(root, "ask.json", ask=["Bash(echo S36-APPROVED)"])
 
-        result = repl_approval(answers="s\n", home=home, project=project, sessions=sessions)
+        result = repl_approval(
+            answers="s\n", home=home, project=project, sessions=sessions, config=config
+        )
 
         assert result.returncode == 0, result.stderr
         assert result.stdout.count("允许？") == 1
@@ -280,6 +321,7 @@ def test_permissions_command_reports_the_active_mode() -> None:
         root = Path(tmp)
         project, home, sessions = root / "project", root / "home", root / "sessions"
         prepare(project)
+        config = permission_config(root, "read-only.json", restriction="read-only")
 
         result = run_cli(
             "--repl",
@@ -291,8 +333,8 @@ def test_permissions_command_reports_the_active_mode() -> None:
             str(project),
             "--session-dir",
             str(sessions),
-            "--permission-mode",
-            "read-only",
+            "--config",
+            str(config),
             stdin="/permissions\n/quit\n",
             home=home,
         )
@@ -307,108 +349,92 @@ def test_permission_mode_command_switches_before_the_next_turn() -> None:
         root = Path(tmp)
         project, home, sessions = root / "project", root / "home", root / "sessions"
         prepare(project)
+        config = permission_config(root, "ask.json", ask=["Bash(echo S36-APPROVED)"])
 
         result = run_cli(
             "--repl",
+            "--permission-mode",
+            "full",
             "--model",
             "faux/faux-1",
             "--script",
-            str(PERMISSION_TOOLS),
+            str(APPROVAL),
             "--cwd",
             str(project),
             "--session-dir",
             str(sessions),
-            stdin="/permission mode read-only\n做一个测试\n/quit\n",
+            "--config",
+            str(config),
+            stdin="/permission mode default\n做一个测试\nn\nn\n/quit\n",
             home=home,
         )
 
         assert result.returncode == 0, result.stderr
         assert "权限模式已切换" in result.stdout
-        assert "read-only" in result.stdout
-        assert not (project / "out.txt").exists()
-        assert (project / "s36_canary_dir" / "keep.txt").exists()
+        assert result.stdout.count("允许？") == 2
+        results = tool_results(sessions)
+        assert len(results) == 2
+        assert all(item["isError"] is True for item in results)
 
 
 def test_permission_allow_command_applies_to_the_next_turn() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        project, home, sessions = root / "project", root / "home", root / "sessions"
-        prepare(project)
-
-        result = run_cli(
-            "--repl",
-            "--permission-mode",
-            "accept-edits",
-            "--model",
-            "faux/faux-1",
-            "--script",
-            str(PERMISSION_ECHO),
-            "--cwd",
-            str(project),
-            "--session-dir",
-            str(sessions),
-            stdin='/permission allow bash "echo S51-PERMISSION-OK"\n执行\n/permission\n/quit\n',
-            home=home,
-        )
-
-        assert result.returncode == 0, result.stderr
-        assert "已添加会话规则" in result.stdout
-        results = tool_results(sessions)
-        assert any("S51-PERMISSION-OK" in json.dumps(item, ensure_ascii=False) for item in results)
-
-
-def test_trust_project_enables_project_permission_rules() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, ContentServer() as server:
         root = Path(tmp)
         project, home, sessions = root / "project", root / "home", root / "sessions"
         prepare(project)
         write(
             project / ".braid" / "settings.json",
-            json.dumps({"permission": {"bash": {"echo S51-PERMISSION-OK": "allow"}}}),
+            json.dumps({"web": {"allow_private_hosts": True}}),
         )
+        script = fetch_script(root, server.url("/page.html"))
 
-        untrusted = run_cli(
-            "--mode",
-            "json",
-            "hi",
-            "--permission-mode",
-            "accept-edits",
+        result = run_cli(
+            "--repl",
             "--model",
             "faux/faux-1",
             "--script",
-            str(PERMISSION_ECHO),
+            str(script),
             "--cwd",
             str(project),
             "--session-dir",
             str(sessions),
+            stdin="/permission allow domains 127.0.0.1\n执行\n/permission\n/quit\n",
             home=home,
         )
-        assert untrusted.returncode == 0, untrusted.stderr
-        untrusted_end = tool_ends(untrusted)["call_echo"]
+
+        assert result.returncode == 0, result.stderr
+        assert "已添加会话规则" in result.stdout
+        assert server.requests
+        results = tool_results(sessions)
+        assert any(CANARY in json.dumps(item, ensure_ascii=False) for item in results)
+
+
+def test_trust_project_enables_project_permission_rules() -> None:
+    with tempfile.TemporaryDirectory() as tmp, ContentServer() as server:
+        root = Path(tmp)
+        project, home, sessions = root / "project", root / "home", root / "sessions"
+        prepare(project)
+        write(
+            project / ".braid" / "settings.json",
+            json.dumps(
+                {
+                    "web": {"allow_private_hosts": True},
+                    "permission": {"allow": ["WebFetch(domain:127.0.0.1)"]},
+                }
+            ),
+        )
+        script = fetch_script(root, server.url("/page.html"))
+
+        untrusted = json_run(project, home, sessions, script=script)
+        untrusted_end = tool_ends(untrusted)["call_fetch"]
         assert untrusted_end["isError"] is True
-        assert "S51-PERMISSION-OK" not in json.dumps(untrusted_end["result"], ensure_ascii=False)
+        assert "权限拒绝" in json.dumps(untrusted_end["result"], ensure_ascii=False)
+        assert not server.requests
 
-        trusted = run_cli(
-            "--mode",
-            "json",
-            "hi",
-            "--permission-mode",
-            "accept-edits",
-            "--trust-project",
-            "--model",
-            "faux/faux-1",
-            "--script",
-            str(PERMISSION_ECHO),
-            "--cwd",
-            str(project),
-            "--session-dir",
-            str(sessions),
-            home=home,
-        )
-        assert trusted.returncode == 0, trusted.stderr
-        trusted_end = tool_ends(trusted)["call_echo"]
+        trusted = json_run(project, home, sessions, "--trust-project", script=script)
+        trusted_end = tool_ends(trusted)["call_fetch"]
         assert trusted_end["isError"] is False
-        assert "S51-PERMISSION-OK" in json.dumps(trusted_end["result"], ensure_ascii=False)
+        assert CANARY in json.dumps(trusted_end["result"], ensure_ascii=False)
 
 
 def test_rpc_permission_request_and_response(monkeypatch: Any) -> None:
@@ -417,6 +443,7 @@ def test_rpc_permission_request_and_response(monkeypatch: Any) -> None:
         project, home, sessions = root / "project", root / "home", root / "sessions"
         prepare(project)
         monkeypatch.setenv("BRAID_AGENT_DIR", str(home / "agent"))
+        config = permission_config(root, "ask.json", ask=["Bash(echo S36-APPROVED)"])
 
         rpc = RpcProcess(
             "--model",
@@ -427,8 +454,8 @@ def test_rpc_permission_request_and_response(monkeypatch: Any) -> None:
             str(project),
             "--session-dir",
             str(sessions),
-            "--permission-mode",
-            "accept-edits",
+            "--config",
+            str(config),
             timeout=60.0,
         )
         try:
@@ -438,7 +465,7 @@ def test_rpc_permission_request_and_response(monkeypatch: Any) -> None:
             )
             assert request["tool"] == "bash"
             assert request["options"] == ["once", "session", "deny"]
-            assert request["mode"] == "accept-edits"
+            assert request["mode"] == "default"
 
             rpc.send(
                 {
@@ -468,6 +495,7 @@ def test_rpc_client_offline_denies_pending_requests(monkeypatch: Any) -> None:
         project, home, sessions = root / "project", root / "home", root / "sessions"
         prepare(project)
         monkeypatch.setenv("BRAID_AGENT_DIR", str(home / "agent"))
+        config = permission_config(root, "ask.json", ask=["Bash(echo S36-APPROVED)"])
 
         rpc = RpcProcess(
             "--model",
@@ -478,8 +506,8 @@ def test_rpc_client_offline_denies_pending_requests(monkeypatch: Any) -> None:
             str(project),
             "--session-dir",
             str(sessions),
-            "--permission-mode",
-            "accept-edits",
+            "--config",
+            str(config),
             timeout=60.0,
         )
         rpc.send({"id": "1", "type": "prompt", "message": "hi"})

@@ -255,7 +255,7 @@ async def test_plan_command_enters_plan_mode(workdir: Path) -> None:
     mode = session.plan_mode
     assert mode is not None and mode.state.active is True
     engine = session.permission_engine
-    assert engine is not None and engine.settings.mode == "plan"
+    assert engine is not None and engine.settings.restriction == "plan"
     assert "规划模式（只读）" in repl._status_line_text()
 
 
@@ -394,7 +394,7 @@ async def test_plan_approve_command_works_without_the_prompt(workdir: Path) -> N
 
     text = out.getvalue()
     assert "已批准第 1 版计划" in text
-    assert "已批准第 1 版计划，权限模式恢复为 full；开始实施。" in text
+    assert "已批准第 1 版计划，只读限制恢复为 normal；开始实施。" in text
     assert mode.state.approved is True
 
 
@@ -428,7 +428,7 @@ async def test_plan_off_leaves_the_mode(workdir: Path) -> None:
 
     await run_repl(repl)
 
-    assert "已退出规划模式，权限模式恢复为 full" in out.getvalue()
+    assert "已退出规划模式，只读限制恢复为 normal" in out.getvalue()
     mode = session.plan_mode
     assert mode is not None and mode.state.active is False
 
@@ -506,7 +506,7 @@ async def test_plan_mode_blocks_writes_through_the_engine(workdir: Path) -> None
     assert "✗ write" in out.getvalue()
     assert not (workdir / "out.md").exists()
     joined = "\n".join(tool_result_texts(harness.manager))
-    assert "plan 模式拒绝调用 write" in joined
+    assert "plan 限制拒绝调用 write" in joined
 
 
 # ------------------------------------------------------------------ 渲染与状态行

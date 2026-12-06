@@ -179,7 +179,8 @@ status`` 看每个服务器的传输、信任与令牌状态，``logout`` 删掉
 ``--model`` 接受三种写法：``provider/id`` 直接定位；裸 id 搭配 ``--provider``；
 裸 id 单独给出时在整份目录里查找，命中多家就报错而不是猜。错误消息列出全部可选模型。
 
-``--thinking`` 没给时取配置里的 ``default_thinking``，再没有就是 ``off``；
+``--effort`` 只保存本次进程的显式选择；没给时由会话按配置与模型默认档位解析。
+``--thinking`` 是它的兼容别名。
 ``--model`` 没给时取 ``default_model``，再没有就是 ``faux/faux-1``。
 
 ``--refresh-models`` 访问开了 ``discover`` 的端点的 ``GET /models``，把清单写进
@@ -238,9 +239,9 @@ if TYPE_CHECKING:
     )
     from braid_ai.types import (
         AssistantMessage,
+        EffortSelection,
         ImageContent,
         JsonValue,
-        ModelThinkingLevel,
         StreamOptions,
         TextContent,
         ThinkingContent,
@@ -258,9 +259,14 @@ if TYPE_CHECKING:
     from braid_coding_agent.modes.repl import ReplInput
     from braid_coding_agent.observability.exporter import SpanExporter
     from braid_coding_agent.observability.settings import ObservabilitySettings
-    from braid_coding_agent.permissions.engine import ApprovalHandler, PermissionMode
+    from braid_coding_agent.permissions.engine import (
+        ApprovalHandler,
+        PermissionMode,
+        PermissionRestriction,
+    )
     from braid_coding_agent.questions import QuestionHandler
     from braid_coding_agent.sandbox import SandboxMode
+    from braid_coding_agent.sandbox.operations import SandboxOperations
     from braid_coding_agent.session import AgentSession
     from braid_coding_agent.settings import McpSettings
     from braid_coding_agent.startup.monitor import StartupMonitor
@@ -401,11 +407,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--provider", dest="provider", metavar="NAME", help="提供商名（配合裸模型 id）"
     )
     model.add_argument(
+        "--effort",
         "--thinking",
-        dest="thinking",
-        choices=THINKING_LEVELS,
+        dest="effort",
+        choices=("auto", *THINKING_LEVELS),
         metavar="LEVEL",
-        help=f"思考级别：{', '.join(THINKING_LEVELS)}",
+        help=f"思考强度：auto 按优先级继续取值；也可指定 {', '.join(THINKING_LEVELS)}",
     )
     model.add_argument(
         "--max-tokens",
@@ -660,7 +667,7 @@ class CliArgs:
     mode_explicit: bool = False
     model: str | None = None
     provider: str | None = None
-    thinking: ModelThinkingLevel | None = None
+    effort: EffortSelection | None = None
     max_tokens: int | None = None
     max_turns: int | None = None
     no_retry: bool = False
@@ -889,6 +896,35 @@ def _provider_hosts(config: AgentConfig) -> tuple[str, ...]:
         if host and host not in hosts:
             hosts.append(host)
     return tuple(hosts)
+
+
+def _sandbox_mode_for(
+    permission_mode: PermissionMode,
+    restriction: PermissionRestriction,
+    explicit: SandboxMode | None,
+    configured: SandboxMode,
+) -> SandboxMode:
+    """审批模式决定必须存在的执行边界。
+
+    ``default`` 与 ``auto`` 要求工作区沙箱；``read-only`` 限制把它收紧到只读。
+    ``full`` 关闭沙箱；只有显式的 ``--sandbox`` 能在这次运行里重新加上边界。
+    配置里的 ``sandbox.mode`` 是常驻默认值，不能把用户显式选择的 ``full`` 变成
+    一个仍然受内核沙箱限制的会话。
+    """
+    if restriction == "read-only":
+        return "read-only"
+    if restriction == "plan":
+        return "workspace-write"
+    if permission_mode == "full":
+        return explicit if explicit is not None else "off"
+    if explicit in ("off", "network-only"):
+        raise CliError(
+            f"--permission-mode {permission_mode} 需要工作区沙箱，"
+            f"不能使用 --sandbox {explicit}；要关闭沙箱请切换到 --permission-mode full"
+        )
+    if explicit == "read-only" or configured == "read-only":
+        return "read-only"
+    return "workspace-write"
 
 
 def _names_faux(spec: str, provider: str | None) -> bool:
@@ -1605,24 +1641,36 @@ async def run_cli(argv: Sequence[str]) -> int:
     # ---- 沙箱：权限回答「要不要问用户」，沙箱回答「放行之后最多能做到什么」。
     # 请求了内核沙箱而后端不可用时直接失败：静默退回无沙箱执行会让用户以为自己在
     # 笼子里。network-only 不需要后端，只需要出口代理。
+    sandbox_mode = _sandbox_mode_for(
+        permission_settings.mode,
+        permission_settings.restriction,
+        args.sandbox,
+        config.sandbox.mode,
+    )
     sandbox_settings = replace_sandbox(
         config.sandbox,
-        mode=args.sandbox,
+        mode=sandbox_mode,
         allow_domains=tuple(args.sandbox_allow_domains) if args.sandbox_allow_domains else None,
     )
     try:
         sandbox_operations = await build_sandbox_operations(
-            sandbox_settings, workspace=cwd, model_hosts=_provider_hosts(config)
+            sandbox_settings,
+            workspace=cwd,
+            model_hosts=_provider_hosts(config),
+            lazy=permission_settings.mode == "full",
         )
     except SandboxUnavailableError as exc:
         raise CliError(exc.message()) from exc
+    sandbox_sessions: list[SandboxOperations] = []
     if sandbox_operations is not None:
         info = sandbox_operations.info
         # 生效的边界与被削弱的边界都写在 stderr：stdout 是协议通道，但"你现在其实
-        # 没有文件边界"这种话必须让人看到。
-        print(f"{APP_NAME}: 沙箱 {info.summary()}", file=sys.stderr)
-        if info.note is not None:
-            print(f"{APP_NAME}: 注意：{info.note}", file=sys.stderr)
+        # 没有文件边界"这种话必须让人看到。非交互运行把 stderr 留给诊断，
+        # 沙箱状态由工具结果与 ``/sandbox`` 提供。
+        if info.mode != "off" and sys.stderr.isatty():
+            print(f"{APP_NAME}: 沙箱 {info.summary()}", file=sys.stderr)
+            if info.note is not None:
+                print(f"{APP_NAME}: 注意：{info.note}", file=sys.stderr)
 
     # ---- 检查点：每个会话一个影子仓库（``<session_dir>/<id>/snapshots``）。
     # 没有 git 就没有影子仓库，这时明确说一句并关掉：静默失败会让 /undo 变成
@@ -1690,9 +1738,10 @@ async def run_cli(argv: Sequence[str]) -> int:
         raise CliError(
             f"--script 只对 faux/* 模型有效，收到了 {agent_model.provider}/{agent_model.id}"
         )
-    thinking: ModelThinkingLevel = (
-        args.thinking if args.thinking is not None else (config.default_thinking or "off")
-    )
+    # 启动参数只保存 --effort。配置文件与模型默认档位由 AgentSession 按当前模型
+    # 动态解析，切换模型后才能读到新模型自己的 effort 条目。会话里的 /effort
+    # 记录由 AgentSession 在恢复时压过这里。
+    effort: EffortSelection = args.effort if args.effort is not None else "auto"
 
     # ---- MCP 服务器：信任确认与缓存目录先完成，连接交给后台调度。
     # 从这里往后所有路径都在 try/finally 里：装配中途的配置错误也要把子进程收掉，
@@ -1841,7 +1890,7 @@ async def run_cli(argv: Sequence[str]) -> int:
                 config=config,
                 models=models,
                 model=agent_model,
-                thinking=thinking,
+                effort=effort,
                 clock=clock,
                 retry_policy=retry_policy,
                 permission=permission_settings,
@@ -1862,6 +1911,7 @@ async def run_cli(argv: Sequence[str]) -> int:
                 known_tools=known_tools,
                 definition_diagnostics=definition_diagnostics,
                 channels=channels,
+                sandbox_sessions=sandbox_sessions,
                 observability=observability_settings,
                 span_exporter=span_exporter,
                 secret_values=secret_values,
@@ -2133,6 +2183,8 @@ async def run_cli(argv: Sequence[str]) -> int:
         await lsp_manager.close()
         if mcp_runtime is not None:
             await mcp_runtime.close()
+        for session_sandbox in sandbox_sessions:
+            await session_sandbox.close()
         if sandbox_operations is not None:
             # 代理端口随进程结束一起收；显式关掉是为了让测试不必等事件循环退出。
             await sandbox_operations.close()

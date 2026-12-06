@@ -1,8 +1,4 @@
-"""配置里的 ``permission``：取值、逐键合并、严格校验与语法错误的行列号。
-
-权限规则表与 ``instructions`` 不同：两份配置文件各写一条规则应当累加，
-项目配置不该把全局配置里那条 ``~/.ssh/** = deny`` 抹掉。
-"""
+"""配置里的 ``permission``：取值、逐层累加、严格校验与语法错误的行列号。"""
 
 from __future__ import annotations
 
@@ -35,27 +31,26 @@ def test_defaults_need_no_permission_table(tmp_path: Path) -> None:
     settings = load(tmp_path)
 
     assert settings.default == "ask"
-    assert settings.mode == "full"
-    assert settings.tools == {}
-    assert settings.bash == {}
-    assert settings.paths == {}
+    assert settings.mode == "default"
+    assert settings.restriction == "normal"
+    assert settings.rules == ()
+    assert settings.reviewer.enabled is True
+    assert settings.reviewer.model is None
+    assert settings.reviewer.thinking_level == "minimal"
+    assert settings.reviewer.max_evidence_files == 4
 
 
-def test_permission_table_is_parsed(tmp_path: Path) -> None:
+def test_permission_arrays_are_parsed(tmp_path: Path) -> None:
     extra = write(
         tmp_path / "rules.json",
         {
             "permission": {
                 "default": "deny",
-                "mode": "accept-edits",
+                "mode": "auto",
                 "approval_timeout_seconds": 12.5,
-                "tools": {"read": "allow", "mcp__*": "ask"},
-                "bash": {
-                    "*": "ask",
-                    "git status*": "allow",
-                    "rm -rf *": "deny",
-                },
-                "paths": {"~/.ssh/**": "deny", "**/.env": "ask"},
+                "allow": ["Read", "mcp__github__*"],
+                "ask": ["Bash(git push *)"],
+                "deny": ["Bash(rm -rf *)", "Read(./.env)"],
             }
         },
     )
@@ -63,55 +58,47 @@ def test_permission_table_is_parsed(tmp_path: Path) -> None:
     settings = load(tmp_path, extra)
 
     assert settings.default == "deny"
-    assert settings.mode == "accept-edits"
+    assert settings.mode == "auto"
     assert settings.approval_timeout_seconds == 12.5
-    assert dict(settings.tools) == {"read": "allow", "mcp__*": "ask"}
-    assert dict(settings.bash) == {
-        "*": "ask",
-        "git status*": "allow",
-        "rm -rf *": "deny",
-    }
-    assert dict(settings.paths) == {"~/.ssh/**": "deny", "**/.env": "ask"}
+    assert [(rule.effect, rule.text, rule.table, rule.tool) for rule in settings.rules] == [
+        ("allow", "Read", "tools", None),
+        ("allow", "mcp__github__*", "tools", None),
+        ("ask", "Bash(git push *)", "bash", None),
+        ("deny", "Bash(rm -rf *)", "bash", None),
+        ("deny", "Read(./.env)", "paths", "read"),
+    ]
 
 
-def test_rule_tables_merge_key_by_key_across_files(tmp_path: Path) -> None:
+def test_rules_accumulate_across_files(tmp_path: Path) -> None:
     write(
         tmp_path / "agent" / "settings.json",
-        {
-            "permission": {
-                "bash": {"*": "ask", "git status*": "allow"},
-            }
-        },
+        {"permission": {"allow": ["Bash(git status *)"]}},
     )
     write(
         tmp_path / ".braid" / "settings.json",
         {
             "permission": {
-                "bash": {"git status*": "ask", "rm -rf *": "deny"},
-                "paths": {"~/.ssh/**": "deny"},
+                "allow": ["Bash(git diff *)"],
+                "deny": ["Read(./.env)"],
             }
         },
     )
-    extra = write(
-        tmp_path / "extra.json",
-        {"permission": {"mode": "read-only"}},
-    )
+    extra = write(tmp_path / "extra.json", {"permission": {"mode": "auto"}})
 
     settings = load(tmp_path, extra)
 
-    assert settings.mode == "read-only"
-    assert dict(settings.bash) == {
-        "*": "ask",
-        "git status*": "ask",
-        "rm -rf *": "deny",
+    assert settings.mode == "auto"
+    assert {rule.text for rule in settings.rules} == {
+        "Bash(git status *)",
+        "Bash(git diff *)",
+        "Read(./.env)",
     }
-    assert dict(settings.paths) == {"~/.ssh/**": "deny"}
 
 
 def test_untrusted_project_keeps_only_deny_rules(tmp_path: Path) -> None:
     write(
         tmp_path / "agent" / "settings.json",
-        {"permission": {"mode": "accept-edits", "default": "ask"}},
+        {"permission": {"mode": "auto", "default": "ask"}},
     )
     write(
         tmp_path / ".braid" / "settings.json",
@@ -119,8 +106,9 @@ def test_untrusted_project_keeps_only_deny_rules(tmp_path: Path) -> None:
             "permission": {
                 "mode": "full",
                 "default": "allow",
-                "bash": {"git status*": "allow", "rm -rf *": "deny"},
-                "paths": {"secrets/**": "ask"},
+                "allow": ["Bash(git status *)"],
+                "ask": ["Bash(git push *)"],
+                "deny": ["Read(./secrets/**)"],
             }
         },
     )
@@ -128,13 +116,9 @@ def test_untrusted_project_keeps_only_deny_rules(tmp_path: Path) -> None:
     settings = load(tmp_path, trust_project=False)
 
     assert settings.project_trusted is False
-    assert settings.mode == "accept-edits"
+    assert settings.mode == "auto"
     assert settings.default == "ask"
-    assert dict(settings.bash) == {"rm -rf *": "deny"}
-    assert dict(settings.paths) == {}
-    assert [(rule.table, rule.pattern, rule.effect) for rule in settings.rules] == [
-        ("bash", "rm -rf *", "deny")
-    ]
+    assert [(rule.effect, rule.text) for rule in settings.rules] == [("deny", "Read(./secrets/**)")]
 
 
 def test_untrusted_project_still_validates_scalars(tmp_path: Path) -> None:
@@ -154,17 +138,92 @@ def test_unknown_permission_field_names_the_file_and_key(tmp_path: Path) -> None
         load(tmp_path, extra)
 
 
-def test_unknown_rule_table_names_the_file_and_key(tmp_path: Path) -> None:
-    extra = write(tmp_path / "rules.json", {"permission": {"command": {"*": "deny"}}})
+def test_legacy_mode_names_fold_into_the_restriction_layer(tmp_path: Path) -> None:
+    read_only = write(tmp_path / "read-only.json", {"permission": {"mode": "read-only"}})
+    plan = write(tmp_path / "plan.json", {"permission": {"mode": "plan"}})
 
-    with pytest.raises(ConfigError, match=r"rules\.json.*permission.*command"):
+    read_only_settings = load(tmp_path, read_only)
+    plan_settings = load(tmp_path, plan)
+
+    assert (read_only_settings.mode, read_only_settings.restriction) == ("default", "read-only")
+    assert (plan_settings.mode, plan_settings.restriction) == ("default", "plan")
+
+
+def test_explicit_restriction_can_be_set_without_a_legacy_mode(tmp_path: Path) -> None:
+    extra = write(
+        tmp_path / "restricted.json",
+        {"permission": {"mode": "auto", "restriction": "read-only"}},
+    )
+
+    settings = load(tmp_path, extra)
+
+    assert settings.mode == "auto"
+    assert settings.restriction == "read-only"
+
+
+def test_reviewer_settings_are_parsed(tmp_path: Path) -> None:
+    extra = write(
+        tmp_path / "reviewer.json",
+        {
+            "permission": {
+                "mode": "auto",
+                "reviewer": {
+                    "enabled": True,
+                    "model": "faux/faux-1",
+                    "thinking_level": "low",
+                    "timeout_seconds": 12.5,
+                    "context_messages": 8,
+                    "max_context_chars": 9000,
+                    "max_evidence_files": 2,
+                    "max_evidence_bytes": 4096,
+                },
+            }
+        },
+    )
+
+    reviewer = load(tmp_path, extra).reviewer
+
+    assert reviewer.enabled is True
+    assert reviewer.model == "faux/faux-1"
+    assert reviewer.thinking_level == "low"
+    assert reviewer.timeout_seconds == 12.5
+    assert reviewer.context_messages == 8
+    assert reviewer.max_context_chars == 9000
+    assert reviewer.max_evidence_files == 2
+    assert reviewer.max_evidence_bytes == 4096
+
+
+def test_unknown_reviewer_field_is_rejected(tmp_path: Path) -> None:
+    extra = write(
+        tmp_path / "reviewer.json",
+        {"permission": {"reviewer": {"max_turns": 3}}},
+    )
+
+    with pytest.raises(ConfigError, match=r"reviewer.*max_turns"):
         load(tmp_path, extra)
 
 
-def test_invalid_action_names_the_rule_key(tmp_path: Path) -> None:
-    extra = write(tmp_path / "rules.json", {"permission": {"bash": {"*": "allwo"}}})
+def test_old_rule_tables_are_rejected(tmp_path: Path) -> None:
+    extra = write(tmp_path / "rules.json", {"permission": {"bash": {"*": "deny"}}})
 
-    with pytest.raises(ConfigError, match=r"permission\.bash\.\*.*allwo"):
+    with pytest.raises(ConfigError, match=r"permission.*bash"):
+        load(tmp_path, extra)
+
+
+def test_invalid_rule_names_the_file_and_index(tmp_path: Path) -> None:
+    extra = write(tmp_path / "rules.json", {"permission": {"allow": ["Bash()"]}})
+
+    with pytest.raises(ConfigError, match=r"permission\.allow\[0\]"):
+        load(tmp_path, extra)
+
+
+def test_parameter_rule_cannot_be_allowed(tmp_path: Path) -> None:
+    extra = write(
+        tmp_path / "rules.json",
+        {"permission": {"allow": ["Bash(run_in_background:true)"]}},
+    )
+
+    with pytest.raises(ConfigError, match=r"permission\.allow\[0\].*只能用于 ask 或 deny"):
         load(tmp_path, extra)
 
 
@@ -175,10 +234,10 @@ def test_invalid_mode_is_rejected(tmp_path: Path) -> None:
         load(tmp_path, extra)
 
 
-def test_rule_table_must_be_a_table(tmp_path: Path) -> None:
-    extra = write(tmp_path / "rules.json", {"permission": {"bash": "allow"}})
+def test_rule_list_must_be_an_array(tmp_path: Path) -> None:
+    extra = write(tmp_path / "rules.json", {"permission": {"allow": "Read"}})
 
-    with pytest.raises(ConfigError, match=r"permission\.bash 必须是 JSON 对象"):
+    with pytest.raises(ConfigError, match=r"permission\.allow 必须是字符串数组"):
         load(tmp_path, extra)
 
 
@@ -214,3 +273,12 @@ def test_permission_does_not_disturb_retry_and_compaction(tmp_path: Path) -> Non
     assert config.retry.max_retries == 1
     assert config.compaction.reserve_tokens == 4096
     assert config.permission.default == "allow"
+
+
+def test_legacy_permission_toml_is_rejected(tmp_path: Path) -> None:
+    legacy = tmp_path / ".braid" / "permissions.local.toml"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("version = 1\n", encoding="utf-8")
+
+    with pytest.raises(ConfigError, match=r"permissions\.local\.toml"):
+        load(tmp_path)

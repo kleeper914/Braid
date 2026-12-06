@@ -104,6 +104,9 @@ def test_no_default_binding_is_a_printable_character() -> None:
         ("/diff", "diff", ""),
         ("/model faux/faux-1", "model", "faux/faux-1"),
         ("/model", "model", ""),
+        ("/effort", "effort", ""),
+        ("/effort high", "effort", "high"),
+        ("/effort auto", "effort", "auto"),
         ("/statusline model,cost", "statusline", "model,cost"),
         ("/help", "help", ""),
     ],
@@ -146,6 +149,13 @@ def test_mcp_is_in_command_completions() -> None:
     names = [item.name for item in command_completions("/mc")]
     assert names == ["mcp"]
     assert "MCP" in command_completions("/mc")[0].summary
+
+
+def test_permission_mode_is_in_command_completions() -> None:
+    names = [item.name for item in command_completions("/permission")]
+
+    assert names == ["permission", "permission-mode", "permission-rules"]
+    assert "default|auto|full" in command_completions("/permission-mode")[0].usage
 
 
 def test_command_completions_only_for_leading_slash_token() -> None:

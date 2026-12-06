@@ -72,6 +72,26 @@ def test_argument_hint_and_user_invocable_are_parsed() -> None:
     assert diagnostics == ()
 
 
+def test_new_permission_mode_does_not_require_a_legacy_restriction() -> None:
+    text = "---\ndescription: 自动审核\npermission: auto\n---\n正文"
+    doc, diagnostics = parse_skill_document(text, source="project", path="/x/SKILL.md")
+
+    assert doc is not None
+    assert doc.permission == "auto"
+    assert doc.restriction is None
+    assert diagnostics == ()
+
+
+def test_legacy_permission_mode_is_split_into_mode_and_restriction() -> None:
+    text = "---\ndescription: 只读技能\npermission: read-only\n---\n正文"
+    doc, diagnostics = parse_skill_document(text, source="project", path="/x/SKILL.md")
+
+    assert doc is not None
+    assert doc.permission == "default"
+    assert doc.restriction == "read-only"
+    assert diagnostics == ()
+
+
 def test_invocation_flags_default_to_both_sides_allowed() -> None:
     doc, _ = parse_skill_document(
         "---\ndescription: 默认\n---\n正文", source="project", path="/x/SKILL.md"
@@ -284,28 +304,37 @@ def test_access_allows_when_no_requirements(workspace: Path) -> None:
 
 
 def test_access_denies_tool_blocked_by_read_only_mode(workspace: Path) -> None:
-    engine = PermissionEngine(settings=PermissionSettings(mode="read-only"), cwd=str(workspace))
+    engine = PermissionEngine(
+        settings=PermissionSettings(mode="default", restriction="read-only"),
+        cwd=str(workspace),
+    )
     result = check_skill_access(_doc(tools=("write",)), engine, cwd=str(workspace))
     assert result.allowed is False
     assert "write" in result.denied_tools
 
 
 def test_access_allows_read_tool_in_read_only_mode(workspace: Path) -> None:
-    engine = PermissionEngine(settings=PermissionSettings(mode="read-only"), cwd=str(workspace))
+    engine = PermissionEngine(
+        settings=PermissionSettings(mode="default", restriction="read-only"),
+        cwd=str(workspace),
+    )
     result = check_skill_access(_doc(tools=("read",)), engine, cwd=str(workspace))
     assert result.allowed is True
 
 
 def test_access_denies_when_permission_mode_too_low(workspace: Path) -> None:
-    engine = PermissionEngine(settings=PermissionSettings(mode="read-only"), cwd=str(workspace))
-    result = check_skill_access(_doc(permission="accept-edits"), engine, cwd=str(workspace))
+    engine = PermissionEngine(
+        settings=PermissionSettings(mode="default", restriction="read-only"),
+        cwd=str(workspace),
+    )
+    result = check_skill_access(_doc(permission="full"), engine, cwd=str(workspace))
     assert result.allowed is False
     assert result.reason
 
 
 def test_access_allows_when_permission_mode_satisfied(workspace: Path) -> None:
     engine = PermissionEngine(settings=PermissionSettings(mode="full"), cwd=str(workspace))
-    result = check_skill_access(_doc(permission="accept-edits"), engine, cwd=str(workspace))
+    result = check_skill_access(_doc(permission="default"), engine, cwd=str(workspace))
     assert result.allowed is True
 
 

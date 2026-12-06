@@ -169,15 +169,22 @@ def test_unavailable_backend_refuses_to_start(workspace: Workspace) -> None:
     assert result.stdout == ""
 
 
-def test_default_mode_leaves_bash_untouched(workspace: Workspace) -> None:
+def test_full_mode_skips_the_sandbox_boundary(workspace: Workspace) -> None:
     result = run_cli(
-        "--mode", "json", "你好", *workspace.base_args(ENV_SCRIPT), home=workspace.home
+        "--mode",
+        "json",
+        "你好",
+        *workspace.base_args(ENV_SCRIPT),
+        "--permission-mode",
+        "full",
+        home=workspace.home,
     )
     assert result.returncode == 0, result.stderr
     payload = structured(tool_end(events(result.stdout), "bash"))
     assert "sandbox" not in payload
-    # 关掉沙箱时一个环境变量都不注入：``BRAID_SANDBOX`` 为空说明这层没有介入。
-    assert "MODE=\n" in str(payload["output"])
+    # 全量权限模式不注入代理；``BRAID_SANDBOX=off`` 告诉命令当前没有边界。
+    assert "MODE=off\n" in str(payload["output"])
+    assert "PROXY=\n" in str(payload["output"])
 
 
 # ---------------------------------------------------------------- 执行与结果面
@@ -189,6 +196,8 @@ def test_network_only_reports_the_boundary(workspace: Workspace) -> None:
         "json",
         "你好",
         *workspace.base_args(ENV_SCRIPT),
+        "--permission-mode",
+        "full",
         "--sandbox",
         "network-only",
         home=workspace.home,
@@ -210,7 +219,15 @@ def test_network_only_reports_the_boundary(workspace: Workspace) -> None:
 def test_denied_request_reaches_the_model_as_a_readable_error(workspace: Workspace) -> None:
     workspace.config({"sandbox": {"mode": "network-only", "network": "deny"}})
     result = run_cli(
-        "--mode", "json", "你好", *workspace.base_args(CURL_SCRIPT), home=workspace.home
+        "--mode",
+        "json",
+        "你好",
+        *workspace.base_args(CURL_SCRIPT),
+        "--permission-mode",
+        "full",
+        "--sandbox",
+        "network-only",
+        home=workspace.home,
     )
     assert result.returncode == 0, result.stderr
     record = tool_end(events(result.stdout), "bash")
@@ -251,6 +268,8 @@ def test_allow_domain_flag_opens_the_gate(workspace: Workspace) -> None:
             "json",
             "你好",
             *workspace.base_args(LOCAL_SCRIPT),
+            "--permission-mode",
+            "full",
             "--sandbox",
             "network-only",
             "--sandbox-allow-domain",
@@ -273,6 +292,8 @@ def test_slash_sandbox_reports_off(workspace: Workspace) -> None:
     result = run_cli(
         "--repl",
         *workspace.base_args(HELLO),
+        "--permission-mode",
+        "full",
         "--no-session",
         home=workspace.home,
         stdin="/sandbox\n/quit\n",
@@ -285,6 +306,8 @@ def test_slash_sandbox_lists_policy_and_hints(workspace: Workspace) -> None:
     result = run_cli(
         "--repl",
         *workspace.base_args(HELLO),
+        "--permission-mode",
+        "full",
         "--no-session",
         "--sandbox",
         "network-only",

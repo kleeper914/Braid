@@ -47,6 +47,7 @@ from braid_ai.event_stream import AssistantMessageEventStream
 from braid_ai.types import (
     AssistantMessage,
     DoneEvent,
+    EffortSelection,
     ErrorEvent,
     ImageContent,
     Model,
@@ -132,6 +133,26 @@ def clamp_thinking_level(model: Model, level: ModelThinkingLevel) -> ModelThinki
         if candidate in available:
             return candidate
     return available[0]
+
+
+def resolve_effort(
+    model: Model,
+    selection: EffortSelection,
+    baseline: ModelThinkingLevel = "off",
+) -> ModelThinkingLevel:
+    """把用户选择解析成这一次请求真正发送的档位。
+
+    ``auto`` 优先使用模型目录里的 ``default_effort``；模型没有声明默认值时沿用
+    ``baseline``。不思考的模型无论选什么都是 ``off``，具体档位与模型默认值都要
+    经过 :func:`clamp_thinking_level`，避免端点收到不支持的级别。
+    """
+    if not model.reasoning:
+        return "off"
+    if selection == "auto":
+        requested = model.default_effort if model.default_effort is not None else baseline
+    else:
+        requested = selection
+    return clamp_thinking_level(model, requested)
 
 
 # ----------------------------------------------------------------- Provider
@@ -493,4 +514,5 @@ __all__ = [
     "Provider",
     "clamp_thinking_level",
     "get_supported_thinking_levels",
+    "resolve_effort",
 ]

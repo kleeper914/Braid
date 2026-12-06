@@ -70,6 +70,8 @@ class Workspace:
             "--no-context-files",
             "--session-dir",
             str(self.sessions),
+            "--permission-mode",
+            "full",
         ]
 
 
@@ -197,7 +199,7 @@ def test_domain_deny_rule_blocks_the_fetch(workspace: Workspace) -> None:
         workspace.config(
             {
                 "web": {"allow_private_hosts": True},
-                "permission": {"domains": {"127.0.0.1": "deny"}},
+                "permission": {"deny": ["WebFetch(domain:127.0.0.1)"]},
             }
         )
         script = workspace.script(fetch_script(server.url("/page.html")), final="被拦住了。")

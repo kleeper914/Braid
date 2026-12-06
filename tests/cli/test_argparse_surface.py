@@ -155,5 +155,12 @@ def test_defaults_match_the_dataclass() -> None:
     assert args.host == defaults.host
     assert args.port == defaults.port
     assert args.theme == defaults.theme
-    assert args.thinking is None
+    assert args.effort is None
     assert args.messages == []
+
+
+def test_effort_accepts_auto_and_legacy_thinking_alias() -> None:
+    assert parse_args(["--effort", "auto"]).effort == "auto"
+    assert parse_args(["--effort", "high"]).effort == "high"
+    assert parse_args(["--thinking", "low"]).effort == "low"
+    assert parse_args(["--effort", "extreme"]).diagnostics

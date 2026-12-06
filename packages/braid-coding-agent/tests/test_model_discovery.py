@@ -45,7 +45,7 @@ DEEPSEEK_SHAPED = {
             "context_window": 1_048_576,
             "max_output_tokens": 393_216,
             "input_modalities": ["text", "image"],
-            "effort": {"supported_levels": ["low", "high", "max"]},
+            "effort": {"supported_levels": ["low", "high", "max"], "default": "high"},
         },
         {
             "id": "deepseek-v4-pro",
@@ -132,6 +132,7 @@ async def test_refresh_adopts_endpoint_metadata(tmp_path: Path) -> None:
     # 端点声明了档位就说明它会思考，off 一定要在（表示"请求里不带思考参数"）。
     assert flash.reasoning is True
     assert flash.thinking_levels == ("off", "low", "high", "max")
+    assert flash.default_effort == "high"
     # 目录里手写的那条还在，新条目追加在后面。
     assert merged.find("local", "hand-written") is not None
     assert merged.is_discovered("local", "deepseek-flash") is True
@@ -142,6 +143,67 @@ async def test_refresh_adopts_endpoint_metadata(tmp_path: Path) -> None:
     )
     assert report.added_count == 2
     assert report.lines()[0].startswith("模型目录已刷新：新增 2 个模型")
+
+
+def test_endpoint_effort_levels_do_not_duplicate_off() -> None:
+    entry = ProviderEntry(
+        id="local",
+        base_url="http://127.0.0.1:9/v1",
+        env_key=None,
+        max_tokens_field="max_tokens",
+        models=(),
+        discover_context_window=8192,
+        discover_max_tokens=4096,
+    )
+
+    models, _ = parse_models_payload(
+        {
+            "data": [
+                {
+                    "id": "thinker",
+                    "context_window": 32768,
+                    "max_output_tokens": 4096,
+                    "effort": {
+                        "supported_levels": ["off", "low", "high"],
+                        "default": "high",
+                    },
+                }
+            ]
+        },
+        entry=entry,
+    )
+
+    assert models[0].thinking_levels == ("off", "low", "high")
+    assert models[0].default_effort == "high"
+
+
+def test_model_id_profile_fills_missing_endpoint_effort() -> None:
+    entry = ProviderEntry(
+        id="local",
+        base_url="http://127.0.0.1:9/v1",
+        env_key=None,
+        max_tokens_field="max_tokens",
+        models=(),
+        discover_context_window=8192,
+        discover_max_tokens=4096,
+    )
+
+    models, _ = parse_models_payload(
+        {
+            "data": [
+                {
+                    "id": "deepseek-v4-flash",
+                    "context_window": 256000,
+                    "max_output_tokens": 131072,
+                }
+            ]
+        },
+        entry=entry,
+    )
+
+    assert models[0].reasoning is True
+    assert models[0].thinking_levels == ("off", "low", "high", "max")
+    assert models[0].default_effort == "high"
 
 
 async def test_refresh_uses_provider_fallbacks_for_a_bare_list(tmp_path: Path) -> None:
@@ -227,7 +289,9 @@ async def test_cache_round_trip_feeds_the_next_start(tmp_path: Path) -> None:
     fresh = local_catalog(tmp_path)
     assert fresh.find("local", "deepseek-flash") is None
     merged = merge_cached(fresh, agent_dir=tmp_path / "agent")
-    assert merged.find("local", "deepseek-flash") is not None
+    cached = merged.find("local", "deepseek-flash")
+    assert cached is not None
+    assert cached.default_effort == "high"
     assert merged.is_discovered("local", "deepseek-flash") is True
 
 

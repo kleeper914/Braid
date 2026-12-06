@@ -51,6 +51,25 @@ def _question(multiple: bool = False) -> QuestionRequest:
     )
 
 
+def _long_prompt() -> PermissionPrompt:
+    request = PermissionRequest(
+        tool_name="write",
+        tool_call_id="call_long",
+        args={"content": "x" * 4000, "path": f"{CWD}/long.py"},
+        cwd=CWD,
+        paths=(f"{CWD}/long.py",),
+        command=None,
+        external=False,
+        fingerprint="fp-long",
+    )
+    return PermissionPrompt(
+        request=request,
+        reason="写入长文件",
+        rule="write.default",
+        mode="default",
+    )
+
+
 async def test_approval_returns_selected_scope() -> None:
     tui = build_tui(output=_output())
     task = asyncio.create_task(tui.request_approval(_prompt(), None))
@@ -106,6 +125,45 @@ async def test_approval_overlay_exposes_prompt_and_options() -> None:
     assert "echo hi" in "\n".join(view.lines)
     assert view.options == ("允许一次", "本会话内允许", "拒绝")
     assert "Enter 确认" in view.hint
+    tui._resolve_approval("y")
+    await task
+
+
+async def test_long_approval_adds_scroll_note_and_caps_card_height() -> None:
+    tui = build_tui(output=_output())
+    task = asyncio.create_task(tui.request_approval(_long_prompt(), None))
+    await asyncio.sleep(0)
+    view = tui._prompt_view()
+    assert isinstance(view, PromptView)
+    assert "PageUp/PageDown" in view.note
+    assert tui._overlay_height() == 19
+    tui._resolve_approval("y")
+    await task
+
+
+async def test_short_approval_has_no_scroll_note() -> None:
+    tui = build_tui(output=_output())
+    task = asyncio.create_task(tui.request_approval(_prompt(), None))
+    await asyncio.sleep(0)
+    view = tui._prompt_view()
+    assert isinstance(view, PromptView)
+    assert view.note == ""
+    tui._resolve_approval("y")
+    await task
+
+
+async def test_new_approval_resets_scroll_position() -> None:
+    tui = build_tui(output=_output())
+    task = asyncio.create_task(tui.request_approval(_long_prompt(), None))
+    await asyncio.sleep(0)
+    tui._prompt_scroll = 7
+    tui._resolve_approval("y")
+    await task
+    assert tui._prompt_scroll == 0
+
+    task = asyncio.create_task(tui.request_approval(_long_prompt(), None))
+    await asyncio.sleep(0)
+    assert tui._prompt_scroll == 0
     tui._resolve_approval("y")
     await task
 

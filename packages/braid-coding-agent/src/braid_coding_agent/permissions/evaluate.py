@@ -3,23 +3,17 @@
 这一层不读文件、不等待批准、不改会话状态。:class:`~braid_coding_agent.permissions.engine.PermissionEngine`
 负责批准与记忆，判定错在哪里可以直接用本模块的测试定位。
 
-## 两个层次
+## 优先级
 
-**维度内按具体度**：工具、命令、路径、域名各是一组。同一组里取具体度最高的一条，
-具体度相同再按 deny > ask > allow。
-
-**维度之间按严重程度**：一组明确说 deny，另一组说 allow，结果是 deny。具体度只
-解决同一组内部的冲突，不能让一条更具体的 allow 把另一组的 deny 盖掉。这条规则
-堵住两类绕过：``tools: bash = deny`` 被某条命令 allow 放行，以及复合命令里一段
-allow、另一段 deny 被 allow 的具体度压住。
-
-``default`` 兜底只在没有任何显式维度命中时生效。模式只改这一条兜底的动作：
-``full`` 把兜底 ``ask`` 变成 ``allow``，``accept-edits`` 只对写工具这样做。显式
-规则的 ask / deny 不受模式影响。
+所有命中规则按 Claude Code 的固定顺序合并：``deny > ask > allow``。具体度高
+的 allow 不能覆盖更宽泛的 deny，跨来源也一样。命令按 shell 运算符分段后逐段
+匹配，任一段 deny 则整条 deny；任一段 ask 或动态求值则整条 ask；全部 allow
+才 allow。没有规则命中时由运行模式决定兜底动作。
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -34,39 +28,56 @@ from braid_coding_agent.permissions.matching import (
 from braid_coding_agent.permissions.model import (
     BUILTIN_BASH_RULES,
     BUILTIN_PATH_RULES,
+    WRITE_TOOLS,
     PermissionAction,
     PermissionContext,
     PermissionDecision,
+    PermissionMode,
     PermissionRequest,
+    PermissionRestriction,
     PermissionSettings,
     RuleRef,
-    RuleScope,
     RuleSet,
     ScopedRule,
 )
 from braid_coding_agent.permissions.policy import mode_block_reason, mode_default
+from braid_coding_agent.permissions.rules import rule_text
 
 _ACTION_STRENGTH: Mapping[PermissionAction, int] = {"deny": 2, "ask": 1, "allow": 0}
 
 
 @dataclass(slots=True, frozen=True)
 class RuleHit:
-    """一条命中记录。``rule`` 为空表示模式、外部目录或动态命令的兜底标记。"""
+    """一条命中记录。``rule`` 为空表示兜底标记。"""
 
     action: PermissionAction
-    specificity: int
     label: str
     rule: ScopedRule | None = None
 
 
 def compile_ruleset(settings: PermissionSettings) -> RuleSet:
-    """把配置折成规则集合。``settings.rules`` 非空时以它为准，否则从四张表现编译。"""
+    """把配置折成规则集合。``settings.rules`` 非空时以它为准，否则从兼容映射现编译。"""
     builtin: list[ScopedRule] = [
-        ScopedRule("bash", pattern, action, "builtin", "builtin")
+        ScopedRule(
+            "bash",
+            pattern,
+            action,
+            "builtin",
+            "builtin",
+            tool="bash",
+            text=rule_text("bash", pattern),
+        )
         for pattern, action in BUILTIN_BASH_RULES.items()
     ]
     builtin.extend(
-        ScopedRule("paths", pattern, action, "builtin", "builtin")
+        ScopedRule(
+            "paths",
+            pattern,
+            action,
+            "builtin",
+            "builtin",
+            text=rule_text("paths", pattern),
+        )
         for pattern, action in BUILTIN_PATH_RULES.items()
     )
 
@@ -80,6 +91,7 @@ def evaluate_rules(settings: PermissionSettings, request: PermissionRequest) -> 
         request=request,
         mode=settings.mode,
         workspace=request.cwd,
+        restriction=settings.restriction,
         default=settings.default,
         project_trusted=settings.project_trusted,
     )
@@ -87,14 +99,15 @@ def evaluate_rules(settings: PermissionSettings, request: PermissionRequest) -> 
 
 
 def evaluate(ruleset: RuleSet, context: PermissionContext) -> PermissionDecision:
-    """按模式硬限制、维度内具体度、维度间严重程度给出结论。"""
+    """按模式硬限制与 ``deny > ask > allow`` 给出结论。"""
     request = context.request
     mode = context.mode
 
-    if mode in ("read-only", "plan"):
-        blocked = mode_block_reason(mode, request)
+    restriction = context.restriction
+    if restriction != "normal":
+        blocked = mode_block_reason(restriction, request)
         if blocked is not None:
-            label = f"mode:{mode}"
+            label = f"restriction:{restriction}"
             return PermissionDecision(
                 action="deny",
                 reason=(
@@ -109,20 +122,21 @@ def evaluate(ruleset: RuleSet, context: PermissionContext) -> PermissionDecision
                 matched=(),
             )
 
-    winners, matched_hits = collect_hits(ruleset, request, default=context.default)
-    winner = max(
-        winners,
-        key=lambda hit: (_ACTION_STRENGTH[hit.action], hit.specificity),
+    hits = collect_hits(
+        ruleset,
+        request,
+        mode=mode,
+        restriction=restriction,
+        default=context.default,
     )
-    action = winner.action
+    action = _strictest(hits)
+    winner = next(
+        (hit for hit in hits if hit.action == action and hit.rule is not None),
+        next((hit for hit in hits if hit.action == action), hits[0]),
+    )
     label = winner.label
-    if winner.rule is None and winner.label in ("bash:*", "default:*"):
-        relaxed = mode_default(mode, request.tool_name, action)
-        if relaxed != action:
-            action = relaxed
-            label = f"mode:{mode}/{winner.label}"
-    matched = _matched_rules(matched_hits)
-    origin: RuleScope | None = winner.rule.scope if winner.rule is not None else None
+    matched = _matched_rules(hits)
+    origin = winner.rule.scope if winner.rule is not None else None
 
     if action == "deny":
         reason = f"权限拒绝：命中 {label}（deny）。请改用只读工具，或请用户调整权限模式与规则。"
@@ -146,137 +160,189 @@ def collect_hits(
     ruleset: RuleSet,
     request: PermissionRequest,
     *,
+    mode: PermissionMode,
+    restriction: PermissionRestriction,
     default: PermissionAction,
-) -> tuple[list[RuleHit], list[RuleHit]]:
-    """收集每个维度的胜出项与全部命中规则。
+) -> list[RuleHit]:
+    """收集全部命中与兜底，交给 :func:`_strictest` 合并。"""
+    hits: list[RuleHit] = []
+    seen: set[tuple[str, str, str, str, str | None, str | None]] = set()
 
-    返回 ``(维度胜出项, 全部命中规则)``。前者用于给出最终结论，后者用于展示与审计。
-    """
-    matched: list[RuleHit] = []
-    seen: set[tuple[str, str, str, str]] = set()
-
-    def add(rule: ScopedRule) -> RuleHit:
-        key = (rule.table, rule.pattern, rule.effect, rule.scope)
-        hit = RuleHit(
-            action=rule.effect,
-            specificity=_specificity(rule.pattern),
-            label=f"{rule.table}:{rule.pattern}",
-            rule=rule,
+    def add(rule: ScopedRule) -> None:
+        key = (
+            rule.table,
+            rule.pattern,
+            rule.effect,
+            rule.scope,
+            rule.tool,
+            rule.param,
         )
-        if key not in seen:
-            seen.add(key)
-            matched.append(hit)
-        return hit
-
-    dimensions: list[RuleHit] = []
-
-    tool_hits = [
-        add(rule)
-        for rule in ruleset.by_table("tools")
-        if match_tool(request.tool_name, rule.pattern)
-    ]
-    if tool_hits:
-        dimensions.append(_specificity_winner(tool_hits))
-
-    if request.command is not None:
-        bash_hits = _bash_hits(ruleset, request, default, add)
-        if bash_hits:
-            dimensions.append(_bash_winner(bash_hits))
-
-    path_hits: list[RuleHit] = []
-    for path in _path_variants(request):
-        for rule in ruleset.by_table("paths"):
-            if match_path(rule.pattern, path, request.cwd):
-                path_hits.append(add(rule))
-    if path_hits:
-        dimensions.append(_specificity_winner(path_hits))
-
-    if request.host is not None:
-        domain_hits = [
-            add(rule)
-            for rule in ruleset.by_table("domains")
-            if match_domain(rule.pattern, request.host)
-        ]
-        if domain_hits:
-            dimensions.append(_specificity_winner(domain_hits))
-
-    if request.external:
-        dimensions.append(
+        if key in seen:
+            return
+        seen.add(key)
+        action = _effective_effect(rule.effect, mode)
+        hits.append(
             RuleHit(
-                action="ask",
-                specificity=0,
-                label="external_directory:工作目录之外的路径",
+                action=action,
+                label=rule.text
+                or rule_text(rule.table, rule.pattern, tool=rule.tool, param=rule.param),
+                rule=rule,
             )
         )
 
-    if dimensions:
-        return dimensions, matched
-    return [RuleHit(action=default, specificity=-1, label="default:*")], matched
+    for rule in ruleset.by_table("tools"):
+        if _tool_rule_matches(rule, request):
+            add(rule)
+
+    if request.command is not None:
+        _collect_bash_hits(
+            ruleset,
+            request,
+            mode=mode,
+            restriction=restriction,
+            default=default,
+            hits=hits,
+            add=add,
+        )
+
+    path_hits: list[ScopedRule] = []
+    for path in _path_variants(request):
+        for rule in ruleset.by_table("paths"):
+            if not _path_rule_applies(rule, request):
+                continue
+            if match_path(rule.pattern, path, request.cwd):
+                add(rule)
+                path_hits.append(rule)
+
+    if request.host is not None:
+        for rule in ruleset.by_table("domains"):
+            if not _tool_pattern_matches(rule.tool, request.tool_name):
+                continue
+            if match_domain(rule.pattern, request.host):
+                add(rule)
+
+    if (
+        request.external
+        and request.tool_name in WRITE_TOOLS
+        and mode != "full"
+        and not any(rule.effect == "allow" for rule in path_hits)
+    ):
+        hits.append(RuleHit(action="ask", label="external_directory:工作目录之外的路径"))
+
+    if request.escalation and mode != "full":
+        hits.append(RuleHit(action="ask", label="sandbox:require_escalated"))
+
+    if not hits:
+        action = mode_default(mode, restriction, request.tool_name, default)
+        hits.append(RuleHit(action=action, label="default:*"))
+    return hits
 
 
-def _bash_hits(
+def _collect_bash_hits(
     ruleset: RuleSet,
     request: PermissionRequest,
+    *,
+    mode: PermissionMode,
+    restriction: PermissionRestriction,
     default: PermissionAction,
-    add: Callable[[ScopedRule], RuleHit],
-) -> list[RuleHit]:
-    """每个命令段先取段内胜出项，再交给调用方按严重程度合并。"""
-    bash_default: PermissionAction = "deny" if default == "deny" else "ask"
-    winners: list[RuleHit] = []
+    hits: list[RuleHit],
+    add: Callable[[ScopedRule], None],
+) -> None:
+    """逐段匹配命令；没有命中的段按模式兜底。"""
+    fallback = mode_default(
+        mode,
+        restriction,
+        "bash",
+        "deny" if default == "deny" else "ask",
+    )
     for segment in request.segments:
-        segment_hits: list[RuleHit] = []
+        matched = False
         for rule in ruleset.by_table("bash"):
             variants = (
                 allow_variants(segment) if rule.effect == "allow" else segment_variants(segment)
             )
             if any(_bash_match(variant, rule.pattern) for variant in variants):
-                segment_hits.append(add(rule))
-        segment_hits.append(RuleHit(action=bash_default, specificity=0, label="bash:*"))
-        winners.append(_specificity_winner(segment_hits))
-    if request.dynamic:
-        winners.append(
-            RuleHit(
-                action="ask",
-                specificity=0,
-                label="dynamic_command:命令包含动态求值",
-            )
-        )
-    return winners
+                matched = True
+                add(rule)
+        if not matched:
+            hits.append(RuleHit(action=fallback, label="bash:*"))
+    if request.dynamic and mode != "full":
+        hits.append(RuleHit(action="ask", label="dynamic_command:命令包含动态求值"))
 
 
-def _specificity_winner(hits: list[RuleHit]) -> RuleHit:
-    """维度内：具体度最高，具体度相同取最严。"""
-    best = max(hit.specificity for hit in hits)
-    return max(
-        (hit for hit in hits if hit.specificity == best),
-        key=lambda hit: _ACTION_STRENGTH[hit.action],
-    )
+def _strictest(hits: list[RuleHit]) -> PermissionAction:
+    return max((hit.action for hit in hits), key=lambda action: _ACTION_STRENGTH[action])
 
 
-def _bash_winner(hits: list[RuleHit]) -> RuleHit:
-    """命令维度内：段与段之间按严重程度合并，严重程度相同取具体度高的。
+def _effective_effect(action: PermissionAction, mode: PermissionMode) -> PermissionAction:
+    """``full`` 不再依赖常规审批：显式 ``ask`` 规则按允许处理，``deny`` 保持拒绝。"""
+    if mode == "full" and action == "ask":
+        return "allow"
+    return action
 
-    一段 deny 必须让整条命令 deny，哪怕另一段命中了一条更具体的 allow。
-    """
-    return max(
-        hits,
-        key=lambda hit: (_ACTION_STRENGTH[hit.action], hit.specificity),
-    )
+
+def _tool_rule_matches(rule: ScopedRule, request: PermissionRequest) -> bool:
+    if rule.param is None:
+        return match_tool(request.tool_name, rule.pattern)
+    if rule.tool is not None and not _tool_pattern_matches(rule.tool, request.tool_name):
+        return False
+    value = request.args.get(rule.param)
+    if value is None:
+        return False
+    rendered = _render_value(value)
+    return fnmatchcase(rendered, rule.pattern)
+
+
+def _path_rule_applies(rule: ScopedRule, request: PermissionRequest) -> bool:
+    return _tool_pattern_matches(rule.tool, request.tool_name)
+
+
+def _tool_pattern_matches(pattern: str | None, tool_name: str) -> bool:
+    return pattern is None or match_tool(tool_name, pattern)
+
+
+def _render_value(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)):
+        return str(value)
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
 def _rules_from_tables(settings: PermissionSettings) -> Iterator[ScopedRule]:
     for pattern, action in settings.tools.items():
-        yield ScopedRule("tools", pattern, action, "global", "settings")
+        yield ScopedRule("tools", pattern, action, "global", "settings", text=pattern)
     for pattern, action in settings.bash.items():
-        yield ScopedRule("bash", pattern, action, "global", "settings")
+        yield ScopedRule(
+            "bash",
+            pattern,
+            action,
+            "global",
+            "settings",
+            tool="bash",
+            text=rule_text("bash", pattern),
+        )
     for pattern, action in settings.paths.items():
-        yield ScopedRule("paths", pattern, action, "global", "settings")
+        yield ScopedRule(
+            "paths",
+            pattern,
+            action,
+            "global",
+            "settings",
+            text=rule_text("paths", pattern),
+        )
     for pattern, action in settings.domains.items():
-        yield ScopedRule("domains", pattern, action, "global", "settings")
-
-
-def _specificity(pattern: str) -> int:
-    return sum(1 for char in pattern if char not in "*?")
+        yield ScopedRule(
+            "domains",
+            pattern,
+            action,
+            "global",
+            "settings",
+            tool="webfetch",
+            text=rule_text("domains", pattern, tool="webfetch"),
+        )
 
 
 def _bash_match(segment: str, pattern: str) -> bool:
@@ -292,17 +358,21 @@ def _path_variants(request: PermissionRequest) -> tuple[str, ...]:
 
 
 def _matched_rules(hits: list[RuleHit]) -> tuple[RuleRef, ...]:
-    ordered = sorted(hits, key=lambda hit: hit.specificity, reverse=True)
+    ordered = sorted(
+        (hit for hit in hits if hit.rule is not None),
+        key=lambda hit: _ACTION_STRENGTH[hit.action],
+        reverse=True,
+    )
     rules: list[RuleRef] = []
-    seen: set[tuple[str, str, str, str]] = set()
+    seen: set[tuple[str, str, str, str, str | None, str | None]] = set()
     for hit in ordered:
-        if hit.rule is None:
-            continue
-        key = (hit.rule.table, hit.rule.pattern, hit.rule.effect, hit.rule.scope)
+        assert hit.rule is not None
+        rule = hit.rule
+        key = (rule.table, rule.pattern, rule.effect, rule.scope, rule.tool, rule.param)
         if key in seen:
             continue
         seen.add(key)
-        rules.append(hit.rule)
+        rules.append(rule)
     return tuple(rules)
 
 

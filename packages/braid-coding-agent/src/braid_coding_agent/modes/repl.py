@@ -84,6 +84,7 @@ from braid_ai.cancel import CancelToken
 from braid_ai.models import EXTENDED_THINKING_LEVELS, Models, get_supported_thinking_levels
 from braid_ai.types import (
     AssistantMessage,
+    EffortSelection,
     JsonValue,
     Model,
     ToolResultMessage,
@@ -107,6 +108,13 @@ from braid_coding_agent.permissions.command import (
     parse_permission_command,
 )
 from braid_coding_agent.permissions.engine import ApprovalAnswer, PermissionPrompt
+from braid_coding_agent.permissions.model import PERMISSION_MODES, PermissionMode
+from braid_coding_agent.permissions.panel import (
+    PermissionRulesError,
+    PermissionRulesPanel,
+)
+from braid_coding_agent.permissions.policy import mode_display, mode_label
+from braid_coding_agent.permissions.presentation import prompt_lines
 from braid_coding_agent.project_init import (
     INIT_TIMEOUT_SECONDS,
     InitError,
@@ -744,15 +752,9 @@ class Repl:
         都只显示一次问题。
         """
         del signal
-        request = prompt.request
-        target = ", ".join(request.paths) or request.command or request.host or "（无目标）"
-        if request.host is not None and not request.paths:
-            target = f"{request.host}（批准后本会话内该主机的其余页面不再询问）"
         self._renderer.section("权限请求")
-        self._renderer.notice(f"工具 {request.tool_name}：{prompt.reason}")
-        self._renderer.notice(f"命中规则 {prompt.rule}；目标 {target}")
-        if prompt.proposal is not None and "project" in prompt.options:
-            self._renderer.notice(f"写入项目规则：{prompt.proposal.describe()} = allow")
+        for line in prompt_lines(prompt):
+            self._renderer.notice(line)
         options = "y=一次 / s=本会话"
         if "project" in prompt.options:
             options += " / p=写入项目规则"
@@ -885,6 +887,10 @@ class Repl:
                 await self._cmd_skill(command.args)
             case "permission":
                 self._cmd_permissions(command.args)
+            case "permission-mode":
+                await self._cmd_permission_mode(command.args)
+            case "permission-rules":
+                await self._cmd_permission_rules(command.args)
             case "sandbox":
                 self._cmd_sandbox()
             case "quit":
@@ -913,7 +919,7 @@ class Repl:
         if mode is None:
             self._renderer.notice(
                 "本次运行没有装配规划模式（需要权限引擎与计划存储）；"
-                "只读审阅可用 --permission-mode plan 启动"
+                "只读审阅可先切换 default 模式，再进入 /plan"
             )
             return
         text = args.strip()
@@ -953,7 +959,7 @@ class Repl:
             self._renderer.notice("当前不在规划模式")
             return
         state = await self._session.leave_plan_mode()
-        self._renderer.notice(f"已退出规划模式，权限模式恢复为 {state.restore_mode}")
+        self._renderer.notice(f"已退出规划模式，只读限制恢复为 {state.restore_mode}")
 
     async def _approve_plan(self) -> None:
         mode = self._session.plan_mode
@@ -964,7 +970,7 @@ class Repl:
             return
         approved = await self._session.approve_plan()
         self._renderer.notice(
-            f"已批准第 {approved.revision} 版计划，权限模式恢复为 {approved.restore_mode}；"
+            f"已批准第 {approved.revision} 版计划，只读限制恢复为 {approved.restore_mode}；"
             "开始实施。"
         )
         await self._turn("计划已获批准，按计划开始实施。")
@@ -1044,7 +1050,7 @@ class Repl:
         if intent == "approve" or PLAN_APPROVAL_APPROVE in answer.selected:
             approved = await self._session.approve_plan()
             self._renderer.notice(
-                f"已批准第 {approved.revision} 版计划，权限模式恢复为 {approved.restore_mode}。"
+                f"已批准第 {approved.revision} 版计划，只读限制恢复为 {approved.restore_mode}。"
             )
             await self._turn("计划已获批准，按计划开始实施。")
             return
@@ -1078,7 +1084,8 @@ class Repl:
         lines: list[str] = []
         for spec in runtime.specs():
             tools = "继承父会话" if spec.tools is None else (", ".join(spec.tools) or "无工具")
-            label = f"{spec.name} · {tools} · {spec.permission_mode or 'inherit'}"
+            permission = spec.permission_label or spec.permission_mode or "inherit"
+            label = f"{spec.name} · {tools} · {permission}"
             model = f" · 模型 {spec.model}" if spec.model is not None else ""
             lines.append(f"  {label}{model}\n    {spec.description}\n    来源 {spec.source}")
             extras: list[str] = []
@@ -1388,6 +1395,102 @@ class Repl:
             else:
                 self._renderer.write_line(text)
 
+    async def _cmd_permission_mode(self, args: str) -> None:
+        """``/permission-mode``：无参数时给出编号选择，带参数时直接切换。"""
+        text = args.strip()
+        if text:
+            self._cmd_permissions(f"mode {text}")
+            return
+        engine = self._session.permission_engine
+        if engine is None:
+            self._renderer.notice("本次运行没有装配权限引擎")
+            return
+        current = engine.settings.mode
+        self._renderer.section("选择权限模式")
+        for index, mode in enumerate(PERMISSION_MODES, start=1):
+            marker = "（当前）" if mode == current else ""
+            self._renderer.write_line(f"  {index}. {mode}{marker} — {mode_label(mode)}")
+        self._renderer.notice(f"输入序号或模式名选择；回车保持当前模式 {current}")
+        raw = await self._input.read_line("")
+        if raw is None:
+            self._renderer.notice("已取消，权限模式保持不变")
+            return
+        answer = raw.strip()
+        if not answer:
+            self._renderer.notice(f"权限模式保持为 {current}")
+            return
+        selected: PermissionMode
+        if answer.isdigit():
+            index = int(answer)
+            if not 1 <= index <= len(PERMISSION_MODES):
+                self._renderer.error(f"序号要在 1 到 {len(PERMISSION_MODES)} 之间，收到：{index}")
+                return
+            selected = PERMISSION_MODES[index - 1]
+        else:
+            selected_by_name: PermissionMode | None = None
+            for mode in PERMISSION_MODES:
+                if mode == answer:
+                    selected_by_name = mode
+                    break
+            if selected_by_name is None:
+                self._renderer.error(
+                    f"未知权限模式：{answer}（可用：{' / '.join(PERMISSION_MODES)}）"
+                )
+                return
+            selected = selected_by_name
+        self._cmd_permissions(f"mode {selected}")
+
+    async def _cmd_permission_rules(self, args: str) -> None:
+        """``/permission-rules``：进入三类规则面板，或直接执行一条面板命令。"""
+        engine = self._session.permission_engine
+        if engine is None:
+            self._renderer.notice("本次运行没有装配权限引擎")
+            return
+        panel = PermissionRulesPanel(engine)
+        if args.strip():
+            try:
+                panel.command(args)
+            except PermissionRulesError as exc:
+                self._renderer.error(str(exc))
+                return
+            self._render_panel(panel)
+            return
+
+        self._renderer.section("权限规则")
+        while True:
+            self._render_panel(panel, capacity=20)
+            line = await self._input.read_line("规则> ")
+            if line is None:
+                return
+            text = line.strip()
+            if not text:
+                continue
+            if text.startswith("/"):
+                try:
+                    command = parse_slash_command(text, self._command_specs())
+                except CommandError as exc:
+                    self._renderer.error(str(exc))
+                    continue
+                assert command is not None
+                if not await self._handle_command(command):
+                    self._exit_requested = True
+                return
+            if text.lower() in ("q", "quit", "exit"):
+                return
+            try:
+                panel.command(text)
+            except PermissionRulesError as exc:
+                self._renderer.error(str(exc))
+
+    def _render_panel(self, panel: PermissionRulesPanel, *, capacity: int = 12) -> None:
+        view = panel.view(capacity)
+        self._renderer.notice(view.title)
+        for line in view.lines:
+            self._renderer.write_line(line)
+        self._renderer.write_line(view.hint, "dim")
+        if view.message:
+            self._renderer.notice(view.message)
+
     def _cmd_sandbox(self) -> None:
         """展示命令执行的技术边界：模式、后端、网络策略与最近的拒绝记录。
 
@@ -1396,7 +1499,7 @@ class Repl:
         """
         sandbox = self._session.sandbox
         self._renderer.section("沙箱")
-        if sandbox is None:
+        if sandbox is None or sandbox.info.mode == "off":
             self._renderer.notice('未启用：bash 以当前用户权限运行（sandbox.mode = "off"）')
             self._renderer.notice(
                 "启用：--sandbox workspace-write，或在 settings.json 里写 sandbox.mode"
@@ -1594,29 +1697,71 @@ class Repl:
             self._renderer.write_line(line)
 
     async def _cmd_effort(self, args: str) -> None:
-        """查看或设置思考级别；钳制由 AgentSession 按模型声明的档位完成。"""
+        """查看或设置思考强度；钳制由 AgentSession 按模型声明的档位完成。"""
         model = self._session.model
         supported = get_supported_thinking_levels(model)
         if not args:
             self._renderer.section(
-                f"推理强度：{self._session.thinking_level} · "
+                f"选择思考强度 · 当前选择：{self._session.effort} · "
+                f"当前推理强度：{self._session.thinking_level} · "
                 f"模型 {_model_label(model)} 支持：{' / '.join(supported)}"
             )
+            options: tuple[EffortSelection, ...] = ("auto", *supported)
+            for index, option in enumerate(options, start=1):
+                markers: list[str] = []
+                if option == self._session.effort:
+                    markers.append("当前选择")
+                if option == self._session.thinking_level:
+                    markers.append("当前生效")
+                suffix = f"（{'，'.join(markers)}）" if markers else ""
+                self._renderer.write_line(f"  {index}. {option}{suffix}")
             self._renderer.notice(
-                f"用 /effort <级别> 切换（可选：{' / '.join(EXTENDED_THINKING_LEVELS)}）"
+                f"输入序号或档位名选择；回车选择当前生效档位 {self._session.thinking_level}"
             )
+            raw = await self._input.read_line("")
+            if raw is None:
+                self._renderer.notice("已取消，思考强度保持不变")
+                return
+            answer = raw.strip()
+            if not answer:
+                await self._session.set_effort(self._session.thinking_level)
+                self._renderer.notice(self._effort_line())
+                return
+            if answer.isdigit():
+                index = int(answer)
+                if not 1 <= index <= len(options):
+                    self._renderer.error(f"序号要在 1 到 {len(options)} 之间，收到：{index}")
+                    return
+                selection = options[index - 1]
+            elif answer in options:
+                selection = answer
+            else:
+                self._renderer.error(f"不支持的推理强度：{answer}（可用：{' / '.join(options)}）")
+                return
+            await self._session.set_effort(selection)
+            self._renderer.notice(self._effort_line())
             return
-        if args not in EXTENDED_THINKING_LEVELS:
+        if args != "auto" and args not in EXTENDED_THINKING_LEVELS:
             self._renderer.error(
-                f"不支持的推理强度：{args}（可用：{' / '.join(EXTENDED_THINKING_LEVELS)}）"
+                f"不支持的推理强度：{args}（可用：auto / {' / '.join(EXTENDED_THINKING_LEVELS)}）"
             )
             return
-        await self._session.set_thinking_level(args)
-        effective = self._session.thinking_level
-        if effective == args:
-            self._renderer.notice(f"推理强度：{effective}")
+        await self._session.set_effort(args)
+        if args == "auto":
+            self._renderer.notice(self._effort_line())
+            return
+        if self._session.thinking_level == args:
+            self._renderer.notice(f"推理强度：{args}")
         else:
-            self._renderer.notice(f"模型 {_model_label(model)} 不支持 {args}，已钳制为 {effective}")
+            self._renderer.notice(
+                f"模型 {_model_label(model)} 不支持 {args}，已钳制为 {self._session.thinking_level}"
+            )
+
+    def _effort_line(self) -> str:
+        """当前选择与实际生效档位放在同一行，``auto`` 的结果才看得见。"""
+        if self._session.effort == "auto":
+            return f"推理强度：auto（当前 {self._session.thinking_level}）"
+        return f"推理强度：{self._session.effort}"
 
     def _cmd_export(self, args: str) -> None:
         """把当前转录导出成 Markdown；系统提示词不进文件，避免把规则当成对话。"""
@@ -2149,7 +2294,7 @@ class Repl:
         engine = self._session.permission_engine
         if engine is None:
             return "off"
-        return str(getattr(engine.settings, "mode", "off"))
+        return mode_display(engine.settings.mode, engine.settings.restriction)
 
     def _plan_label(self, status: ContextStatus) -> str:
         parts: list[str] = []

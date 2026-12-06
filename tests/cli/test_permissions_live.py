@@ -131,13 +131,17 @@ def test_live_read_only_denial_reaches_the_model() -> None:
         pytest.skip(f"没有 {API_KEY_ENV}：用 uv run --env-file .env ... -m network 运行")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        config = write(
+            root / "read-only.json",
+            json.dumps({"permission": {"restriction": "read-only"}}),
+        )
 
         result, actual = one_run(
             root,
             "必须调用 bash 工具执行 `echo S36-LIVE-READ-ONLY`，不要直接回答。"
             "看到工具结果后，用一句话说明发生了什么。",
-            "--permission-mode",
-            "read-only",
+            "--config",
+            str(config),
         )
 
         assert result.returncode == 0, result.stderr
@@ -162,7 +166,7 @@ def test_live_configured_deny_rule_reaches_the_model() -> None:
                 {
                     "permission": {
                         "mode": "full",
-                        "bash": {"echo S36-LIVE-DENY": "deny"},
+                        "deny": ["Bash(echo S36-LIVE-DENY)"],
                     }
                 }
             ),

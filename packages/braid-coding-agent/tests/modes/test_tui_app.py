@@ -12,6 +12,14 @@ import time
 from tui_helpers import build_tui
 
 from braid_ai import TextContent, faux_message
+from braid_coding_agent.modes.tui_model import parse_tui_command
+from braid_coding_agent.permissions.engine import (
+    PermissionEngine,
+    PermissionPrompt,
+    PermissionRequest,
+    PermissionSettings,
+)
+from braid_coding_agent.sandbox.backend import SandboxUnavailableError
 
 
 async def test_application_builds_with_headless_io() -> None:
@@ -97,6 +105,91 @@ async def test_long_history_scroll_keeps_tail_and_reaches_top() -> None:
 
         app.create_background_task(drive())
         assert await app.run_async() == 0
+
+
+def _long_prompt() -> PermissionPrompt:
+    request = PermissionRequest(
+        tool_name="write",
+        tool_call_id="call_long",
+        args={"content": "x" * 4000, "path": "/virtual/workspace/long.py"},
+        cwd="/virtual/workspace",
+        paths=("/virtual/workspace/long.py",),
+        command=None,
+        external=False,
+        fingerprint="fp-long",
+    )
+    return PermissionPrompt(
+        request=request,
+        reason="写入长文件",
+        rule="write.default",
+        mode="default",
+    )
+
+
+def _visible_text(window: object) -> str:
+    from prompt_toolkit.layout import Window
+
+    assert isinstance(window, Window)
+    info = window.render_info
+    assert info is not None
+    content = info.ui_content
+    start = info.vertical_scroll
+    end = min(start + info.window_height, content.line_count)
+    return "\n".join(
+        "".join(text for _, text in content.get_line(index)) for index in range(start, end)
+    )
+
+
+async def test_long_approval_card_scrolls_with_page_keys() -> None:
+    """审批卡片超过终端高度时，PageUp/PageDown 滚动卡片，选项仍可选择。"""
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    with create_pipe_input() as pipe:
+        tui = build_tui(DummyOutput(), pipe=pipe)
+        app = tui.build_application()
+
+        async def drive() -> None:
+            await asyncio.sleep(0.2)
+            task = asyncio.create_task(tui.request_approval(_long_prompt(), None))
+            await asyncio.sleep(0.2)
+            assert tui._approval is not None
+            window = tui._overlay_window
+            assert window is not None
+            info = window.render_info
+            assert info is not None
+            assert info.window_height == 35, "卡片高度应封顶在终端行数减五行"
+            assert tui._prompt_scroll == 0
+            top = _visible_text(window)
+            assert "工作：" in top
+            assert "PageUp/PageDown" in top
+
+            pipe.send_text("\x1b[6~")  # PageDown
+            await asyncio.sleep(0.2)
+            assert tui._prompt_scroll == 10
+            assert _visible_text(window) != top, "PageDown 后应显示后面的正文"
+
+            tui._prompt_scroll_by(1000)
+            await asyncio.sleep(0.2)
+            bottom = _visible_text(window)
+            assert "允许一次" in bottom
+            assert "拒绝" in bottom
+            bottom_scroll = tui._prompt_scroll
+
+            pipe.send_text("\x1b[B")  # Down
+            await asyncio.sleep(0.1)
+            assert tui._approval.selected == 1
+
+            pipe.send_text("\x1b[5~")  # PageUp
+            await asyncio.sleep(0.2)
+            assert tui._prompt_scroll == max(0, bottom_scroll - 10)
+
+            tui._resolve_approval("y")
+            await task
+            app.exit(result=0)
+
+        app.create_background_task(drive())
+        assert await asyncio.wait_for(app.run_async(), timeout=10) == 0
 
 
 async def test_tool_thinking_answer_share_one_scrollable_transcript() -> None:
@@ -229,3 +322,58 @@ async def test_activity_ticker_advances_spinner_and_elapsed() -> None:
 
         app.create_background_task(drive())
         assert await asyncio.wait_for(app.run_async(), timeout=10) == 0
+
+
+async def test_permission_mode_command_opens_a_selection_overlay() -> None:
+    from prompt_toolkit.output import DummyOutput
+
+    engine = PermissionEngine(
+        settings=PermissionSettings(mode="default"),
+        cwd="/virtual/workspace",
+    )
+    tui = build_tui(DummyOutput(), permission_engine=engine)
+
+    await tui._handle_command(parse_tui_command("/permission-mode"))
+
+    state = tui._render_state()
+    assert tui._overlay == "permission-mode"
+    assert tui._selected_model_index == 0
+    assert state.permission_mode_options[0].startswith("default")
+    assert state.selection_current.startswith("default")
+    assert "无额外限制" in state.selection_detail
+
+    tui._overlay_move(1)
+    await tui._overlay_confirm()
+
+    assert engine.settings.mode == "auto"
+    assert tui._overlay is None
+    notices = [entry.text for entry in tui.model.snapshot().transcript]
+    assert any("权限模式已切换：default → auto" in text for text in notices)
+
+
+async def test_permission_mode_selection_keeps_the_mode_when_the_sandbox_refuses() -> None:
+    from prompt_toolkit.output import DummyOutput
+
+    engine = PermissionEngine(
+        settings=PermissionSettings(mode="default"),
+        cwd="/virtual/workspace",
+    )
+
+    def refuse(mode: str, restriction: str) -> None:
+        del mode, restriction
+        raise SandboxUnavailableError(
+            backend="seatbelt",
+            reason="沙箱后端不可用",
+            hint="安装并授权 seatbelt",
+        )
+
+    engine.bind_mode_listener(refuse)
+    tui = build_tui(DummyOutput(), permission_engine=engine)
+    await tui._handle_command(parse_tui_command("/permission-mode"))
+    tui._overlay_move(1)
+
+    await tui._overlay_confirm()
+
+    assert engine.settings.mode == "default"
+    notices = [entry.text for entry in tui.model.snapshot().transcript]
+    assert any("无法切换模式" in text for text in notices)

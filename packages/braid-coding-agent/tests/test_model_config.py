@@ -70,7 +70,8 @@ def test_builtin_catalog_needs_no_config_file(tmp_path: Path) -> None:
     openai = config.find("openai", "gpt-6.1-sol")
     assert openai is not None
     assert openai.context_window == 1_050_000
-    assert openai.thinking_levels == ("off", "low", "medium", "high", "xhigh", "max")
+    assert openai.thinking_levels == ("low", "medium", "high", "xhigh", "max")
+    assert openai.default_effort == "medium"
 
 
 def test_project_file_adds_a_provider_and_model(tmp_path: Path) -> None:
@@ -349,6 +350,94 @@ def test_thinking_levels_can_be_declared(tmp_path: Path) -> None:
 
     assert model is not None
     assert model.thinking_levels == ("off", "high")
+
+
+def test_flat_settings_forward_thinking_fields(tmp_path: Path) -> None:
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        {
+            "base_url": "http://127.0.0.1:8000/v1",
+            "env_key": "LOCAL_API_KEY",
+            "model": "thinker",
+            "context_window": 32768,
+            "max_tokens": 4096,
+            "reasoning": True,
+            "thinking_levels": ["off", "low", "high"],
+            "effort": "low",
+            "default_effort": "low",
+        },
+    )
+
+    config = load(tmp_path)
+    model = config.find("custom", "thinker")
+
+    assert model is not None
+    assert model.reasoning is True
+    assert model.thinking_levels == ("off", "low", "high")
+    assert model.default_effort == "low"
+    assert config.configured_effort("custom/thinker") == "low"
+
+
+def test_model_id_infers_thinking_profile(tmp_path: Path) -> None:
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        {
+            "base_url": "http://127.0.0.1:8000/v1",
+            "env_key": "LOCAL_API_KEY",
+            "model": "deepseek-v4-flash",
+            "context_window": 256000,
+            "max_tokens": 131072,
+        },
+    )
+
+    model = load(tmp_path).find("custom", "deepseek-v4-flash")
+
+    assert model is not None
+    assert model.reasoning is True
+    assert model.thinking_levels == ("off", "low", "high", "max")
+    assert model.default_effort == "high"
+
+
+def test_explicit_reasoning_false_disables_model_id_inference(tmp_path: Path) -> None:
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        {
+            "base_url": "http://127.0.0.1:8000/v1",
+            "env_key": "LOCAL_API_KEY",
+            "model": "deepseek-v4-flash",
+            "context_window": 256000,
+            "max_tokens": 131072,
+            "reasoning": False,
+        },
+    )
+
+    model = load(tmp_path).find("custom", "deepseek-v4-flash")
+
+    assert model is not None
+    assert model.reasoning is False
+    assert model.thinking_levels == ()
+    assert model.default_effort is None
+
+
+def test_explicit_thinking_levels_override_model_id_inference(tmp_path: Path) -> None:
+    write(
+        tmp_path / ".braid" / CONFIG_FILE_NAME,
+        {
+            "base_url": "http://127.0.0.1:8000/v1",
+            "env_key": "LOCAL_API_KEY",
+            "model": "deepseek-v4-flash",
+            "context_window": 256000,
+            "max_tokens": 131072,
+            "thinking_levels": ["off", "low"],
+        },
+    )
+
+    model = load(tmp_path).find("custom", "deepseek-v4-flash")
+
+    assert model is not None
+    assert model.reasoning is True
+    assert model.thinking_levels == ("off", "low")
+    assert model.default_effort is None
 
 
 def test_thinking_levels_need_reasoning(tmp_path: Path) -> None:

@@ -48,6 +48,7 @@ from braid_ai import (
     clamp_thinking_level,
     faux_message,
     get_supported_thinking_levels,
+    resolve_effort,
 )
 
 # --------------------------------------------------------------------------- 工具
@@ -59,6 +60,8 @@ def fake_model(
     *,
     reasoning: bool = False,
     input: Sequence[str] = ("text",),
+    thinking_levels: Sequence[ModelThinkingLevel] = (),
+    default_effort: ModelThinkingLevel | None = None,
 ) -> Model:
     return Model(
         id=model_id,
@@ -67,6 +70,8 @@ def fake_model(
         provider=provider,
         reasoning=reasoning,
         input=list(input),
+        thinking_levels=tuple(thinking_levels),
+        default_effort=default_effort,
     )
 
 
@@ -453,6 +458,44 @@ async def test_declared_thinking_levels_win_over_the_default_table() -> None:
     assert clamp_thinking_level(model, "medium") == "high"
     assert clamp_thinking_level(model, "xhigh") == "max"
     assert clamp_thinking_level(model, "max") == "max"
+
+
+def test_resolve_effort_auto_uses_the_model_default() -> None:
+    """``auto`` 跟随模型自己声明的默认档位。"""
+    model = fake_model(reasoning=True, default_effort="high")
+
+    assert resolve_effort(model, "auto") == "high"
+
+
+def test_resolve_effort_auto_clamps_the_model_default() -> None:
+    """模型默认值也必须落在它声明的档位里。"""
+    model = fake_model(
+        reasoning=True,
+        thinking_levels=("off", "low", "high"),
+        default_effort="max",
+    )
+
+    assert resolve_effort(model, "auto") == "high"
+
+
+def test_resolve_effort_auto_without_a_default_keeps_the_baseline() -> None:
+    """没有模型默认值时，``auto`` 保持启动时的档位。"""
+    model = fake_model(reasoning=True)
+
+    assert resolve_effort(model, "auto", baseline="medium") == "medium"
+
+
+def test_resolve_effort_auto_on_a_non_reasoning_model_is_off() -> None:
+    """不思考的模型不接受任何档位。"""
+    model = fake_model(reasoning=False)
+
+    assert resolve_effort(model, "auto", baseline="high") == "off"
+
+
+def test_resolve_effort_specific_level_is_clamped() -> None:
+    model = fake_model(reasoning=True, thinking_levels=("off", "low", "high"))
+
+    assert resolve_effort(model, "max") == "high"
 
 
 @pytest.mark.parametrize(

@@ -1,20 +1,29 @@
 """运行时规则文件与项目信任记录。
 
 ``settings.json`` 由用户手工维护，字段顺序与内容都属于用户。运行时的
-``/permission allow`` 不该改写它，因此另设两个文件：
+``/permission-rules`` 不该改写它，因此另设两份文件：
 
-- ``~/.braid/permissions.toml``：全局运行时规则；
-- ``<cwd>/.braid/permissions.local.toml``：项目运行时规则。
+- ``~/.braid/permissions.json``：全局运行时规则；
+- ``<cwd>/.braid/permissions.json``：项目运行时规则。
 
-文件用数组表保存规则，写入时整份重写。这两个文件由工具生成，不承诺保留注释；
-用户手写的 ``settings.json`` 永远不被重写。
+两份文件都用 Claude Code 风格的三张列表：
+
+```json
+{
+  "version": 1,
+  "mode": "full",
+  "allow": ["Bash(git status *)"],
+  "ask": ["Bash(git push *)"],
+  "deny": ["Read(./.env)"]
+}
+```
 
 ## 信任
 
 ``~/.braid/permission_trust.json`` 记录项目路径与 ``.braid/settings.json`` 的指纹。
-未信任项目的 ``permissions.local.toml`` 只取 deny 规则；项目配置里的
-``mode``、``default`` 与 allow / ask 规则都不生效。指纹只覆盖 ``settings.json``：
-运行时写入 ``permissions.local.toml`` 是用户的显式动作，不该让项目立刻退回未信任。
+未信任项目的项目级规则只取 deny；项目配置里的 ``mode``、``default`` 与 allow /
+ask 规则都不生效。指纹只覆盖 ``settings.json``：运行时写入 ``permissions.json``
+是用户的显式动作，不该让项目立刻退回未信任。
 """
 
 from __future__ import annotations
@@ -22,7 +31,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -31,24 +39,30 @@ from typing import cast
 
 from braid_ai.types import JsonValue
 from braid_coding_agent.config_files import CONFIG_FILE_NAME, PROJECT_CONFIG_DIR
+from braid_coding_agent.permissions.defaults import default_rules
 from braid_coding_agent.permissions.model import (
+    LEGACY_PERMISSION_MODES,
     PERMISSION_MODES,
+    PERMISSION_RESTRICTIONS,
     PermissionAction,
     PermissionMode,
+    PermissionRestriction,
     RuleScope,
-    RuleTable,
     ScopedRule,
 )
+from braid_coding_agent.permissions.rules import (
+    PermissionRuleError,
+    parse_rule,
+    rule_text,
+)
 
-PERMISSIONS_FILE_NAME = "permissions.toml"
-PROJECT_PERMISSIONS_FILE_NAME = "permissions.local.toml"
+PERMISSIONS_FILE_NAME = "permissions.json"
+PROJECT_PERMISSIONS_FILE_NAME = "permissions.json"
 TRUST_FILE_NAME = "permission_trust.json"
 PERMISSIONS_VERSION = 1
 
-_RULE_KEYS = frozenset({"effect", "table", "pattern", "created_at"})
-_FILE_KEYS = frozenset({"version", "mode", "rules"})
-_TABLES: tuple[RuleTable, ...] = ("tools", "bash", "paths", "domains")
-_ACTIONS: tuple[PermissionAction, ...] = ("allow", "ask", "deny")
+_FILE_KEYS = frozenset({"version", "mode", "restriction", "allow", "ask", "deny"})
+_EFFECTS: tuple[PermissionAction, ...] = ("allow", "ask", "deny")
 
 
 class PermissionStoreError(ValueError):
@@ -61,6 +75,7 @@ class RuleFile:
 
     mode: PermissionMode | None
     rules: tuple[ScopedRule, ...]
+    restriction: PermissionRestriction | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -104,55 +119,97 @@ class PermissionStore:
             trusted=trusted,
         )
 
-    def append_rule(self, rule: ScopedRule, *, replace: bool = False) -> RuleFile:
-        """写入一条规则。同一文件里同表同模式的效果被替换。
+    def ensure_defaults(self) -> RuleFile:
+        """全局规则文件不存在时写入默认规则；已存在时原样读取。"""
+        if not self.global_path.is_file():
+            rules = tuple(
+                parse_rule(text).to_scoped(effect, "global", str(self.global_path))
+                for effect, text in default_rules()
+            )
+            write_rule_file(self.global_path, mode=None, rules=rules)
+        return self.load_global()
 
-        ``replace=False`` 时，若已有同模式但不同效果的规则，抛出
+    def append_rule(self, rule: ScopedRule, *, replace: bool = False) -> RuleFile:
+        """写入一条规则。同一文本在文件里只保留一个动作。
+
+        ``replace=False`` 时，若同一文本已有不同动作，抛出
         :class:`PermissionStoreError`。批准提示写入项目规则时走这条路：把已有的
         deny 静默改成 allow 是放宽动作，必须由用户显式加 ``--force``。
         """
         path = self._path_for(rule.scope)
         current = load_rule_file(path, scope=rule.scope, source=str(path))
-        existing = next(
-            (
-                item
-                for item in current.rules
-                if (item.table, item.pattern) == (rule.table, rule.pattern)
-            ),
-            None,
-        )
+        text = rule.text or rule_text(rule.table, rule.pattern, tool=rule.tool, param=rule.param)
+        existing = next((item for item in current.rules if _rule_key(item) == text), None)
         if existing is not None and existing.effect != rule.effect and not replace:
             raise PermissionStoreError(
-                f'{path}: 已有 {rule.table} "{rule.pattern}" = {existing.effect}；'
-                "要改成 allow 请加 --force"
+                f"{path}: 已有 {text} = {existing.effect}；要改成 {rule.effect} 请加 --force"
             )
-        merged = [
-            item
-            for item in current.rules
-            if (item.table, item.pattern) != (rule.table, rule.pattern)
-        ]
-        merged.append(ScopedRule(rule.table, rule.pattern, rule.effect, rule.scope, str(path)))
-        write_rule_file(path, mode=current.mode, rules=tuple(merged))
-        return RuleFile(mode=current.mode, rules=tuple(merged))
+        merged = [item for item in current.rules if _rule_key(item) != text]
+        merged.append(
+            ScopedRule(
+                rule.table,
+                rule.pattern,
+                rule.effect,
+                rule.scope,
+                str(path),
+                tool=rule.tool,
+                param=rule.param,
+                text=text,
+            )
+        )
+        write_rule_file(
+            path,
+            mode=current.mode,
+            restriction=current.restriction,
+            rules=tuple(merged),
+        )
+        return RuleFile(
+            mode=current.mode,
+            rules=tuple(merged),
+            restriction=current.restriction,
+        )
+
+    def move_rule(self, rule: ScopedRule, effect: PermissionAction) -> RuleFile:
+        """把同一条规则换到另一类；不存在时按新规则写入。"""
+        return self.append_rule(
+            ScopedRule(
+                rule.table,
+                rule.pattern,
+                effect,
+                rule.scope,
+                rule.source,
+                tool=rule.tool,
+                param=rule.param,
+                text=rule.text,
+            ),
+            replace=True,
+        )
 
     def remove_rule(self, rule: ScopedRule) -> bool:
         """删除一条规则。规则不在该文件里时返回 ``False``。"""
         path = self._path_for(rule.scope)
         current = load_rule_file(path, scope=rule.scope, source=str(path))
-        kept = [
-            item
-            for item in current.rules
-            if (item.table, item.pattern) != (rule.table, rule.pattern)
-        ]
+        text = rule.text or rule_text(rule.table, rule.pattern, tool=rule.tool, param=rule.param)
+        kept = [item for item in current.rules if _rule_key(item) != text]
         if len(kept) == len(current.rules):
             return False
-        write_rule_file(path, mode=current.mode, rules=tuple(kept))
+        write_rule_file(
+            path,
+            mode=current.mode,
+            restriction=current.restriction,
+            rules=tuple(kept),
+        )
         return True
 
     def write_mode(self, mode: PermissionMode, *, scope: RuleScope) -> None:
         path = self._path_for(scope)
         current = load_rule_file(path, scope=scope, source=str(path))
-        write_rule_file(path, mode=mode, rules=current.rules)
+        write_rule_file(
+            path,
+            mode=mode,
+            restriction=current.restriction,
+            rules=current.rules,
+        )
 
     def reset(self, *, scope: RuleScope) -> int:
         """清空一份运行时规则文件，返回删除的规则数。"""
@@ -211,7 +268,7 @@ def load_rule_file(
 ) -> RuleFile:
     """读一份运行时规则文件。``trusted=False`` 时只保留 deny 规则与丢弃模式。"""
     if not path.is_file():
-        return RuleFile(mode=None, rules=())
+        return RuleFile(mode=None, rules=(), restriction=None)
     try:
         text = path.read_text(encoding="utf-8-sig")
     except OSError as exc:
@@ -219,9 +276,11 @@ def load_rule_file(
     except UnicodeDecodeError as exc:
         raise PermissionStoreError(f"{path}: 权限规则文件不是 UTF-8：{exc}") from exc
     try:
-        document = cast("Mapping[str, object]", tomllib.loads(text))
-    except tomllib.TOMLDecodeError as exc:
-        raise PermissionStoreError(f"{path}: 不是合法的 TOML：{exc}") from exc
+        document = cast("Mapping[str, object]", json.loads(text))
+    except ValueError as exc:
+        raise PermissionStoreError(f"{path}: 不是合法的 JSON：{exc}") from exc
+    if not isinstance(document, dict):
+        raise PermissionStoreError(f"{path}: 顶层必须是 JSON 对象")
 
     unknown = sorted(set(document) - _FILE_KEYS)
     if unknown:
@@ -235,67 +294,80 @@ def load_rule_file(
         )
 
     mode: PermissionMode | None = None
+    restriction: PermissionRestriction | None = None
     raw_mode = document.get("mode")
     if raw_mode is not None:
-        if not isinstance(raw_mode, str) or raw_mode not in PERMISSION_MODES:
+        if not isinstance(raw_mode, str):
             raise PermissionStoreError(
                 f"{path}: mode 只支持 {', '.join(PERMISSION_MODES)}，收到 {raw_mode!r}"
             )
-        mode = raw_mode
-
-    raw_rules = document.get("rules", [])
-    if not isinstance(raw_rules, list):
-        raise PermissionStoreError(f"{path}: rules 必须是数组表")
-    rules: list[ScopedRule] = []
-    seen: set[tuple[str, str]] = set()
-    for index, raw in enumerate(cast("list[object]", raw_rules)):
-        spot = f"{path}: rules[{index}]"
-        if not isinstance(raw, dict):
-            raise PermissionStoreError(f"{spot} 必须是一个表")
-        entry = cast("Mapping[str, object]", raw)
-        unknown = sorted(set(entry) - _RULE_KEYS)
-        if unknown:
+        if raw_mode in PERMISSION_MODES:
+            mode = raw_mode
+        elif raw_mode in LEGACY_PERMISSION_MODES:
+            mode, legacy_restriction = LEGACY_PERMISSION_MODES[raw_mode]
+            restriction = legacy_restriction
+        else:
             raise PermissionStoreError(
-                f"{spot}: 未知字段 {', '.join(unknown)}（可用: {', '.join(sorted(_RULE_KEYS))}）"
+                f"{path}: mode 只支持 {', '.join(PERMISSION_MODES)}，收到 {raw_mode!r}"
             )
-        effect = _as_action(entry.get("effect"), where=f"{spot}.effect")
-        table = _as_table(entry.get("table"), where=f"{spot}.table")
-        pattern = entry.get("pattern")
-        if not isinstance(pattern, str) or not pattern.strip():
-            raise PermissionStoreError(f"{spot}.pattern 必须是非空字符串")
-        if (table, pattern) in seen:
-            raise PermissionStoreError(f'{spot}: 同一文件里重复的规则 {table} "{pattern}"')
-        seen.add((table, pattern))
-        if not trusted and effect != "deny":
-            continue
-        rules.append(ScopedRule(table, pattern, effect, scope, source))
+    raw_restriction = document.get("restriction")
+    if raw_restriction is not None:
+        if not isinstance(raw_restriction, str) or raw_restriction not in PERMISSION_RESTRICTIONS:
+            raise PermissionStoreError(
+                f"{path}: restriction 只支持 {', '.join(PERMISSION_RESTRICTIONS)}，"
+                f"收到 {raw_restriction!r}"
+            )
+        restriction = raw_restriction
+
+    rules: list[ScopedRule] = []
+    seen: set[str] = set()
+    for effect in _EFFECTS:
+        raw_rules = document.get(effect, [])
+        if not isinstance(raw_rules, list):
+            raise PermissionStoreError(f"{path}: {effect} 必须是字符串数组")
+        for index, raw in enumerate(cast("list[object]", raw_rules)):
+            spot = f"{path}: {effect}[{index}]"
+            if not isinstance(raw, str):
+                raise PermissionStoreError(f"{spot} 必须是字符串")
+            try:
+                parsed = parse_rule(raw)
+                rule = parsed.to_scoped(effect, scope, source)
+            except PermissionRuleError as exc:
+                raise PermissionStoreError(f"{spot}: {exc}") from exc
+            if parsed.text in seen:
+                raise PermissionStoreError(f"{spot}: 同一文件里重复的规则 {parsed.text!r}")
+            seen.add(parsed.text)
+            if not trusted and effect != "deny":
+                continue
+            rules.append(rule)
 
     if not trusted:
         mode = None
-    return RuleFile(mode=mode, rules=tuple(rules))
+        restriction = None
+    return RuleFile(mode=mode, rules=tuple(rules), restriction=restriction)
 
 
 def write_rule_file(
     path: Path,
     *,
     mode: PermissionMode | None,
+    restriction: PermissionRestriction | None = None,
     rules: tuple[ScopedRule, ...],
 ) -> None:
     """整份重写运行时规则文件。先写临时文件再替换，失败时旧文件不变。"""
-    lines = [f"version = {PERMISSIONS_VERSION}", ""]
-    if mode is not None:
-        lines.insert(1, f"mode = {_quote(mode)}")
+    grouped: dict[PermissionAction, list[str]] = {effect: [] for effect in _EFFECTS}
     for rule in rules:
-        lines.extend(
-            (
-                "[[rules]]",
-                f"effect = {_quote(rule.effect)}",
-                f"table = {_quote(rule.table)}",
-                f"pattern = {_quote(rule.pattern)}",
-                "",
-            )
-        )
-    text = "\n".join(lines).rstrip() + "\n"
+        text = rule.text or rule_text(rule.table, rule.pattern, tool=rule.tool, param=rule.param)
+        if text not in grouped[rule.effect]:
+            grouped[rule.effect].append(text)
+    document: dict[str, JsonValue] = {"version": PERMISSIONS_VERSION}
+    if mode is not None:
+        document["mode"] = mode
+    if restriction is not None:
+        document["restriction"] = restriction
+    for effect in _EFFECTS:
+        document[effect] = cast("list[JsonValue]", grouped[effect])
+    text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
     temporary = path.with_suffix(path.suffix + ".tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -346,21 +418,8 @@ def save_trust(agent_dir: Path, records: dict[str, TrustRecord]) -> None:
         raise PermissionStoreError(f"{path}: 无法写入项目信任记录：{exc}") from exc
 
 
-def _as_action(value: object, *, where: str) -> PermissionAction:
-    if not isinstance(value, str) or value not in _ACTIONS:
-        raise PermissionStoreError(f"{where} 只支持 {', '.join(_ACTIONS)}，收到 {value!r}")
-    return value
-
-
-def _as_table(value: object, *, where: str) -> RuleTable:
-    if not isinstance(value, str) or value not in _TABLES:
-        raise PermissionStoreError(f"{where} 只支持 {', '.join(_TABLES)}，收到 {value!r}")
-    return value
-
-
-def _quote(value: str) -> str:
-    """TOML 基本字符串。JSON 的转义规则在这里与 TOML 兼容。"""
-    return json.dumps(value, ensure_ascii=False)
+def _rule_key(rule: ScopedRule) -> str:
+    return rule.text or rule_text(rule.table, rule.pattern, tool=rule.tool, param=rule.param)
 
 
 __all__ = [

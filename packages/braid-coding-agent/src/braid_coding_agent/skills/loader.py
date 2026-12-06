@@ -47,10 +47,19 @@ from braid_coding_agent.permissions.engine import (
     build_request,
     evaluate_rules,
 )
+from braid_coding_agent.permissions.model import (
+    LEGACY_PERMISSION_MODES,
+    PERMISSION_RESTRICTIONS,
+    PermissionRestriction,
+)
 from braid_coding_agent.prompt import Skill
 from braid_coding_agent.startup.cache import JsonCacheFile, file_fingerprint
 from braid_coding_agent.startup.monitor import StartupMonitor
-from braid_coding_agent.subagents.settings import as_permission_mode, clamp_permission_mode
+from braid_coding_agent.subagents.settings import (
+    as_permission_mode,
+    as_permission_restriction,
+    clamp_permission,
+)
 from braid_coding_agent.tools.args import string_arg
 from braid_coding_agent.tools.truncate import DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncate_head
 
@@ -95,6 +104,7 @@ class SkillDocument:
     allowed_tools: tuple[str, ...]
     permission: PermissionMode | None
     body: str
+    restriction: PermissionRestriction | None = None
     user_invocable: bool = True
     argument_hint: str | None = None
     #: 文件修改时间、大小与工具上下文的指纹；缓存与刷新比较都读它。
@@ -231,17 +241,22 @@ def parse_skill_document(
             )
 
     permission: PermissionMode | None = None
+    restriction: PermissionRestriction | None = None
     raw_permission = frontmatter.get("permission")
     if raw_permission is not None:
-        if not isinstance(raw_permission, str) or raw_permission not in PERMISSION_MODES:
+        if not isinstance(raw_permission, str) or (
+            raw_permission not in PERMISSION_MODES and raw_permission not in LEGACY_PERMISSION_MODES
+        ):
             return None, (
                 SkillDiagnostic(
                     "warning",
-                    f"permission 只支持 {', '.join(PERMISSION_MODES)}",
+                    f"permission 只支持 {', '.join(PERMISSION_MODES)}，"
+                    f"以及旧写法 {', '.join(LEGACY_PERMISSION_MODES)}",
                     path,
                 ),
             )
         permission = as_permission_mode(raw_permission, where=path)
+        restriction = as_permission_restriction(raw_permission, where=path)
 
     doc = SkillDocument(
         name=name,
@@ -252,6 +267,7 @@ def parse_skill_document(
         disable_model_invocation=raw_disabled,
         allowed_tools=allowed_tools,
         permission=permission,
+        restriction=restriction,
         body=body,
         user_invocable=raw_user_invocable,
         argument_hint=argument_hint,
@@ -277,6 +293,7 @@ def _digest(entries: Sequence[SkillDocument]) -> str:
             doc.argument_hint,
             list(doc.allowed_tools),
             doc.permission,
+            doc.restriction,
         ]
         for doc in sorted(entries, key=lambda item: item.file_path)
     ]
@@ -483,6 +500,7 @@ def _document_to_payload(document: SkillDocument) -> dict[str, JsonValue]:
         "disable_model_invocation": document.disable_model_invocation,
         "allowed_tools": list(document.allowed_tools),
         "permission": document.permission,
+        "restriction": document.restriction,
         "user_invocable": document.user_invocable,
         "argument_hint": document.argument_hint,
     }
@@ -507,10 +525,14 @@ def _document_from_payload(raw: JsonValue, fingerprint: str) -> SkillDocument | 
     ):
         return None
     permission = raw.get("permission")
+    restriction = raw.get("restriction")
     argument_hint = raw.get("argument_hint")
     if permission is not None and (
-        not isinstance(permission, str) or permission not in PERMISSION_MODES
+        not isinstance(permission, str)
+        or (permission not in PERMISSION_MODES and permission not in LEGACY_PERMISSION_MODES)
     ):
+        return None
+    if restriction is not None and restriction not in PERMISSION_RESTRICTIONS:
         return None
     return SkillDocument(
         name=name,
@@ -522,6 +544,13 @@ def _document_from_payload(raw: JsonValue, fingerprint: str) -> SkillDocument | 
         allowed_tools=tuple(str(item) for item in allowed_tools),
         permission=(
             as_permission_mode(permission, where=file_path) if permission is not None else None
+        ),
+        restriction=(
+            restriction
+            if restriction is not None
+            else as_permission_restriction(permission, where=file_path)
+            if permission is not None
+            else None
         ),
         body="",
         user_invocable=raw.get("user_invocable") is not False,
@@ -548,15 +577,27 @@ def check_skill_access(
         )
 
     settings: PermissionSettings = engine.settings
-    if (
-        doc.permission is not None
-        and clamp_permission_mode(settings.mode, doc.permission) != doc.permission
-    ):
-        return SkillAccess(
-            allowed=False,
-            reason=f"技能要求 {doc.permission} 模式，当前为 {settings.mode}",
-            denied_tools=doc.allowed_tools,
+    if doc.permission is not None:
+        mode, restriction = clamp_permission(
+            settings.mode,
+            settings.restriction,
+            doc.permission,
+            doc.restriction,
         )
+        if mode != doc.permission or (
+            doc.restriction is not None and restriction != doc.restriction
+        ):
+            requested = doc.permission
+            if doc.restriction is not None:
+                requested += f"（{doc.restriction}）"
+            current = settings.mode
+            if settings.restriction != "normal":
+                current += f"（{settings.restriction}）"
+            return SkillAccess(
+                allowed=False,
+                reason=f"技能要求 {requested} 模式，当前为 {current}",
+                denied_tools=doc.allowed_tools,
+            )
 
     denied: list[str] = []
     for tool in doc.allowed_tools:

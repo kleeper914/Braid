@@ -53,6 +53,7 @@ def bubblewrap_argv(
     writable: bool = True,
     writable_paths: Sequence[str] = (),
     readable_paths: Sequence[str] = (),
+    deny_read_paths: Sequence[str] = (),
     unshare_net: bool = False,
 ) -> list[str]:
     """构造 ``bwrap`` 的完整 argv，以 ``--`` 结尾（后面接真正要跑的命令）。"""
@@ -75,6 +76,12 @@ def bubblewrap_argv(
     for path in _existing(writable_paths if writable else ()):
         if os.path.abspath(path) != workspace:
             argv.extend([bind_flag, path, path])
+
+    for path in _existing(deny_read_paths):
+        if os.path.isdir(path):
+            argv.extend(["--tmpfs", path])
+        else:
+            argv.extend(["--ro-bind", "/dev/null", path])
 
     argv.extend(["--chdir", chdir, "--"])
     return argv

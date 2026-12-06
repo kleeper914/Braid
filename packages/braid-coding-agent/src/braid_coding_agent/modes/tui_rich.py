@@ -617,6 +617,10 @@ def _block_renderable(block: RenderBlock, theme: Theme, width: int) -> Renderabl
             return body
         case "prompt":
             body = Text()
+            if block.note:
+                body.append(block.note, style=muted)
+                if block.lines:
+                    body.append("\n")
             for index, line in enumerate(block.lines):
                 if index:
                     body.append("\n")

@@ -61,7 +61,7 @@ async def test_submit_stores_the_plan_and_waits(workdir: Path) -> None:
     assert plan_mode.state.revision == 1
     assert plan_mode.state.plan.startswith("# 计划")
     # 工具本身不改模式：批准是用户的动作。
-    assert engine.settings.mode == "plan"
+    assert engine.settings.restriction == "plan"
     assert plan_mode.state.active is True
 
 

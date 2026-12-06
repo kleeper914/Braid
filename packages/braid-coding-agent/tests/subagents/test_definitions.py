@@ -49,7 +49,8 @@ def test_builtin_agents_are_read_only_explore_and_writable_general() -> None:
     background = definition_by_name(BUILTIN_SPECS, "background")
     assert explore is not None and general is not None and background is not None
     assert explore.tools == ("read", "grep", "find", "ls")
-    assert explore.permission_mode == "read-only"
+    assert explore.permission_mode == "default"
+    assert explore.restriction == "read-only"
     assert general.permission_mode == "full"
     assert "write" in general.tools and "bash" in general.tools
     assert background.tools is None
@@ -63,7 +64,9 @@ def test_frontmatter_and_body_are_split() -> None:
     assert spec.description == "审阅改动"
     assert spec.system_prompt == "你是一名审阅者。只读文件，给出结论。"
     assert spec.tools == ("read", "grep")
-    assert spec.permission_mode == "read-only"
+    assert spec.permission_mode == "default"
+    assert spec.restriction == "read-only"
+    assert spec.permission_label == "read-only"
     assert spec.model is None
     assert spec.max_turns > 0
     assert spec.source == "reviewer.md"
@@ -404,7 +407,9 @@ def test_toml_legacy_definition_still_loads() -> None:
     spec = parse_definition(text, where="legacy.md", known_tools=KNOWN)
     assert spec.name == "legacy"
     assert spec.tools == ("read",)
-    assert spec.permission_mode == "read-only"
+    assert spec.permission_mode == "default"
+    assert spec.restriction == "read-only"
+    assert spec.permission_label == "read-only"
     assert spec.max_turns == 5
 
 

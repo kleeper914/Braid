@@ -76,6 +76,7 @@ from braid_coding_agent.permissions.engine import (
     ApprovalAnswer,
     PermissionPrompt,
 )
+from braid_coding_agent.permissions.presentation import request_wire, risk_wire
 from braid_coding_agent.questions import QuestionAnswer, QuestionRequest
 from braid_coding_agent.session.agent_session import AgentSession, SessionEvent
 from braid_coding_agent.session.status import plan_mode_wire, plan_wire, status_wire_parts
@@ -793,12 +794,13 @@ class RpcServer:
             {
                 "type": "permission_request",
                 "requestId": request_id,
-                "tool": request.tool_name,
-                "toolCallId": request.tool_call_id,
-                "args": dict(request.args),
+                **request_wire(request),
                 "reason": prompt.reason,
                 "rule": prompt.rule,
                 "mode": prompt.mode,
+                "work": prompt.work,
+                "risk": risk_wire(prompt),
+                "sandbox": (None if prompt.sandbox is None else prompt.sandbox.to_json()),
                 "options": list(prompt.options),
                 "proposal": (
                     None

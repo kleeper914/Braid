@@ -9,7 +9,7 @@
 ```text
 /permission
 /permission show [tools|bash|paths|domains|all]
-/permission mode [read-only|plan|accept-edits|full] [--project|--global]
+/permission mode [default|auto|full] [--project|--global]
 /permission allow|ask|deny <表> <模式> [--project|--global] [--force]
 /permission remove <表> <模式> [--project|--global]
 /permission reset [session|project|global] [--yes]
@@ -38,8 +38,14 @@ from braid_coding_agent.permissions.model import (
     RuleTable,
     ScopedRule,
 )
-from braid_coding_agent.permissions.policy import mode_label
+from braid_coding_agent.permissions.policy import (
+    mode_display,
+    mode_label,
+    restriction_label,
+)
+from braid_coding_agent.permissions.rules import rule_text
 from braid_coding_agent.permissions.store import PermissionStore, PermissionStoreError
+from braid_coding_agent.sandbox.backend import SandboxUnavailableError
 
 type CommandVerb = Literal[
     "status", "show", "mode", "allow", "ask", "deny", "remove", "reset", "trust"
@@ -152,7 +158,7 @@ def parse_permission_command(args: str) -> PermissionCommand:
         case "mode":
             if len(positional) > 1:
                 raise PermissionCommandError(
-                    "用法：/permission mode [read-only|plan|accept-edits|full] [--project|--global]"
+                    "用法：/permission mode [default|auto|full] [--project|--global]"
                 )
             mode: PermissionMode | None = None
             if positional:
@@ -242,29 +248,93 @@ def _status(engine: PermissionEngine) -> PermissionCommandResult:
     lines: list[tuple[str, str]] = [
         (
             "notice",
-            f"权限模式 {settings.mode} · 默认动作 {settings.default} · 规则 {engine.rule_count} 条"
-            f"（内置 {counts['builtin']} / 全局 {counts['global']} / "
-            f"项目 {counts['project']} / 会话 {counts['session']}）",
+            f"权限模式 {mode_display(settings.mode, settings.restriction)} · "
+            f"限制 {restriction_label(settings.restriction)} · "
+            f"默认动作 {settings.default}",
         ),
-        ("notice", f"项目配置：{trusted}"),
-        (
-            "notice",
-            f"本会话已批准 {len(engine.approved_fingerprints)} 类操作 · "
-            f"批准等待上限 {settings.approval_timeout_seconds:g} 秒",
-        ),
+        ("plain", "可用模式："),
     ]
-    recent = engine.recent[-8:]
+    for mode in PERMISSION_MODES:
+        marker = "→" if mode == settings.mode else " "
+        lines.append(("plain", f"  {marker} {mode:<8} {mode_label(mode)}"))
+    lines.append(
+        (
+            "plain",
+            f"规则：{engine.rule_count} 条（内置 {counts['builtin']} / "
+            f"全局 {counts['global']} / 项目 {counts['project']} / "
+            f"会话 {counts['session']}）",
+        )
+    )
+    store = engine.store
+    if store is None:
+        lines.append(("dim", "规则文件：本次运行没有规则存储"))
+    else:
+        lines.append(
+            (
+                "plain",
+                f"规则文件：全局 {store.global_path} · 项目 {store.project_path} · "
+                f"信任记录 {store.trust_path}",
+            )
+        )
+    lines.append(("plain", f"项目配置：{trusted}"))
+    approved = sorted(engine.approved_fingerprints)
+    lines.append(
+        (
+            "plain",
+            f"本会话已批准 {len(approved)} 类操作 · "
+            f"批准等待上限 {settings.approval_timeout_seconds:g} 秒",
+        )
+    )
+    for fingerprint in approved:
+        lines.append(("plain", f"  · {fingerprint}"))
+    reviewer = settings.reviewer
+    reviewer_state = "启用" if reviewer.enabled else "停用"
+    reviewer_model = reviewer.model or "沿用主会话模型"
+    lines.append(
+        (
+            "plain",
+            f"Reviewer（auto 模式）：{reviewer_state} · 模型 {reviewer_model} · "
+            f"思考强度 {reviewer.thinking_level} · 超时 {reviewer.timeout_seconds:g} 秒 · "
+            f"上下文 {reviewer.context_messages} 条 / {reviewer.max_context_chars} 字符 · "
+            f"证据 {reviewer.max_evidence_files} 个文件 / {reviewer.max_evidence_bytes} 字节",
+        )
+    )
+    sandbox = engine.sandbox_summary()
+    if sandbox is None or sandbox.mode == "off":
+        lines.append(("dim", "沙箱边界：未装配，命令按当前用户权限运行"))
+    else:
+        boundary = (
+            f"沙箱边界：{sandbox.mode} · {sandbox.backend} · "
+            f"文件系统 {sandbox.filesystem} · 网络 {sandbox.network}"
+        )
+        if sandbox.proxy is not None:
+            boundary += f" · 代理 {sandbox.proxy}"
+        lines.append(("plain", boundary))
+        if sandbox.note is not None:
+            lines.append(("plain", f"沙箱注意：{sandbox.note}"))
+    lines.append(("notice", "规则明细："))
+    lines.extend(_rule_lines(engine, engine.rules))
+    recent = engine.recent
     if not recent:
         lines.append(("dim", "最近没有权限判定"))
     else:
-        lines.append(("plain", "最近判定："))
+        lines.append(("notice", f"最近判定（{len(recent)} 条）："))
         for decision in recent:
-            lines.append(
-                (
-                    "plain",
-                    f"  {decision.tool_name}  {decision.action}  {decision.rule}",
-                )
-            )
+            detail = f"  {decision.action} {decision.tool_name} · {decision.rule}"
+            if decision.risk is not None:
+                detail += f" · 风险 {decision.risk.level}"
+            if decision.scope is not None:
+                detail += f" · 授权 {decision.scope}"
+            lines.append(("plain", detail))
+            if decision.reason:
+                lines.append(("dim", f"    理由：{decision.reason}"))
+    lines.append(
+        (
+            "dim",
+            "管理：/permission-mode 切换模式 · /permission show [表] 只看规则 · "
+            "/permission-rules 打开规则面板",
+        )
+    )
     return PermissionCommandResult(tuple(lines))
 
 
@@ -274,6 +344,11 @@ def _show(engine: PermissionEngine, target: str) -> PermissionCommandResult:
         rules = tuple(rule for rule in rules if rule.table == target)
     if not rules:
         return PermissionCommandResult((("dim", "没有匹配的规则"),))
+    return PermissionCommandResult(tuple(_rule_lines(engine, rules)))
+
+
+def _rule_lines(engine: PermissionEngine, rules: tuple[ScopedRule, ...]) -> list[tuple[str, str]]:
+    """按来源分组展示规则。空分组不占行。"""
     lines: list[tuple[str, str]] = []
     for scope in RULE_SCOPES:
         subset = [rule for rule in rules if rule.scope == scope]
@@ -285,13 +360,14 @@ def _show(engine: PermissionEngine, target: str) -> PermissionCommandResult:
         lines.append(("notice", header))
         for rule in subset:
             source = f"  ← {rule.source}" if rule.source and scope != "builtin" else ""
+            display = rule.text or f'{rule.table} "{rule.pattern}"'
             lines.append(
                 (
                     "plain",
-                    f'  {rule.table}  "{rule.pattern}"  {rule.effect}{source}',
+                    f"  {display}  {rule.effect}{source}",
                 )
             )
-    return PermissionCommandResult(tuple(lines))
+    return lines
 
 
 def _mode(
@@ -302,13 +378,22 @@ def _mode(
         for mode in PERMISSION_MODES:
             marker = "→" if mode == engine.settings.mode else " "
             lines.append(("plain", f" {marker} {mode:<12} {mode_label(mode)}"))
-        lines.append(("notice", f"当前：{engine.settings.mode}"))
+        lines.append(
+            (
+                "notice",
+                f"当前：{mode_display(engine.settings.mode, engine.settings.restriction)}"
+                f"（{restriction_label(engine.settings.restriction)}）",
+            )
+        )
         return PermissionCommandResult(tuple(lines))
 
     mode = command.mode
     scope = command.scope
     if scope is None:
-        previous = engine.set_mode(mode)
+        try:
+            previous = engine.set_mode(mode)
+        except SandboxUnavailableError as exc:
+            return PermissionCommandResult((("error", f"无法切换模式：{exc.message()}"),))
         return PermissionCommandResult(
             (
                 (
@@ -327,10 +412,14 @@ def _mode(
             (("error", "项目配置尚未信任；先运行 /permission trust 或加 --force"),)
         )
     try:
+        previous = engine.set_mode(mode)
+    except SandboxUnavailableError as exc:
+        return PermissionCommandResult((("error", f"无法切换模式：{exc.message()}"),))
+    try:
         store.write_mode(mode, scope=scope)
     except PermissionStoreError as exc:
+        engine.set_mode(previous)
         return PermissionCommandResult((("error", f"写入模式失败：{exc}"),))
-    previous = engine.set_mode(mode)
     return PermissionCommandResult(
         (
             (
@@ -359,20 +448,20 @@ def _add_rule(
         str(store.project_path)
         if scope == "project" and store is not None
         else (str(store.global_path) if scope == "global" and store is not None else "session"),
+        text=rule_text(table, pattern),
     )
 
     if scope == "session":
         deny = _exact_deny(engine, table, pattern)
         if effect == "allow" and deny is not None:
-            return PermissionCommandResult(
-                (
-                    (
-                        "error",
-                        f"同一模式已有 deny（来源 {_SCOPE_LABELS[deny.scope]}）；"
-                        "这条 allow 不会生效。先 remove 那条 deny，或写更具体的模式。",
-                    ),
+            if deny.scope == "builtin":
+                note = f"同一模式已被内置 deny 规则拒绝（{deny.text}）；这条 allow 不会生效。"
+            else:
+                note = (
+                    f"同一模式已有 deny（来源 {_SCOPE_LABELS[deny.scope]}）；"
+                    "这条 allow 不会生效。先移除那条 deny。"
                 )
-            )
+            return PermissionCommandResult((("error", note),))
         engine.add_rule(rule)
         return PermissionCommandResult(
             (("notice", f'已添加会话规则：{table} "{pattern}" = {effect}'),),
@@ -426,7 +515,7 @@ def _remove_rule(
             (
                 (
                     "error",
-                    f'不能删除内置规则 {table} "{pattern}"；可以添加一条更具体的 allow 覆盖它。',
+                    f'内置规则 {table} "{pattern}" 由代码固定，不能在运行时删除。',
                 ),
             )
         )
@@ -446,7 +535,7 @@ def _remove_rule(
                 (
                     "error",
                     f"这条规则来自 {rule.source}，请直接编辑该配置文件；"
-                    "运行时命令只删除 permissions.toml / permissions.local.toml 里的规则。",
+                    "运行时命令只删除 permissions.json 里的规则。",
                 ),
             )
         )

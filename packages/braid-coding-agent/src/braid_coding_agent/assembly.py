@@ -39,9 +39,9 @@ from typing import TYPE_CHECKING
 
 from braid_agent import Agent
 from braid_agent.types import DEFAULT_MAX_TURNS
-from braid_ai import Models, RetryPolicy, SimpleStreamOptions
+from braid_ai import Models, RetryPolicy, SimpleStreamOptions, resolve_effort
 from braid_ai.cancel import CancelToken
-from braid_ai.types import Model, ModelThinkingLevel
+from braid_ai.types import EffortSelection, Model, ModelThinkingLevel
 from braid_ai.utils.clock import Clock
 from braid_coding_agent.checkpoint import CheckpointStore
 from braid_coding_agent.extensions import ExtensionRunner
@@ -60,10 +60,16 @@ from braid_coding_agent.permissions.engine import (
     PermissionPrompt,
     PermissionSettings,
 )
+from braid_coding_agent.permissions.model import (
+    PermissionRestriction,
+    PermissionSandboxSummary,
+)
+from braid_coding_agent.permissions.reviewer import ReviewerAgent
 from braid_coding_agent.permissions.store import PermissionStore
 from braid_coding_agent.prompt import ProjectContext
 from braid_coding_agent.prompt.context_files import ContextFile
 from braid_coding_agent.questions import QuestionAnswer, QuestionHandler, QuestionRequest
+from braid_coding_agent.sandbox.operations import SandboxOperations
 from braid_coding_agent.session import AgentSession, PlanStore, PromptBuilder, SessionManager
 from braid_coding_agent.session.plan_mode import PlanMode
 from braid_coding_agent.skills.loader import SkillsLoader, create_skill_tool
@@ -71,7 +77,7 @@ from braid_coding_agent.subagents.definitions import DefinitionDiagnostic
 from braid_coding_agent.subagents.runtime import SpawnRequest, SubagentRuntime
 from braid_coding_agent.subagents.settings import (
     SubagentSpec,
-    clamp_permission_mode,
+    clamp_permission,
     resolve_tools,
 )
 from braid_coding_agent.tools import (
@@ -92,9 +98,12 @@ if TYPE_CHECKING:
     # 会撞上"模块只执行了一半"。注解延迟求值，这里只借类型与沙箱实现。
     from braid_coding_agent.config import AgentConfig
     from braid_coding_agent.credentials import Credentials
-    from braid_coding_agent.sandbox.operations import SandboxOperations
 
 __all__ = ["AssemblyOptions", "Channels", "SessionAssembler"]
+
+#: 通过 ``SandboxOperations`` 启动子进程的工具。子代理没有这类工具时，权限规则已经
+#: 覆盖全部副作用，不需要再为它复制一份内核执行边界。
+_SANDBOX_TOOLS = frozenset({"bash", "verify", "format"})
 
 
 class Channels:
@@ -142,7 +151,8 @@ class AssemblyOptions:
     config: AgentConfig
     models: Models
     model: Model
-    thinking: ModelThinkingLevel
+    #: 启动时的思考强度选择；``auto`` 由每个会话按自己的模型解析。
+    effort: EffortSelection
     clock: Clock
     retry_policy: RetryPolicy
     permission: PermissionSettings
@@ -169,6 +179,19 @@ class AssemblyOptions:
     secret_values: tuple[str, ...] = ()
     #: 定义扫描阶段被忽略或被跳过的内容，用来在启动提示与 ``/agents`` 里展示。
     definition_diagnostics: tuple[DefinitionDiagnostic, ...] = ()
+    #: 子代理按自己的权限建立出来的执行边界。进程退出时与主沙箱一起关闭。
+    sandbox_sessions: list[SandboxOperations] = field(default_factory=list[SandboxOperations])
+
+
+def _resolve_effort(
+    config: AgentConfig, model: Model, selection: EffortSelection
+) -> ModelThinkingLevel:
+    """``auto`` 先取配置里更低的优先级，最后才落到模型自己的默认档位。"""
+    if selection == "auto":
+        configured = config.configured_effort(f"{model.provider}/{model.id}")
+        if configured is not None:
+            return resolve_effort(model, configured)
+    return resolve_effort(model, selection)
 
 
 class SessionAssembler:
@@ -202,34 +225,64 @@ class SessionAssembler:
         *,
         compaction: bool = False,
         spec: SubagentSpec | None = None,
+        effort: EffortSelection | None = None,
         child_cwd: str | None = None,
         depth: int = 0,
         channels: Channels | None = None,
         parent_mode: PermissionMode | None = None,
+        parent_restriction: PermissionRestriction | None = None,
     ) -> AgentSession:
         """按装配参数为新会话造一个 Agent。
 
         :param compaction: 是否允许自动压缩。长驻入口（REPL、RPC、HTTP）传真，
             一次性单发不启用。
         :param spec: 子代理定义。给出时按定义装一个独立上下文的会话。
+        :param effort: 这次会话的思考强度选择；``None`` 表示使用进程启动值。
         :param child_cwd: 子会话的工作目录；``None`` 表示与主会话相同。
         :param depth: 子代理嵌套深度，到达上限的会话不再拿到 ``task`` 工具。
         :param channels: 批准与提问通道。服务端为每个会话绑一个，默认用进程级那个。
         :param parent_mode: 派生这个会话的父会话**当前**的权限模式。子代理按它与
             定义里的模式取更严的一个——父会话在运行时进了规划模式或改成只读时，
             子代理不能还按启动配置的宽松模式跑。
+        :param parent_restriction: 父会话当前的只读限制，与 ``parent_mode`` 一起钳制。
         """
         options = self.options
+        selected_effort = options.effort if effort is None else effort
         session_cwd = child_cwd if child_cwd is not None else options.cwd
         owner = self.subagents.new_owner(depth=depth)
         allowed = options.tools if spec is None else resolve_tools(spec, options.tools)
         bound = channels if channels is not None else options.channels
 
+        # 子代理的权限模式不能比派生它的会话更宽，否则只读主会话能借子代理写文件。
+        # 比较的基准是父会话**当前**的模式（``parent_mode``），不是启动配置里的那份：
+        # ``/plan`` 与 ``/permission mode`` 都能在运行中改模式，只看配置会让子代理绕过它。
+        base_mode = parent_mode if parent_mode is not None else options.permission.mode
+        base_restriction = (
+            parent_restriction if parent_restriction is not None else options.permission.restriction
+        )
+        if spec is not None:
+            child_mode, child_restriction = clamp_permission(
+                base_mode,
+                base_restriction,
+                spec.permission_mode,
+                spec.restriction,
+            )
+        else:
+            child_mode = options.permission.mode
+            child_restriction = options.permission.restriction
+        session_sandbox = options.sandbox
+        needs_sandbox = child_restriction != "read-only" and any(
+            tool in _SANDBOX_TOOLS for tool in allowed
+        )
+        if spec is not None and options.sandbox is not None and needs_sandbox:
+            session_sandbox = options.sandbox.derive(child_mode, child_restriction)
+            options.sandbox_sessions.append(session_sandbox)
+
         store = ToolOutputStore.for_session(target, keep=options.keep_tool_output)
         tools = [
             tool
             for tool in create_encoding_tools(
-                session_cwd, output_store=store, sandbox=options.sandbox
+                session_cwd, output_store=store, sandbox=session_sandbox
             )
             if tool.name in allowed
         ]
@@ -247,22 +300,17 @@ class SessionAssembler:
         if spec is None and "question" in allowed:
             tools.append(create_question_tool(bound.request_question))
 
-        # 子代理的权限模式不能比派生它的会话更宽，否则只读主会话能借子代理写文件。
-        # 比较的基准是父会话**当前**的模式（``parent_mode``），不是启动配置里的那份：
-        # ``/plan`` 与 ``/permission mode`` 都能在运行中改模式，只看配置会让子代理绕过它。
-        base_mode = parent_mode if parent_mode is not None else options.permission.mode
-        child_mode = (
-            clamp_permission_mode(base_mode, spec.permission_mode)
-            if spec is not None
-            else options.permission.mode
-        )
         permission_store = (
             PermissionStore(agent_dir=Path(options.agent_dir), cwd=session_cwd)
             if spec is None
             else None
         )
         permission_engine = PermissionEngine(
-            settings=replace(options.permission, mode=child_mode),
+            settings=replace(
+                options.permission,
+                mode=child_mode,
+                restriction=child_restriction,
+            ),
             cwd=session_cwd,
             # 子代理没有交互批准通道：ask 一律按拒绝处理（失败关闭）。
             approval=bound.request_approval if spec is None else None,
@@ -270,6 +318,22 @@ class SessionAssembler:
             store=permission_store,
             session_id=target.get_session_id(),
         )
+        if session_sandbox is not None:
+            sandbox = session_sandbox
+            permission_engine.bind_sandbox_summary(lambda: _sandbox_summary(sandbox))
+            if spec is None:
+                permission_engine.bind_mode_listener(
+                    lambda mode, restriction: sandbox.apply_permission(mode, restriction)
+                )
+        reviewer: ReviewerAgent | None = None
+        if spec is None and options.permission.reviewer.enabled:
+            reviewer = ReviewerAgent(
+                settings=options.permission.reviewer,
+                models=options.models,
+                model=self._model_for_spec(None),
+                cwd=session_cwd,
+            )
+            permission_engine.set_review_handler(reviewer.review)
         # 规划模式只属于主会话：子代理是被派出去做一件具体事的一次性会话，没有"等用户
         # 批准计划"的对象；它的只读保证由父会话的模式钳制给出，不需要再进规划模式。
         plan_mode = PlanMode(session=target, engine=permission_engine) if spec is None else None
@@ -281,7 +345,7 @@ class SessionAssembler:
         # 工程能力三件套：语言服务器、验证与格式化。三者都只在配置齐备时出现——
         # 一个没有服务器可用的 ``lsp`` 工具只会让模型反复尝试同一件做不成的事。
         shell: ShellOperations = (
-            options.sandbox if options.sandbox is not None else LocalShellOperations()
+            session_sandbox if session_sandbox is not None else LocalShellOperations()
         )
         if "lsp" in allowed and options.config.lsp.has_servers:
             tools.append(create_lsp_tool(options.lsp, cwd=session_cwd))
@@ -339,7 +403,7 @@ class SessionAssembler:
         agent = Agent(
             stream_fn=options.models.stream,
             model=child_model,
-            thinking_level=options.thinking,
+            thinking_level=_resolve_effort(options.config, child_model, selected_effort),
             clock=options.clock,
             convert_to_llm=convert_to_llm,
             # None 表示不设上限：Provider 用模型目录的 max_tokens 填请求体。
@@ -378,6 +442,7 @@ class SessionAssembler:
             # 扩展与 MCP 工具不继承：子代理的工具白名单是唯一的边界。
             extensions=options.extensions if spec is None else None,
             tool_outputs=store,
+            effort=selected_effort,
             retry_policy=options.retry_policy,
             config=options.config,
             credentials=options.credentials,
@@ -385,13 +450,16 @@ class SessionAssembler:
             skills_loader=options.skills if spec is None else None,
             permission_engine=permission_engine,
             plan_mode=plan_mode,
-            sandbox=options.sandbox,
+            sandbox=session_sandbox,
             checkpoints=checkpoints,
             plan=plan_store,
             verify=None if verify_runner is None else verify_runner.budget,
             observability=observability,
         )
         owner.session = session
+        if reviewer is not None:
+            reviewer.bind_messages(lambda: session.agent.state.messages)
+            reviewer.bind_model(lambda: session.model)
         self.subagents.bind(owner)
         return session
 
@@ -431,9 +499,11 @@ class SessionAssembler:
         return self.build(
             manager,
             spec=request.spec,
+            effort=request.effort,
             child_cwd=request.cwd,
             depth=request.depth,
             parent_mode=request.permission_mode,
+            parent_restriction=request.permission_restriction,
         )
 
     @staticmethod
@@ -458,3 +528,16 @@ class SessionAssembler:
         if found is None:
             raise ValueError(f"子代理 {spec.name} 指定的模型 {spec.model} 不在模型目录里")
         return found
+
+
+def _sandbox_summary(sandbox: SandboxOperations) -> PermissionSandboxSummary:
+    """把运行中的沙箱信息转成审批层使用的类型。"""
+    info = sandbox.info
+    return PermissionSandboxSummary(
+        mode=info.mode,
+        backend=info.backend,
+        filesystem=info.filesystem,
+        network=str(info.network),
+        proxy=info.proxy,
+        note=info.note,
+    )

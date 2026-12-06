@@ -8,6 +8,7 @@ from braid_ai import EnvAuthResolver, FakeClock, FauxProvider, Model, Models
 from braid_coding_agent.mcp import McpRuntime
 from braid_coding_agent.messages import convert_to_llm
 from braid_coding_agent.modes.tui import Tui, TuiOptions
+from braid_coding_agent.permissions.engine import PermissionEngine
 from braid_coding_agent.render.theme import LIGHT_THEME
 from braid_coding_agent.session import AgentSession, PlanStore, PromptBuilder, SessionManager
 from braid_coding_agent.skills.loader import SkillsLoader
@@ -30,6 +31,7 @@ def build_tui(
     mcp: McpRuntime | None = None,
     monitor: StartupMonitor | None = None,
     scheduler: BackgroundScheduler | None = None,
+    permission_engine: PermissionEngine | None = None,
 ) -> Tui:
     clock = FakeClock(now=T0, monotonic=0)
     faux = FauxProvider(
@@ -55,6 +57,7 @@ def build_tui(
         clock=clock,
         skills_loader=skills,
         plan=PlanStore(session=manager),
+        permission_engine=permission_engine,
     )
     tui = Tui(
         session=session,

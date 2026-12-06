@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from braid_ai.cancel import CancelToken
 from braid_ai.types import JsonValue
@@ -106,15 +106,20 @@ class SandboxOperations:
         proxy: EgressProxy | None = None,
         shell: str = "bash",
         local: ShellOperations | None = None,
+        model_hosts: Sequence[str] = (),
+        platform: str | None = None,
     ) -> None:
         self._settings = settings
         self._workspace = os.path.abspath(workspace)
         self._backend = backend
         self._proxy = proxy
         self._shell = shell
-        self._local: ShellOperations = (
+        self._base_local: ShellOperations = (
             local if local is not None else LocalShellOperations(shell=shell)
         )
+        self._local = self._base_local
+        self._model_hosts = tuple(model_hosts)
+        self._platform = platform
         self._started = False
 
     # ---------------------------------------------------------------- 生命周期
@@ -123,10 +128,13 @@ class SandboxOperations:
         """起代理、探测后端并拼好 argv 前缀。可重复调用。"""
         if self._started:
             return
-        if self._proxy is not None:
+        if self._settings.mode != "off" and self._proxy is not None:
             await self._proxy.start()
-        if self._backend is not None:
-            self._local = LocalShellOperations(shell=self._shell, prefix=self.command_prefix())
+        if self._backend is not None and self._settings.enabled:
+            self._local = LocalShellOperations(
+                shell=self._shell,
+                prefix=self.command_prefix(),
+            )
         self._started = True
 
     async def close(self) -> None:
@@ -147,24 +155,119 @@ class SandboxOperations:
     @property
     def policy(self) -> NetworkPolicy | None:
         """出口代理正在用的判定表。``None`` 表示本次运行没有出口过滤。"""
+        if self._settings.mode == "off":
+            return None
         return self._proxy.policy if self._proxy is not None else None
 
     @property
     def info(self) -> SandboxInfo:
+        active_proxy = None if self._settings.mode == "off" else self._proxy
         return SandboxInfo(
             mode=self._settings.mode,
-            backend=self._backend.name if self._backend is not None else "none",
+            backend=(
+                self._backend.name
+                if self._backend is not None and self._settings.enabled
+                else "none"
+            ),
             filesystem=self._settings.filesystem_scope,
-            network=self._settings.network,
-            proxy=self._proxy.url if self._proxy is not None and self._proxy.port else None,
+            network="allow" if self._settings.mode == "off" else self._settings.network,
+            proxy=(active_proxy.url if active_proxy is not None and active_proxy.port else None),
             note=self._note(),
         )
 
     def take_denials(self) -> tuple[NetworkDenial, ...]:
         """取走上次执行以来被代理拒绝的出站连接。"""
-        if self._proxy is None:
+        if self._settings.mode == "off" or self._proxy is None:
             return ()
         return self._proxy.take_denials()
+
+    def apply_permission(self, mode: str, restriction: str) -> None:
+        """按审批模式与只读限制调整执行边界。
+
+        ``full`` 关闭内核沙箱；``read-only`` 限制把沙箱切到只读；``plan`` 与其余
+        情况使用可写工作区。从 ``full`` 启动的会话没有预建后端，这里按需探测。
+        需要内核边界而后端不可用时直接抛错，调用方会保持原模式；没有后端却报告
+        ``read-only`` 会让状态栏与实际执行能力互相矛盾。
+        """
+        target: str
+        if restriction == "read-only":
+            target = "read-only"
+        elif restriction == "plan":
+            target = "workspace-write"
+        elif mode == "full":
+            target = "off"
+        elif self._settings.mode == "read-only":
+            target = "read-only"
+        else:
+            target = "workspace-write"
+
+        if target == "off":
+            self._settings = replace(self._settings, mode=target)
+            self._local = self._base_local
+            return
+
+        if self._backend is None:
+            self._backend = detect_backend(
+                self._settings.backend,
+                platform=self._platform,
+                executable=self._settings.executable,
+            )
+        if self._proxy is None and self._settings.network in ("proxy", "deny"):
+            self._proxy = EgressProxy(self._settings.network_policy(self._model_hosts))
+        self._settings = replace(self._settings, mode=target)
+        self._local = LocalShellOperations(
+            shell=self._shell,
+            prefix=self.command_prefix(),
+        )
+        self._started = False
+
+    def derive(self, mode: str, restriction: str) -> SandboxOperations:
+        """按另一个会话的审批模式与限制造一份独立边界。
+
+        子代理需要自己的执行边界：父会话切到 ``full`` 时，已经运行的子代理不能
+        跟着失去沙箱。后端与代理可以共享；代理不存在而策略要求代理时改成
+        ``deny``，把网络失败关闭，避免为每个短命子代理再开一个监听端口。
+        """
+        if restriction == "read-only":
+            target = "read-only"
+        elif restriction == "plan":
+            target = "workspace-write"
+        elif mode == "full":
+            target = "off"
+        elif self._settings.mode == "read-only":
+            target = "read-only"
+        else:
+            target = "workspace-write"
+
+        settings = replace(self._settings, mode=target)
+        if target == "off":
+            return SandboxOperations(
+                settings,
+                workspace=self._workspace,
+                backend=None,
+                proxy=None,
+                shell=self._shell,
+                model_hosts=self._model_hosts,
+                platform=self._platform,
+            )
+        backend = self._backend
+        if backend is None:
+            backend = detect_backend(
+                settings.backend,
+                platform=self._platform,
+                executable=settings.executable,
+            )
+        if self._proxy is None and settings.network == "proxy":
+            settings = replace(settings, network="deny")
+        return SandboxOperations(
+            settings,
+            workspace=self._workspace,
+            backend=backend,
+            proxy=self._proxy,
+            shell=self._shell,
+            model_hosts=self._model_hosts,
+            platform=self._platform,
+        )
 
     # ------------------------------------------------------------------- 执行
 
@@ -177,28 +280,33 @@ class SandboxOperations:
         timeout: float | None,
         signal: CancelToken | None,
         env: Mapping[str, str] | None,
+        escalated: bool = False,
     ) -> int:
         """与 :meth:`ShellOperations.exec` 同形，额外注入代理与标记环境变量。"""
         if not self._started:
             await self.start()
-        return await self._local.exec(
+        runner = self._base_local if escalated else self._local
+        return await runner.exec(
             command,
             cwd,
             on_data=on_data,
             timeout=timeout,
             signal=signal,
-            env=self._child_env(env),
+            env=self._child_env(env, escalated=escalated),
         )
 
     # ------------------------------------------------------------------- 内部
 
-    def _child_env(self, env: Mapping[str, str] | None) -> Mapping[str, str]:
+    def _child_env(self, env: Mapping[str, str] | None, *, escalated: bool) -> Mapping[str, str]:
         """在调用方给的环境上补代理变量与 ``BRAID_SANDBOX``。
 
         不设 ``NO_PROXY``：绕过代理的例外会让「按域名放行」出现一条静默的旁路，
         而且回环地址本来就不该是出站目标。需要访问本机服务时把主机加进允许列表。
         """
         merged: dict[str, str] = dict(os.environ if env is None else env)
+        if escalated or self._settings.mode == "off":
+            merged["BRAID_SANDBOX"] = "off"
+            return merged
         merged["BRAID_SANDBOX"] = self._settings.mode
         if self._proxy is not None and self._proxy.port:
             for key in _PROXY_ENV_KEYS:
@@ -211,7 +319,7 @@ class SandboxOperations:
         公开它有两个用处：``start()`` 用它构造执行器；排查"沙箱到底有没有生效"时，
         把这段 argv 打出来比读 profile 快得多（``/sandbox`` 与测试都用它）。
         """
-        if self._backend is None:
+        if self._backend is None or not self._settings.enabled:
             return ()
         if self._backend.name == "seatbelt":
             profile = seatbelt_profile(
@@ -220,11 +328,13 @@ class SandboxOperations:
                 writable=self._settings.mode == "workspace-write",
                 writable_paths=self._writable_roots(),
                 readable_paths=self._settings.readable_paths,
+                deny_read_paths=self._settings.deny_read_paths,
                 proxy_port=self._proxy.port if self._proxy is not None else None,
                 # 有代理时"全断"由代理返回 403 完成：内核只放行代理端口，出口仍然为零，
-                # 但模型能拿到"为什么被拒"。没有代理（network = "allow" 不会走到这里）
-                # 才退回内核级断网。
+                # 但模型能拿到"为什么被拒"。没有代理时，deny 退回内核级断网，allow 显式
+                # 放开网络，proxy 保持关闭（代理缺失不能变成全放行）。
                 deny_network=self._settings.network == "deny" and self._proxy is None,
+                allow_network=self._settings.network == "allow",
             )
             return (self._backend.executable, "-p", profile)
 
@@ -236,6 +346,7 @@ class SandboxOperations:
                 writable=self._settings.mode == "workspace-write",
                 writable_paths=self._writable_roots(),
                 readable_paths=self._settings.readable_paths,
+                deny_read_paths=self._settings.deny_read_paths,
                 unshare_net=self._settings.network == "deny",
             )
         )
@@ -254,6 +365,8 @@ class SandboxOperations:
         return tuple(roots)
 
     def _note(self) -> str | None:
+        if self._settings.mode == "off":
+            return "没有沙箱：命令以当前用户权限运行"
         if self._settings.mode == "network-only":
             return "仅出口过滤：文件系统不受限，代理只拦得住遵守 HTTP(S)_PROXY 的程序"
         if (
@@ -275,6 +388,7 @@ async def build_sandbox_operations(
     model_hosts: Sequence[str] = (),
     shell: str = "bash",
     platform: str | None = None,
+    lazy: bool = False,
 ) -> SandboxOperations | None:
     """按配置装配沙箱。``mode = "off"`` 返回 ``None``（保持今天的行为）。
 
@@ -282,7 +396,18 @@ async def build_sandbox_operations(
         进程停下——静默退回无沙箱执行是最糟的一种「成功」。
     """
     if not settings.enabled:
-        return None
+        if not lazy:
+            return None
+        operations = SandboxOperations(
+            settings,
+            workspace=workspace,
+            backend=None,
+            proxy=None,
+            shell=shell,
+            model_hosts=model_hosts,
+            platform=platform,
+        )
+        return operations
     backend = (
         detect_backend(settings.backend, platform=platform, executable=settings.executable)
         if settings.needs_kernel_backend
@@ -292,7 +417,13 @@ async def build_sandbox_operations(
     if settings.network in ("proxy", "deny"):
         proxy = EgressProxy(settings.network_policy(model_hosts))
     operations = SandboxOperations(
-        settings, workspace=workspace, backend=backend, proxy=proxy, shell=shell
+        settings,
+        workspace=workspace,
+        backend=backend,
+        proxy=proxy,
+        shell=shell,
+        model_hosts=model_hosts,
+        platform=platform,
     )
     await operations.start()
     return operations

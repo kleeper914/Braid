@@ -1,4 +1,4 @@
-"""plan 模式的只读边界：工具级拦截与只读命令的结构判定。
+"""plan 只读限制的边界：工具级拦截与只读命令的结构判定。
 
 两层分开测：
 
@@ -29,9 +29,13 @@ from braid_coding_agent.permissions.readonly import read_only_command_problem
 CWD = "/workspace/project"
 
 
-def decide(tool: str, args: dict[str, JsonValue], mode: str = "plan") -> Any:
+def decide(tool: str, args: dict[str, JsonValue], restriction: str = "plan") -> Any:
     return evaluate_rules(
-        PermissionSettings(mode=mode, default="allow"),  # type: ignore[arg-type]
+        PermissionSettings(
+            mode="default",
+            restriction=restriction,  # type: ignore[arg-type]
+            default="allow",
+        ),
         build_request(tool, "call_1", args, CWD),
     )
 
@@ -59,12 +63,12 @@ def test_plan_tools_are_allowed(tool: str) -> None:
 
 def test_network_tools_follow_the_default_rule() -> None:
     """网络工具不写工作区，但仍按 default / 域名规则判定：规划模式不放宽出网。"""
-    decision = decide("webfetch", {"url": "https://example.com"}, mode="plan")
+    decision = decide("webfetch", {"url": "https://example.com"})
 
     assert decision.action == "allow"
 
     strict = evaluate_rules(
-        PermissionSettings(mode="plan", default="ask"),
+        PermissionSettings(mode="default", restriction="plan", default="ask"),
         build_request("webfetch", "call_1", {"url": "https://example.com"}, CWD),
     )
     assert strict.action == "ask"
@@ -178,7 +182,7 @@ def test_engine_allows_read_only_command_in_plan_mode() -> None:
 
 def test_read_only_permission_mode_still_denies_all_commands() -> None:
     """``read-only`` 与 ``plan`` 是两种边界：前者连只读命令都不执行。"""
-    decision = decide("bash", {"command": "ls"}, mode="read-only")
+    decision = decide("bash", {"command": "ls"}, restriction="read-only")
 
     assert decision.action == "deny"
 
@@ -196,7 +200,7 @@ def test_approval_cannot_lift_a_mode_level_deny() -> None:
         return ApprovalAnswer(scope="once")
 
     engine = PermissionEngine(
-        settings=PermissionSettings(mode="plan", default="allow"),
+        settings=PermissionSettings(mode="default", restriction="plan", default="allow"),
         cwd=CWD,
         approval=approve,
     )

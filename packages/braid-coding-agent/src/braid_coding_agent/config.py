@@ -13,24 +13,20 @@
 {
   "config_version": 1,
   "default_model": "deepseek/deepseek-flash",
-  "default_thinking": "off",
+  "effortLevel": "auto",
   "instructions": ["CONTRIBUTING.md", "docs/guidelines.md", "packages/*/AGENTS.md"],
   "permission": {
     "default": "ask",
-    "mode": "full",
+    "mode": "default",
     "approval_timeout_seconds": 60,
-    "tools": {
-      "read": "allow"
+    "reviewer": {
+      "enabled": true,
+      "model": null,
+      "thinking_level": "minimal"
     },
-    "bash": {
-      "*": "ask",
-      "git status*": "allow",
-      "rm -rf *": "deny"
-    },
-    "paths": {
-      "~/.ssh/**": "deny",
-      "**/.env": "deny"
-    }
+    "allow": ["Read", "Bash(git status *)"],
+    "ask": ["Bash(git push *)"],
+    "deny": ["Read(./.env)", "Bash(rm -rf *)"]
   },
   "sandbox": {
     "mode": "workspace-write",
@@ -140,20 +136,23 @@
 想把某个模型的 ``max_tokens`` 调小，不必再抄一遍 ``base_url``；两层文件里同一个
 模型只写各自关心的字段。
 
-``permission`` 的三张规则表按**键**合并：全局配置写一条 ``"~/.ssh/**": "deny"``，
-项目配置再写一条 ``"rm -rf *": "deny"``，两条都生效。判定时按规则的具体程度排序，
-最具体的那一组里 deny 优先于 ask、ask 优先于 allow，见
-:mod:`braid_coding_agent.permissions.engine`。
+``permission`` 用 ``allow`` / ``ask`` / ``deny`` 三张字符串数组，写法与 Claude Code
+的规则语法一致。全局配置与项目配置的规则按文本累加：全局写一条
+``"~/.ssh/**"``，项目再写一条 ``"Bash(rm -rf *)"``，两条都生效。判定时按固定顺序
+``deny > ask > allow`` 合并，更具体的 allow 不能覆盖更宽泛的 deny 或 ask，见
+:mod:`braid_coding_agent.permissions.evaluate`。
 
-运行时规则写在 ``~/.braid/permissions.toml`` 与 ``<cwd>/.braid/permissions.local.toml``；
+运行时规则写在 ``~/.braid/permissions.json`` 与 ``<cwd>/.braid/permissions.json``；
 项目信任记录在 ``~/.braid/permission_trust.json``。未信任项目的权限配置只保留 deny
-规则，``mode`` 与 ``default`` 沿用全局设置。信任指纹只覆盖项目 ``settings.json``：
-运行时写入 ``permissions.local.toml`` 是用户的显式动作，不该让项目退出信任。
+规则，``mode``、``default`` 与 allow / ask 规则沿用全局设置。信任指纹只覆盖项目
+``settings.json``：运行时写入 ``permissions.json`` 是用户的显式动作，不该让项目
+退出信任。
 
 ``sandbox`` 是另一条轴：权限回答"要不要问用户"，沙箱回答"放行之后最多能做到什么"。
-默认 ``mode = "off"``——沙箱要求系统提供可用的后端（macOS 的 ``sandbox-exec``、
-Linux 的 ``bwrap``），"开箱就起不来"不该是默认体验。显式开启后，后端探测失败会让
-进程退出码 1：静默退回无沙箱执行会让用户以为自己在笼子里。字段语义见
+权限模式 ``default`` 与 ``auto`` 要求工作区沙箱，CLI 会把配置里的 ``sandbox.mode``
+覆盖成 ``workspace-write``（只读限制收紧成 ``read-only``）；``full`` 才允许关闭沙箱。
+沙箱要求系统提供可用的后端（macOS 的 ``sandbox-exec``、Linux 的 ``bwrap``），后端
+探测失败会让进程退出码 1：静默退回无沙箱执行会让用户以为自己在笼子里。字段语义见
 :mod:`braid_coding_agent.sandbox.policy`。
 
 ``lsp`` / ``verify`` / ``format`` 是三个**可选**的工程能力，各自缺省为空：
@@ -176,7 +175,7 @@ Linux 的 ``bwrap``），"开箱就起不来"不该是默认体验。显式开�
 3. ``<cwd>/.braid/settings.json``（项目）
 4. ``--config PATH``（可重复，按给出顺序后者覆盖前者）
 5. 环境变量（``BRAID_MODEL``、``BRAID_THINKING``、``BRAID_RETRY_*``、``BRAID_COMPACTION_*``）
-6. 命令行参数（``--model``、``--thinking``、``--no-retry``、``--max-retries``、``--max-tokens``）
+6. 命令行参数（``--model``、``--effort``、``--no-retry``、``--max-retries``、``--max-tokens``）
 
 前四层在 :func:`load_config` 里完成合并，第 5 层同在这里应用，第 6 层由 CLI 在
 装配时压上去——参数只在``run_cli`` 里可见，把它塞进配置对象只会让"这一次的意图"
@@ -184,6 +183,9 @@ Linux 的 ``bwrap``），"开箱就起不来"不该是默认体验。显式开�
 
 环境变量优先于文件，是为了让"临时换一个模型跑一次"不必编辑配置；命令行优先于
 环境变量，因为一条命令里的显式参数比 shell 里遗留的导出更接近此刻的意图。
+
+``default_thinking`` 继续作为旧字段读取，``effortLevel`` 与模型条目的 ``effort``
+优先于它；``--thinking`` 是 ``--effort`` 的兼容别名。
 
 ## 未知字段一律报错
 
@@ -226,7 +228,14 @@ from braid_ai import (
 )
 from braid_ai.auth import AuthResolver, EnvAuthResolver
 from braid_ai.models import EXTENDED_THINKING_LEVELS
-from braid_ai.types import CACHE_ANCHORS, CacheAnchor, JsonValue, ModelInput, ModelThinkingLevel
+from braid_ai.types import (
+    CACHE_ANCHORS,
+    CacheAnchor,
+    EffortSelection,
+    JsonValue,
+    ModelInput,
+    ModelThinkingLevel,
+)
 from braid_ai.utils.clock import Clock
 from braid_coding_agent.checkpoint.settings import CheckpointSettings
 from braid_coding_agent.compaction.prepare import CompactionSettings
@@ -270,9 +279,17 @@ from braid_coding_agent.permissions.engine import (
     PERMISSION_MODES,
     PermissionAction,
     PermissionMode,
+    PermissionRestriction,
     PermissionSettings,
 )
-from braid_coding_agent.permissions.model import RuleScope, RuleTable, ScopedRule
+from braid_coding_agent.permissions.model import (
+    LEGACY_PERMISSION_MODES,
+    PERMISSION_RESTRICTIONS,
+    ReviewerSettings,
+    RuleScope,
+    ScopedRule,
+)
+from braid_coding_agent.permissions.rules import PermissionRuleError, parse_rule
 from braid_coding_agent.permissions.store import (
     PermissionStore,
     PermissionStoreError,
@@ -298,6 +315,7 @@ from braid_coding_agent.settings import (
 )
 from braid_coding_agent.statusline import DEFAULT_STATUS_FIELDS, STATUS_FIELD_KEYS
 from braid_coding_agent.subagents.settings import MAX_ALLOWED_DEPTH, SubagentSettings
+from braid_coding_agent.thinking_profiles import find_thinking_profile
 from braid_coding_agent.verify.settings import (
     DEFAULT_MAX_CONSECUTIVE_FAILURES,
     DEFAULT_VERIFY_TIMEOUT_SECONDS,
@@ -388,6 +406,10 @@ _MAX_TOKENS_FIELD_BY_NAME: Mapping[str, MaxTokensField] = {
 _THINKING_LEVEL_BY_NAME: Mapping[str, ModelThinkingLevel] = {
     level: level for level in EXTENDED_THINKING_LEVELS
 }
+_EFFORT_BY_NAME: Mapping[str, EffortSelection] = {
+    **{level: level for level in EXTENDED_THINKING_LEVELS},
+    "auto": "auto",
+}
 #: 用查表拿回字面量类型，省掉一次 cast。
 _PERMISSION_ACTION_BY_NAME: Mapping[str, PermissionAction] = {
     action: action for action in PERMISSION_ACTIONS
@@ -400,6 +422,7 @@ _TOP_LEVEL_KEYS = frozenset(
         "config_version",
         "default_model",
         "default_thinking",
+        "effortLevel",
         "instructions",
         "retry",
         "compaction",
@@ -440,6 +463,8 @@ _MODEL_KEYS = frozenset(
         "input",
         "reasoning",
         "thinking_levels",
+        "effort",
+        "default_effort",
         *(f"cost_{part}" for part in _COST_PARTS),
     }
 )
@@ -465,9 +490,29 @@ _WEB_KEYS = frozenset(
     }
 )
 _PERMISSION_KEYS = frozenset(
-    {"default", "mode", "approval_timeout_seconds", "tools", "bash", "paths", "domains"}
+    {
+        "default",
+        "mode",
+        "restriction",
+        "approval_timeout_seconds",
+        "allow",
+        "ask",
+        "deny",
+        "reviewer",
+    }
 )
-_PERMISSION_RULE_TABLES: tuple[RuleTable, ...] = ("tools", "bash", "paths", "domains")
+_REVIEWER_KEYS = frozenset(
+    {
+        "enabled",
+        "model",
+        "thinking_level",
+        "timeout_seconds",
+        "context_messages",
+        "max_context_chars",
+        "max_evidence_files",
+        "max_evidence_bytes",
+    }
+)
 #: ``lsp.<name>`` 的字段。``command`` 与 ``extensions`` 是数组，整体替换。
 _LSP_KEYS = frozenset(
     {
@@ -500,6 +545,7 @@ _SANDBOX_KEYS = frozenset(
         "deny_domains",
         "writable_paths",
         "readable_paths",
+        "deny_read_paths",
         "executable",
     }
 )
@@ -584,8 +630,17 @@ class AgentConfig:
     providers: tuple[ProviderEntry, ...]
     default_model: str | None = None
     default_thinking: ModelThinkingLevel | None = None
+    #: 配置文件里 ``effortLevel`` 或旧字段 ``default_thinking`` 给出的全局选择。
+    effort: EffortSelection | None = None
+    #: 环境变量 ``BRAID_THINKING`` 给出的选择。``auto`` 表示继续读取文件与模型默认档位。
+    env_effort: EffortSelection | None = None
+    #: 每个 ``provider/id`` 在配置里写的 effort。``auto`` 表示不覆盖全局选择。
+    model_efforts: Mapping[str, EffortSelection] = field(default_factory=dict[str, EffortSelection])
     default_model_source: str = BUILTIN_SOURCE
     default_thinking_source: str = BUILTIN_SOURCE
+    effort_source: str = BUILTIN_SOURCE
+    #: 模型条目里 ``effort`` 来自哪份文件，用于解释选择来源。
+    model_effort_sources: Mapping[str, str] = field(default_factory=dict[str, str])
     retry: RetrySettings = field(default_factory=RetrySettings)
     compaction: CompactionSettings = field(default_factory=CompactionSettings)
     statusline: StatuslineSettings = field(default_factory=StatuslineSettings)
@@ -645,6 +700,25 @@ class AgentConfig:
         """这个模型是端点刷新带进来的，还是目录里写着的。"""
         return f"{provider_id}/{model_id}" in self.discovered
 
+    def model_effort_source(self, spec: str) -> str | None:
+        """这个模型的 ``effort`` 来自哪份配置；没写时返回 ``None``。"""
+        return self.model_effort_sources.get(spec)
+
+    def configured_effort(self, spec: str) -> EffortSelection | None:
+        """``auto`` 在配置层里继续向下取值。
+
+        ``BRAID_THINKING`` 是环境变量层，压过文件里的模型条目与顶层
+        ``effortLevel``；模型条目再压过顶层 ``effortLevel``。
+        """
+        if self.env_effort is not None and self.env_effort != "auto":
+            return self.env_effort
+        model_effort = self.model_efforts.get(spec)
+        if model_effort is not None and model_effort != "auto":
+            return model_effort
+        if self.effort is not None and self.effort != "auto":
+            return self.effort
+        return None
+
 
 # ------------------------------------------------------------- 合并草稿
 
@@ -665,6 +739,11 @@ class _ModelDraft:
     input: list[ModelInput] | None = None
     reasoning: bool | None = None
     thinking_levels: list[ModelThinkingLevel] | None = None
+    #: 内置模型自己的默认档位；配置文件不写 ``effort`` 时保留它。
+    default_effort: ModelThinkingLevel | None = None
+    #: 配置里的选择。具体档位在装配时优先，``auto`` 表示继续使用更低的优先级。
+    effort: EffortSelection | None = None
+    effort_source: str | None = None
     cost: dict[str, float] = field(default_factory=dict[str, float])
 
 
@@ -691,8 +770,11 @@ class _ProviderDraft:
 class _Defaults:
     model: str | None = None
     thinking: ModelThinkingLevel | None = None
+    effort: EffortSelection | None = None
+    env_effort: EffortSelection | None = None
     model_source: str = BUILTIN_SOURCE
     thinking_source: str = BUILTIN_SOURCE
+    effort_source: str = BUILTIN_SOURCE
 
 
 @dataclass(slots=True)
@@ -781,11 +863,15 @@ def load_config(
     for legacy in (
         agent_dir / "config.toml",
         Path(cwd) / PROJECT_CONFIG_DIR / "config.toml",
+        agent_dir / "permissions.toml",
+        Path(cwd) / PROJECT_CONFIG_DIR / "permissions.toml",
+        Path(cwd) / PROJECT_CONFIG_DIR / "permissions.local.toml",
     ):
         if legacy.is_file():
-            raise ConfigError(
-                f"{legacy}: TOML 配置支持已移除；把内容写到同目录的 {CONFIG_FILE_NAME}"
+            target = (
+                "permissions.json" if legacy.name.startswith("permissions") else CONFIG_FILE_NAME
             )
+            raise ConfigError(f"{legacy}: TOML 配置支持已移除；把内容改写为同目录的 {target}")
     layers: list[tuple[Path, RuleScope, bool, str]] = [
         (global_config, "global", True, "config"),
         (store.global_path, "global", True, "rules"),
@@ -923,6 +1009,7 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
             input=["text", "image"],
             reasoning=True,
             thinking_levels=thinking,
+            default_effort="high",
             cost={"input": 0.15, "output": 0.6, "cache_read": 0.003},
         ),
         ("deepseek", "deepseek-v4-pro"): _ModelDraft(
@@ -935,6 +1022,7 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
             input=["text"],
             reasoning=True,
             thinking_levels=thinking,
+            default_effort="high",
             cost={"input": 0.66, "output": 1.98, "cache_read": 0.022},
         ),
         ("openai", "gpt-6.1-sol"): _ModelDraft(
@@ -946,7 +1034,8 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
             max_tokens=128_000,
             input=["text", "image"],
             reasoning=True,
-            thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
+            thinking_levels=["low", "medium", "high", "xhigh", "max"],
+            default_effort="medium",
             cost={"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
         ),
         ("openai", "gpt-6.1-terra"): _ModelDraft(
@@ -959,6 +1048,7 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
             input=["text", "image"],
             reasoning=True,
             thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
+            default_effort="medium",
             cost={"input": 1.0, "output": 5.0, "cache_read": 0.05, "cache_write": 1.25},
         ),
         ("openai", "gpt-6-astra"): _ModelDraft(
@@ -970,7 +1060,8 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
             max_tokens=128_000,
             input=["text", "image"],
             reasoning=True,
-            thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
+            thinking_levels=["low", "medium", "high", "xhigh", "max"],
+            default_effort="high",
             cost={"input": 10.0, "output": 50.0, "cache_read": 1.0, "cache_write": 12.5},
         ),
         ("openai", "gpt-6-sol"): _ModelDraft(
@@ -983,6 +1074,7 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
             input=["text", "image"],
             reasoning=True,
             thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
+            default_effort="medium",
             cost={"input": 2.0, "output": 10.0, "cache_read": 0.2, "cache_write": 2.5},
         ),
         ("openai", "gpt-6-luna"): _ModelDraft(
@@ -995,9 +1087,25 @@ def _builtin_models() -> dict[tuple[str, str], _ModelDraft]:
             input=["text", "image"],
             reasoning=True,
             thinking_levels=["off", "low", "medium", "high", "xhigh", "max"],
+            default_effort="medium",
             cost={"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
         ),
     }
+
+
+def known_thinking_profile(
+    model_id: str,
+) -> tuple[tuple[ModelThinkingLevel, ...], ModelThinkingLevel] | None:
+    """按模型 ID 返回内置目录里已知的思考档位与默认档位。
+
+    端点和配置文件都可以不写 ``thinking_levels``。模型 ID 能对上内置目录时，
+    这里提供同一组能力，避免自定义端点因为少写一个能力字段就只剩 ``off``。
+    显式声明仍然优先，调用方只在没有声明能力时使用这个结果。
+    """
+    profile = find_thinking_profile(model_id)
+    if profile is None:
+        return None
+    return profile.levels, profile.default_effort
 
 
 def _read_document(path: Path, *, required: bool) -> dict[str, JsonValue] | None:
@@ -1039,6 +1147,17 @@ _FLAT_PROVIDER_KEYS = frozenset(
         "cache_breakpoints",
     }
 )
+_FLAT_MODEL_KEYS = frozenset(
+    {
+        "context_window",
+        "max_tokens",
+        "input",
+        "reasoning",
+        "thinking_levels",
+        "effort",
+        "default_effort",
+    }
+)
 
 
 def _normalize_settings(document: dict[str, JsonValue], *, where: str) -> dict[str, JsonValue]:
@@ -1072,13 +1191,11 @@ def _normalize_settings(document: dict[str, JsonValue], *, where: str) -> dict[s
         model_id = normalized.pop("model", None)
         if not isinstance(model_id, str) or not model_id.strip():
             raise ConfigError(f"{where}: model 必须是模型 id")
-        context_window = normalized.pop("context_window", DEFAULT_CUSTOM_CONTEXT_WINDOW)
-        max_tokens = normalized.pop("max_tokens", DEFAULT_CUSTOM_MAX_TOKENS)
-        model: dict[str, JsonValue] = {}
-        if context_window is not None:
-            model["context_window"] = context_window
-        if max_tokens is not None:
-            model["max_tokens"] = max_tokens
+        model: dict[str, JsonValue] = {
+            key: normalized.pop(key) for key in _FLAT_MODEL_KEYS if key in normalized
+        }
+        model.setdefault("context_window", DEFAULT_CUSTOM_CONTEXT_WINDOW)
+        model.setdefault("max_tokens", DEFAULT_CUSTOM_MAX_TOKENS)
         normalized["providers"] = {"custom": provider}
         models[f"custom/{model_id.strip()}"] = model
 
@@ -1199,11 +1316,20 @@ def _merge_document(
     if "default_model" in document:
         defaults.model = _non_empty_text(document["default_model"], where=f"{where}: default_model")
         defaults.model_source = where
+    legacy_thinking: ModelThinkingLevel | None = None
     if "default_thinking" in document:
-        defaults.thinking = _as_thinking_level(
+        legacy_thinking = _as_thinking_level(
             document["default_thinking"], where=f"{where}: default_thinking"
         )
+        defaults.thinking = legacy_thinking
         defaults.thinking_source = where
+    if "effortLevel" in document:
+        defaults.effort = _as_effort(document["effortLevel"], where=f"{where}: effortLevel")
+        defaults.effort_source = where
+    elif legacy_thinking is not None:
+        # 旧字段继续可用；同一份文件里 effortLevel 存在时它优先。
+        defaults.effort = legacy_thinking
+        defaults.effort_source = where
 
     if "instructions" in document:
         raw_instructions = document["instructions"]
@@ -1657,6 +1783,7 @@ def _merge_sandbox(
     deny_domains = sandbox.deny_domains
     writable_paths = sandbox.writable_paths
     readable_paths = sandbox.readable_paths
+    deny_read_paths = sandbox.deny_read_paths
     executable = sandbox.executable
 
     if "mode" in raw:
@@ -1675,6 +1802,8 @@ def _merge_sandbox(
         writable_paths = _as_string_list(raw["writable_paths"], where=f"{spot}.writable_paths")
     if "readable_paths" in raw:
         readable_paths = _as_string_list(raw["readable_paths"], where=f"{spot}.readable_paths")
+    if "deny_read_paths" in raw:
+        deny_read_paths = _as_string_list(raw["deny_read_paths"], where=f"{spot}.deny_read_paths")
     if "executable" in raw:
         executable = _non_empty_text(raw["executable"], where=f"{spot}.executable")
 
@@ -1692,6 +1821,7 @@ def _merge_sandbox(
         deny_domains=deny_domains,
         writable_paths=writable_paths,
         readable_paths=readable_paths,
+        deny_read_paths=deny_read_paths,
         executable=executable,
     )
 
@@ -1705,7 +1835,7 @@ def _merge_permission(
     scope: RuleScope = "global",
     source: str = "",
 ) -> PermissionSettings:
-    """``permission`` 的标量与三张规则表；规则表按键合并，不整体替换。
+    """``permission`` 的标量与三张规则列表；规则按文本累加，不整体替换。
 
     ``trusted=False`` 时只接受 deny 规则，``default``、``mode`` 与超时沿用已有值：
     未信任的项目不能放宽权限。
@@ -1722,62 +1852,82 @@ def _merge_permission(
     spot = f"{where}: permission"
     default = permission.default
     mode = permission.mode
+    restriction = permission.restriction
     timeout = permission.approval_timeout_seconds
+    reviewer = permission.reviewer
     if "default" in raw:
         parsed_default = _as_permission_action(raw["default"], where=f"{spot}.default")
         if trusted:
             default = parsed_default
     if "mode" in raw:
-        parsed_mode = _as_permission_mode(raw["mode"], where=f"{spot}.mode")
+        parsed_mode, legacy_restriction = _as_permission_mode(raw["mode"], where=f"{spot}.mode")
         if trusted:
             mode = parsed_mode
+            if legacy_restriction is not None:
+                restriction = legacy_restriction
+    if "restriction" in raw:
+        parsed_restriction = _as_permission_restriction(
+            raw["restriction"], where=f"{spot}.restriction"
+        )
+        if trusted:
+            restriction = parsed_restriction
     if "approval_timeout_seconds" in raw:
         parsed_timeout = _as_positive_float(
             raw["approval_timeout_seconds"], where=f"{spot}.approval_timeout_seconds"
         )
         if trusted:
             timeout = parsed_timeout
+    if "reviewer" in raw:
+        parsed_reviewer = _parse_reviewer_settings(
+            raw["reviewer"], where=f"{spot}.reviewer", base=reviewer
+        )
+        if trusted:
+            reviewer = parsed_reviewer
 
-    tables: dict[RuleTable, dict[str, PermissionAction]] = {
-        "tools": dict(permission.tools),
-        "bash": dict(permission.bash),
-        "paths": dict(permission.paths),
-        "domains": dict(permission.domains),
-    }
     new_rules: list[ScopedRule] = []
-    for table in _PERMISSION_RULE_TABLES:
-        value = raw.get(table)
+    for effect in ("allow", "ask", "deny"):
+        value = raw.get(effect)
         if value is None:
             continue
-        if not isinstance(value, dict):
-            raise ConfigError(f"{spot}.{table} 必须是 JSON 对象")
-        for key, action in value.items():
-            if not key:
-                raise ConfigError(f"{spot}.{table}: 规则的模式不能为空")
-            effect = _as_permission_action(action, where=f"{spot}.{table}.{key}")
+        if not isinstance(value, list):
+            raise ConfigError(f"{spot}.{effect} 必须是字符串数组")
+        for index, item in enumerate(cast("list[object]", value)):
+            where = f"{spot}.{effect}[{index}]"
+            if not isinstance(item, str):
+                raise ConfigError(f"{where} 必须是字符串")
+            try:
+                parsed = parse_rule(item)
+                rule = parsed.to_scoped(effect, scope, source)
+            except PermissionRuleError as exc:
+                raise ConfigError(f"{where}: {exc}") from exc
             if not trusted and effect != "deny":
                 continue
-            tables[table][key] = effect
-            new_rules.append(ScopedRule(table, key, effect, scope, source))
+            new_rules.append(rule)
     return PermissionSettings(
         default=default,
         mode=mode,
+        restriction=restriction,
         approval_timeout_seconds=timeout,
-        tools=MappingProxyType(tables["tools"]),
-        bash=MappingProxyType(tables["bash"]),
-        paths=MappingProxyType(tables["paths"]),
-        domains=MappingProxyType(tables["domains"]),
+        tools=permission.tools,
+        bash=permission.bash,
+        paths=permission.paths,
+        domains=permission.domains,
         rules=_replace_rules(permission.rules, new_rules),
         project_trusted=permission.project_trusted,
+        reviewer=reviewer,
     )
 
 
 def _merge_rule_file(settings: PermissionSettings, rule_file: RuleFile) -> PermissionSettings:
     """把一份运行时规则文件并进设置。文件没有 ``mode`` 时保留已有模式。"""
     mode = rule_file.mode if rule_file.mode is not None else settings.mode
+    restriction = (
+        rule_file.restriction if rule_file.restriction is not None else settings.restriction
+    )
     return replace(
         settings,
         mode=mode,
+        restriction=restriction,
         rules=_replace_rules(settings.rules, rule_file.rules),
     )
 
@@ -1785,13 +1935,14 @@ def _merge_rule_file(settings: PermissionSettings, rule_file: RuleFile) -> Permi
 def _replace_rules(
     existing: tuple[ScopedRule, ...], incoming: Sequence[ScopedRule]
 ) -> tuple[ScopedRule, ...]:
-    """同一 ``(table, pattern, scope)`` 只保留最后一条。"""
+    """同一 ``(table, pattern, effect, scope, tool, param)`` 只保留最后一条。"""
     merged = list(existing)
     for rule in incoming:
         merged = [
             item
             for item in merged
-            if (item.table, item.pattern, item.scope) != (rule.table, rule.pattern, rule.scope)
+            if (item.table, item.pattern, item.effect, item.scope, item.tool, item.param)
+            != (rule.table, rule.pattern, rule.effect, rule.scope, rule.tool, rule.param)
         ]
         merged.append(rule)
     return tuple(merged)
@@ -1973,6 +2124,13 @@ def _merge_model(
         draft.thinking_levels = _as_thinking_levels(
             raw["thinking_levels"], where=f"{spot}.thinking_levels"
         )
+    if "effort" in raw:
+        draft.effort = _as_effort(raw["effort"], where=f"{spot}.effort")
+        draft.effort_source = where
+    if "default_effort" in raw:
+        draft.default_effort = _as_thinking_level(
+            raw["default_effort"], where=f"{spot}.default_effort"
+        )
     for part in _COST_PARTS:
         field_name = f"cost_{part}"
         if field_name in raw:
@@ -2040,8 +2198,12 @@ def _apply_env(
 
     raw_thinking = _env_text(env, ENV_THINKING)
     if raw_thinking is not None:
-        defaults.thinking = _as_thinking_level(raw_thinking, where=f"环境变量 {ENV_THINKING}")
-        defaults.thinking_source = f"环境变量 {ENV_THINKING}"
+        selection = _as_effort(raw_thinking, where=f"环境变量 {ENV_THINKING}")
+        defaults.env_effort = selection
+        if selection != "auto":
+            # ``default_thinking`` 只能存具体档位；``auto`` 继续读取文件里的值。
+            defaults.thinking = selection
+            defaults.thinking_source = f"环境变量 {ENV_THINKING}"
         applied.append(ENV_THINKING)
 
     raw_retry_enabled = _env_text(env, ENV_RETRY_ENABLED)
@@ -2158,12 +2320,14 @@ def replace_permission(
     settings: PermissionSettings,
     *,
     mode: PermissionMode | None = None,
+    restriction: PermissionRestriction | None = None,
     project_trusted: bool | None = None,
 ) -> PermissionSettings:
     """按字段替换权限设置。``--permission-mode`` 只改模式，规则保持不动。"""
     return PermissionSettings(
         default=settings.default,
         mode=settings.mode if mode is None else mode,
+        restriction=settings.restriction if restriction is None else restriction,
         approval_timeout_seconds=settings.approval_timeout_seconds,
         tools=settings.tools,
         bash=settings.bash,
@@ -2171,6 +2335,7 @@ def replace_permission(
         domains=settings.domains,
         rules=settings.rules,
         project_trusted=(settings.project_trusted if project_trusted is None else project_trusted),
+        reviewer=settings.reviewer,
     )
 
 
@@ -2181,14 +2346,14 @@ def merge_mcp_permissions(
 
     配置里已经写过的同名工具规则优先：服务器条目给的是默认值，用户为某个工具
     显式写下的 allow / ask / deny 覆盖它。没有现有规则时，先把四张规则表展开成
-    带来源的规则，再加入 MCP 规则；否则 ``rules`` 一旦非空就会让其余三张表失效。
+    带来源的规则，再加入 MCP 规则；否则 ``rules`` 一旦非空就会让兼容映射失效。
     """
     if not rules:
         return settings
     existing = settings.rules or tuple(_rules_from_tables(settings))
     taken = {(rule.table, rule.pattern, rule.scope) for rule in existing}
     incoming = [
-        ScopedRule("tools", name, action, "global", "mcp")
+        ScopedRule("tools", name, action, "global", "mcp", text=name)
         for name, action in rules.items()
         if ("tools", name, "global") not in taken
     ]
@@ -2206,7 +2371,7 @@ def _rules_from_tables(settings: PermissionSettings) -> list[ScopedRule]:
     """把四张规则表展开成带来源的规则，来源记为 ``settings``。"""
     return [
         *(
-            ScopedRule("tools", pattern, action, "global", "settings")
+            ScopedRule("tools", pattern, action, "global", "settings", text=pattern)
             for pattern, action in settings.tools.items()
         ),
         *(
@@ -2246,6 +2411,7 @@ def replace_sandbox(
         deny_domains=settings.deny_domains,
         writable_paths=settings.writable_paths,
         readable_paths=settings.readable_paths,
+        deny_read_paths=settings.deny_read_paths,
         executable=settings.executable,
     )
 
@@ -2360,6 +2526,14 @@ def _as_thinking_level(value: JsonValue, *, where: str) -> ModelThinkingLevel:
     return level
 
 
+def _as_effort(value: JsonValue, *, where: str) -> EffortSelection:
+    selection = _EFFORT_BY_NAME.get(value) if isinstance(value, str) else None
+    if selection is None:
+        available = ("auto", *EXTENDED_THINKING_LEVELS)
+        raise ConfigError(f"{where}: 只支持 {'、'.join(available)}，收到 {value!r}")
+    return selection
+
+
 def _as_thinking_levels(value: JsonValue, *, where: str) -> list[ModelThinkingLevel]:
     """一组思考档位。顺序按写进来的顺序保存——``/models`` 直接展示它。"""
     if not isinstance(value, list) or not value:
@@ -2393,12 +2567,85 @@ def _as_permission_action(value: JsonValue, *, where: str) -> PermissionAction:
     raise ConfigError(f"{where}: 必须是 {', '.join(PERMISSION_ACTIONS)} 之一，收到 {value!r}")
 
 
-def _as_permission_mode(value: JsonValue, *, where: str) -> PermissionMode:
+def _as_permission_mode(
+    value: JsonValue, *, where: str
+) -> tuple[PermissionMode, PermissionRestriction | None]:
+    """解析审批模式。旧模式名折成新模式与限制层的组合。"""
     if isinstance(value, str):
         mode = _PERMISSION_MODE_BY_NAME.get(value)
         if mode is not None:
-            return mode
-    raise ConfigError(f"{where}: 必须是 {', '.join(PERMISSION_MODES)} 之一，收到 {value!r}")
+            return mode, None
+        legacy = LEGACY_PERMISSION_MODES.get(value)
+        if legacy is not None:
+            return legacy
+    available = (*PERMISSION_MODES, *tuple(LEGACY_PERMISSION_MODES))
+    raise ConfigError(f"{where}: 必须是 {', '.join(available)} 之一，收到 {value!r}")
+
+
+def _as_permission_restriction(value: JsonValue, *, where: str) -> PermissionRestriction:
+    if isinstance(value, str) and value in PERMISSION_RESTRICTIONS:
+        return value
+    raise ConfigError(f"{where}: 必须是 {', '.join(PERMISSION_RESTRICTIONS)} 之一，收到 {value!r}")
+
+
+def _parse_reviewer_settings(
+    value: JsonValue, *, where: str, base: ReviewerSettings
+) -> ReviewerSettings:
+    """``permission.reviewer``。未写的字段沿用上一层的值。"""
+    if not isinstance(value, dict):
+        raise ConfigError(f"{where}: 必须是 JSON 对象")
+    unknown = sorted(set(value) - _REVIEWER_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"{where}: 未知字段 {', '.join(unknown)}（可用: {', '.join(sorted(_REVIEWER_KEYS))}）"
+        )
+    enabled = base.enabled
+    model = base.model
+    thinking_level = base.thinking_level
+    timeout_seconds = base.timeout_seconds
+    context_messages = base.context_messages
+    max_context_chars = base.max_context_chars
+    max_evidence_files = base.max_evidence_files
+    max_evidence_bytes = base.max_evidence_bytes
+    if "enabled" in value:
+        enabled = _as_bool(value["enabled"], where=f"{where}.enabled")
+    if "model" in value:
+        raw_model = value["model"]
+        model = None if raw_model is None else _non_empty_text(raw_model, where=f"{where}.model")
+    if "thinking_level" in value:
+        thinking_level = _as_thinking_level(
+            value["thinking_level"], where=f"{where}.thinking_level"
+        )
+    if "timeout_seconds" in value:
+        timeout_seconds = _as_positive_float(
+            value["timeout_seconds"], where=f"{where}.timeout_seconds"
+        )
+    if "context_messages" in value:
+        context_messages = _positive_int(
+            value["context_messages"], where=f"{where}.context_messages"
+        )
+    if "max_context_chars" in value:
+        max_context_chars = _positive_int(
+            value["max_context_chars"], where=f"{where}.max_context_chars"
+        )
+    if "max_evidence_files" in value:
+        max_evidence_files = _positive_int(
+            value["max_evidence_files"], where=f"{where}.max_evidence_files"
+        )
+    if "max_evidence_bytes" in value:
+        max_evidence_bytes = _positive_int(
+            value["max_evidence_bytes"], where=f"{where}.max_evidence_bytes"
+        )
+    return ReviewerSettings(
+        enabled=enabled,
+        model=model,
+        thinking_level=thinking_level,
+        timeout_seconds=timeout_seconds,
+        context_messages=context_messages,
+        max_context_chars=max_context_chars,
+        max_evidence_files=max_evidence_files,
+        max_evidence_bytes=max_evidence_bytes,
+    )
 
 
 def _as_sandbox_mode(value: JsonValue, *, where: str) -> SandboxMode:
@@ -2561,12 +2808,30 @@ def _build_config(
             )
         )
 
+    efforts: dict[str, EffortSelection] = {
+        f"{draft.provider_id}/{draft.id}": draft.effort
+        for draft in models.values()
+        if draft.effort is not None
+    }
+    model_efforts = MappingProxyType(efforts)
+    model_effort_sources = MappingProxyType(
+        {
+            f"{draft.provider_id}/{draft.id}": draft.effort_source
+            for draft in models.values()
+            if draft.effort is not None and draft.effort_source is not None
+        }
+    )
     config = AgentConfig(
         providers=tuple(entries),
         default_model=defaults.model,
         default_thinking=defaults.thinking,
+        effort=defaults.effort,
+        env_effort=defaults.env_effort,
+        model_efforts=model_efforts,
         default_model_source=defaults.model_source,
         default_thinking_source=defaults.thinking_source,
+        effort_source=defaults.effort_source,
+        model_effort_sources=model_effort_sources,
         retry=retry,
         compaction=compaction,
         statusline=statusline,
@@ -2640,12 +2905,39 @@ def _build_model(provider_id: str, draft: _ModelDraft, api: ModelApi = MODEL_API
         raise ConfigError(f"{where}.context_window: 必填（这个模型能读多少 token）")
     if draft.max_tokens is None:
         raise ConfigError(f"{where}.max_tokens: 必填（这个模型一次最多写多少 token）")
-    reasoning = draft.reasoning if draft.reasoning is not None else False
-    levels: tuple[ModelThinkingLevel, ...] = (
-        tuple(draft.thinking_levels) if draft.thinking_levels is not None else ()
-    )
-    if levels and not reasoning:
-        raise ConfigError(f"{where}.thinking_levels: reasoning=false 的模型没有思考档位")
+    profile = known_thinking_profile(draft.id)
+    if draft.reasoning is False:
+        if draft.thinking_levels is not None:
+            raise ConfigError(f"{where}.thinking_levels: reasoning=false 的模型没有思考档位")
+        if draft.default_effort is not None:
+            raise ConfigError(f"{where}.default_effort: reasoning=false 的模型没有默认思考档位")
+        reasoning = False
+        levels: tuple[ModelThinkingLevel, ...] = ()
+    else:
+        reasoning = (
+            draft.reasoning is True
+            or draft.thinking_levels is not None
+            or draft.default_effort is not None
+            or profile is not None
+        )
+        if draft.thinking_levels is not None:
+            levels = tuple(draft.thinking_levels)
+        elif profile is not None:
+            levels = profile[0]
+        else:
+            levels = ()
+    default_effort = draft.default_effort
+    if default_effort is None and profile is not None and profile[1] in levels:
+        default_effort = profile[1]
+    if default_effort is not None and levels and default_effort not in levels:
+        raise ConfigError(f"{where}.default_effort: 档位 {default_effort} 不在 thinking_levels 里")
+    if (
+        draft.effort is not None
+        and draft.effort != "auto"
+        and draft.effort != "off"
+        and not reasoning
+    ):
+        raise ConfigError(f"{where}.effort: reasoning=false 的模型只能使用 auto 或 off")
     return Model(
         id=draft.id,
         name=draft.name if draft.name is not None else draft.id,
@@ -2663,6 +2955,7 @@ def _build_model(provider_id: str, draft: _ModelDraft, api: ModelApi = MODEL_API
         context_window=draft.context_window,
         max_tokens=draft.max_tokens,
         thinking_levels=levels,
+        default_effort=default_effort,
     )
 
 
@@ -2767,6 +3060,7 @@ __all__ = [
     "RetrySettings",
     "create_models",
     "is_local_endpoint",
+    "known_thinking_profile",
     "load_config",
     "merge_mcp_permissions",
     "replace_compaction",

@@ -18,9 +18,9 @@ import re
 import time
 from collections.abc import Callable, Hashable, Iterator
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from prompt_toolkit.application import Application, get_app
 from prompt_toolkit.buffer import Buffer
@@ -44,6 +44,8 @@ from prompt_toolkit.output import Output as PtOutput
 from prompt_toolkit.widgets import Frame
 
 from braid_ai.cancel import CancelToken
+from braid_ai.models import EXTENDED_THINKING_LEVELS, get_supported_thinking_levels
+from braid_ai.types import EffortSelection
 from braid_ai.utils.clock import Clock, SystemClock
 from braid_coding_agent import __version__
 from braid_coding_agent.checkpoint.git import GitError
@@ -54,6 +56,13 @@ from braid_coding_agent.permissions.command import (
     parse_permission_command,
 )
 from braid_coding_agent.permissions.engine import ApprovalAnswer, PermissionPrompt
+from braid_coding_agent.permissions.model import PERMISSION_MODES, PermissionMode
+from braid_coding_agent.permissions.panel import (
+    PermissionRulesError,
+    PermissionRulesPanel,
+)
+from braid_coding_agent.permissions.policy import mode_display, mode_label, restriction_label
+from braid_coding_agent.permissions.presentation import prompt_lines
 from braid_coding_agent.questions import (
     QuestionAnswer,
     QuestionOption,
@@ -61,7 +70,7 @@ from braid_coding_agent.questions import (
 )
 from braid_coding_agent.render.batch import RenderBatcher
 from braid_coding_agent.render.theme import LIGHT_THEME, Theme
-from braid_coding_agent.session.agent_session import AgentSession
+from braid_coding_agent.session.agent_session import AgentSession, ThinkingLevelChangedEvent
 from braid_coding_agent.session.context_breakdown import ContextBreakdown
 from braid_coding_agent.session.discovery import SessionSummary, list_sessions
 from braid_coding_agent.session.lock import SessionLockedError
@@ -124,6 +133,8 @@ from .tui_style import build_style
 if TYPE_CHECKING:
     from braid_coding_agent.mcp import McpRuntime
     from braid_coding_agent.mcp.tui_panel import McpPanel, McpPanelAction, McpPanelView
+    from braid_coding_agent.permissions.model import PermissionAction
+    from braid_coding_agent.permissions.panel import PermissionRulesView
     from braid_coding_agent.startup.monitor import StartupMonitor
     from braid_coding_agent.startup.scheduler import BackgroundScheduler
 
@@ -135,6 +146,13 @@ _APPROVAL_LABELS: dict[str, str] = {
     "session": "本会话内允许",
     "project": "写入项目规则并允许",
     "deny": "拒绝",
+}
+
+#: 规则面板里数字键对应的新规则类别。
+_RULE_EFFECT_KEYS: dict[str, PermissionAction] = {
+    "1": "allow",
+    "2": "ask",
+    "3": "deny",
 }
 
 #: 执行中标识的 spinner 帧。与 Codex CLI、opencode 用的是同一组盲文点阵。
@@ -153,6 +171,8 @@ _HELP_MARKDOWN = r"""\
 | `/help` | 列出命令与按键 |
 | `/models` | 打开模型选择框（↑↓ 选择，Enter 确认） |
 | `/model <provider/id>` | 直接切换模型 |
+| `/effort` | 选择当前模型的思考强度（含 auto） |
+| `/effort <auto\|档位>` | 直接设置思考强度 |
 | `/resume [序号]` | 选择要恢复的会话；切换后显示那份会话的记录 |
 | `/sessions` | `/resume` 的别名 |
 | `/rewind` | 从历史提问里选一轮回退过去（可连同文件） |
@@ -163,6 +183,7 @@ _HELP_MARKDOWN = r"""\
 | `/mcp` | 打开 MCP 管理面板；`/mcp <子命令>` 直接查看服务器、工具、Schema 与调用历史 |
 | `/statusline [字段,...\|reset]` | 查看或修改底部状态栏字段；不带参数列出全部可选字段 |
 | `/permission [子命令]` | 查看或管理权限模式、规则与项目信任 |
+| `/permission-mode [default\|auto\|full]` | 选择请求批准、自动审核或完全访问；无参数时打开选择框 |
 | `/agents [list\|reload\|create\|show\|switch]` | 查看、创建、重载子代理定义，或切换到子会话 |
 | `/tasks [list\|show\|cancel\|send\|clear]` | 查看与管理子代理任务 |
 | `/background <任务描述>` | 把当前会话分离成后台 Agent，继续完成一项独立任务 |
@@ -317,6 +338,7 @@ class Tui:
         self._models = models
         self._mcp = mcp
         self._mcp_panel: McpPanel | None = None
+        self._rules_panel: PermissionRulesPanel | None = None
         self._subagents = subagents
         self._monitor = monitor
         self._scheduler = scheduler
@@ -361,11 +383,15 @@ class Tui:
         self._exit_code = 0
         self._overlay: str | None = None
         self._selected_model_index = 0
+        #: ``/effort`` 自己输出反馈时，抑制事件通道重复打印同一条切换提示。
+        self._suppress_thinking_notice = False
         self._completion: tuple[CompletionItem, ...] = ()
         self._completion_selected = 0
         #: 记录区的滚动位置；``None`` 表示跟随末尾。``before_render`` 每帧把它
         #: 写进窗口与内容控件的光标行，避免 prompt_toolkit 把位置拉回顶部。
         self._scroll_top: int | None = None
+        #: 审批或提问浮层的滚动位置。卡片高度超过终端时，PageUp/PageDown 调整它。
+        self._prompt_scroll = 0
         self._faux = getattr(session.agent, "_faux", None)
         self._approval: _ApprovalPending | None = None
         self._question: _QuestionPending | None = None
@@ -388,6 +414,7 @@ class Tui:
         self._history_window: Window | None = None
         self._history_control: RichControl | None = None
         self._overlay_window: Window | None = None
+        self._overlay_control: RichControl | None = None
         self._input_window: Window | None = None
         self._activity_control: RichControl | None = None
         self._app: Application[int] | None = None
@@ -398,7 +425,7 @@ class Tui:
         engine = self._session.permission_engine
         if engine is None:
             return "off"
-        return str(getattr(engine.settings, "mode", "off"))
+        return mode_display(engine.settings.mode, engine.settings.restriction)
 
     def _banner_lines(self) -> tuple[str, ...]:
         model = f"{self._session.model.provider}/{self._session.model.id}"
@@ -479,8 +506,9 @@ class Tui:
             title=" 消息 ",
             height=3,
         )
+        self._overlay_control = RichControl(self._overlay_source, focusable=True)
         overlay_window = Window(
-            RichControl(self._overlay_source, focusable=True),
+            self._overlay_control,
             wrap_lines=False,
         )
         self._overlay_window = overlay_window
@@ -613,6 +641,8 @@ class Tui:
             completion_selected=self._completion_selected,
             completion_capacity=max(1, self._options.activity_height - 1),
             model_options=tuple(self._model_options()),
+            effort_options=tuple(self._effort_options()),
+            permission_mode_options=tuple(self._permission_mode_options()),
             session_options=tuple(self._session_options()),
             rewind_options=tuple(self._rewind_options()),
             rewind_capacity=_REWIND_LIST_LIMIT,
@@ -620,10 +650,24 @@ class Tui:
             selection_current=(
                 f"{self._session.model.provider}/{self._session.model.id}"
                 if self._overlay == "models"
-                else ""
+                else (
+                    self._session.thinking_level
+                    if self._overlay == "effort"
+                    else (
+                        self._permission_mode_current()
+                        if self._overlay == "permission-mode"
+                        else ""
+                    )
+                )
+            ),
+            selection_detail=(
+                self._effort_detail()
+                if self._overlay == "effort"
+                else (self._permission_mode_detail() if self._overlay == "permission-mode" else "")
             ),
             prompt=self._prompt_view(),
             mcp=self._mcp_view(),
+            rules=self._rules_view(),
             banner=self._banner,
             activity=self._activity_view(),
         )
@@ -631,22 +675,17 @@ class Tui:
     def _prompt_view(self) -> PromptView | None:
         if self._approval is not None:
             pending = self._approval
-            request = pending.prompt.request
-            target = ", ".join(request.paths) or request.command or request.host or "（无目标）"
-            lines = [
-                f"工具 {request.tool_name}：{pending.prompt.reason}",
-                f"命中规则 {pending.prompt.rule}",
-                f"目标 {target}",
-            ]
-            if pending.prompt.proposal is not None:
-                lines.append(f"写入项目规则：{pending.prompt.proposal.describe()} = allow")
-            return PromptView(
-                kind="approval",
-                title="权限请求",
-                lines=tuple(lines),
-                options=tuple(_APPROVAL_LABELS.get(scope, scope) for scope in pending.options),
-                selected=pending.selected,
-                hint="↑↓ 选择 · Enter 确认 · y 一次 / s 本会话 / p 项目规则 / n 拒绝 · Esc 拒绝",
+            return self._with_prompt_note(
+                PromptView(
+                    kind="approval",
+                    title="权限请求",
+                    lines=prompt_lines(pending.prompt),
+                    options=tuple(_APPROVAL_LABELS.get(scope, scope) for scope in pending.options),
+                    selected=pending.selected,
+                    hint=(
+                        "↑↓ 选择 · Enter 确认 · y 一次 / s 本会话 / p 项目规则 / n 拒绝 · Esc 拒绝"
+                    ),
+                )
             )
         if self._question is not None:
             pending = self._question
@@ -665,22 +704,42 @@ class Tui:
                 if request.multiple
                 else "↑↓ 选择 · Enter 确认 · 直接输入文字回答 · Esc 取消"
             )
-            return PromptView(
-                kind="question",
-                title="提问",
-                lines=tuple(lines),
-                options=tuple(options),
-                selected=pending.selected,
-                checked=tuple(sorted(pending.checked)),
-                multiple=request.multiple,
-                hint=hint,
+            return self._with_prompt_note(
+                PromptView(
+                    kind="question",
+                    title="提问",
+                    lines=tuple(lines),
+                    options=tuple(options),
+                    selected=pending.selected,
+                    checked=tuple(sorted(pending.checked)),
+                    multiple=request.multiple,
+                    hint=hint,
+                )
             )
         return None
+
+    def _with_prompt_note(self, view: PromptView) -> PromptView:
+        """卡片超出可用高度时，在正文顶部写明滚动方式。"""
+        if not self._prompt_overflows(view):
+            return view
+        return replace(view, note="内容超出屏幕，PageUp/PageDown 滚动")
+
+    def _prompt_overflows(self, view: PromptView) -> bool:
+        _, rows = self._terminal_size()
+        limit = max(1, rows - 5)
+        probe = TuiRenderState(color=self._options.color, prompt=view)
+        count = overlay_line_count(probe, width=self._overlay_width(), theme=self._options.theme)
+        return count > limit
 
     def _mcp_view(self) -> McpPanelView | None:
         if self._overlay != "mcp" or self._mcp_panel is None:
             return None
         return self._mcp_panel.view(self._mcp_page_size())
+
+    def _rules_view(self) -> PermissionRulesView | None:
+        if self._overlay != "rules" or self._rules_panel is None:
+            return None
+        return self._rules_panel.view(self._mcp_page_size())
 
     def _mcp_page_size(self) -> int:
         """浮层去掉边框、提示与消息行之后可用的正文行数。"""
@@ -719,12 +778,16 @@ class Tui:
         return max(1, min(count, max(1, rows - 5)))
 
     def _before_render(self, app: Application[int]) -> None:
-        """每帧把记录区的滚动位置写进窗口与内容控件。
+        """每帧把记录区与浮层的滚动位置写进对应窗口与内容控件。
 
         跟随末尾时取当前内容的最后一行；否则用用户指定的位置。内容行数从
         控件当前帧取，窗口高度沿用上一帧：流式输出在同一帧里增长几十行时，
         只用上一帧的 ``content_height`` 会让视口停在旧底部。
         """
+        self._sync_history_scroll(app)
+        self._sync_prompt_scroll(app)
+
+    def _sync_history_scroll(self, app: Application[int]) -> None:
         window = self._history_window
         control = self._history_control
         if window is None or control is None:
@@ -743,6 +806,46 @@ class Tui:
                 self._scroll_top = None
         window.vertical_scroll = target
         control.scroll_hint = target
+
+    def _sync_prompt_scroll(self, app: Application[int]) -> None:
+        """审批或提问卡片超过窗口高度时，把用户指定的位置写进浮层。"""
+        window = self._overlay_window
+        control = self._overlay_control
+        if window is None or control is None:
+            return
+        if self._approval is None and self._question is None:
+            self._prompt_scroll = 0
+            window.vertical_scroll = 0
+            control.scroll_hint = 0
+            return
+        info = window.render_info
+        if info is None:
+            app.invalidate()
+            return
+        content_height = control.line_count(info.window_width)
+        max_scroll = max(0, content_height - info.window_height)
+        self._prompt_scroll = max(0, min(self._prompt_scroll, max_scroll))
+        window.vertical_scroll = self._prompt_scroll
+        control.scroll_hint = self._prompt_scroll
+
+    def _prompt_scroll_by(self, delta: int) -> bool:
+        """审批或提问等待中，PageUp/PageDown 滚动卡片。返回是否消费了按键。"""
+        if self._approval is None and self._question is None:
+            return False
+        window = self._overlay_window
+        control = self._overlay_control
+        if window is None or control is None:
+            return True
+        info = window.render_info
+        if info is None:
+            return True
+        content_height = control.line_count(info.window_width)
+        max_scroll = max(0, content_height - info.window_height)
+        self._prompt_scroll = max(0, min(max_scroll, self._prompt_scroll + delta))
+        window.vertical_scroll = self._prompt_scroll
+        control.scroll_hint = self._prompt_scroll
+        self._invalidate()
+        return True
 
     def _scroll_by(self, delta: int) -> None:
         window = self._history_window
@@ -869,6 +972,8 @@ class Tui:
         @kb.add("pageup", eager=True)
         def page_up(event: KeyPressEvent) -> None:
             del event
+            if self._prompt_scroll_by(-10):
+                return
             if self._mcp_open():
                 self._mcp_page(-1)
                 return
@@ -877,6 +982,8 @@ class Tui:
         @kb.add("pagedown", eager=True)
         def page_down(event: KeyPressEvent) -> None:
             del event
+            if self._prompt_scroll_by(10):
+                return
             if self._mcp_open():
                 self._mcp_page(1)
                 return
@@ -912,6 +1019,28 @@ class Tui:
             del event
             self._mcp_shortcut("L")
 
+        @kb.add("D", filter=Condition(self._rules_open), eager=True)
+        def rules_delete(event: KeyPressEvent) -> None:
+            del event
+            self._rules_shortcut("D")
+
+        @kb.add("M", filter=Condition(self._rules_open), eager=True)
+        def rules_move(event: KeyPressEvent) -> None:
+            del event
+            self._rules_shortcut("M")
+
+        @kb.add("S", filter=Condition(self._rules_open), eager=True)
+        def rules_scope(event: KeyPressEvent) -> None:
+            del event
+            self._rules_shortcut("S")
+
+        for key in ("1", "2", "3"):
+
+            @kb.add(key, filter=Condition(self._rules_open), eager=True)
+            def rules_effect(event: KeyPressEvent, pressed: str = key) -> None:
+                del event
+                self._rules_shortcut(pressed)
+
         @kb.add("c-t", eager=True)
         def toggle_thinking(event: KeyPressEvent) -> None:
             del event
@@ -944,6 +1073,9 @@ class Tui:
                     return
                 self._close_mcp_panel()
                 return
+            if self._rules_open():
+                self._close_rules_panel()
+                return
             self._overlay = None
             self._selected_model_index = 0
             self._rewind_menu = ()
@@ -972,17 +1104,101 @@ class Tui:
     # ------------------------------------------------------------ 选择浮层
 
     def _overlay_selecting(self) -> bool:
-        return self._overlay in ("models", "sessions", "rewind", "mcp")
+        return self._overlay in (
+            "models",
+            "effort",
+            "permission-mode",
+            "sessions",
+            "rewind",
+            "mcp",
+        )
 
     def _overlay_options(self) -> tuple[str, ...]:
+        if self._overlay == "effort":
+            return tuple(self._effort_options())
+        if self._overlay == "permission-mode":
+            return tuple(self._permission_mode_options())
         if self._overlay == "sessions":
             return tuple(self._session_options())
         if self._overlay == "rewind":
             return tuple(self._rewind_options())
         return tuple(self._model_options())
 
+    def _effort_options(self) -> tuple[str, ...]:
+        """``auto`` 加当前模型声明支持的档位。"""
+        return ("auto", *get_supported_thinking_levels(self._session.model))
+
+    def _effort_detail(self) -> str:
+        """选择框顶部同时说明保存的选择与当前实际发送值。"""
+        effort = self._session.effort
+        effective = self._session.thinking_level
+        if effort == effective:
+            return f"实际生效 {effective}"
+        return f"当前选择 {effort} · 实际生效 {effective}"
+
+    def _effort_feedback(self) -> str:
+        """选择后的固定反馈；``auto`` 需要把解析结果一起说出来。"""
+        effort = self._session.effort
+        effective = self._session.thinking_level
+        if effort == "auto":
+            return f"思考强度：auto（当前 {effective}）"
+        if effort == effective:
+            return f"思考强度：{effort}"
+        return f"思考强度：{effort}（当前 {effective}）"
+
+    def _permission_mode_options(self) -> tuple[str, ...]:
+        """模式名与一句话说明；确认时按同一顺序取回模式名。"""
+        return tuple(f"{mode:<8} {mode_label(mode)}" for mode in PERMISSION_MODES)
+
+    def _permission_mode_current(self) -> str:
+        engine = self._session.permission_engine
+        if engine is None:
+            return ""
+        return f"{engine.settings.mode:<8} {mode_label(engine.settings.mode)}"
+
+    def _permission_mode_detail(self) -> str:
+        engine = self._session.permission_engine
+        if engine is None:
+            return ""
+        return f"当前限制：{restriction_label(engine.settings.restriction)}"
+
+    def _open_permission_mode_overlay(self) -> None:
+        engine = self._session.permission_engine
+        if engine is None:
+            self._model.on_notice("本次运行没有装配权限引擎", role="err")
+            return
+        current = engine.settings.mode
+        self._overlay = "permission-mode"
+        self._selected_model_index = (
+            PERMISSION_MODES.index(current) if current in PERMISSION_MODES else 0
+        )
+        self._completion = ()
+        self._completion_selected = 0
+
+    def _set_permission_mode(self, mode: PermissionMode) -> None:
+        """切换模式并刷新状态栏；失败信息由命令层统一给出。"""
+        self._run_permission_command(f"mode {mode}")
+        self._refresh_status()
+
+    async def _set_effort(self, selection: EffortSelection) -> None:
+        """设置思考强度并输出一次反馈，事件通道不再重复提示。"""
+        self._suppress_thinking_notice = True
+        try:
+            await self._session.set_effort(selection)
+        except Exception as exc:
+            self._model.on_notice(f"思考强度切换失败：{exc}", role="err")
+            self._invalidate()
+            return
+        finally:
+            self._suppress_thinking_notice = False
+        self._model.on_notice(self._effort_feedback())
+
     def _overlay_move(self, delta: int) -> None:
         """在选择框内循环移动高亮项。"""
+        if self._overlay == "rules" and self._rules_panel is not None:
+            self._rules_panel.move(delta)
+            self._invalidate()
+            return
         if self._mcp_open():
             if self._mcp_panel is not None:
                 self._mcp_panel.move(delta)
@@ -1009,6 +1225,16 @@ class Tui:
         if self._overlay == "models" and options:
             index = min(self._selected_model_index, len(options) - 1)
             await self._switch_model(options[index])
+        elif self._overlay == "effort" and options:
+            index = min(self._selected_model_index, len(options) - 1)
+            await self._set_effort(cast(EffortSelection, options[index]))
+        elif self._overlay == "permission-mode" and options:
+            index = min(self._selected_model_index, len(PERMISSION_MODES) - 1)
+            self._overlay = None
+            self._selected_model_index = 0
+            self._set_permission_mode(PERMISSION_MODES[index])
+            self._invalidate()
+            return
         elif self._overlay == "sessions" and self._session_choices:
             index = min(self._selected_model_index, len(self._session_choices) - 1)
             self._overlay = None
@@ -1030,7 +1256,7 @@ class Tui:
 
     def _overlay_confirm_sync(self) -> None:
         """Tab：与 Enter 同义的确认。"""
-        if self._overlay in ("models", "sessions", "rewind", "mcp"):
+        if self._overlay in ("models", "effort", "permission-mode", "sessions", "rewind", "mcp"):
             self.application.create_background_task(self._overlay_confirm())
         else:
             self._overlay = None
@@ -1139,6 +1365,15 @@ class Tui:
         if self._question is not None:
             self._resolve_question(text)
             return True
+        if self._rules_open():
+            if text.startswith("/"):
+                self._close_rules_panel()
+                self.application.create_background_task(
+                    self._handle_command(parse_tui_command(text))
+                )
+                return True
+            self._run_rules_text(text)
+            return True
         if text.strip():
             self.application.create_background_task(self._submit(text))
         return True
@@ -1216,7 +1451,7 @@ class Tui:
                 self._model.on_notice("当前不在规划模式")
                 return
             state = await self._session.leave_plan_mode()
-            self._model.on_notice(f"已退出规划模式，权限恢复为 {state.restore_mode}")
+            self._model.on_notice(f"已退出规划模式，只读限制恢复为 {state.restore_mode}")
             return
         if action in ("approve", "ok"):
             if not mode.state.has_plan:
@@ -1224,7 +1459,7 @@ class Tui:
                 return
             state = await self._session.approve_plan()
             self._model.on_notice(
-                f"已批准第 {state.revision} 版计划，权限恢复为 {state.restore_mode}", role="ok"
+                f"已批准第 {state.revision} 版计划，只读限制恢复为 {state.restore_mode}", role="ok"
             )
             self.application.create_background_task(self._turn("计划已获批准，按计划开始实施。"))
             return
@@ -1278,14 +1513,14 @@ class Tui:
         if intent == "approve" or PLAN_APPROVAL_APPROVE in answer.selected:
             approved = await self._session.approve_plan()
             self._model.on_notice(
-                f"已批准第 {approved.revision} 版计划，权限恢复为 {approved.restore_mode}",
+                f"已批准第 {approved.revision} 版计划，只读限制恢复为 {approved.restore_mode}",
                 role="ok",
             )
             await self._turn("计划已获批准，按计划开始实施。")
             return
         if intent == "off" or PLAN_APPROVAL_EXIT in answer.selected:
             left = await self._session.leave_plan_mode()
-            self._model.on_notice(f"已退出规划模式，权限恢复为 {left.restore_mode}")
+            self._model.on_notice(f"已退出规划模式，只读限制恢复为 {left.restore_mode}")
             return
         if answer.custom.strip().startswith("/"):
             self._model.on_notice(
@@ -1312,6 +1547,7 @@ class Tui:
         loop = asyncio.get_running_loop()
         pending = _ApprovalPending(prompt=prompt, future=loop.create_future())
         self._approval = pending
+        self._prompt_scroll = 0
         self._overlay = "approval"
         self._invalidate()
         watcher = asyncio.create_task(self._watch_cancel(signal, lambda: pending.resolve("deny")))
@@ -1322,6 +1558,7 @@ class Tui:
             await asyncio.gather(watcher, return_exceptions=True)
             if self._approval is pending:
                 self._approval = None
+            self._prompt_scroll = 0
             self._overlay = None
             self._invalidate()
 
@@ -1332,6 +1569,7 @@ class Tui:
         loop = asyncio.get_running_loop()
         pending = _QuestionPending(request=request, future=loop.create_future())
         self._question = pending
+        self._prompt_scroll = 0
         self._overlay = "question"
         self._invalidate()
         watcher = asyncio.create_task(
@@ -1344,6 +1582,7 @@ class Tui:
             await asyncio.gather(watcher, return_exceptions=True)
             if self._question is pending:
                 self._question = None
+            self._prompt_scroll = 0
             self._overlay = None
             self._invalidate()
 
@@ -1372,6 +1611,7 @@ class Tui:
             scope = pending.options[pending.selected] if pending.options else "once"
         pending.resolve(scope)
         self._approval = None
+        self._prompt_scroll = 0
         self._overlay = None
         self._invalidate()
 
@@ -1382,6 +1622,7 @@ class Tui:
         answer = self._parse_question(pending, text)
         pending.resolve(answer)
         self._question = None
+        self._prompt_scroll = 0
         self._overlay = None
         self._invalidate()
 
@@ -1391,6 +1632,7 @@ class Tui:
             return
         pending.resolve(QuestionAnswer(cancelled=True))
         self._question = None
+        self._prompt_scroll = 0
         self._overlay = None
         self._invalidate()
 
@@ -1427,6 +1669,8 @@ class Tui:
     # ------------------------------------------------------------ 事件
 
     def _on_event(self, event: Any) -> None:
+        if self._suppress_thinking_notice and isinstance(event, ThinkingLevelChangedEvent):
+            return
         self._model.handle_event(event)
         now = time.monotonic()
         if now - self._status_at >= 0.25:
@@ -1472,6 +1716,20 @@ class Tui:
             else:
                 self._overlay = "models"
                 self._selected_model_index = 0
+        elif name == "effort":
+            if command.args:
+                if command.args != "auto" and command.args not in EXTENDED_THINKING_LEVELS:
+                    self._model.on_notice(
+                        f"不支持的推理强度：{command.args}"
+                        f"（可用：auto / {' / '.join(EXTENDED_THINKING_LEVELS)}）"
+                    )
+                else:
+                    await self._set_effort(command.args)
+            else:
+                self._overlay = "effort"
+                options = self._effort_options()
+                effective = self._session.thinking_level
+                self._selected_model_index = options.index(effective) if effective in options else 0
         elif name in ("sessions", "resume"):
             await self._handle_resume(command.args)
         elif name == "diff":
@@ -1507,6 +1765,15 @@ class Tui:
             self._run_statusline_command(command.args)
         elif name == "permission":
             self._run_permission_command(command.args)
+        elif name == "permission-mode":
+            text = command.args.strip()
+            if text:
+                self._run_permission_command(f"mode {text}")
+                self._refresh_status()
+            else:
+                self._open_permission_mode_overlay()
+        elif name == "permission-rules":
+            self._run_permission_rules_command(command.args)
         elif name == "agents":
             await self._show_agents(command.args)
         elif name == "tasks":
@@ -1616,6 +1883,64 @@ class Tui:
                 self._model.on_notice(text, role="muted")
             else:
                 self._model.on_notice(text)
+
+    def _run_permission_rules_command(self, args: str) -> None:
+        engine = self._session.permission_engine
+        if engine is None:
+            self._model.on_notice("本次运行没有装配权限引擎", role="err")
+            return
+        if self._rules_panel is None:
+            self._rules_panel = PermissionRulesPanel(engine)
+        if args.strip():
+            self._run_rules_text(args)
+        self._overlay = "rules"
+        self._completion = ()
+        self._completion_selected = 0
+        self._invalidate()
+
+    def _rules_open(self) -> bool:
+        return self._overlay == "rules" and self._rules_panel is not None
+
+    def _close_rules_panel(self) -> None:
+        self._rules_panel = None
+        self._overlay = None
+        if self._input_window is not None:
+            self.application.layout.focus(self._input_window)
+        self._invalidate()
+
+    def _rules_shortcut(self, key: str) -> None:
+        panel = self._rules_panel
+        if panel is None:
+            return
+        try:
+            if key == "D":
+                panel.remove()
+            elif key == "M":
+                panel.move_selected(panel.effect)
+            elif key == "S":
+                panel.cycle_scope()
+            elif key in ("1", "2", "3"):
+                panel.set_effect(_RULE_EFFECT_KEYS[key])
+        except PermissionRulesError as exc:
+            panel.set_message(str(exc))
+        self._invalidate()
+
+    def _run_rules_text(self, text: str) -> None:
+        panel = self._rules_panel
+        if panel is None:
+            return
+        stripped = text.strip()
+        if not stripped:
+            return
+        try:
+            verb = stripped.split(maxsplit=1)[0].lower()
+            if verb in ("allow", "ask", "deny", "remove", "move", "scope", "effect", "list"):
+                panel.command(stripped)
+            else:
+                panel.add(stripped)
+        except PermissionRulesError as exc:
+            panel.set_message(str(exc))
+        self._invalidate()
 
     def _status_markdown(self) -> str:
         status = self._session.context_status()
@@ -1768,10 +2093,8 @@ class Tui:
             if spec.isolation != "inherit":
                 extras.append(f"隔离 {spec.isolation}")
             description = spec.description.replace("|", "\\|")
-            lines.append(
-                f"| `{spec.name}` | {' · '.join(extras)} | "
-                f"{spec.permission_mode or 'inherit'} | {description} |"
-            )
+            permission = spec.permission_label or spec.permission_mode or "inherit"
+            lines.append(f"| `{spec.name}` | {' · '.join(extras)} | {permission} | {description} |")
         return "\n".join(lines)
 
     def _diagnostics_markdown(self, runtime: SubagentRuntime) -> str:

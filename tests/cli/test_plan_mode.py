@@ -206,6 +206,10 @@ def test_plan_mode_denies_writes_and_allows_reads() -> None:
         root = Path(tmp)
         project, home, sessions = root / "project", root / "home", root / "sessions"
         write(project / "notes.txt", "第一行\n")
+        config = write(
+            root / "plan.json",
+            json.dumps({"permission": {"restriction": "plan"}}),
+        )
 
         result = run_cli(
             "--mode",
@@ -219,8 +223,8 @@ def test_plan_mode_denies_writes_and_allows_reads() -> None:
             str(project),
             "--session-dir",
             str(sessions),
-            "--permission-mode",
-            "plan",
+            "--config",
+            str(config),
             home=home,
         )
 
@@ -241,7 +245,7 @@ def test_plan_mode_denies_writes_and_allows_reads() -> None:
 def test_plan_mode_end_to_end_approval_unlocks_writing() -> None:
     """``/plan`` → 只读探索 → 提交计划 → 批准 → 同一个目标写入成功。
 
-    这条用例覆盖整条链路：模式进入、工具层拒绝、计划落树、审批交互、模式恢复。
+    这条用例覆盖整条链路：模式进入、工具层拒绝、计划落树、审批交互、限制恢复。
     """
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -266,7 +270,7 @@ def test_plan_mode_end_to_end_approval_unlocks_writing() -> None:
         assert "已进入规划模式（只读）：把 notes.txt 整理成 report.md" in out
         assert "实施计划（第 1 版 · 把 notes.txt 整理成 report.md）" in out
         assert "以上计划是否批准？" in out
-        assert "已批准第 1 版计划，权限模式恢复为 full" in out
+        assert "已批准第 1 版计划，只读限制恢复为 normal" in out
         # 规划期间写入被拒，批准之后同一个文件写成功。
         assert (project / "report.md").read_text(encoding="utf-8") == "# 报告\n\n第一行"
         assert "1. 读 notes.txt" in out
@@ -303,7 +307,7 @@ def test_plan_approve_without_a_plan_reports_the_problem() -> None:
 
 
 def test_permission_mode_plan_is_not_plan_mode() -> None:
-    """``--permission-mode plan`` 只是只读权限模式：没有规划指引、没有审批、没有模式事件。
+    """``permission.restriction = "plan"`` 只是只读限制：没有规划指引、没有审批、没有模式事件。
 
     两件事必须分开：权限模式管"能不能写"，规划模式管"这一段会话怎么工作"。前者
     可以在启动时定下，后者由 ``/plan`` 进入并等待用户批准。
@@ -312,6 +316,10 @@ def test_permission_mode_plan_is_not_plan_mode() -> None:
         root = Path(tmp)
         project, home, sessions = root / "project", root / "home", root / "sessions"
         write(project / "notes.txt", "第一行\n")
+        config = write(
+            root / "plan.json",
+            json.dumps({"permission": {"restriction": "plan"}}),
+        )
 
         result = run_cli(
             "--mode",
@@ -325,8 +333,8 @@ def test_permission_mode_plan_is_not_plan_mode() -> None:
             str(project),
             "--session-dir",
             str(sessions),
-            "--permission-mode",
-            "plan",
+            "--config",
+            str(config),
             home=home,
         )
 
@@ -340,7 +348,7 @@ def test_permission_mode_plan_is_not_plan_mode() -> None:
             for record in records
             if record.get("type") == "tool_execution_end" and record.get("isError") is True
         ]
-        assert denied and "plan 模式拒绝调用 write" in json.dumps(denied[0], ensure_ascii=False)
+        assert denied and "plan 限制拒绝调用 write" in json.dumps(denied[0], ensure_ascii=False)
 
 
 def test_plan_tools_can_be_excluded_from_the_whitelist() -> None:

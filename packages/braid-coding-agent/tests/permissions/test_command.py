@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from braid_ai.cancel import CancelToken
 from braid_coding_agent.permissions.command import (
     PermissionCommandError,
     PermissionCommandResult,
@@ -14,7 +15,13 @@ from braid_coding_agent.permissions.command import (
     parse_permission_command,
 )
 from braid_coding_agent.permissions.engine import PermissionEngine, PermissionSettings
-from braid_coding_agent.permissions.model import ScopedRule
+from braid_coding_agent.permissions.model import (
+    ApprovalAnswer,
+    PermissionPrompt,
+    PermissionSandboxSummary,
+    ReviewerSettings,
+    ScopedRule,
+)
 from braid_coding_agent.permissions.store import PermissionStore
 
 
@@ -25,7 +32,7 @@ from braid_coding_agent.permissions.store import PermissionStore
         ("show", "show"),
         ("show bash", "show"),
         ("mode", "mode"),
-        ("mode plan", "mode"),
+        ("mode auto", "mode"),
         ('allow bash "git status*"', "allow"),
         ("ask paths secrets/**", "ask"),
         ("deny domains *.example.com", "deny"),
@@ -82,13 +89,14 @@ def test_session_rule_takes_effect_without_asking(tmp_path: Path) -> None:
 def test_mode_switch_and_listing(tmp_path: Path) -> None:
     engine, store = build(tmp_path)
 
-    changed = run("mode plan", engine, store)
+    changed = run("mode auto", engine, store)
     listed = run("mode", engine, store)
 
-    assert engine.settings.mode == "plan"
-    assert "plan" in text(changed)
-    assert "当前：plan" in text(listed)
-    assert "read-only" in text(listed)
+    assert engine.settings.mode == "auto"
+    assert "auto" in text(changed)
+    assert "当前：auto" in text(listed)
+    assert "default" in text(listed)
+    assert "full" in text(listed)
 
 
 def test_show_groups_rules_by_source(tmp_path: Path) -> None:
@@ -137,12 +145,12 @@ def test_untrusted_project_refuses_writes(tmp_path: Path) -> None:
 
 def test_remove_session_rule_shadowing_a_builtin(tmp_path: Path) -> None:
     engine, store = build(tmp_path)
-    engine.add_rule(ScopedRule("bash", "git status*", "ask", "session", "session"))
+    engine.add_rule(ScopedRule("bash", "rm -rf *", "ask", "session", "session"))
 
-    result = run('remove bash "git status*"', engine, store)
+    result = run('remove bash "rm -rf *"', engine, store)
 
     assert "已删除会话规则" in text(result)
-    assert any(rule.scope == "builtin" and rule.pattern == "git status*" for rule in engine.rules)
+    assert any(rule.scope == "builtin" and rule.pattern == "rm -rf *" for rule in engine.rules)
 
 
 def test_remove_refuses_a_config_file_rule(tmp_path: Path) -> None:
@@ -208,6 +216,44 @@ def test_trust_and_revoke(tmp_path: Path) -> None:
     assert engine.settings.project_trusted is False
 
 
+def test_status_lists_the_full_permission_environment(tmp_path: Path) -> None:
+    async def approval(prompt: PermissionPrompt, signal: CancelToken | None) -> ApprovalAnswer:
+        del prompt, signal
+        return ApprovalAnswer(scope="session")
+
+    engine, store = build(
+        tmp_path,
+        mode="default",
+        reviewer=ReviewerSettings(model="reviewer-model", thinking_level="minimal"),
+    )
+    engine.bind_sandbox_summary(
+        lambda: PermissionSandboxSummary(
+            mode="workspace-write",
+            backend="seatbelt",
+            filesystem="workspace-write",
+            network="proxy",
+            proxy="socks5://127.0.0.1:9",
+            note="代理只放行模型与包管理器域名",
+        )
+    )
+    engine.set_approval_handler(approval)
+    asyncio.run(engine.authorize("webfetch", "call_1", {"url": "https://example.com/docs"}))
+
+    output = text(run("", engine, store))
+
+    assert "可用模式" in output
+    assert "Reviewer（auto 模式）：启用" in output
+    assert "reviewer-model" in output
+    assert "沙箱边界：workspace-write · seatbelt" in output
+    assert "代理 socks5://127.0.0.1:9" in output
+    assert "沙箱注意：代理只放行模型与包管理器域名" in output
+    assert "规则明细" in output
+    assert "[内置]" in output
+    assert "本会话已批准 1 类操作" in output
+    assert "最近判定（1 条）" in output
+    assert "风险 medium" in output
+
+
 def build(tmp_path: Path, **overrides: object) -> tuple[PermissionEngine, PermissionStore]:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -233,4 +279,4 @@ def text(result: PermissionCommandResult) -> str:
 def write_project_config(tmp_path: Path) -> None:
     config = tmp_path / "repo" / ".braid" / "settings.json"
     config.parent.mkdir(parents=True, exist_ok=True)
-    config.write_text('{"permission": {"mode": "accept-edits"}}', encoding="utf-8")
+    config.write_text('{"permission": {"mode": "auto"}}', encoding="utf-8")
