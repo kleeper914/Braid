@@ -1499,7 +1499,7 @@ class Repl:
         """
         sandbox = self._session.sandbox
         self._renderer.section("沙箱")
-        if sandbox is None:
+        if sandbox is None or sandbox.info.mode == "off":
             self._renderer.notice('未启用：bash 以当前用户权限运行（sandbox.mode = "off"）')
             self._renderer.notice(
                 "启用：--sandbox workspace-write，或在 settings.json 里写 sandbox.mode"

@@ -70,6 +70,8 @@ class Workspace:
             "--no-context-files",
             "--session-dir",
             str(self.sessions),
+            "--permission-mode",
+            "full",
         ]
 
 

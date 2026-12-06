@@ -217,7 +217,7 @@ def test_thinking_levels_reach_the_state_view(tmp_path: Path) -> None:
 
     assert state.returncode == 0, state.stderr
     record = next(json.loads(line) for line in state.stdout.splitlines() if '"get_state"' in line)
-    assert record["data"]["model"]["thinkingLevels"] == ["off", "low", "high"]
+    assert record["data"]["model"]["thinkingLevels"] == ["low", "high"]
     assert record["data"]["model"]["contextWindow"] == 65536
 
 

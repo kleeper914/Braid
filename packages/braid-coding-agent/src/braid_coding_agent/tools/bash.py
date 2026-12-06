@@ -127,7 +127,8 @@ def create_bash_tool(
                 'sandbox_permissions 只支持 "inherit" 与 "require_escalated"，'
                 f"收到 {sandbox_permission!r}"
             )
-        escalated = sandbox is not None and sandbox_permission == "require_escalated"
+        active_sandbox = sandbox if sandbox is not None and sandbox.info.mode != "off" else None
+        escalated = active_sandbox is not None and sandbox_permission == "require_escalated"
         timeout = resolve_tool_timeout(
             requested=optional_number_arg(args, "timeout"),
             default_s=DEFAULT_TIMEOUT_SECONDS,
@@ -147,8 +148,8 @@ def create_bash_tool(
         await on_update(AgentToolResult())
         await reporter.start()
         try:
-            if sandbox is not None:
-                exit_code = await sandbox.exec(
+            if active_sandbox is not None:
+                exit_code = await active_sandbox.exec(
                     resolved_command,
                     os.path.abspath(cwd),
                     on_data=on_data,
@@ -182,7 +183,7 @@ def create_bash_tool(
         full_output = output.read_full_output()
 
         # 拒绝记录在命令退出后取：代理是异步的，执行期间可能刚好记下一条。
-        denials = sandbox.take_denials() if sandbox is not None else ()
+        denials = active_sandbox.take_denials() if active_sandbox is not None else ()
         formatted = _format_output(snapshot)
         text = formatted.text
         if denials:
@@ -196,9 +197,9 @@ def create_bash_tool(
         }
         if full_output.truncated and snapshot.full_output_path is not None:
             structured["full_output_path"] = snapshot.full_output_path
-        if sandbox is not None:
+        if active_sandbox is not None:
             structured["sandbox"] = {
-                **sandbox.info.to_json(),
+                **active_sandbox.info.to_json(),
                 "network_denials": [denial.to_json() for denial in denials],
                 "escalated": escalated,
             }

@@ -14,10 +14,12 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -42,6 +44,11 @@ class RpcProcess:
     """
 
     def __init__(self, *args: str, timeout: float = RECORD_TIMEOUT, mode: str = "rpc") -> None:
+        # 子进程默认继承父进程的 ``BRAID_AGENT_DIR``；没有设置时给它一份临时目录，
+        # 避免并发用例共用真实 ``~/.braid`` 里的 MCP 配置与缓存。
+        self._agent_dir = tempfile.TemporaryDirectory(prefix="braid-rpc-agent-")
+        env = os.environ.copy()
+        env.setdefault("BRAID_AGENT_DIR", self._agent_dir.name)
         self.process = subprocess.Popen(
             [sys.executable, "-m", "braid_coding_agent.cli", "--mode", mode, *args],
             stdin=subprocess.PIPE,
@@ -50,6 +57,7 @@ class RpcProcess:
             text=True,
             bufsize=1,
             cwd=str(ROOT),
+            env=env,
         )
         self.timeout = timeout
         self.records: list[dict[str, Any]] = []
@@ -115,6 +123,7 @@ class RpcProcess:
         self.process.stdin.close()
         code = self.process.wait(timeout=self.timeout * 2)
         self._drain()
+        self._agent_dir.cleanup()
         return code
 
     def close_stdin(self) -> None:
@@ -138,6 +147,7 @@ class RpcProcess:
         """
         code = self.process.wait(timeout=self.timeout if timeout is None else timeout)
         self._drain()
+        self._agent_dir.cleanup()
         return code
 
     def _drain(self) -> None:
@@ -155,6 +165,7 @@ class RpcProcess:
     def kill(self) -> None:
         self.process.kill()
         self.process.wait(timeout=self.timeout)
+        self._agent_dir.cleanup()
 
 
 def types(records: list[dict[str, Any]]) -> list[str]:

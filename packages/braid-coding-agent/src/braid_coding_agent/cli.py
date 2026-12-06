@@ -1665,10 +1665,12 @@ async def run_cli(argv: Sequence[str]) -> int:
     if sandbox_operations is not None:
         info = sandbox_operations.info
         # 生效的边界与被削弱的边界都写在 stderr：stdout 是协议通道，但"你现在其实
-        # 没有文件边界"这种话必须让人看到。
-        print(f"{APP_NAME}: 沙箱 {info.summary()}", file=sys.stderr)
-        if info.note is not None:
-            print(f"{APP_NAME}: 注意：{info.note}", file=sys.stderr)
+        # 没有文件边界"这种话必须让人看到。非交互运行把 stderr 留给诊断，
+        # 沙箱状态由工具结果与 ``/sandbox`` 提供。
+        if info.mode != "off" and sys.stderr.isatty():
+            print(f"{APP_NAME}: 沙箱 {info.summary()}", file=sys.stderr)
+            if info.note is not None:
+                print(f"{APP_NAME}: 注意：{info.note}", file=sys.stderr)
 
     # ---- 检查点：每个会话一个影子仓库（``<session_dir>/<id>/snapshots``）。
     # 没有 git 就没有影子仓库，这时明确说一句并关掉：静默失败会让 /undo 变成

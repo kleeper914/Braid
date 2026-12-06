@@ -75,6 +75,8 @@ class Workspace:
             str(self.project),
             "--no-context-files",
             "--no-session",
+            "--permission-mode",
+            "full",
         ]
 
 

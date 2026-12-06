@@ -71,6 +71,8 @@ class Workspace:
             str(self.project),
             "--no-context-files",
             "--trust-mcp",
+            "--permission-mode",
+            "full",
         ]
 
     def session_files(self) -> list[Path]:

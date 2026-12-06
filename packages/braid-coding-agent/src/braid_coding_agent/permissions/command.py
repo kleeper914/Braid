@@ -300,7 +300,7 @@ def _status(engine: PermissionEngine) -> PermissionCommandResult:
         )
     )
     sandbox = engine.sandbox_summary()
-    if sandbox is None:
+    if sandbox is None or sandbox.mode == "off":
         lines.append(("dim", "沙箱边界：未装配，命令按当前用户权限运行"))
     else:
         boundary = (
