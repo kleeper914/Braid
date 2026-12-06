@@ -252,6 +252,28 @@ class TuiOptions:
         self.banner = banner
 
 
+class _DurablePresenter:
+    """把 Durable 命令输出写进 TUI 的会话记录。"""
+
+    def __init__(self, model: TuiModel) -> None:
+        self._model = model
+
+    def section(self, title: str) -> None:
+        self._model.on_markdown(f"**{title}**")
+
+    def notice(self, text: str) -> None:
+        self._model.on_notice(text)
+
+    def write_line(self, text: str, style: str | None = None) -> None:
+        self._model.on_notice(text, role=style or "muted")
+
+    def error(self, text: str) -> None:
+        self._model.on_notice(text, role="err")
+
+    def markdown(self, text: str) -> None:
+        self._model.on_markdown(text)
+
+
 class _CommandCompleter(Completer):
     """把 tui_model 的候选接到 prompt_toolkit 的 Buffer。"""
 
@@ -1777,7 +1799,7 @@ class Tui:
             self._refresh_status()
             self._model.on_markdown(self._context_markdown())
         elif name == "memory":
-            self._run_memory_command(command.args)
+            await self._run_memory_command(command.args)
         elif name == "statusline":
             self._run_statusline_command(command.args)
         elif name == "permission":
@@ -2012,7 +2034,7 @@ class Tui:
         lines.extend(f"| {name} | {value} |" for name, value in rows)
         return "\n".join(lines)
 
-    def _run_memory_command(self, args: str) -> None:
+    async def _run_memory_command(self, args: str) -> None:
         """``/memory``：TUI 里用非交互参数执行同一套存储操作。"""
         context = self._session.memory
         if context is None:
@@ -2026,6 +2048,33 @@ class Tui:
         action, _, rest = text.partition(" ")
         action = action.lower()
         rest = rest.strip()
+        from braid_coding_agent.memory.durable_support import (
+            DURABLE_ACTIONS,
+            durable_available,
+            durable_unavailable_message,
+        )
+
+        if action in DURABLE_ACTIONS:
+            if not durable_available():
+                self._model.on_notice(durable_unavailable_message(), role="warn")
+                return
+            from braid_coding_agent.memory.durable_commands import (
+                DurableCommandService,
+                run_durable_command,
+            )
+
+            service = DurableCommandService(
+                session=self._session,
+                models=self._models,
+                clock=self._clock,
+            )
+            await run_durable_command(
+                service,
+                action,
+                rest,
+                _DurablePresenter(self._model),
+            )
+            return
         try:
             match action:
                 case "list":
@@ -2133,9 +2182,14 @@ class Tui:
         for item in diagnostics[:3]:
             self._model.on_notice(f"{item.path}：{item.message}", role="warn")
 
-    @staticmethod
-    def _memory_help_markdown() -> str:
+    def _memory_help_markdown(self) -> str:
+        from braid_coding_agent.memory.durable_support import (
+            durable_available,
+            durable_unavailable_message,
+        )
+
         kinds = " / ".join(f"`{kind}`={KIND_LABELS[kind]}" for kind in MEMORY_KINDS)
+        durable_hint = "" if durable_available() else f"> {durable_unavailable_message()}\n\n"
         return (
             "| 命令 | 说明 |\n|---|---|\n"
             "| `/memory list [范围]` | 列出记忆 |\n"
@@ -2146,7 +2200,20 @@ class Tui:
             "| `/memory delete <id> --yes` | 删除记忆 |\n"
             "| `/memory search <查询>` | 按内容与标签检索 |\n"
             "| `/memory reload` | 重新读取磁盘 |\n"
-            "| `/memory scope` | 查看范围与路径 |\n\n"
+            "| `/memory scope` | 查看范围与路径 |\n"
+            "| `/memory extract [范围] [--last N]` | 从当前会话提取候选 |\n"
+            "| `/memory extractions [范围]` | 列出提取记录 |\n"
+            "| `/memory extraction <提取 id>` | 查看提取记录与候选 |\n"
+            "| `/memory candidates [范围] [状态]` | 列出候选记忆 |\n"
+            "| `/memory consolidate [范围] [候选 id ...]` | 生成整合提案 |\n"
+            "| `/memory proposals [范围] [状态]` | 列出整合提案 |\n"
+            "| `/memory proposal <提案 id>` | 查看提案、Diff 与执行结果 |\n"
+            "| `/memory approve <候选 id\\|提案 id>` | 批准候选或执行提案 |\n"
+            "| `/memory reject <候选 id\\|提案 id> <原因>` | 拒绝候选或提案 |\n"
+            "| `/memory conflicts [范围]` | 查看冲突提案 |\n"
+            "| `/memory history <id>` | 查看来源与历史变更 |\n"
+            "| `/memory stats [范围]` | 查看 Durable 状态计数 |\n\n"
+            f"{durable_hint}"
             f"类别：{kinds}"
         )
 

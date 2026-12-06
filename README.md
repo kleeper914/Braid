@@ -240,13 +240,14 @@ Use `--no-context-files` to skip rule file loading during debugging. Use `--appe
 
 ## Project structure
 
-Braid uses a uv workspace to manage five Python packages:
+Braid uses a uv workspace to manage six Python packages:
 
 | Package              | Python module        | Responsibility                                                    |
 | -------------------- | -------------------- | ----------------------------------------------------------------- |
 | `braid-ai`           | `braid_ai`           | Model interfaces, message types, streaming events, and provider adapters |
 | `braid-agent`        | `braid_agent`        | Agent loop, turn state, tool execution, and task cancellation     |
 | `braid-coding-agent` | `braid_coding_agent` | Command line, session management, coding tools, configuration, permissions, extensions, and service interfaces |
+| `braid-durable`      | `braid_durable`      | Memory extraction, candidates, consolidation proposals, approval, and provenance tracking |
 | `braid-mcp`          | `braid_mcp`          | MCP client with stdio, Streamable HTTP, HTTP+SSE, and WebSocket support |
 | `braid-tui`          | `braid_tui`          | Differential terminal rendering, ANSI width calculation, and cursor positioning |
 
@@ -257,6 +258,7 @@ graph TD
     AI["braid-ai"]
     AGENT["braid-agent"]
     CODING["braid-coding-agent"]
+    DURABLE["braid-durable"]
     MCP["braid-mcp"]
     TUI["braid-tui"]
 
@@ -265,9 +267,11 @@ graph TD
     CODING --> AGENT
     CODING --> MCP
     CODING --> TUI
+    CODING -. optional .-> DURABLE
     MCP --> AI
 ```
 
+`braid-durable` uses only the standard library; `braid-coding-agent` loads it through an optional extra.
 `braid-mcp` depends only on `braid-ai` within the workspace; `braid-tui` has no other workspace dependencies.
 
 ## Development
@@ -284,7 +288,7 @@ uv run braid setup
 uv run braid doctor
 ```
 
-`uv sync` installs the five workspace packages in editable mode, along with development tools such as Ruff, Pyright, and pytest.
+`uv sync` installs the six workspace packages in editable mode, along with development tools such as Ruff, Pyright, and pytest.
 
 Put temporary files in `tmp/`. Put intermediate files generated during verification in `.scratch/`.
 
@@ -361,28 +365,28 @@ The commands serve the following purposes:
 
 | Command                         | Purpose                                                      |
 | ------------------------------- | ------------------------------------------------------------ |
-| `make dist`                     | Build wheels and source archives for the five packages       |
-| `make smoke`                    | Install the five wheels in a clean environment with locked runtime dependencies and test initialization and a single faux request |
+| `make dist`                     | Build wheels and source archives for the six packages        |
+| `make smoke`                    | Install the six wheels in a clean environment with locked runtime dependencies and test initialization and a single faux request |
 | `make release`                  | Run the full verification, clean-environment installation check, version check, and generate checksum files |
 | `make checksums`                | Generate SHA256 checksum files for release artifacts         |
-| `make release-check TAG=v0.1.0` | Check that the Git tag matches the versions of all five packages |
+| `make release-check TAG=v0.1.0` | Check that the Git tag matches the versions of all six packages |
 
-Run `make install` from the repository root to build the five packages and install the local release artifacts into an isolated uv tool environment. The command also updates the Shell `PATH` when needed and runs `braid setup` at the end.
+Run `make install` from the repository root to build the six packages and install the local release artifacts into an isolated uv tool environment. The command also updates the Shell `PATH` when needed and runs `braid setup` at the end.
 
 ### GitHub Release
 
 Pushing a Git tag that matches `v*`, or manually dispatching the `Release` workflow, runs `.github/workflows/release.yml`.
 
-The release process publishes the five packages to PyPI and provides the following files in the GitHub Release:
+The release process publishes the six packages to PyPI and provides the following files in the GitHub Release:
 
-- Wheels for the five Python packages
-- Source archives for the five packages
+- Wheels for the six Python packages
+- Source archives for the six packages
 - The macOS/Linux installer
 - The Windows PowerShell installer
 - The `SHA256SUMS` checksum file
 
 The installers download the release files from the corresponding GitHub Release and verify their integrity.
 
-Before the first release, create the `pypi` environment in GitHub Actions and add a PyPI Trusted Publisher for each of the five projects: `braid-ai`, `braid-agent`, `braid-coding-agent`, `braid-mcp`, `braid-tui`. PyPI matches the repository name and workflow filename exactly: use owner `kleeper914`, repository `Braid`, workflow `release.yml`, and environment `pypi`.
+Before the first release, create the `pypi` environment in GitHub Actions and add a PyPI Trusted Publisher for each of the six projects: `braid-ai`, `braid-agent`, `braid-coding-agent`, `braid-durable`, `braid-mcp`, `braid-tui`. PyPI matches the repository name and workflow filename exactly: use owner `kleeper914`, repository `Braid`, workflow `release.yml`, and environment `pypi`.
 
-PyPI keeps one pending publisher per repository, workflow, and environment combination, so the five new projects are bootstrapped one at a time. Register the pending publisher for `braid-ai` and dispatch the workflow, then register the pending publisher for the next project and dispatch again. `uv publish` runs with `--check-url`, so files already on PyPI are skipped on later runs. The first successful upload converts the pending publisher into a normal trusted publisher for that project.
+PyPI keeps one pending publisher per repository, workflow, and environment combination, so the six new projects are bootstrapped one at a time. Register the pending publisher for `braid-ai` and dispatch the workflow, then register the pending publisher for the next project and dispatch again. `uv publish` runs with `--check-url`, so files already on PyPI are skipped on later runs. The first successful upload converts the pending publisher into a normal trusted publisher for that project.

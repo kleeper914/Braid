@@ -11,6 +11,7 @@ $WheelPackages = @(
     "braid_ai",
     "braid_agent",
     "braid_coding_agent",
+    "braid_durable",
     "braid_mcp",
     "braid_tui"
 )

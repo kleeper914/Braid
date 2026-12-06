@@ -158,7 +158,14 @@ exit 0
     )
     dist = tmp_path / "dist"
     dist.mkdir()
-    for name in ("braid_ai", "braid_agent", "braid_coding_agent", "braid_mcp", "braid_tui"):
+    for name in (
+        "braid_ai",
+        "braid_agent",
+        "braid_coding_agent",
+        "braid_durable",
+        "braid_mcp",
+        "braid_tui",
+    ):
         (dist / f"{name}-0.1.0-py3-none-any.whl").write_bytes(b"")
     uv_log = tmp_path / "uv-calls.txt"
     environment = {

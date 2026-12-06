@@ -23,6 +23,7 @@ from braid_coding_agent.memory.model import (
     MEMORY_KINDS,
     STORED_MEMORY_SCOPES,
     MemoryAccess,
+    MemoryConflictError,
     MemoryDiagnostic,
     MemoryEntry,
     MemoryFormatError,
@@ -237,13 +238,24 @@ class MemoryStore:
         tags: Sequence[str] | None = None,
         importance: float | None = None,
         confidence: float | None = None,
+        expected_updated_at: int | None = None,
     ) -> MemoryEntry:
-        """更新一条记忆。范围、来源与创建时间保持不变。"""
+        """更新一条记忆。范围、来源与创建时间保持不变。
+
+        ``expected_updated_at`` 是乐观并发检查：调用方读到的是旧版本时，更新会
+        在写入前失败，避免覆盖另一方的修改。
+        """
         self.refresh_if_changed()
         current = self._resolve(memory_id)
         self._require_write(current.scope)
+        if expected_updated_at is not None and current.updated_at != expected_updated_at:
+            raise MemoryConflictError(
+                f"记忆 {current.id} 已被其他操作修改"
+                f"（当前版本 {current.updated_at}，期望 {expected_updated_at}）"
+            )
         if kind is not None and kind not in MEMORY_KINDS:
             raise MemoryValidationError(f"未知的记忆类别: {kind!r}")
+        # 版本标记必须严格递增，否则同一毫秒内的两次更新无法区分。
         updated = replace(
             current,
             content=current.content if content is None else content,
@@ -251,7 +263,7 @@ class MemoryStore:
             tags=current.tags if tags is None else tuple(tags),
             importance=current.importance if importance is None else importance,
             confidence=current.confidence if confidence is None else confidence,
-            updated_at=self._clock.now_ms(),
+            updated_at=max(self._clock.now_ms(), current.updated_at + 1),
         )
         if updated == current:
             return current

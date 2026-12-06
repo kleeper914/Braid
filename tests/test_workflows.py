@@ -128,7 +128,7 @@ def test_release_waits_for_full_tests_before_publishing() -> None:
     assert all("make verify" not in command for command in _run_commands(release))
 
     text = _job_text(release)
-    assert text.count("--trusted-publishing always") == 5
+    assert text.count("--trusted-publishing always") == 6
     assert "make smoke" in text
     assert text.index('make release-check TAG="$RELEASE_TAG"') < text.index("发布 braid-ai")
     assert text.index("发布 braid-ai") < text.index("发布顶层包")
@@ -157,6 +157,7 @@ def test_release_checks_the_tag_before_dependencies_and_uses_exact_artifacts() -
         ("发布 braid-agent", "braid_agent-"),
         ("发布 braid-mcp", "braid_mcp-"),
         ("发布 braid-tui", "braid_tui-"),
+        ("发布 braid-durable", "braid_durable-"),
         ("发布顶层包", "braid_coding_agent-"),
     )
     names = [step.get("name") for step in release["steps"]]

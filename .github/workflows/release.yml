@@ -78,6 +78,9 @@ jobs:
       - name: 发布 braid-tui
         run: uv publish --trusted-publishing always --check-url https://pypi.org/simple/ dist/braid_tui-*
 
+      - name: 发布 braid-durable
+        run: uv publish --trusted-publishing always --check-url https://pypi.org/simple/ dist/braid_durable-*
+
       - name: 发布顶层包
         run: uv publish --trusted-publishing always --check-url https://pypi.org/simple/ dist/braid_coding_agent-*
 

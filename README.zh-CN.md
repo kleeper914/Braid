@@ -238,13 +238,14 @@ Braid 会加载以下位置的规则文件：
 
 ## 项目结构
 
-Braid 使用 uv workspace 管理五个 Python 包：
+Braid 使用 uv workspace 管理六个 Python 包：
 
 | 包                   | Python 模块          | 职责                                                         |
 | -------------------- | -------------------- | ------------------------------------------------------------ |
 | `braid-ai`           | `braid_ai`           | 模型接口、消息类型、流式事件和 Provider 适配                 |
 | `braid-agent`        | `braid_agent`        | Agent 循环、回合状态、工具执行与任务取消                     |
 | `braid-coding-agent` | `braid_coding_agent` | 命令行、会话管理、编码工具、配置、权限、扩展和服务接口       |
+| `braid-durable`      | `braid_durable`      | 记忆提取、候选管理、整合提案、审批与来源追踪                 |
 | `braid-mcp`          | `braid_mcp`          | MCP 客户端，支持 stdio、Streamable HTTP、HTTP+SSE 和 WebSocket |
 | `braid-tui`          | `braid_tui`          | 终端差分渲染、ANSI 宽度计算和光标定位                        |
 
@@ -255,6 +256,7 @@ graph TD
     AI["braid-ai"]
     AGENT["braid-agent"]
     CODING["braid-coding-agent"]
+    DURABLE["braid-durable"]
     MCP["braid-mcp"]
     TUI["braid-tui"]
 
@@ -263,9 +265,11 @@ graph TD
     CODING --> AGENT
     CODING --> MCP
     CODING --> TUI
+    CODING -. 可选 .-> DURABLE
     MCP --> AI
 ```
 
+`braid-durable` 只使用标准库；`braid-coding-agent` 通过可选依赖加载它。
 `braid-mcp` 在 workspace 内只依赖 `braid-ai`，`braid-tui` 不依赖其他 workspace 包。
 
 ## 开发
@@ -282,7 +286,7 @@ uv run braid setup
 uv run braid doctor
 ```
 
-`uv sync` 会以可编辑模式安装五个 workspace 包，同时安装 Ruff、Pyright 和 pytest 等开发工具。
+`uv sync` 会以可编辑模式安装六个 workspace 包，同时安装 Ruff、Pyright 和 pytest 等开发工具。
 
 临时文件放在 `tmp/`，验证过程中产生的中间文件放在 `.scratch/`。
 
@@ -359,22 +363,22 @@ make checksums
 
 | 命令                            | 作用                                                         |
 | ------------------------------- | ------------------------------------------------------------ |
-| `make dist`                     | 为五个包生成 wheel 和源码归档                                |
-| `make smoke`                    | 在干净环境中离线安装五个 wheel，并测试初始化和 faux 单发流程 |
+| `make dist`                     | 为六个包生成 wheel 和源码归档                                |
+| `make smoke`                    | 在干净环境中离线安装六个 wheel，并测试初始化和 faux 单发流程 |
 | `make release`                  | 执行完整验证、干净环境安装检查、版本检查并生成校验文件       |
 | `make checksums`                | 生成发行文件的 SHA256 校验文件                               |
-| `make release-check TAG=v0.1.0` | 检查 Git 标签与五个包的版本是否一致                          |
+| `make release-check TAG=v0.1.0` | 检查 Git 标签与六个包的版本是否一致                          |
 
-在源码仓库根目录执行 `make install`，可以构建五个包并将本地发行文件安装到独立的 uv 工具环境。该命令还会按需更新 Shell 的 `PATH`，最后执行 `braid setup`。
+在源码仓库根目录执行 `make install`，可以构建六个包并将本地发行文件安装到独立的 uv 工具环境。该命令还会按需更新 Shell 的 `PATH`，最后执行 `braid setup`。
 
 ### GitHub Release
 
 推送符合 `v*` 格式的 Git 标签会触发 `.github/workflows/release.yml`。
 
-发布流程会将五个包发布到 PyPI，并在 GitHub Release 中提供以下文件：
+发布流程会将六个包发布到 PyPI，并在 GitHub Release 中提供以下文件：
 
-- 五个 Python 包的 wheel
-- 五个包的源码归档
+- 六个 Python 包的 wheel
+- 六个包的源码归档
 - macOS/Linux 安装脚本
 - Windows PowerShell 安装脚本
 - `SHA256SUMS` 校验文件

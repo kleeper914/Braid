@@ -13,8 +13,8 @@ Braid 是独立的、基于 Python 的 Agent Harness 客户端工具。它连接
 | 位置 | 名称 |
 |---|---|
 | 项目名与命令 | `braid` |
-| 五个包 | `braid-ai`、`braid-agent`、`braid-coding-agent`、`braid-mcp`、`braid-tui` |
-| 五个 Python 模块 | `braid_ai`、`braid_agent`、`braid_coding_agent`、`braid_mcp`、`braid_tui` |
+| 六个包 | `braid-ai`、`braid-agent`、`braid-coding-agent`、`braid-durable`、`braid-mcp`、`braid-tui` |
+| 六个 Python 模块 | `braid_ai`、`braid_agent`、`braid_coding_agent`、`braid_durable`、`braid_mcp`、`braid_tui` |
 | 全局配置目录 | `~/.braid/`（会话、REPL 历史、MCP 与模型目录） |
 | 项目配置目录 | `<cwd>/.braid/` |
 | 全局目录覆盖变量 | `BRAID_AGENT_DIR` |
@@ -51,7 +51,7 @@ Braid 是独立的、基于 Python 的 Agent Harness 客户端工具。它连接
 三条静态检查与测试统一由根目录 Makefile 驱动：
 
 ```bash
-uv sync                     # 安装五个成员包与开发工具链
+uv sync                     # 安装六个成员包与开发工具链
 make verify                 # ruff check / ruff format --check / pyright (strict) / pytest
 uv run pytest -q            # 只跑测试（默认离线，排除 network 标记）
 uv run --env-file .env pytest tests/test_mcp_live.py -m network -q -s   # 真实端点测试

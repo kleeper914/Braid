@@ -504,6 +504,28 @@ class ReplOptions:
     theme: Theme = LIGHT_THEME
 
 
+class _DurablePresenter:
+    """把 Durable 命令输出接到 REPL 的渲染器。"""
+
+    def __init__(self, renderer: StreamRenderer) -> None:
+        self._renderer = renderer
+
+    def section(self, title: str) -> None:
+        self._renderer.section(title)
+
+    def notice(self, text: str) -> None:
+        self._renderer.notice(text)
+
+    def write_line(self, text: str, style: str | None = None) -> None:
+        self._renderer.write_line(text, style)
+
+    def error(self, text: str) -> None:
+        self._renderer.error(text)
+
+    def markdown(self, text: str) -> None:
+        self._renderer.write_line(text)
+
+
 # ----------------------------------------------------------------------- REPL
 
 
@@ -2262,6 +2284,28 @@ class Repl:
         action, _, rest = text.partition(" ")
         action = action.lower()
         rest = rest.strip()
+        from braid_coding_agent.memory.durable_support import (
+            DURABLE_ACTIONS,
+            durable_available,
+            durable_unavailable_message,
+        )
+
+        if action in DURABLE_ACTIONS:
+            if not durable_available():
+                self._renderer.notice(durable_unavailable_message())
+                return
+            from braid_coding_agent.memory.durable_commands import (
+                DurableCommandService,
+                run_durable_command,
+            )
+
+            service = DurableCommandService(
+                session=self._session,
+                models=self._models,
+                clock=self._clock,
+            )
+            await run_durable_command(service, action, rest, _DurablePresenter(self._renderer))
+            return
         try:
             match action:
                 case "list":
@@ -2300,6 +2344,25 @@ class Repl:
         self._renderer.notice("/memory search <查询>")
         self._renderer.notice("/memory reload")
         self._renderer.notice("/memory scope")
+        self._renderer.notice("/memory extract [范围] [--last N]")
+        self._renderer.notice("/memory extractions [范围]")
+        self._renderer.notice("/memory extraction <提取 id>")
+        self._renderer.notice("/memory candidates [范围] [状态] [--limit N]")
+        self._renderer.notice("/memory consolidate [范围] [候选 id ...]")
+        self._renderer.notice("/memory proposals [范围] [状态]")
+        self._renderer.notice("/memory proposal <提案 id>")
+        self._renderer.notice("/memory approve <候选 id|提案 id>")
+        self._renderer.notice("/memory reject <候选 id|提案 id> <原因>")
+        self._renderer.notice("/memory conflicts [范围]")
+        self._renderer.notice("/memory history <候选 id|提案 id|记忆 id>")
+        self._renderer.notice("/memory stats [范围]")
+        from braid_coding_agent.memory.durable_support import (
+            durable_available,
+            durable_unavailable_message,
+        )
+
+        if not durable_available():
+            self._renderer.notice(durable_unavailable_message())
         self._renderer.notice(
             "类别：" + " / ".join(f"{kind}={KIND_LABELS[kind]}" for kind in MEMORY_KINDS)
         )

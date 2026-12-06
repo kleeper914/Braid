@@ -66,12 +66,16 @@ class MemoryContext:
         self,
         store: MemoryStore,
         *,
+        durable_database: Path | None = None,
+        project_root: Path | None = None,
         max_chars: int = 6_000,
         baseline_limit: int = 8,
         retrieval_limit: int = 8,
         baseline_importance: float = 0.75,
     ) -> None:
         self._store = store
+        self._durable_database = durable_database
+        self._project_root = project_root
         self._max_chars = max(0, max_chars)
         self._baseline_limit = max(0, baseline_limit)
         self._retrieval_limit = max(0, retrieval_limit)
@@ -88,6 +92,16 @@ class MemoryContext:
     @property
     def store(self) -> MemoryStore:
         return self._store
+
+    @property
+    def durable_database(self) -> Path | None:
+        """Durable SQLite 位置。``None`` 表示调用方没有提供 Durable 配置。"""
+        return self._durable_database
+
+    @property
+    def project_root(self) -> Path | None:
+        """项目身份。Durable 用它隔离不同项目的候选与提案。"""
+        return self._project_root
 
     @property
     def last_injection(self) -> MemoryInjection:
@@ -193,6 +207,8 @@ def build_session_memory(
     )
     return MemoryContext(
         store,
+        durable_database=options.agent_dir / "durable" / "memory.db",
+        project_root=options.project_root,
         max_chars=options.max_injected_chars,
         baseline_limit=options.baseline_limit,
         retrieval_limit=options.retrieval_limit,

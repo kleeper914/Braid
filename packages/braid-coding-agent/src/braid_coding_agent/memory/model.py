@@ -20,6 +20,7 @@ __all__ = [
     "MEMORY_SCOPES",
     "STORED_MEMORY_SCOPES",
     "MemoryAccess",
+    "MemoryConflictError",
     "MemoryDiagnostic",
     "MemoryEntry",
     "MemoryError",
@@ -79,6 +80,10 @@ class MemoryPermissionError(MemoryError):
 
 class MemoryStorageError(MemoryError, OSError):
     """读写记忆目录失败。"""
+
+
+class MemoryConflictError(MemoryError):
+    """记忆在读取之后被其他操作修改，条件更新没有执行。"""
 
 
 @dataclass(slots=True, frozen=True)

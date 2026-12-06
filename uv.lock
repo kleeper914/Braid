@@ -8,6 +8,7 @@ members = [
     "braid-agent",
     "braid-ai",
     "braid-coding-agent",
+    "braid-durable",
     "braid-mcp",
     "braid-tui",
 ]
@@ -42,6 +43,7 @@ dependencies = [
     { name = "braid-agent" },
     { name = "braid-ai" },
     { name = "braid-coding-agent" },
+    { name = "braid-durable" },
     { name = "braid-mcp" },
     { name = "braid-tui" },
 ]
@@ -60,6 +62,7 @@ requires-dist = [
     { name = "braid-agent", editable = "packages/braid-agent" },
     { name = "braid-ai", editable = "packages/braid-ai" },
     { name = "braid-coding-agent", editable = "packages/braid-coding-agent" },
+    { name = "braid-durable", editable = "packages/braid-durable" },
     { name = "braid-mcp", editable = "packages/braid-mcp" },
     { name = "braid-tui", editable = "packages/braid-tui" },
 ]
@@ -118,10 +121,16 @@ dependencies = [
     { name = "wcwidth" },
 ]
 
+[package.optional-dependencies]
+durable = [
+    { name = "braid-durable" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "braid-agent", editable = "packages/braid-agent" },
     { name = "braid-ai", editable = "packages/braid-ai" },
+    { name = "braid-durable", marker = "extra == 'durable'", editable = "packages/braid-durable" },
     { name = "braid-mcp", editable = "packages/braid-mcp" },
     { name = "braid-tui", editable = "packages/braid-tui" },
     { name = "httpx", specifier = ">=0.28" },
@@ -133,6 +142,12 @@ requires-dist = [
     { name = "rich", specifier = ">=14.0" },
     { name = "wcwidth", specifier = ">=0.2" },
 ]
+provides-extras = ["durable"]
+
+[[package]]
+name = "braid-durable"
+version = "0.1.0"
+source = { editable = "packages/braid-durable" }
 
 [[package]]
 name = "braid-mcp"

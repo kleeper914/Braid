@@ -1,0 +1,13 @@
+[project]
+name = "braid-durable"
+version = "0.1.0"
+description = "长期记忆管理：提取、候选、整合、审批与来源追踪"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+# 只用标准库：核心业务不绑定模型 Provider、Core Memory 或任何 Agent Harness。
+dependencies = []
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"

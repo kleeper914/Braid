@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Install the braid command-line tool. When run as a file, use the dist/
 # directory next to the script. In pipe mode or without local artifacts,
-# download the five wheels for the current version from the GitHub Release.
+# download the six wheels for the current version from the GitHub Release.
 set -euo pipefail
 
 UV_INSTALL_URL="https://astral.sh/uv/install.sh"
 PACKAGE_NAME="braid-coding-agent"
 PYTHON_VERSION="3.12"
 DEFAULT_REPO_SLUG="kleeper914/braid"
-WHEEL_PACKAGES=(braid_ai braid_agent braid_coding_agent braid_mcp braid_tui)
+WHEEL_PACKAGES=(braid_ai braid_agent braid_coding_agent braid_durable braid_mcp braid_tui)
 
 WORK_DIR=""
 TAG=""
@@ -226,6 +226,7 @@ fi
 OTHER_WHEELS=(
   "$DIST_DIR"/braid_ai-*.whl
   "$DIST_DIR"/braid_agent-*.whl
+  "$DIST_DIR"/braid_durable-*.whl
   "$DIST_DIR"/braid_mcp-*.whl
   "$DIST_DIR"/braid_tui-*.whl
 )

@@ -11,6 +11,7 @@ import pytest
 from braid_ai import FakeClock
 from braid_coding_agent.memory import (
     MemoryAccess,
+    MemoryConflictError,
     MemoryOptions,
     MemoryPermissionError,
     MemoryScope,
@@ -74,6 +75,22 @@ def test_add_update_delete_persist_across_stores(tmp_path: Path) -> None:
     third.delete(item.id)
     fourth = store(tmp_path)
     assert fourth.list_entries("project") == []
+
+
+def test_update_version_increases_without_clock_advance(tmp_path: Path) -> None:
+    memory = store(tmp_path)
+    item = memory.add(content="项目使用 uv 管理依赖", kind="decision", scope="project")
+
+    updated = memory.update(
+        item.id,
+        content="项目使用 uv workspace 管理依赖",
+        expected_updated_at=item.updated_at,
+    )
+
+    assert updated.updated_at > item.updated_at
+    with pytest.raises(MemoryConflictError):
+        memory.update(item.id, content="过期修改", expected_updated_at=item.updated_at)
+    assert memory.get(item.id).content == "项目使用 uv workspace 管理依赖"
 
 
 def test_scopes_are_physically_separated(tmp_path: Path) -> None:
