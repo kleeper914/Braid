@@ -12,6 +12,8 @@ from braid_coding_agent.memory import (
     MemoryStore,
     build_memory_store,
 )
+from braid_coding_agent.memory.durable_adapter import build_durable_manager
+from braid_coding_agent.settings import MemoryRetrievalSettings, MemorySettings
 
 T0 = 1_760_000_000_000
 
@@ -107,3 +109,65 @@ def test_no_memory_produces_no_section(tmp_path: Path) -> None:
     injection = context.render("完全不相关")
     assert injection.section == ""
     assert injection.entries == ()
+
+
+async def test_durable_retrieval_respects_token_budget(tmp_path: Path) -> None:
+    store = memory_store(tmp_path)
+    short = store.add(
+        content="alpha pipeline",
+        kind="fact",
+        scope="project",
+        importance=0.6,
+    )
+    long = store.add(
+        content="alpha " + "detail " * 200,
+        kind="fact",
+        scope="project",
+        importance=0.6,
+    )
+    settings = MemorySettings(retrieval=MemoryRetrievalSettings(context_token_budget=120))
+    context = MemoryContext(
+        store,
+        durable_database=tmp_path / "agent" / "durable" / "memory.db",
+        project_root=tmp_path / "project",
+        baseline_limit=0,
+        baseline_importance=0.99,
+        retrieval_limit=5,
+        memory_settings=settings,
+        context_token_budget=settings.retrieval.context_token_budget,
+    )
+
+    injection = await context.render_async("alpha")
+
+    ids = [entry.id for entry in injection.entries]
+    assert short.id in ids
+    assert long.id not in ids
+    assert injection.retrieved_tokens <= settings.retrieval.context_token_budget
+    assert injection.truncated is True
+    assert long.content not in injection.section
+
+
+async def test_durable_retrieval_excludes_archived_memory(tmp_path: Path) -> None:
+    store = memory_store(tmp_path)
+    item = store.add(
+        content="归档后不应注入的记忆",
+        kind="fact",
+        scope="project",
+        importance=0.8,
+    )
+    settings = MemorySettings()
+    context = MemoryContext(
+        store,
+        durable_database=tmp_path / "agent" / "durable" / "memory.db",
+        project_root=tmp_path / "project",
+        memory_settings=settings,
+        context_token_budget=settings.retrieval.context_token_budget,
+    )
+    manager = build_durable_manager(context=context, enable_extraction=False)
+    await manager.archive(item.id, reason="不再使用")
+
+    injection = await context.render_async("归档")
+
+    assert item.id not in {entry.id for entry in injection.entries}
+    assert item.id not in injection.section
+    assert context.status().retrieval_mode.startswith("durable")

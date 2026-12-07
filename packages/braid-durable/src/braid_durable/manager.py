@@ -11,6 +11,7 @@ from collections.abc import Sequence
 
 from braid_durable.approval import ApprovalService
 from braid_durable.clock import Clock, SystemClock
+from braid_durable.config import DecayConfig, LifecycleConfig, RetrievalConfig
 from braid_durable.consolidation import ConsolidationService
 from braid_durable.errors import (
     DurableNotFoundError,
@@ -18,6 +19,22 @@ from braid_durable.errors import (
     DurableValidationError,
 )
 from braid_durable.extraction import ExtractionService
+from braid_durable.index import (
+    EmbeddingProvider,
+    IndexRepairReport,
+    IndexStatus,
+    LocalHashEmbeddingProvider,
+    MemoryIndex,
+)
+from braid_durable.lifecycle import (
+    LifecycleMaintenanceReport,
+    LifecycleRecord,
+    LifecycleRepository,
+    LifecycleService,
+    MemoryVersion,
+    VersionRepository,
+    decayed_importance,
+)
 from braid_durable.models import (
     CANDIDATE_STATUSES,
     MEMORY_SCOPES,
@@ -31,6 +48,8 @@ from braid_durable.models import (
     ExtractionRecord,
     MemoryCandidate,
     MemoryHistory,
+    MemoryKind,
+    MemoryRecord,
     MemoryScope,
     ProposalChangeRef,
     ProposalExecution,
@@ -46,6 +65,14 @@ from braid_durable.repositories import (
     ProvenanceRepository,
     StatsRepository,
 )
+from braid_durable.retrieval import (
+    LexicalOverlapReranker,
+    MemoryRetriever,
+    Reranker,
+    RetrievalFilters,
+    RetrievalQuery,
+    RetrievalResult,
+)
 from braid_durable.storage import DurableDatabase
 
 __all__ = ["DurableMemoryManager"]
@@ -59,7 +86,7 @@ class DurableMemoryManager:
         *,
         database: DurableDatabase,
         repository: MemoryRepository,
-        extractor: MemoryExtractor,
+        extractor: MemoryExtractor | None = None,
         project_id: str,
         session_id: str | None = None,
         scopes: Sequence[MemoryScope] = ("user", "project"),
@@ -67,6 +94,12 @@ class DurableMemoryManager:
         min_confidence: float = 0.55,
         max_candidates: int = 20,
         max_conversation_chars: int = 48_000,
+        retrieval_config: RetrievalConfig | None = None,
+        decay_config: DecayConfig | None = None,
+        lifecycle_config: LifecycleConfig | None = None,
+        embedding_provider: EmbeddingProvider | None = None,
+        reranker: Reranker | None = None,
+        writable: bool = True,
     ) -> None:
         if not project_id.strip():
             raise DurableValidationError("project_id 不能为空")
@@ -94,21 +127,67 @@ class DurableMemoryManager:
         self._session_id = session_id
         self._scopes = tuple(scopes)
         self._clock: Clock = clock if clock is not None else SystemClock()
+        self._retrieval_config = (
+            retrieval_config if retrieval_config is not None else RetrievalConfig()
+        )
+        self._decay_config = decay_config if decay_config is not None else DecayConfig()
+        self._lifecycle_config = (
+            lifecycle_config if lifecycle_config is not None else LifecycleConfig()
+        )
+        self._writable = writable
         database.initialize()
         self._extractions = ExtractionRepository(database)
         self._candidates = CandidateRepository(database)
         self._proposals = ProposalRepository(database)
         self._provenance = ProvenanceRepository(database)
         self._stats = StatsRepository(database)
-        self._extraction_service = ExtractionService(
-            extractions=self._extractions,
-            candidates=self._candidates,
-            repository=repository,
-            extractor=extractor,
+        self._lifecycle = LifecycleRepository(database)
+        self._versions = VersionRepository(database)
+        self._embedding = embedding_provider
+        if (
+            self._embedding is None
+            and self._retrieval_config.embedding.enabled
+            and "semantic" in self._retrieval_config.channels
+            and self._retrieval_config.embedding.provider == "local-hash"
+        ):
+            self._embedding = LocalHashEmbeddingProvider(
+                dimension=self._retrieval_config.embedding.dimension,
+                model=self._retrieval_config.embedding.model,
+            )
+        self._reranker = reranker
+        if self._reranker is None and self._retrieval_config.rerank_enabled:
+            self._reranker = LexicalOverlapReranker()
+        self._index = MemoryIndex(
+            database,
+            embedding=self._embedding,
             clock=self._clock,
-            min_confidence=min_confidence,
-            max_candidates=max_candidates,
-            max_conversation_chars=max_conversation_chars,
+            batch_size=self._retrieval_config.embedding.batch_size,
+        )
+        self._retriever = MemoryRetriever(
+            repository=repository,
+            lifecycle=self._lifecycle,
+            index=self._index,
+            config=self._retrieval_config,
+            decay=self._decay_config,
+            clock=self._clock,
+            scopes=self._scopes,
+            namespace_for=self._namespace,
+            embedding=self._embedding,
+            reranker=self._reranker,
+        )
+        self._extraction_service = (
+            None
+            if extractor is None
+            else ExtractionService(
+                extractions=self._extractions,
+                candidates=self._candidates,
+                repository=repository,
+                extractor=extractor,
+                clock=self._clock,
+                min_confidence=min_confidence,
+                max_candidates=max_candidates,
+                max_conversation_chars=max_conversation_chars,
+            )
         )
         self._consolidation_service = ConsolidationService(
             candidates=self._candidates,
@@ -124,6 +203,20 @@ class DurableMemoryManager:
             repository=repository,
             clock=self._clock,
         )
+        self._lifecycle_service = LifecycleService(
+            repository=repository,
+            lifecycle=self._lifecycle,
+            versions=self._versions,
+            provenance=self._provenance,
+            candidates=self._candidates,
+            proposals=self._proposals,
+            index=self._index,
+            clock=self._clock,
+            config=self._lifecycle_config,
+            scopes=self._scopes,
+            namespace_for=self._namespace,
+            writable=writable,
+        )
 
     @property
     def scopes(self) -> tuple[MemoryScope, ...]:
@@ -133,6 +226,10 @@ class DurableMemoryManager:
     def database(self) -> DurableDatabase:
         return self._database
 
+    @property
+    def retriever(self) -> MemoryRetriever:
+        return self._retriever
+
     async def extract(
         self,
         conversation: Conversation,
@@ -140,6 +237,8 @@ class DurableMemoryManager:
         scope: MemoryScope = "project",
     ) -> ExtractionOutcome:
         """从标准化会话提取候选并持久化。"""
+        if self._extractor is None or self._extraction_service is None:
+            raise DurableStateError("当前 Manager 没有配置 MemoryExtractor，不能执行提取")
         return await self._extraction_service.run(
             conversation,
             scope=scope,
@@ -407,6 +506,11 @@ class DurableMemoryManager:
         provenance.sort(key=lambda record: (record.created_at, record.id))
         if memory is None and not proposals and not provenance:
             raise DurableNotFoundError(f"没有找到记忆 {memory_id!r} 的历史")
+        versions: tuple[MemoryVersion, ...] = ()
+        lifecycle: LifecycleRecord | None = None
+        if memory is not None:
+            versions = self._versions.list(memory_id, self._namespace(memory.scope))
+            lifecycle = self._lifecycle.get(memory_id, self._namespace(memory.scope))
         refs: list[ProposalChangeRef] = []
         seen: set[tuple[str, int]] = set()
         for proposal in proposals.values():
@@ -433,6 +537,8 @@ class DurableMemoryManager:
             memory_id=memory_id,
             provenance=tuple(provenance),
             changes=tuple(refs),
+            versions=versions,
+            lifecycle=lifecycle,
         )
 
     def stats(self, *, scope: MemoryScope | None = None) -> DurableStats:
@@ -442,6 +548,11 @@ class DurableMemoryManager:
         proposal_counts: dict[ProposalStatus, int] = {status: 0 for status in PROPOSAL_STATUSES}
         conflicts = 0
         provenance_records = 0
+        lifecycle_counts: dict[str, int] = {}
+        versions = 0
+        indexed = 0
+        stale = 0
+        profile = ""
         for current in self._selected_scopes(scope):
             namespace = self._namespace(current)
             extractions += self._stats.extractions(namespace=namespace)
@@ -451,12 +562,260 @@ class DurableMemoryManager:
                 proposal_counts[status] += count
             conflicts += len(self._proposals.conflicts(namespace=namespace, scope=current))
             provenance_records += self._provenance.count(namespace=namespace)
+            for state, count in self._lifecycle.counts(namespace):
+                lifecycle_counts[state] = lifecycle_counts.get(state, 0) + count
+            versions += self._versions.count(namespace)
+            summary = self._index.summary(namespace)
+            indexed += summary.indexed
+            stale += summary.stale
+            profile = summary.embedding_profile or profile
         return DurableStats(
             extractions=extractions,
             candidates_by_status=tuple(candidate_counts.items()),
             proposals_by_status=tuple(proposal_counts.items()),
             conflicts=conflicts,
             provenance_records=provenance_records,
+            lifecycle_by_state=tuple(
+                (state, lifecycle_counts.get(state, 0))
+                for state in ("active", "archived", "superseded", "deleted")
+            ),
+            versions=versions,
+            indexed_memories=indexed,
+            stale_index_entries=stale,
+            embedding_profile=profile,
+        )
+
+    async def retrieve(
+        self,
+        query: RetrievalQuery | None = None,
+        *,
+        text: str = "",
+        memory_id: str | None = None,
+        filters: RetrievalFilters | None = None,
+        limit: int | None = None,
+        rerank: bool = False,
+    ) -> RetrievalResult:
+        """统一检索入口。"""
+        request = query
+        if request is None:
+            request = RetrievalQuery(
+                text=text,
+                memory_id=memory_id,
+                filters=filters if filters is not None else RetrievalFilters(),
+                limit=limit if limit is not None else self._retrieval_config.top_k,
+                candidate_limit=max(
+                    limit if limit is not None else self._retrieval_config.top_k,
+                    self._retrieval_config.candidate_k,
+                ),
+                rerank=rerank,
+            )
+        return await self._retriever.search(request)
+
+    async def search(
+        self,
+        text: str,
+        *,
+        scopes: Sequence[MemoryScope] | None = None,
+        kinds: Sequence[MemoryKind] | None = None,
+        tags: Sequence[str] | None = None,
+        limit: int | None = None,
+        rerank: bool = False,
+        include_archived: bool = False,
+        include_expired: bool = False,
+        include_superseded: bool = False,
+    ) -> RetrievalResult:
+        """按文本检索，带常用的过滤参数。"""
+        states: list[str] = ["active"]
+        if include_archived:
+            states.append("archived")
+        if include_expired:
+            states.append("expired")
+        if include_superseded:
+            states.append("superseded")
+        filters = RetrievalFilters(
+            scopes=tuple(scopes or ()),
+            kinds=tuple(kinds or ()),
+            tags=tuple(tags or ()),
+            states=tuple(states),  # type: ignore[arg-type]
+        )
+        return await self.retrieve(
+            text=text,
+            filters=filters,
+            limit=limit,
+            rerank=rerank,
+        )
+
+    async def list_active(
+        self,
+        *,
+        scope: MemoryScope | None = None,
+        limit: int = 100,
+        min_importance: float = 0.0,
+    ) -> tuple[MemoryRecord, ...]:
+        """列出当前有效记忆，按衰减重要性与更新时间排序。"""
+        now = self._clock.now_ms()
+        selected: list[tuple[MemoryRecord, LifecycleRecord]] = []
+        for current in self._selected_scopes(scope):
+            namespace = self._namespace(current)
+            for record in await self._repository.list_memories(current):
+                if record.importance < min_importance:
+                    continue
+                lifecycle = self._lifecycle.get(record.id, namespace)
+                if lifecycle is None:
+                    lifecycle = LifecycleRecord(
+                        memory_id=record.id,
+                        namespace=namespace,
+                        scope=record.scope,
+                        state="active",
+                        created_at=record.created_at,
+                        updated_at=record.updated_at,
+                    )
+                if lifecycle.effective_state(now) != "active":
+                    continue
+                selected.append((record, lifecycle))
+        selected.sort(
+            key=lambda item: (
+                -decayed_importance(item[0], item[1], now_ms=now, config=self._decay_config),
+                -item[0].updated_at,
+                item[0].id,
+            )
+        )
+        return tuple(record for record, _ in selected[: max(0, limit)])
+
+    async def get_memory(self, memory_id: str) -> MemoryRecord:
+        record = await self._repository.get_memory(memory_id)
+        if record is None:
+            raise DurableNotFoundError(f"没有找到记忆 {memory_id!r}")
+        self._authorize_namespace(self._namespace(record.scope), record.scope)
+        return record
+
+    async def get_lifecycle(self, memory_id: str) -> LifecycleRecord:
+        record = await self.get_memory(memory_id)
+        namespace = self._namespace(record.scope)
+        lifecycle = self._lifecycle.get(memory_id, namespace)
+        if lifecycle is None:
+            lifecycle = self._lifecycle.ensure(
+                memory_id,
+                namespace=namespace,
+                scope=record.scope,
+                now_ms=self._clock.now_ms(),
+            )
+        return lifecycle
+
+    async def update_memory(
+        self,
+        memory_id: str,
+        *,
+        content: str | None = None,
+        kind: MemoryKind | None = None,
+        tags: Sequence[str] | None = None,
+        importance: float | None = None,
+        confidence: float | None = None,
+        reason: str = "",
+        actor: str = "durable",
+    ) -> MemoryRecord:
+        return await self._lifecycle_service.update(
+            memory_id,
+            content=content,
+            kind=kind,
+            tags=tags,
+            importance=importance,
+            confidence=confidence,
+            reason=reason,
+            actor=actor,
+        )
+
+    async def supersede_memory(
+        self,
+        memory_id: str,
+        *,
+        content: str,
+        reason: str,
+        kind: MemoryKind | None = None,
+        tags: Sequence[str] | None = None,
+        importance: float | None = None,
+        confidence: float | None = None,
+        actor: str = "durable",
+    ) -> tuple[MemoryRecord, MemoryRecord]:
+        return await self._lifecycle_service.supersede(
+            memory_id,
+            content=content,
+            kind=kind,
+            tags=tags,
+            importance=importance,
+            confidence=confidence,
+            reason=reason,
+            actor=actor,
+        )
+
+    async def archive(
+        self, memory_id: str, *, reason: str, actor: str = "durable"
+    ) -> LifecycleRecord:
+        return await self._lifecycle_service.archive(memory_id, reason=reason, actor=actor)
+
+    async def restore(
+        self, memory_id: str, *, reason: str = "", actor: str = "durable"
+    ) -> LifecycleRecord:
+        return await self._lifecycle_service.restore(memory_id, reason=reason, actor=actor)
+
+    async def set_validity(
+        self,
+        memory_id: str,
+        *,
+        valid_until: int | None,
+        reason: str = "",
+        actor: str = "durable",
+    ) -> LifecycleRecord:
+        return await self._lifecycle_service.set_validity(
+            memory_id,
+            valid_until=valid_until,
+            reason=reason,
+            actor=actor,
+        )
+
+    async def soft_delete(
+        self, memory_id: str, *, reason: str, actor: str = "durable"
+    ) -> LifecycleRecord:
+        return await self._lifecycle_service.soft_delete(memory_id, reason=reason, actor=actor)
+
+    async def purge(self, memory_id: str, *, reason: str, actor: str = "durable") -> None:
+        await self._lifecycle_service.purge(memory_id, reason=reason, actor=actor)
+
+    async def memory_versions(self, memory_id: str) -> tuple[MemoryVersion, ...]:
+        record = await self.get_memory(memory_id)
+        return self._versions.list(memory_id, self._namespace(record.scope))
+
+    async def rebuild_index(
+        self, *, scope: MemoryScope | None = None
+    ) -> tuple[tuple[MemoryScope, IndexRepairReport], ...]:
+        reports: list[tuple[MemoryScope, IndexRepairReport]] = []
+        for current in self._selected_scopes(scope):
+            namespace = self._namespace(current)
+            records = await self._repository.list_memories(current)
+            reports.append((current, await self._index.rebuild(namespace, records)))
+        return tuple(reports)
+
+    async def index_status(self, *, scope: MemoryScope | None = None) -> tuple[IndexStatus, ...]:
+        statuses: list[IndexStatus] = []
+        for current in self._selected_scopes(scope):
+            namespace = self._namespace(current)
+            records = await self._repository.list_memories(current)
+            statuses.append(self._index.status(namespace, records))
+        return tuple(statuses)
+
+    async def maintenance(
+        self,
+        *,
+        scope: MemoryScope | None = None,
+        apply: bool = False,
+    ) -> LifecycleMaintenanceReport:
+        records: list[MemoryRecord] = []
+        for current in self._selected_scopes(scope):
+            records.extend(await self._repository.list_memories(current))
+        return await self._lifecycle_service.maintenance(
+            records,
+            namespace_for=self._namespace,
+            apply=apply,
         )
 
     def _selected_scopes(self, scope: MemoryScope | None) -> tuple[MemoryScope, ...]:

@@ -169,6 +169,50 @@ CONFIG_TEMPLATE = """\
     "connect_timeout_s": 15,
     "call_timeout_s": 60,
     "cache": true
+  },
+  "memory": {
+    "enabled": true,
+    "max_injected_chars": 6000,
+    "baseline_limit": 8,
+    "retrieval_limit": 8,
+    "baseline_importance": 0.75,
+    "retrieval": {
+      "mode": "hybrid",
+      "top_k": 8,
+      "candidate_k": 40,
+      "rerank_enabled": false,
+      "rerank_candidates": 20,
+      "context_token_budget": 1500,
+      "embedding": {
+        "enabled": true,
+        "provider": "local-hash",
+        "model": "local-hash-v1",
+        "dimension": 256,
+        "min_score": 0.05,
+        "batch_size": 64
+      },
+      "hybrid": {
+        "rrf_k": 60,
+        "keyword_weight": 0.8,
+        "fulltext_weight": 1.0,
+        "semantic_weight": 1.0,
+        "importance_weight": 0.15,
+        "confidence_weight": 0.05,
+        "min_score": 0.0
+      }
+    },
+    "decay": {
+      "enabled": true,
+      "half_life_days": 90,
+      "floor": 0.2,
+      "access_boost": 0.05,
+      "max_access_count": 20
+    },
+    "lifecycle": {
+      "default_valid_days": null,
+      "archive_after_days": 180,
+      "archive_importance_threshold": 0.25
+    }
   }
 }
 """

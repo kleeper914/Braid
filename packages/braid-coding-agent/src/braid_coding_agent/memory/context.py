@@ -9,9 +9,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html import escape
 from pathlib import Path
+from typing import TYPE_CHECKING, Protocol
 
 from braid_ai.utils.clock import Clock
 from braid_coding_agent.memory.access import resolve_memory_access
@@ -19,7 +20,10 @@ from braid_coding_agent.memory.model import (
     MemoryAccess,
     MemoryDiagnostic,
     MemoryEntry,
+    MemoryKind,
     MemoryScope,
+    MemorySource,
+    MemorySourceKind,
 )
 from braid_coding_agent.memory.paths import MemoryOptions, MemorySessionRef
 from braid_coding_agent.memory.retrieval import rank_memories
@@ -28,8 +32,52 @@ from braid_coding_agent.memory.store import (
     MemoryStore,
     build_memory_store,
 )
+from braid_coding_agent.settings import MemorySettings
+
+if TYPE_CHECKING:
+    from braid_durable import DurableMemoryManager
 
 __all__ = ["MemoryContext", "MemoryInjection", "MemoryStatus", "build_session_memory"]
+
+
+class _MemoryRecordLike(Protocol):
+    """Durable 正式记忆与 Core Memory 条目共有的字段。"""
+
+    @property
+    def id(self) -> str: ...
+
+    @property
+    def content(self) -> str: ...
+
+    @property
+    def kind(self) -> MemoryKind: ...
+
+    @property
+    def scope(self) -> MemoryScope: ...
+
+    @property
+    def source_kind(self) -> MemorySourceKind: ...
+
+    @property
+    def source_detail(self) -> str: ...
+
+    @property
+    def session_id(self) -> str | None: ...
+
+    @property
+    def created_at(self) -> int: ...
+
+    @property
+    def updated_at(self) -> int: ...
+
+    @property
+    def importance(self) -> float: ...
+
+    @property
+    def confidence(self) -> float: ...
+
+    @property
+    def tags(self) -> tuple[str, ...]: ...
 
 
 @dataclass(slots=True, frozen=True)
@@ -42,6 +90,8 @@ class MemoryInjection:
     retrieved_ids: tuple[str, ...]
     chars: int
     truncated: bool
+    retrieved_tokens: int = 0
+    diagnostics: tuple[str, ...] = ()
 
     @property
     def is_empty(self) -> bool:
@@ -57,6 +107,11 @@ class MemoryStatus:
     injected_chars: int
     truncated: bool
     diagnostics: tuple[MemoryDiagnostic, ...]
+    retrieval_mode: str = "core"
+    retrieved_count: int = 0
+    retrieved_tokens: int = 0
+    index_dirty: bool = False
+    retrieval_diagnostics: tuple[str, ...] = ()
 
 
 class MemoryContext:
@@ -72,6 +127,8 @@ class MemoryContext:
         baseline_limit: int = 8,
         retrieval_limit: int = 8,
         baseline_importance: float = 0.75,
+        memory_settings: MemorySettings | None = None,
+        context_token_budget: int = 0,
     ) -> None:
         self._store = store
         self._durable_database = durable_database
@@ -80,6 +137,14 @@ class MemoryContext:
         self._baseline_limit = max(0, baseline_limit)
         self._retrieval_limit = max(0, retrieval_limit)
         self._baseline_importance = baseline_importance
+        self._memory_settings = memory_settings
+        self._context_token_budget = max(0, context_token_budget)
+        self._manager: DurableMemoryManager | None = None
+        self._manager_error: str | None = None
+        self._last_mode = "core"
+        self._last_retrieved_tokens = 0
+        self._last_index_dirty = False
+        self._last_retrieval_diagnostics: tuple[str, ...] = ()
         self._last = MemoryInjection(
             section="",
             entries=(),
@@ -104,6 +169,13 @@ class MemoryContext:
         return self._project_root
 
     @property
+    def durable_config(self) -> object | None:
+        """Durable 的检索、衰减与生命周期配置。未配置时为 ``None``。"""
+        if self._memory_settings is None:
+            return None
+        return self._memory_settings.to_durable_config()
+
+    @property
     def last_injection(self) -> MemoryInjection:
         return self._last
 
@@ -126,8 +198,84 @@ class MemoryContext:
             chars=len(section),
             truncated=truncated,
         )
+        self._last_mode = "core"
+        self._last_retrieved_tokens = 0
+        self._last_index_dirty = False
+        self._last_retrieval_diagnostics = ()
         self._last = injection
         return injection
+
+    async def render_async(self, query: str) -> MemoryInjection:
+        """按查询使用 Durable 高级检索；不可用时退回基础检索。"""
+        if self._durable_database is None or self._project_root is None:
+            return self.render(query)
+        try:
+            manager = self._durable_manager()
+            baseline_records = await manager.list_active(
+                limit=self._baseline_limit,
+                min_importance=self._baseline_importance,
+            )
+            baseline = [_entry_from_record(record) for record in baseline_records]
+            baseline_ids = tuple(entry.id for entry in baseline)
+            retrieved: list[MemoryEntry] = []
+            retrieved_ids: list[str] = []
+            diagnostics: list[str] = []
+            retrieved_tokens = 0
+            index_dirty = False
+            mode = "durable"
+            if query.strip() and self._retrieval_limit > 0:
+                result = await manager.retrieve(
+                    text=query,
+                    limit=self._retrieval_limit,
+                )
+                diagnostics.extend(f"{item.channel}: {item.message}" for item in result.diagnostics)
+                if result.index_status is not None:
+                    index_dirty = result.index_status.dirty
+                    mode = (
+                        f"durable:{self._memory_settings.retrieval.mode}"
+                        if self._memory_settings is not None
+                        else "durable"
+                    )
+                seen = set(baseline_ids)
+                for hit in result.hits:
+                    entry = _entry_from_record(hit.memory)
+                    retrieved_ids.append(entry.id)
+                    if entry.id in seen:
+                        continue
+                    seen.add(entry.id)
+                    retrieved.append(entry)
+            selected, retrieved_tokens, truncated = self._fit_with_tokens([*baseline, *retrieved])
+            section = self._render_section(selected, truncated)
+            injection = MemoryInjection(
+                section=section,
+                entries=tuple(selected),
+                baseline_ids=baseline_ids,
+                retrieved_ids=tuple(retrieved_ids),
+                chars=len(section),
+                truncated=truncated,
+                retrieved_tokens=retrieved_tokens,
+                diagnostics=tuple(diagnostics),
+            )
+            self._last_mode = mode
+            self._last_retrieved_tokens = retrieved_tokens
+            self._last_index_dirty = index_dirty
+            self._last_retrieval_diagnostics = tuple(diagnostics)
+            self._last = injection
+            return injection
+        except Exception as exc:
+            message = f"durable: {exc}"
+            self._manager_error = message
+            fallback = self.render(query)
+            injection = replace(
+                fallback,
+                diagnostics=tuple(dict.fromkeys((*fallback.diagnostics, message))),
+            )
+            self._last_mode = "core"
+            self._last_retrieved_tokens = 0
+            self._last_index_dirty = False
+            self._last_retrieval_diagnostics = (message,)
+            self._last = injection
+            return injection
 
     def status(self) -> MemoryStatus:
         last = self._last
@@ -137,7 +285,22 @@ class MemoryContext:
             injected_chars=last.chars,
             truncated=last.truncated,
             diagnostics=self._store.diagnostics,
+            retrieval_mode=self._last_mode,
+            retrieved_count=len(last.retrieved_ids),
+            retrieved_tokens=self._last_retrieved_tokens,
+            index_dirty=self._last_index_dirty,
+            retrieval_diagnostics=self._last_retrieval_diagnostics,
         )
+
+    def _durable_manager(self) -> DurableMemoryManager:
+        if self._manager is not None:
+            return self._manager
+        if self._manager_error is not None:
+            raise RuntimeError(self._manager_error)
+        from braid_coding_agent.memory.durable_adapter import build_durable_manager
+
+        self._manager = build_durable_manager(context=self, enable_extraction=False)
+        return self._manager
 
     def _baseline(self, entries: list[MemoryEntry]) -> list[MemoryEntry]:
         candidates = [entry for entry in entries if entry.importance >= self._baseline_importance]
@@ -166,6 +329,25 @@ class MemoryContext:
             while selected and used + reserve > self._max_chars:
                 used -= len(_render_entry(selected.pop()))
         return selected, truncated
+
+    def _fit_with_tokens(self, entries: list[MemoryEntry]) -> tuple[list[MemoryEntry], int, bool]:
+        selected, truncated = self._fit(entries)
+        if self._context_token_budget <= 0:
+            return selected, 0, truncated
+        used = _estimate_tokens(_HEADER) + _estimate_tokens(_FOOTER)
+        fitted: list[MemoryEntry] = []
+        for entry in selected:
+            cost = _estimate_tokens(_render_entry(entry))
+            if used + cost > self._context_token_budget:
+                truncated = True
+                continue
+            fitted.append(entry)
+            used += cost
+        if truncated:
+            reserve = _estimate_tokens(_TRUNCATION_NOTE)
+            while fitted and used + reserve > self._context_token_budget:
+                used -= _estimate_tokens(_render_entry(fitted.pop()))
+        return fitted, used, truncated
 
     @staticmethod
     def _render_section(entries: list[MemoryEntry], truncated: bool) -> str:
@@ -213,6 +395,10 @@ def build_session_memory(
         baseline_limit=options.baseline_limit,
         retrieval_limit=options.retrieval_limit,
         baseline_importance=options.baseline_importance,
+        memory_settings=options.settings,
+        context_token_budget=(
+            0 if options.settings is None else options.settings.retrieval.context_token_budget
+        ),
     )
 
 
@@ -237,3 +423,28 @@ def _render_entry(entry: MemoryEntry) -> str:
         f" importance={entry.importance:.2f}{tags}\n"
         f"  {escape(entry.content, quote=False)}\n"
     )
+
+
+def _entry_from_record(record: _MemoryRecordLike) -> MemoryEntry:
+    return MemoryEntry(
+        id=record.id,
+        content=record.content,
+        kind=record.kind,
+        scope=record.scope,
+        source=MemorySource(
+            kind=record.source_kind,
+            session_id=record.session_id,
+            detail=record.source_detail,
+        ),
+        created_at=record.created_at,
+        updated_at=record.updated_at,
+        importance=record.importance,
+        confidence=record.confidence,
+        tags=record.tags,
+    )
+
+
+def _estimate_tokens(text: str) -> int:
+    cjk = sum(1 for char in text if "\u4e00" <= char <= "\u9fff")
+    other = len(text) - cjk
+    return max(1, cjk + (other + 3) // 4)

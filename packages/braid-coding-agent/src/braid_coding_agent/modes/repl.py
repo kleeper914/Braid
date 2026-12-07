@@ -2319,7 +2319,7 @@ class Repl:
                 case "delete":
                     await self._memory_delete(rest)
                 case "search":
-                    self._memory_search(rest)
+                    await self._memory_search(rest)
                 case "reload":
                     self._memory_reload()
                 case "scope":
@@ -2341,7 +2341,6 @@ class Repl:
         )
         self._renderer.notice("/memory edit <id> [新内容]")
         self._renderer.notice("/memory delete <id> [--yes]")
-        self._renderer.notice("/memory search <查询>")
         self._renderer.notice("/memory reload")
         self._renderer.notice("/memory scope")
         self._renderer.notice("/memory extract [范围] [--last N]")
@@ -2355,6 +2354,13 @@ class Repl:
         self._renderer.notice("/memory reject <候选 id|提案 id> <原因>")
         self._renderer.notice("/memory conflicts [范围]")
         self._renderer.notice("/memory history <候选 id|提案 id|记忆 id>")
+        self._renderer.notice(
+            "/memory search <查询> [--scope S] [--kind K] [--tag T] [--limit N] [--rerank]"
+        )
+        self._renderer.notice("/memory archive <记忆 id> [原因]")
+        self._renderer.notice("/memory restore <记忆 id> [原因]")
+        self._renderer.notice("/memory rebuild-index")
+        self._renderer.notice("/memory maintenance [--apply]")
         self._renderer.notice("/memory stats [范围]")
         from braid_coding_agent.memory.durable_support import (
             durable_available,
@@ -2432,7 +2438,29 @@ class Repl:
         entry = context.store.get(memory_id)
         if not context.store.access.writable:
             raise MemoryError("当前会话只能读取记忆，不能修改")
+        from braid_coding_agent.memory.durable_support import durable_available
+
         if inline.strip():
+            if durable_available():
+                from braid_coding_agent.memory.durable_commands import DurableCommandService
+                from braid_durable import DurableError
+
+                service = DurableCommandService(
+                    session=self._session,
+                    models=self._models,
+                    clock=self._clock,
+                )
+                try:
+                    updated = await service.update(
+                        entry.id,
+                        content=inline.strip(),
+                        reason="用户从 /memory edit 修改",
+                    )
+                except DurableError as exc:
+                    self._renderer.error(str(exc))
+                    return
+                self._renderer.notice(f"已更新记忆 {updated.id}")
+                return
             updated = context.store.update(entry.id, content=inline.strip())
             self._renderer.notice(f"已更新记忆 {updated.id}")
             return
@@ -2461,14 +2489,37 @@ class Repl:
             ),
             name="置信度",
         )
-        updated = context.store.update(
-            entry.id,
-            content=content,
-            kind=kind,
-            tags=tags,
-            importance=importance,
-            confidence=confidence,
-        )
+        if durable_available():
+            from braid_coding_agent.memory.durable_commands import DurableCommandService
+            from braid_durable import DurableError
+
+            service = DurableCommandService(
+                session=self._session,
+                models=self._models,
+                clock=self._clock,
+            )
+            try:
+                updated = await service.update(
+                    entry.id,
+                    content=content,
+                    kind=kind,
+                    tags=tags,
+                    importance=importance,
+                    confidence=confidence,
+                    reason="用户从 /memory edit 修改",
+                )
+            except DurableError as exc:
+                self._renderer.error(str(exc))
+                return
+        else:
+            updated = context.store.update(
+                entry.id,
+                content=content,
+                kind=kind,
+                tags=tags,
+                importance=importance,
+                confidence=confidence,
+            )
         self._renderer.notice(f"已更新记忆 {updated.id}")
 
     async def _memory_delete(self, args: str) -> None:
@@ -2479,9 +2530,34 @@ class Repl:
         memory_id = text.removesuffix("--yes").strip()
         if not memory_id:
             raise MemoryValidationError("用法：/memory delete <id> [--yes]")
-        entry = context.store.get(memory_id)
         if not context.store.access.writable:
             raise MemoryError("当前会话只能读取记忆，不能删除")
+        from braid_coding_agent.memory.durable_support import durable_available
+
+        if durable_available():
+            if not confirm:
+                entry = context.store.get(memory_id)
+                self._renderer.notice(f"将删除：{format_entry_line(entry)}")
+                answer = (await self._read_memory_line("确认删除？[y/N]：", "")).lower()
+                if answer not in ("y", "yes", "是", "删除"):
+                    self._renderer.notice("已取消删除")
+                    return
+            from braid_coding_agent.memory.durable_commands import DurableCommandService
+            from braid_durable import DurableError
+
+            service = DurableCommandService(
+                session=self._session,
+                models=self._models,
+                clock=self._clock,
+            )
+            try:
+                await service.purge(memory_id, "用户从 /memory delete 永久删除")
+            except DurableError as exc:
+                self._renderer.error(str(exc))
+                return
+            self._renderer.notice(f"已永久删除记忆 {memory_id} 及其派生索引")
+            return
+        entry = context.store.get(memory_id)
         if not confirm:
             self._renderer.notice(f"将删除：{format_entry_line(entry)}")
             answer = (await self._read_memory_line("确认删除？[y/N]：", "")).lower()
@@ -2491,12 +2567,27 @@ class Repl:
         deleted = context.store.delete(entry.id)
         self._renderer.notice(f"已删除记忆 {deleted.id}")
 
-    def _memory_search(self, args: str) -> None:
+    async def _memory_search(self, args: str) -> None:
         context = self._session.memory
         assert context is not None
         query = args.strip()
         if not query:
             raise MemoryValidationError("用法：/memory search <查询>")
+        from braid_coding_agent.memory.durable_support import durable_available
+
+        if durable_available():
+            from braid_coding_agent.memory.durable_commands import (
+                DurableCommandService,
+                run_durable_command,
+            )
+
+            service = DurableCommandService(
+                session=self._session,
+                models=self._models,
+                clock=self._clock,
+            )
+            await run_durable_command(service, "search", args, _DurablePresenter(self._renderer))
+            return
         hits = context.store.search(query, limit=20)
         self._renderer.section(f"记忆检索（{len(hits)} 条）：")
         if not hits:
@@ -2523,6 +2614,13 @@ class Repl:
             f"当前注入：{status.injected_count} 条 · {status.injected_chars} 字符"
             + ("（已按预算截断）" if status.truncated else "")
         )
+        if status.retrieval_mode != "core":
+            self._renderer.notice(
+                f"检索：{status.retrieval_mode} · 命中 {status.retrieved_count} 条"
+                f" · 约 {status.retrieved_tokens} tokens"
+            )
+        for diagnostic in status.retrieval_diagnostics[:3]:
+            self._renderer.notice(f"检索降级：{diagnostic}")
         self._show_memory_diagnostics(status.diagnostics)
 
     def _show_memory_diagnostics(self, diagnostics: tuple[MemoryDiagnostic, ...]) -> None:
@@ -2592,6 +2690,14 @@ class Repl:
             f"注入：{status.injected_count} 条 · {status.injected_chars} 字符"
             + ("（已按预算截断）" if status.truncated else "")
         )
+        if status.retrieval_mode != "core":
+            self._renderer.notice(
+                f"检索：{status.retrieval_mode} · 命中 {status.retrieved_count} 条"
+                f" · 约 {status.retrieved_tokens} tokens"
+                + (" · 索引待修复" if status.index_dirty else "")
+            )
+        for diagnostic in status.retrieval_diagnostics[:3]:
+            self._renderer.notice(f"  检索降级：{diagnostic}")
 
     def _cmd_statusline(self, args: str) -> None:
         """查看可选字段，或把当前会话的字段改成给定顺序。"""

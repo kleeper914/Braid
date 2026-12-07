@@ -1,7 +1,7 @@
 [project]
 name = "braid-durable"
 version = "0.1.0"
-description = "长期记忆管理：提取、候选、整合、审批与来源追踪"
+description = "长期记忆管理：提取、检索、生命周期与来源追踪"
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]

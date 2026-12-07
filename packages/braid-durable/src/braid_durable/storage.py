@@ -19,7 +19,7 @@ from braid_durable.errors import DurableStorageError
 
 __all__ = ["SCHEMA_VERSION", "DurableDatabase"]
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS extractions (
@@ -167,6 +167,81 @@ SET namespace = COALESCE(
 WHERE namespace = '';
 """
 
+_SCHEMA_V3 = """
+CREATE TABLE IF NOT EXISTS memory_lifecycle (
+    memory_id TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    state TEXT NOT NULL,
+    valid_until INTEGER,
+    superseded_by TEXT,
+    archived_at INTEGER,
+    archive_reason TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_accessed_at INTEGER,
+    access_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (memory_id, namespace)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_lifecycle_namespace_state
+    ON memory_lifecycle(namespace, state, updated_at);
+
+CREATE TABLE IF NOT EXISTS memory_versions (
+    id TEXT PRIMARY KEY,
+    memory_id TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    operation TEXT NOT NULL,
+    before_json TEXT,
+    after_json TEXT,
+    reason TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL DEFAULT '',
+    recorded_at INTEGER NOT NULL,
+    UNIQUE (memory_id, namespace, version)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_versions_memory
+    ON memory_versions(memory_id, namespace, version);
+
+CREATE TABLE IF NOT EXISTS memory_tombstones (
+    memory_id TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    deleted_at INTEGER NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (memory_id, namespace)
+);
+
+CREATE TABLE IF NOT EXISTS memory_embeddings (
+    memory_id TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    dimension INTEGER NOT NULL,
+    content_hash TEXT NOT NULL,
+    vector BLOB NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (memory_id, namespace, provider, model)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_embeddings_profile
+    ON memory_embeddings(namespace, provider, model, dimension);
+
+CREATE TABLE IF NOT EXISTS memory_index_meta (
+    name TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+    memory_id UNINDEXED,
+    namespace UNINDEXED,
+    content_hash UNINDEXED,
+    search_text,
+    tags,
+    kind,
+    tokenize = 'unicode61'
+);
+"""
+
 
 class DurableDatabase:
     """一个 Durable SQLite 数据库。"""
@@ -211,6 +286,9 @@ class DurableDatabase:
                         "ALTER TABLE provenance ADD COLUMN namespace TEXT NOT NULL DEFAULT '';",
                     )
                 _apply_script(connection, "\n".join(statements), version=2)
+                version = 2
+            if version < 3:
+                _apply_script(connection, _SCHEMA_V3, version=3)
         except sqlite3.Error as exc:
             raise DurableStorageError(f"初始化 Durable 数据库失败 {self._path}: {exc}") from exc
         finally:

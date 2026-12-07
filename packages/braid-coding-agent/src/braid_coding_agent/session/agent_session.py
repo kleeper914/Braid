@@ -2553,12 +2553,12 @@ class AgentSession:
         self._base_prompt = replace(self._base_prompt, skills=skills)
         self._prompt = replace(self._prompt, skills=skills)
 
-    def _refresh_memory(self, text: str) -> None:
+    async def _refresh_memory(self, text: str) -> None:
         """按本次输入重算记忆分节；没有匹配条目时把该分节删掉。"""
         context = self._memory
         if context is None:
             return
-        injection = context.render(text)
+        injection = await context.render_async(text)
         self._memory_injection = injection
         sections = dict(self._base_prompt.extra_sections)
         if injection.section:
@@ -2586,7 +2586,7 @@ class AgentSession:
         self._refresh_tools()
         self._refresh_project_context()
         self._refresh_skills()
-        self._refresh_memory(text)
+        await self._refresh_memory(text)
         sections: Mapping[str, str] | None = None
         extra: Sequence[AgentMessage] = ()
         if self._extensions is not None and self._extensions.has_handlers("before_agent_start"):

@@ -128,3 +128,34 @@ async def test_tui_durable_commands_show_and_apply_proposal(tmp_path: Path) -> N
 
     await tui._handle_command(parse_tui_command("/memory stats project"))
     assert "Durable 记忆统计" in transcript_text(tui)
+    assert "生命周期" in transcript_text(tui)
+
+    memory_id = entries[0].id
+    await tui._handle_command(parse_tui_command("/memory search 代码评审"))
+    assert memory_id in transcript_text(tui)
+
+    await tui._handle_command(parse_tui_command(f"/memory edit {memory_id} 团队每周六进行代码评审"))
+    assert "已更新记忆" in transcript_text(tui)
+
+    await tui._handle_command(parse_tui_command(f"/memory archive {memory_id} 项目结束"))
+    assert "已归档记忆" in transcript_text(tui)
+    await tui._handle_command(parse_tui_command("/memory search 代码评审"))
+    assert "没有匹配" in transcript_text(tui)
+
+    await tui._handle_command(parse_tui_command(f"/memory history {memory_id}"))
+    assert "版本：" in transcript_text(tui)
+    assert "update" in transcript_text(tui)
+    assert "archive" in transcript_text(tui)
+
+    await tui._handle_command(parse_tui_command(f"/memory restore {memory_id} 项目恢复"))
+    assert "已恢复记忆" in transcript_text(tui)
+
+    await tui._handle_command(parse_tui_command("/memory rebuild-index"))
+    assert "检索索引重建" in transcript_text(tui)
+
+    await tui._handle_command(parse_tui_command("/memory maintenance"))
+    assert "记忆生命周期维护" in transcript_text(tui)
+
+    await tui._handle_command(parse_tui_command(f"/memory delete {memory_id} --yes"))
+    assert "已永久删除记忆" in transcript_text(tui)
+    assert store.list_entries("project") == []

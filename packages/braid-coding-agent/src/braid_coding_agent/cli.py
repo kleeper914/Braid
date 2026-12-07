@@ -1860,10 +1860,15 @@ async def run_cli(argv: Sequence[str]) -> int:
             None
             if args.no_memory
             else MemoryOptions(
-                enabled=True,
+                enabled=config.memory.enabled,
                 agent_dir=Path(_agent_dir()),
                 project_root=memory_root,
                 project_dir=memory_root / ".braid" / "memory",
+                max_injected_chars=config.memory.max_injected_chars,
+                baseline_limit=config.memory.baseline_limit,
+                retrieval_limit=config.memory.retrieval_limit,
+                baseline_importance=config.memory.baseline_importance,
+                settings=config.memory,
             )
         )
 

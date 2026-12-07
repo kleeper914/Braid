@@ -273,13 +273,23 @@ async def test_durable_commands_review_and_apply_proposal(tmp_path: Path) -> Non
     assert len(entries) == 1
     assert entries[0].content == "团队每周五进行代码评审"
 
+    await run(repl, f"/memory edit {entries[0].id} 团队每周六进行代码评审")
+    assert "已更新记忆" in out.getvalue()
+
     await run(repl, f"/memory history {entries[0].id}")
     assert "extracted" in out.getvalue()
     assert "applied" in out.getvalue()
+    assert "update" in out.getvalue()
 
     await run(repl, "/memory stats project")
     assert "Durable 记忆统计" in out.getvalue()
     assert "待处理冲突：0" in out.getvalue()
+
+    await run(repl, f"/memory delete {entries[0].id} --yes")
+    assert "已永久删除记忆" in out.getvalue()
+    await run(repl, f"/memory delete {entries[0].id} --yes")
+    assert out.getvalue().count("已永久删除记忆") == 2
+    assert memory.store.list_entries("project") == []
 
 
 async def test_durable_command_without_memory_context_explains(tmp_path: Path) -> None:

@@ -13,12 +13,14 @@ __all__ = [
     "DurableStorageError",
     "DurableValidationError",
     "ExtractionError",
+    "IndexSyncError",
     "ProposalConflictError",
     "ProposalExecutionError",
     "RepositoryConflictError",
     "RepositoryError",
     "RepositoryNotFoundError",
     "RepositoryPermissionError",
+    "RetrievalProviderError",
 ]
 
 
@@ -44,6 +46,14 @@ class DurableStorageError(DurableError, OSError):
 
 class ExtractionError(DurableError):
     """模型输出不可解析、为空，或提取请求本身不可执行。"""
+
+
+class IndexSyncError(DurableStateError):
+    """正式记忆已写入，但派生索引同步失败。检索会按正式数据重新校验并修复。"""
+
+
+class RetrievalProviderError(DurableError):
+    """Embedding 或 Reranker Provider 不可用。"""
 
 
 class RepositoryError(DurableError):

@@ -36,6 +36,7 @@ from braid_coding_agent.memory.store import MemoryStore
 from braid_durable import (
     DurableDatabase,
     DurableError,
+    DurableMemoryConfig,
     DurableMemoryManager,
     DurableValidationError,
     ExtractionError,
@@ -170,28 +171,39 @@ class BraidChatModel:
 def build_durable_manager(
     *,
     context: MemoryContext,
-    models: Models,
-    model: Model,
+    models: Models | None = None,
+    model: Model | None = None,
     clock: Clock | None = None,
+    enable_extraction: bool = True,
 ) -> DurableMemoryManager:
     """按当前会话装配 Durable Manager。"""
     database_path = context.durable_database
     project_root = context.project_root
     if database_path is None or project_root is None:
         raise DurableError("当前会话没有 Durable 存储位置")
+    extractor = None
+    if enable_extraction:
+        if models is None or model is None:
+            raise DurableError("启用提取时必须提供模型")
+        extractor = LLMMemoryExtractor(BraidChatModel(models, model, clock=clock))
     project_id = hashlib.sha256(str(project_root).encode("utf-8")).hexdigest()[:16]
     scopes = cast(
         "tuple[DurableMemoryScope, ...]",
         tuple(_durable_scope(scope) for scope in context.store.access.scopes),
     )
+    config = cast("DurableMemoryConfig | None", context.durable_config)
     return DurableMemoryManager(
         database=DurableDatabase(database_path),
         repository=CoreMemoryRepository(context.store),
-        extractor=LLMMemoryExtractor(BraidChatModel(models, model, clock=clock)),
+        extractor=extractor,
         project_id=project_id,
         session_id=context.store.session_id,
         scopes=scopes,
         clock=clock,
+        retrieval_config=None if config is None else config.retrieval,
+        decay_config=None if config is None else config.decay,
+        lifecycle_config=None if config is None else config.lifecycle,
+        writable=context.store.access.writable,
     )
 
 

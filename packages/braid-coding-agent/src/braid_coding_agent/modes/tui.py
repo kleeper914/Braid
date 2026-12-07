@@ -2030,6 +2030,15 @@ class Tui:
                     f" · {memory_status.injected_chars} 字符",
                 )
             )
+            if memory_status.retrieval_mode != "core":
+                rows.append(
+                    (
+                        "记忆检索",
+                        f"{memory_status.retrieval_mode} · 命中 {memory_status.retrieved_count} 条"
+                        f" · 约 {memory_status.retrieved_tokens} tokens"
+                        + (" · 索引待修复" if memory_status.index_dirty else ""),
+                    )
+                )
         lines = ["| 项目 | 值 |", "|---|---|"]
         lines.extend(f"| {name} | {value} |" for name, value in rows)
         return "\n".join(lines)
@@ -2122,6 +2131,27 @@ class Tui:
                     memory_id, _, content = rest.partition(" ")
                     if not memory_id or not content.strip():
                         raise MemoryValidationError("用法：/memory edit <id> <新内容>")
+                    if durable_available():
+                        from braid_coding_agent.memory.durable_commands import (
+                            DurableCommandService,
+                        )
+                        from braid_durable import DurableError
+
+                        service = DurableCommandService(
+                            session=self._session,
+                            models=self._models,
+                            clock=self._clock,
+                        )
+                        try:
+                            updated = await service.update(
+                                memory_id,
+                                content=content.strip(),
+                                reason="用户从 /memory edit 修改",
+                            )
+                        except DurableError as exc:
+                            raise MemoryError(str(exc)) from exc
+                        self._model.on_notice(f"已更新记忆 {updated.id}")
+                        return
                     updated = store.update(memory_id, content=content.strip())
                     self._model.on_notice(f"已更新记忆 {updated.id}")
                 case "delete":
@@ -2133,11 +2163,46 @@ class Tui:
                         raise MemoryValidationError("用法：/memory delete <id> --yes")
                     if not confirm:
                         raise MemoryValidationError("删除需要确认：/memory delete <id> --yes")
+                    if durable_available():
+                        from braid_coding_agent.memory.durable_commands import (
+                            DurableCommandService,
+                        )
+                        from braid_durable import DurableError
+
+                        service = DurableCommandService(
+                            session=self._session,
+                            models=self._models,
+                            clock=self._clock,
+                        )
+                        try:
+                            await service.purge(memory_id, "用户从 /memory delete 永久删除")
+                        except DurableError as exc:
+                            raise MemoryError(str(exc)) from exc
+                        self._model.on_notice(f"已永久删除记忆 {memory_id} 及其派生索引")
+                        return
                     deleted = store.delete(memory_id)
                     self._model.on_notice(f"已删除记忆 {deleted.id}")
                 case "search":
                     if not rest:
                         raise MemoryValidationError("用法：/memory search <查询>")
+                    if durable_available():
+                        from braid_coding_agent.memory.durable_commands import (
+                            DurableCommandService,
+                            run_durable_command,
+                        )
+
+                        service = DurableCommandService(
+                            session=self._session,
+                            models=self._models,
+                            clock=self._clock,
+                        )
+                        await run_durable_command(
+                            service,
+                            "search",
+                            rest,
+                            _DurablePresenter(self._model),
+                        )
+                        return
                     hits = store.search(rest, limit=20)
                     if not hits:
                         self._model.on_notice(f"没有匹配 {rest!r} 的记忆")
@@ -2198,7 +2263,8 @@ class Tui:
             "`--tags a,b`、`--importance 0.8` |\n"
             "| `/memory edit <id> <内容>` | 修改内容 |\n"
             "| `/memory delete <id> --yes` | 删除记忆 |\n"
-            "| `/memory search <查询>` | 按内容与标签检索 |\n"
+            "| `/memory search <查询> [--scope S] [--kind K] [--tag T] [--limit N] [--rerank]` "
+            "| 高级检索 |\n"
             "| `/memory reload` | 重新读取磁盘 |\n"
             "| `/memory scope` | 查看范围与路径 |\n"
             "| `/memory extract [范围] [--last N]` | 从当前会话提取候选 |\n"
@@ -2212,6 +2278,10 @@ class Tui:
             "| `/memory reject <候选 id\\|提案 id> <原因>` | 拒绝候选或提案 |\n"
             "| `/memory conflicts [范围]` | 查看冲突提案 |\n"
             "| `/memory history <id>` | 查看来源与历史变更 |\n"
+            "| `/memory archive <id> [原因]` | 归档记忆 |\n"
+            "| `/memory restore <id> [原因]` | 恢复记忆 |\n"
+            "| `/memory rebuild-index` | 重建全文与向量索引 |\n"
+            "| `/memory maintenance [--apply]` | 检查或执行生命周期维护 |\n"
             "| `/memory stats [范围]` | 查看 Durable 状态计数 |\n\n"
             f"{durable_hint}"
             f"类别：{kinds}"

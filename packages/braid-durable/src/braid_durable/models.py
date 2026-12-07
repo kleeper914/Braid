@@ -18,9 +18,12 @@ import json
 import math
 import re
 from dataclasses import dataclass
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from braid_durable.errors import DurableValidationError
+
+if TYPE_CHECKING:
+    from braid_durable.lifecycle import LifecycleRecord, MemoryVersion
 
 __all__ = [
     "CANDIDATE_STATUSES",
@@ -79,6 +82,11 @@ type ProvenanceAction = Literal[
     "applied",
     "failed",
     "skipped",
+    "updated",
+    "superseded",
+    "archived",
+    "restored",
+    "deleted",
 ]
 type SourceType = Literal["conversation", "manual", "document", "system"]
 
@@ -902,6 +910,11 @@ class ProvenanceRecord:
             "applied",
             "failed",
             "skipped",
+            "updated",
+            "superseded",
+            "archived",
+            "restored",
+            "deleted",
         ):
             raise DurableValidationError(f"未知的来源动作: {self.action!r}")
         if self.source_type not in ("conversation", "manual", "document", "system"):
@@ -975,6 +988,8 @@ class MemoryHistory:
     memory_id: str
     provenance: tuple[ProvenanceRecord, ...]
     changes: tuple[ProposalChangeRef, ...]
+    versions: tuple[MemoryVersion, ...] = ()
+    lifecycle: LifecycleRecord | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -986,6 +1001,11 @@ class DurableStats:
     proposals_by_status: tuple[tuple[ProposalStatus, int], ...]
     conflicts: int
     provenance_records: int
+    lifecycle_by_state: tuple[tuple[str, int], ...] = ()
+    versions: int = 0
+    indexed_memories: int = 0
+    stale_index_entries: int = 0
+    embedding_profile: str = ""
 
 
 def _payload_str(payload: dict[str, object], key: str) -> str:

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
@@ -18,6 +19,7 @@ from braid_coding_agent.memory.presentation import KIND_LABELS, SCOPE_LABELS
 from braid_coding_agent.session.entries import SessionMessageEntry, ms_from_iso
 from braid_durable import (
     CANDIDATE_STATUSES,
+    MEMORY_KINDS,
     MEMORY_SCOPES,
     PROPOSAL_STATUSES,
     CandidateStatus,
@@ -29,15 +31,25 @@ from braid_durable import (
     DurableMemoryManager,
     DurableStats,
     DurableValidationError,
+    EffectiveLifecycleState,
     ExtractionOutcome,
     ExtractionRecord,
+    IndexRepairReport,
+    IndexStatus,
+    LifecycleMaintenanceReport,
+    LifecycleRecord,
     MemoryCandidate,
     MemoryHistory,
+    MemoryKind,
+    MemoryRecord,
     MemoryScope,
     ProposalExecution,
     ProposalStatus,
     ProposedChange,
     ProvenanceRecord,
+    RetrievalFilters,
+    RetrievalHit,
+    RetrievalResult,
 )
 
 if TYPE_CHECKING:
@@ -197,6 +209,82 @@ class DurableCommandService:
     async def memory_history(self, memory_id: str) -> MemoryHistory:
         return await self.manager.memory_history(memory_id)
 
+    async def search(
+        self,
+        query: str,
+        *,
+        scopes: Sequence[MemoryScope] = (),
+        kinds: Sequence[MemoryKind] = (),
+        tags: Sequence[str] = (),
+        limit: int | None = None,
+        rerank: bool = False,
+        include_archived: bool = False,
+        include_expired: bool = False,
+        include_superseded: bool = False,
+    ) -> RetrievalResult:
+        states: list[EffectiveLifecycleState] = ["active"]
+        if include_archived:
+            states.append("archived")
+        if include_expired:
+            states.append("expired")
+        if include_superseded:
+            states.append("superseded")
+        filters = RetrievalFilters(
+            scopes=tuple(scopes),
+            kinds=tuple(kinds),
+            tags=tuple(tags),
+            states=tuple(states),
+        )
+        return await self.manager.retrieve(
+            text=query,
+            filters=filters,
+            limit=limit,
+            rerank=rerank,
+        )
+
+    async def get_memory(self, memory_id: str) -> MemoryRecord:
+        return await self.manager.get_memory(memory_id)
+
+    async def update(
+        self,
+        memory_id: str,
+        *,
+        content: str | None = None,
+        kind: MemoryKind | None = None,
+        tags: Sequence[str] | None = None,
+        importance: float | None = None,
+        confidence: float | None = None,
+        reason: str = "用户手动修改",
+    ) -> MemoryRecord:
+        return await self.manager.update_memory(
+            memory_id,
+            content=content,
+            kind=kind,
+            tags=tags,
+            importance=importance,
+            confidence=confidence,
+            reason=reason,
+            actor="user",
+        )
+
+    async def archive(self, memory_id: str, reason: str) -> LifecycleRecord:
+        return await self.manager.archive(memory_id, reason=reason, actor="user")
+
+    async def restore(self, memory_id: str, reason: str = "") -> LifecycleRecord:
+        return await self.manager.restore(memory_id, reason=reason, actor="user")
+
+    async def purge(self, memory_id: str, reason: str) -> None:
+        await self.manager.purge(memory_id, reason=reason, actor="user")
+
+    async def rebuild_index(self) -> tuple[tuple[MemoryScope, IndexRepairReport], ...]:
+        return await self.manager.rebuild_index()
+
+    async def index_status(self) -> tuple[IndexStatus, ...]:
+        return await self.manager.index_status()
+
+    async def maintenance(self, *, apply: bool) -> LifecycleMaintenanceReport:
+        return await self.manager.maintenance(apply=apply)
+
     def stats(self, scope: MemoryScope | None = None) -> DurableStats:
         return self.manager.stats(scope=scope)
 
@@ -330,11 +418,38 @@ async def _dispatch(
                 _present_execution(service.proposal_execution(proposal.id), presenter)
                 return
             history = await service.memory_history(target)
-            presenter.section(f"记忆 {history.memory_id} 的来源：")
-            _present_provenance(history.provenance, presenter)
-            for ref in history.changes:
-                presenter.notice(f"提案 {ref.proposal_id} · {ref.proposal_status}")
-                _present_change(ref.change, presenter)
+            _present_memory_history(history, presenter)
+        case "search":
+            parsed = parse_search_args(args)
+            result = await service.search(
+                parsed.query,
+                scopes=parsed.scopes,
+                kinds=parsed.kinds,
+                tags=parsed.tags,
+                limit=parsed.limit,
+                rerank=parsed.rerank,
+                include_archived=parsed.include_archived,
+                include_expired=parsed.include_expired,
+                include_superseded=parsed.include_superseded,
+            )
+            _present_retrieval(result, parsed.query, presenter)
+        case "archive":
+            memory_id, reason = parse_lifecycle_args(args, "用户手动归档")
+            lifecycle = await service.archive(memory_id, reason)
+            presenter.notice(f"已归档记忆 {memory_id}（状态 {lifecycle.state}）")
+        case "restore":
+            memory_id, reason = parse_lifecycle_args(args, "用户手动恢复")
+            lifecycle = await service.restore(memory_id, reason)
+            presenter.notice(f"已恢复记忆 {memory_id}（状态 {lifecycle.state}）")
+        case "rebuild-index":
+            if args:
+                raise DurableValidationError("用法：/memory rebuild-index")
+            reports = await service.rebuild_index()
+            _present_rebuild(reports, presenter)
+        case "maintenance":
+            apply = parse_maintenance_args(args)
+            report = await service.maintenance(apply=apply)
+            _present_maintenance(report, apply, presenter)
         case "stats":
             scope = parse_scope(args)
             _present_stats(service.stats(scope), presenter)
@@ -438,6 +553,112 @@ def parse_consolidate_args(text: str) -> tuple[MemoryScope, tuple[str, ...] | No
         if not token.startswith("cand-"):
             raise DurableValidationError("整合候选必须使用 cand- 开头的 id")
     return scope, tuple(tokens)
+
+
+@dataclass(slots=True, frozen=True)
+class SearchArgs:
+    """``/memory search`` 的解析结果。"""
+
+    query: str
+    scopes: tuple[MemoryScope, ...] = ()
+    kinds: tuple[MemoryKind, ...] = ()
+    tags: tuple[str, ...] = ()
+    limit: int | None = None
+    rerank: bool = False
+    include_archived: bool = False
+    include_expired: bool = False
+    include_superseded: bool = False
+
+
+def parse_search_args(text: str) -> SearchArgs:
+    """解析 ``<查询> [--scope S] [--kind K] [--tag T] [--limit N]``。"""
+    tokens = text.split()
+    query_parts: list[str] = []
+    index = 0
+    while index < len(tokens) and not tokens[index].startswith("--"):
+        query_parts.append(tokens[index])
+        index += 1
+    query = " ".join(query_parts).strip()
+    if not query:
+        raise DurableValidationError("用法：/memory search <查询> [--scope S] [--kind K]")
+    scopes: list[MemoryScope] = []
+    kinds: list[MemoryKind] = []
+    tags: list[str] = []
+    limit: int | None = None
+    rerank = False
+    include_archived = False
+    include_expired = False
+    include_superseded = False
+    while index < len(tokens):
+        token = tokens[index]
+        if token in ("--rerank", "--include-archived", "--include-expired", "--include-superseded"):
+            if token == "--rerank":
+                rerank = True
+            elif token == "--include-archived":
+                include_archived = True
+            elif token == "--include-expired":
+                include_expired = True
+            else:
+                include_superseded = True
+            index += 1
+            continue
+        if index + 1 >= len(tokens):
+            raise DurableValidationError(f"{token} 缺少取值")
+        value = tokens[index + 1]
+        if token == "--scope":
+            scope = _scope(value)
+            if scope not in scopes:
+                scopes.append(scope)
+        elif token == "--kind":
+            if value not in MEMORY_KINDS:
+                raise DurableValidationError(f"未知的记忆类别：{value}")
+            if value not in kinds:
+                kinds.append(value)
+        elif token == "--tag":
+            for tag in value.split(","):
+                normalized = tag.strip()
+                if normalized and normalized not in tags:
+                    tags.append(normalized)
+        elif token == "--limit":
+            try:
+                limit = int(value)
+            except ValueError as exc:
+                raise DurableValidationError("--limit 必须是整数") from exc
+            if not 1 <= limit <= 200:
+                raise DurableValidationError("--limit 必须在 1 到 200 之间")
+        else:
+            raise DurableValidationError(f"未知的检索参数：{token}")
+        index += 2
+    return SearchArgs(
+        query=query,
+        scopes=tuple(scopes),
+        kinds=tuple(kinds),
+        tags=tuple(tags),
+        limit=limit,
+        rerank=rerank,
+        include_archived=include_archived,
+        include_expired=include_expired,
+        include_superseded=include_superseded,
+    )
+
+
+def parse_lifecycle_args(text: str, default_reason: str) -> tuple[str, str]:
+    """解析 ``<id> [原因]``。"""
+    memory_id, _, reason = text.partition(" ")
+    memory_id = memory_id.strip()
+    if not memory_id:
+        raise DurableValidationError("缺少记忆 id")
+    return memory_id, reason.strip() or default_reason
+
+
+def parse_maintenance_args(text: str) -> bool:
+    """``--apply`` 执行归档，空参数只做检查。"""
+    value = text.strip()
+    if not value:
+        return False
+    if value == "--apply":
+        return True
+    raise DurableValidationError("用法：/memory maintenance [--apply]")
 
 
 def parse_reject_args(text: str) -> tuple[str, str]:
@@ -577,6 +798,106 @@ def _present_provenance(records: Sequence[ProvenanceRecord], presenter: DurableP
             presenter.write_line(f"    证据：{record.evidence_quote}")
 
 
+def _present_memory_history(history: MemoryHistory, presenter: DurablePresenter) -> None:
+    presenter.section(f"记忆 {history.memory_id} 的历史：")
+    lifecycle = history.lifecycle
+    if lifecycle is not None:
+        presenter.notice(
+            f"状态：{lifecycle.state} · 有效期："
+            f"{'无' if lifecycle.valid_until is None else _time(lifecycle.valid_until)}"
+            f" · 访问 {lifecycle.access_count} 次"
+        )
+        if lifecycle.superseded_by:
+            presenter.notice(f"替代记忆：{lifecycle.superseded_by}")
+    presenter.notice(f"版本：{len(history.versions)} 条")
+    for version in history.versions:
+        presenter.notice(
+            f"v{version.version} {version.operation} · {_time(version.recorded_at)}"
+            f" · {version.actor or '未知'} · {version.reason or '无说明'}"
+        )
+        for line in version.diff():
+            presenter.write_line(f"  {line}")
+    presenter.section("来源记录：")
+    _present_provenance(history.provenance, presenter)
+    if history.changes:
+        presenter.section("提案变更：")
+    for ref in history.changes:
+        presenter.notice(f"提案 {ref.proposal_id} · {ref.proposal_status}")
+        _present_change(ref.change, presenter)
+
+
+def _present_retrieval(result: RetrievalResult, query: str, presenter: DurablePresenter) -> None:
+    presenter.section(f"记忆检索（{len(result.hits)} 条）：")
+    if not result.hits:
+        presenter.notice(f"没有匹配 {query!r} 的有效记忆")
+    for hit in result.hits:
+        channels = "+".join(hit.channels)
+        presenter.write_line(
+            f"{hit.score:.4f} [{channels}] {hit.memory.id} "
+            f"[{SCOPE_LABELS[hit.memory.scope]}/{KIND_LABELS[hit.memory.kind]}] "
+            f"state={hit.effective_state} importance={hit.memory.importance:.2f} "
+            f"confidence={hit.memory.confidence:.2f}"
+        )
+        presenter.write_line(f"  {_first_line(hit)}")
+    for diagnostic in result.diagnostics:
+        presenter.notice(f"降级 {diagnostic.channel}：{diagnostic.message}")
+    if result.index_status is not None:
+        status = result.index_status
+        presenter.notice(
+            f"索引：已索引 {status.indexed} · 缺失 {status.missing}"
+            f" · 陈旧 {status.stale} · 孤儿 {status.orphaned}"
+            + (f" · {status.embedding_profile}" if status.embedding_profile else "")
+            + (" · 需要修复" if status.dirty else "")
+        )
+
+
+def _first_line(hit: RetrievalHit) -> str:
+    for line in hit.memory.content.splitlines():
+        if line.strip():
+            return line.strip()[:120]
+    return ""
+
+
+def _present_rebuild(
+    reports: Sequence[tuple[MemoryScope, IndexRepairReport]], presenter: DurablePresenter
+) -> None:
+    presenter.section("检索索引重建：")
+    if not reports:
+        presenter.notice("当前没有可重建的范围")
+    for scope, report in reports:
+        presenter.write_line(
+            f"{SCOPE_LABELS[scope]}：索引 {report.indexed} 条 · 新增 {report.missing_indexed}"
+            f" · 重建 {report.stale_reindexed} · 清理孤儿 {report.orphaned_removed}"
+            f" · 清理不兼容向量 {report.incompatible_removed}"
+            f" · 向量 {report.embedded} · 跳过 {report.embedding_skipped}"
+        )
+        if report.embedding_error:
+            presenter.notice(f"{SCOPE_LABELS[scope]} 的 Embedding 不可用：{report.embedding_error}")
+
+
+def _present_maintenance(
+    report: LifecycleMaintenanceReport, apply: bool, presenter: DurablePresenter
+) -> None:
+    presenter.section("记忆生命周期维护：")
+    presenter.notice(
+        f"扫描 {report.scanned} 条 · 过期 {len(report.expired)} 条"
+        f" · 可归档 {len(report.archive_candidates)} 条"
+        f" · 已归档 {len(report.archived)} 条"
+    )
+    if report.expired:
+        presenter.write_line(f"过期：{', '.join(report.expired)}")
+    if report.archive_candidates:
+        presenter.write_line(f"可归档：{', '.join(report.archive_candidates)}")
+    if report.archived:
+        presenter.write_line(f"本次归档：{', '.join(report.archived)}")
+    presenter.notice(
+        f"索引：缺失 {report.index_missing} · 陈旧 {report.index_stale}"
+        f" · 孤儿 {report.index_orphaned}"
+    )
+    if not apply:
+        presenter.notice("当前为检查模式；加上 --apply 才会执行归档")
+
+
 def _present_stats(stats: DurableStats, presenter: DurablePresenter) -> None:
     presenter.section("Durable 记忆统计：")
     presenter.write_line(f"提取记录：{stats.extractions}")
@@ -585,6 +906,14 @@ def _present_stats(stats: DurableStats, presenter: DurablePresenter) -> None:
     presenter.write_line(f"候选：{candidates}")
     presenter.write_line(f"提案：{proposals}")
     presenter.write_line(f"待处理冲突：{stats.conflicts} · 来源记录：{stats.provenance_records}")
+    lifecycle = " · ".join(f"{state} {count}" for state, count in stats.lifecycle_by_state)
+    presenter.write_line(f"生命周期：{lifecycle}")
+    presenter.write_line(
+        f"版本记录：{stats.versions} · 已索引 {stats.indexed_memories}"
+        f" · 陈旧索引 {stats.stale_index_entries}"
+    )
+    if stats.embedding_profile:
+        presenter.write_line(f"Embedding：{stats.embedding_profile}")
 
 
 def _time(ms: int) -> str:

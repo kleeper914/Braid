@@ -310,8 +310,10 @@ from braid_coding_agent.sandbox.policy import (
 )
 from braid_coding_agent.settings import (
     McpSettings,
+    MemorySettings,
     SettingsError,
     parse_mcp_settings,
+    parse_memory_settings,
 )
 from braid_coding_agent.statusline import DEFAULT_STATUS_FIELDS, STATUS_FIELD_KEYS
 from braid_coding_agent.subagents.settings import MAX_ALLOWED_DEPTH, SubagentSettings
@@ -439,6 +441,7 @@ _TOP_LEVEL_KEYS = frozenset(
         "format",
         "observability",
         "mcp",
+        "memory",
     }
 )
 _PROVIDER_KEYS = frozenset(
@@ -672,6 +675,8 @@ class AgentConfig:
     observability: ObservabilitySettings = field(default_factory=ObservabilitySettings)
     #: MCP 的全局加载方式、超时与缓存开关。服务器定义在 mcp.json。
     mcp: McpSettings = field(default_factory=McpSettings)
+    #: 记忆注入、检索、衰减与生命周期。
+    memory: MemorySettings = field(default_factory=MemorySettings)
     #: 读到的配置格式版本。``config_version`` 缺失的文件按当前版本处理。
     config_version: int = CURRENT_CONFIG_VERSION
 
@@ -856,6 +861,7 @@ def load_config(
     instructions: list[str] = []
     sources: list[str] = []
     mcp_settings = McpSettings()
+    memory_settings = MemorySettings()
 
     explicit = {str(path.expanduser()) for path in extra_files}
     global_config = agent_dir / CONFIG_FILE_NAME
@@ -904,6 +910,7 @@ def load_config(
             observability,
             statusline,
             mcp_settings,
+            memory_settings,
         ) = _merge_document(
             document,
             where=str(path),
@@ -924,6 +931,7 @@ def load_config(
             instructions=instructions,
             observability=observability,
             mcp=mcp_settings,
+            memory=memory_settings,
             permission_trusted=trusted,
             permission_scope=scope,
             permission_source=str(path),
@@ -957,6 +965,7 @@ def load_config(
         formatting=formatting,
         observability=observability,
         mcp=mcp_settings,
+        memory=memory_settings,
     )
 
 
@@ -1266,6 +1275,7 @@ def _merge_document(
     instructions: list[str],
     observability: ObservabilitySettings,
     mcp: McpSettings,
+    memory: MemorySettings,
     permission_trusted: bool = True,
     permission_scope: RuleScope = "global",
     permission_source: str = "",
@@ -1281,6 +1291,7 @@ def _merge_document(
     ObservabilitySettings,
     StatuslineSettings,
     McpSettings,
+    MemorySettings,
 ]:
     """把一份文件并进草稿，返回它带来的各项设置。"""
     unknown = sorted(set(document) - _TOP_LEVEL_KEYS)
@@ -1348,6 +1359,9 @@ def _merge_document(
     _merge_format(document, where=where, formatting=formatting)
     try:
         merged_mcp = parse_mcp_settings(document.get("mcp"), where=f"{where}: mcp", base=mcp)
+        merged_memory = parse_memory_settings(
+            document.get("memory"), where=f"{where}: memory", base=memory
+        )
     except SettingsError as exc:
         raise ConfigError(str(exc)) from exc
 
@@ -1369,6 +1383,7 @@ def _merge_document(
         _merge_observability(document, where=where, settings=observability),
         _merge_statusline(document, where=where, settings=statusline),
         merged_mcp,
+        merged_memory,
     )
 
 
@@ -2753,6 +2768,7 @@ def _build_config(
     formatting: _FormatDraft,
     observability: ObservabilitySettings,
     mcp: McpSettings,
+    memory: MemorySettings,
 ) -> AgentConfig:
     for (provider_id, model_id), draft in models.items():
         if provider_id not in providers:
@@ -2858,6 +2874,7 @@ def _build_config(
         ),
         observability=observability,
         mcp=mcp,
+        memory=memory,
         config_version=CURRENT_CONFIG_VERSION,
     )
     _check_default_model(config)

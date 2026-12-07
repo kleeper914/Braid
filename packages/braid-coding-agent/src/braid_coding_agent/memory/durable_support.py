@@ -21,6 +21,10 @@ DURABLE_ACTIONS: frozenset[str] = frozenset(
         "conflicts",
         "history",
         "stats",
+        "archive",
+        "restore",
+        "rebuild-index",
+        "maintenance",
     }
 )
 

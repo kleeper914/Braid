@@ -31,6 +31,7 @@ from braid_durable.models import (
     ProposalStatus,
     ProposedChange,
     ProvenanceRecord,
+    content_digest,
 )
 from braid_durable.storage import DurableDatabase
 
@@ -419,6 +420,20 @@ class CandidateRepository:
     def __init__(self, database: DurableDatabase) -> None:
         self._db = database
 
+    def scrub_for_memory(self, memory_id: str, namespace: str) -> None:
+        """清除已永久删除记忆对应的候选正文与证据。"""
+        placeholder = "[内容已删除]"
+        with self._db.connect(immediate=True) as connection:
+            connection.execute(
+                """
+                UPDATE candidates
+                SET content = ?, content_hash = ?, evidence_json = '[]',
+                    review_note = '', rejection_reason = ''
+                WHERE applied_memory_id = ? AND namespace = ?
+                """,
+                (placeholder, content_digest(placeholder), memory_id, namespace),
+            )
+
     def get(self, candidate_id: str) -> MemoryCandidate:
         with self._db.connect() as connection:
             row = connection.execute(
@@ -571,6 +586,64 @@ class ProposalRepository:
 
     def __init__(self, database: DurableDatabase) -> None:
         self._db = database
+
+    def scrub_for_memory(self, memory_id: str, namespace: str) -> None:
+        """清除提案快照中属于已永久删除记忆的正文。"""
+        with self._db.connect() as connection:
+            rows = connection.execute(
+                "SELECT id, changes_json FROM proposals WHERE namespace = ?",
+                (namespace,),
+            ).fetchall()
+            result_rows = connection.execute(
+                """
+                SELECT proposal_id, change_index FROM change_results
+                WHERE memory_id = ?
+                """,
+                (memory_id,),
+            ).fetchall()
+        produced: dict[str, set[int]] = {}
+        for row in result_rows:
+            produced.setdefault(row["proposal_id"], set()).add(int(row["change_index"]))
+        updates: list[tuple[str, str, str]] = []
+        for row in rows:
+            try:
+                changes = json.loads(row["changes_json"])
+            except json.JSONDecodeError as exc:
+                raise DurableStorageError(f"提案 {row['id']} 的变更 JSON 已损坏: {exc}") from exc
+            if not isinstance(changes, list):
+                raise DurableStorageError(f"提案 {row['id']} 的变更必须是数组")
+            indices = produced.get(row["id"], set())
+            changed = False
+            for item in cast("list[object]", changes):
+                if not isinstance(item, dict):
+                    raise DurableStorageError(f"提案 {row['id']} 的变更项必须是对象")
+                change = cast("dict[str, object]", item)
+                index = change.get("index")
+                target = change.get("target_memory_id")
+                if target != memory_id and index not in indices:
+                    continue
+                for key in ("before", "after"):
+                    snapshot = change.get(key)
+                    if isinstance(snapshot, dict):
+                        cast("dict[str, object]", snapshot)["content"] = "[内容已删除]"
+                change["evidence"] = []
+                change["diff"] = []
+                changed = True
+            if changed:
+                updates.append(
+                    (
+                        json.dumps(changes, ensure_ascii=False, sort_keys=True),
+                        row["id"],
+                        "[内容已删除]",
+                    )
+                )
+        if not updates:
+            return
+        with self._db.connect(immediate=True) as connection:
+            connection.executemany(
+                "UPDATE proposals SET changes_json = ?, conflict_summary = ? WHERE id = ?",
+                [(changes, summary, proposal_id) for changes, proposal_id, summary in updates],
+            )
 
     def create(
         self,
@@ -829,6 +902,40 @@ class ProvenanceRepository:
 
     def __init__(self, database: DurableDatabase) -> None:
         self._db = database
+
+    def insert(self, record: ProvenanceRecord) -> None:
+        with self._db.connect(immediate=True) as connection:
+            _insert_provenance(connection, (record,))
+
+    def scrub_memory(self, memory_id: str, namespace: str) -> None:
+        """清除已永久删除记忆的来源证据与关联候选证据。"""
+        with self._db.connect(immediate=True) as connection:
+            candidate_rows = connection.execute(
+                """
+                SELECT id FROM candidates
+                WHERE applied_memory_id = ? AND namespace = ?
+                """,
+                (memory_id, namespace),
+            ).fetchall()
+            candidate_ids = [row["id"] for row in candidate_rows]
+            connection.execute(
+                """
+                UPDATE provenance
+                SET evidence_quote = '', detail = '[内容已删除]'
+                WHERE memory_id = ? AND namespace = ?
+                """,
+                (memory_id, namespace),
+            )
+            if candidate_ids:
+                placeholders = ", ".join("?" for _ in candidate_ids)
+                connection.execute(
+                    f"""
+                    UPDATE provenance
+                    SET evidence_quote = '', detail = '[内容已删除]'
+                    WHERE namespace = ? AND candidate_id IN ({placeholders})
+                    """,
+                    (namespace, *candidate_ids),
+                )
 
     def for_memory(
         self, memory_id: str, *, namespace: str | None = None

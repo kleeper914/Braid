@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from braid_coding_agent.memory.model import MemoryScope
+from braid_coding_agent.settings import MemorySettings
 
 __all__ = [
     "PROJECT_MARKERS",
@@ -45,6 +46,7 @@ class MemoryOptions:
     baseline_limit: int = 8
     retrieval_limit: int = 8
     baseline_importance: float = 0.75
+    settings: MemorySettings | None = None
 
 
 @dataclass(slots=True, frozen=True)

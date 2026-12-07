@@ -21,7 +21,10 @@ from braid_durable import (
     RepositoryConflictError,
     RepositoryError,
     RepositoryNotFoundError,
+    RetrievalConfig,
 )
+from braid_durable.index import EmbeddingProvider
+from braid_durable.retrieval import Reranker
 
 T0 = 1_760_000_000_000
 
@@ -35,6 +38,11 @@ class StepClock:
     def now_ms(self) -> int:
         self._now += 1
         return self._now
+
+    def advance(self, milliseconds: int) -> None:
+        if milliseconds < 0:
+            raise ValueError("时间不能倒退")
+        self._now += milliseconds
 
 
 class InMemoryRepository:
@@ -207,6 +215,9 @@ def manager(
     project_id: str = "project-a",
     session_id: str = "session-a",
     scopes: tuple[MemoryScope, ...] = ("user", "project"),
+    embedding_provider: EmbeddingProvider | None = None,
+    reranker: Reranker | None = None,
+    retrieval_config: RetrievalConfig | None = None,
 ) -> DurableMemoryManager:
     return DurableMemoryManager(
         database=DurableDatabase(database),
@@ -216,4 +227,7 @@ def manager(
         session_id=session_id,
         scopes=scopes,
         clock=repository.clock,
+        embedding_provider=embedding_provider,
+        reranker=reranker,
+        retrieval_config=retrieval_config,
     )
