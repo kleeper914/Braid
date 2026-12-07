@@ -36,6 +36,7 @@ def test_breakdown_splits_each_context_source() -> None:
             "rules": "R" * 40,
             "tools": "T" * 40,
             "project_context": "J" * 80,
+            "memory": "M" * 80,
             "skills": "S" * 60,
             "cwd": "C" * 8,
         },
@@ -61,11 +62,13 @@ def test_breakdown_splits_each_context_source() -> None:
         total_tokens=1000,
         subagent_names=("reviewer",),
         skill_names=("pdf",),
+        memory_count=2,
     )
 
     assert [part.key for part in breakdown.parts] == [
         "system",
         "project",
+        "memory",
         "tools",
         "skills",
         "mcp",
@@ -74,6 +77,7 @@ def test_breakdown_splits_each_context_source() -> None:
     ]
     system_part = breakdown.part("system")
     project = breakdown.part("project")
+    memory = breakdown.part("memory")
     tools = breakdown.part("tools")
     skills = breakdown.part("skills")
     mcp = breakdown.part("mcp")
@@ -81,6 +85,8 @@ def test_breakdown_splits_each_context_source() -> None:
     conversation = breakdown.part("conversation")
     assert system_part is not None and system_part.tokens == 22
     assert project is not None and project.tokens == 20
+    assert memory is not None and memory.tokens == 20
+    assert memory.detail == "2 条记忆"
     assert tools is not None and tools.tokens >= 10
     assert skills is not None and skills.tokens == 15
     assert mcp is not None and mcp.tokens > 0

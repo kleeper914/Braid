@@ -13,6 +13,7 @@ from braid_agent.agent import Agent, default_convert_to_llm
 from braid_ai.models import Models
 from braid_ai.providers.faux import FauxProvider, FauxResponse, faux_message, faux_tool_call
 from braid_ai.utils.clock import FakeClock
+from braid_coding_agent.memory import MemoryContext, MemoryOptions, build_session_memory
 from braid_coding_agent.permissions.engine import PermissionEngine, PermissionSettings
 from braid_coding_agent.permissions.model import PermissionMode, PermissionRestriction
 from braid_coding_agent.session.agent_session import AgentSession, PromptBuilder
@@ -87,6 +88,22 @@ class ChildHarness:
             custom_prompt=request.spec.system_prompt,
             clock=clock,
         )
+        memory: MemoryContext | None = None
+        if request.memory_parent is not None:
+            project = self.tmp / "project"
+            memory = build_session_memory(
+                options=MemoryOptions(
+                    enabled=True,
+                    agent_dir=self.tmp / "agent",
+                    project_root=project,
+                    project_dir=project / ".braid" / "memory",
+                ),
+                session_id=manager.get_session_id(),
+                session_dir=self.tmp / "sessions" / request.task_id / "memory",
+                requested=request.spec.memory,
+                parent=request.memory_parent,
+                clock=clock,
+            )
         agent = Agent(
             stream_fn=models.stream,
             model=faux.get_model(),
@@ -109,6 +126,7 @@ class ChildHarness:
                 ),
                 cwd=request.cwd,
             ),
+            memory=memory,
         )
         self.children.append(session)
         return session
@@ -137,6 +155,52 @@ def make_runtime(
 
 def text_of(result: Any) -> str:
     return "".join(getattr(block, "text", "") for block in result.content)
+
+
+def parent_with_memory(tmp_path: Path) -> tuple[AgentSession, MemoryContext]:
+    clock = FakeClock(now=CLOCK_NOW, monotonic=0)
+    faux = FauxProvider(chunk_size=(4, 4), clock=clock)
+    models = Models()
+    models.set_provider(faux)
+    project = tmp_path / "project"
+    project.mkdir(exist_ok=True)
+    manager = SessionManager.in_memory(str(project), clock=clock)
+    builder = PromptBuilder(
+        cwd=str(project),
+        tools=[],
+        tool_snippets={},
+        tool_guidelines={},
+        clock=clock,
+    )
+    memory = build_session_memory(
+        options=MemoryOptions(
+            enabled=True,
+            agent_dir=tmp_path / "agent",
+            project_root=project,
+            project_dir=project / ".braid" / "memory",
+        ),
+        session_id=manager.get_session_id(),
+        session_dir=tmp_path / "parent-memory",
+        requested=None,
+        parent=None,
+        clock=clock,
+    )
+    assert memory is not None
+    agent = Agent(
+        stream_fn=models.stream,
+        model=faux.get_model(),
+        clock=clock,
+        convert_to_llm=default_convert_to_llm,
+    )
+    session = AgentSession(
+        agent=agent,
+        session=manager,
+        models=models,
+        prompt_builder=builder,
+        clock=clock,
+        memory=memory,
+    )
+    return session, memory
 
 
 async def test_sync_task_returns_a_summary_in_one_tool_result(tmp_path: Path) -> None:
@@ -172,6 +236,42 @@ async def test_sync_task_returns_a_summary_in_one_tool_result(tmp_path: Path) ->
     assert "auth/login.py" in Path(task.session_file).read_text(encoding="utf-8")
     assert harness.children[0].session.get_session_file() == task.session_file
     assert harness.children[0].is_disposed  # 子会话已经收尾
+
+
+async def test_child_memory_scope_is_limited_and_read_only(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    harness = ChildHarness(tmp_path)
+    spec = SubagentSpec(
+        name="scoped",
+        description="按项目记忆回答",
+        system_prompt="只读项目记忆。",
+        tools=(),
+        memory="project",
+    )
+    runtime = make_runtime(tmp_path, harness, specs=(spec,), parent_cwd=project)
+    parent, memory = parent_with_memory(tmp_path)
+    memory.store.add(content="用户偏好中文", kind="preference", scope="user")
+    project_item = memory.store.add(content="项目使用 Ruff", kind="fact", scope="project")
+    memory.store.add(content="本次只讨论 Memory", kind="decision", scope="session")
+    owner = runtime.new_owner(depth=0)
+    owner.session = parent
+
+    result = await runtime.execute(
+        agent="scoped",
+        prompt="项目用什么检查代码",
+        background=False,
+        owner=owner,
+        signal=None,
+    )
+
+    assert result.is_error is False
+    assert harness.spawned[0].memory_parent == parent.memory_ref()
+    child = harness.children[0]
+    assert child.memory is not None
+    assert child.memory.store.access.scopes == ("project",)
+    assert child.memory.store.access.writable is False
+    assert [entry.id for entry in child.memory.store.list_entries()] == [project_item.id]
 
 
 async def test_child_usage_never_enters_the_parent_bill(tmp_path: Path) -> None:

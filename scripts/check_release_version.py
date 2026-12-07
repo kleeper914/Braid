@@ -1,4 +1,4 @@
-"""检查发布标签、五个包的版本、模块版本与构建产物是否一致。"""
+"""检查发布标签、六个包的版本、模块版本与构建产物是否一致。"""
 
 from __future__ import annotations
 
@@ -12,13 +12,14 @@ PACKAGES = (
     "braid-ai",
     "braid-agent",
     "braid-coding-agent",
+    "braid-durable",
     "braid-mcp",
     "braid-tui",
 )
 
 
 def package_versions(root: Path) -> dict[str, str]:
-    """读取五个成员包的 ``project.version``。"""
+    """读取六个成员包的 ``project.version``。"""
     versions: dict[str, str] = {}
     for package in PACKAGES:
         path = root / "packages" / package / "pyproject.toml"
@@ -31,7 +32,7 @@ def package_versions(root: Path) -> dict[str, str]:
 
 
 def module_versions(root: Path) -> dict[str, str]:
-    """读取五个成员包模块里的 ``__version__``。"""
+    """读取六个成员包模块里的 ``__version__``。"""
     versions: dict[str, str] = {}
     for package in PACKAGES:
         module = package.replace("-", "_")
@@ -73,7 +74,7 @@ def check_tag(tag: str, version: str) -> None:
 
 
 def check_dist(dist: Path, version: str) -> None:
-    """要求五个包在 ``dist/`` 中各有一份当前版本的 wheel 与 sdist。"""
+    """要求六个包在 ``dist/`` 中各有一份当前版本的 wheel 与 sdist。"""
     for package in PACKAGES:
         stem = package.replace("-", "_")
         wheel_pattern = f"{stem}-{version}-*.whl"
@@ -96,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
     versions = package_versions(args.root)
     unique = set(versions.values())
     if len(unique) != 1:
-        print(f"五个包的版本不一致：{versions}", file=sys.stderr)
+        print(f"六个包的版本不一致：{versions}", file=sys.stderr)
         return 1
 
     version = unique.pop()

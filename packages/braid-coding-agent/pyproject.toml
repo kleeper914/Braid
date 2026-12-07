@@ -25,12 +25,17 @@ dependencies = [
     "wcwidth>=0.2",
 ]
 
+[project.optional-dependencies]
+# Durable 是可选的高级记忆管理能力；未安装时 Core Memory 与 /memory 基础命令照常工作。
+durable = ["braid-durable>=0.1.0,<0.2"]
+
 [project.scripts]
 braid = "braid_coding_agent.cli:main"
 
 [tool.uv.sources]
 braid-ai = { workspace = true }
 braid-agent = { workspace = true }
+braid-durable = { workspace = true }
 braid-mcp = { workspace = true }
 braid-tui = { workspace = true }
 

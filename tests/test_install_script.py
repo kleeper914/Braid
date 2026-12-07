@@ -20,6 +20,7 @@ WHEELS = (
     "braid_ai-0.1.0-py3-none-any.whl",
     "braid_agent-0.1.0-py3-none-any.whl",
     "braid_coding_agent-0.1.0-py3-none-any.whl",
+    "braid_durable-0.1.0-py3-none-any.whl",
     "braid_mcp-0.1.0-py3-none-any.whl",
     "braid_tui-0.1.0-py3-none-any.whl",
 )

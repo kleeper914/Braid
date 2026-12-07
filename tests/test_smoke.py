@@ -1,7 +1,7 @@
-"""冒烟测试：workspace 三个成员包能被导入，且暴露非空版本号。
+"""冒烟测试：workspace 六个成员包能被导入，且暴露非空版本号。
 
 这个测试的价值不在于"断言字符串非空"，而在于证明三件事同时成立：
-  1. uv workspace 把三个成员都装进了同一个 .venv（可编辑安装生效）；
+  1. uv workspace 把六个成员都装进了同一个 .venv（可编辑安装生效）；
   2. 允许的依赖方向（braid_ai <- braid_agent <- braid_coding_agent）在运行时确实可解析；
   3. 包名到模块名的映射（braid-ai -> braid_ai）没有写错。
 """
@@ -15,8 +15,18 @@ import pytest
 import braid_agent
 import braid_ai
 import braid_coding_agent
+import braid_durable
+import braid_mcp
+import braid_tui
 
-WORKSPACE_PACKAGES: list[ModuleType] = [braid_ai, braid_agent, braid_coding_agent]
+WORKSPACE_PACKAGES: list[ModuleType] = [
+    braid_ai,
+    braid_agent,
+    braid_coding_agent,
+    braid_durable,
+    braid_mcp,
+    braid_tui,
+]
 
 
 def _read_version(module: ModuleType) -> object:

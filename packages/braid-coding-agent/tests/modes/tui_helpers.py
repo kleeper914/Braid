@@ -6,6 +6,7 @@ from typing import Any
 from braid_agent import Agent
 from braid_ai import EnvAuthResolver, FakeClock, FauxProvider, Model, Models
 from braid_coding_agent.mcp import McpRuntime
+from braid_coding_agent.memory import MemoryContext
 from braid_coding_agent.messages import convert_to_llm
 from braid_coding_agent.modes.tui import Tui, TuiOptions
 from braid_coding_agent.permissions.engine import PermissionEngine
@@ -32,6 +33,7 @@ def build_tui(
     monitor: StartupMonitor | None = None,
     scheduler: BackgroundScheduler | None = None,
     permission_engine: PermissionEngine | None = None,
+    memory: MemoryContext | None = None,
 ) -> Tui:
     clock = FakeClock(now=T0, monotonic=0)
     faux = FauxProvider(
@@ -58,6 +60,7 @@ def build_tui(
         skills_loader=skills,
         plan=PlanStore(session=manager),
         permission_engine=permission_engine,
+        memory=memory,
     )
     tui = Tui(
         session=session,

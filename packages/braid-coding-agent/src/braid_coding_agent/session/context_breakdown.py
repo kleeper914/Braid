@@ -32,6 +32,7 @@ __all__ = [
 _PART_LABELS: Final[dict[str, str]] = {
     "system": "系统提示词",
     "project": "项目规则",
+    "memory": "记忆",
     "tools": "工具声明",
     "skills": "技能清单",
     "mcp": "MCP 工具",
@@ -43,6 +44,7 @@ _PART_LABELS: Final[dict[str, str]] = {
 _PART_ORDER: Final[tuple[str, ...]] = (
     "system",
     "project",
+    "memory",
     "tools",
     "skills",
     "mcp",
@@ -102,6 +104,7 @@ def build_context_breakdown(
     subagent_names: Sequence[str] = (),
     skill_names: Sequence[str] = (),
     mcp_servers: Sequence[str] = (),
+    memory_count: int = 0,
 ) -> ContextBreakdown:
     """把提示词与投影消息拆成互不重叠的分项。
 
@@ -112,6 +115,7 @@ def build_context_breakdown(
     :param subagent_names: 已注册子代理名，写在 ``subagents`` 的说明里。
     :param skill_names: 已发现技能名，写在 ``skills`` 的说明里。
     :param mcp_servers: 已连接的 MCP 服务器名，写在 ``mcp`` 的说明里。
+    :param memory_count: 当前注入的记忆条数，写在 ``memory`` 的说明里。
     """
     buckets: dict[str, int] = {}
     details: dict[str, str] = {}
@@ -121,7 +125,9 @@ def build_context_breakdown(
             name: text for name, text in (system.sections or {}).items() if text is not None
         }
         base_names = [
-            name for name in sections if name not in ("tools", "project_context", "skills")
+            name
+            for name in sections
+            if name not in ("tools", "project_context", "skills", "memory")
         ]
         base_chars = len(content_text(system.content)) + sum(
             len(sections[name]) for name in base_names
@@ -135,6 +141,13 @@ def build_context_breakdown(
         if project:
             buckets["project"] = _chars_to_tokens(len(project))
             details["project"] = f"{len(project)} 个字符"
+
+        memory = sections.get("memory")
+        if memory:
+            buckets["memory"] = _chars_to_tokens(len(memory))
+            details["memory"] = (
+                f"{memory_count} 条记忆" if memory_count else f"{len(memory)} 个字符"
+            )
 
         skills_section = sections.get("skills")
         skill_tokens = _chars_to_tokens(len(skills_section)) if skills_section else 0

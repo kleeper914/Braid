@@ -523,6 +523,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="不加载配置里的 instructions 额外指令文件",
     )
     tools.add_argument(
+        "--no-memory",
+        dest="no_memory",
+        action="store_true",
+        help="不加载也不写入 Core Memory",
+    )
+    tools.add_argument(
         "--append-system-prompt",
         dest="append_system_prompt",
         action="append",
@@ -692,6 +698,7 @@ class CliArgs:
     cwd: str | None = None
     no_context_files: bool = False
     no_instructions: bool = False
+    no_memory: bool = False
     append_system_prompt: list[str] = field(default_factory=list[str])
     script: str | None = None
     theme: str = "auto"
@@ -1565,6 +1572,7 @@ async def run_cli(argv: Sequence[str]) -> int:
     from braid_coding_agent.discovery import merge_cached, refresh_catalog
     from braid_coding_agent.extensions import ExtensionLoadError, ExtensionRunner
     from braid_coding_agent.lsp import LspManager
+    from braid_coding_agent.memory import MemoryOptions, resolve_project_root
     from braid_coding_agent.modes import PrintModeOptions, run_print_mode
     from braid_coding_agent.modes.repl import (
         PromptToolkitInput,
@@ -1845,6 +1853,25 @@ async def run_cli(argv: Sequence[str]) -> int:
         appended = [_prompt_input(value) for value in args.append_system_prompt]
         append_prompt = "\n\n".join(text for text in appended if text.strip())
 
+        # ---- Core Memory：项目根按 Git 或项目清单向上解析，仓库子目录与仓库根共用
+        # 同一份项目记忆。--no-memory 完全不装配，会话与工具照常工作。
+        memory_root = resolve_project_root(cwd)
+        memory_options = (
+            None
+            if args.no_memory
+            else MemoryOptions(
+                enabled=config.memory.enabled,
+                agent_dir=Path(_agent_dir()),
+                project_root=memory_root,
+                project_dir=memory_root / ".braid" / "memory",
+                max_injected_chars=config.memory.max_injected_chars,
+                baseline_limit=config.memory.baseline_limit,
+                retrieval_limit=config.memory.retrieval_limit,
+                baseline_importance=config.memory.baseline_importance,
+                settings=config.memory,
+            )
+        )
+
         # ---- Skills：三类目录的清单进提示词，正文按需加载。
         # 扫描参数做成一个可刷新对象，与 ProjectContext 同样在每次 prompt 前按哈希比对；
         # 同名冲突与坏 frontmatter 的诊断经 stderr 报出，用户能看出某个技能为何没生效。
@@ -1915,6 +1942,7 @@ async def run_cli(argv: Sequence[str]) -> int:
                 observability=observability_settings,
                 span_exporter=span_exporter,
                 secret_values=secret_values,
+                memory=memory_options,
             )
         )
         build_session = assembler.build

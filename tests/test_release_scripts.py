@@ -14,6 +14,7 @@ PACKAGES = (
     "braid-ai",
     "braid-agent",
     "braid-coding-agent",
+    "braid-durable",
     "braid-mcp",
     "braid-tui",
 )
@@ -101,5 +102,5 @@ def test_checksums_cover_artifacts_and_extra_assets(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stderr
     lines = (dist / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 11
+    assert len(lines) == 13
     assert lines[-1] == f"{hashlib.sha256(script.read_bytes()).hexdigest()}  install.sh"

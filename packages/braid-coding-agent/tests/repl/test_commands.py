@@ -182,7 +182,6 @@ def test_reserved_commands_declare_their_dependency() -> None:
     """只保留接口的命令必须写明依赖，执行时才能给出可追问的说明。"""
     reserved = {spec.name for spec in SPECS if spec.status == "reserved"}
     assert reserved == {
-        "memory",
         "btw",
         "review",
         "plugin",

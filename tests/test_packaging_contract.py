@@ -18,6 +18,7 @@ PACKAGES = (
     "braid-ai",
     "braid-agent",
     "braid-coding-agent",
+    "braid-durable",
     "braid-mcp",
     "braid-tui",
 )
@@ -26,6 +27,7 @@ MODULE_NAMES = {
     "braid-ai": "braid_ai",
     "braid-agent": "braid_agent",
     "braid-coding-agent": "braid_coding_agent",
+    "braid-durable": "braid_durable",
     "braid-mcp": "braid_mcp",
     "braid-tui": "braid_tui",
 }
@@ -67,7 +69,7 @@ def test_pyproject_version_matches_module_version(package: str) -> None:
 
 def test_all_packages_share_one_version() -> None:
     versions = {package: _declared_version(package) for package in PACKAGES}
-    assert len(set(versions.values())) == 1, f"五个包版本不一致: {versions}"
+    assert len(set(versions.values())) == 1, f"六个包版本不一致: {versions}"
 
 
 def _internal_dependency_spec(package: str, dependency: str) -> str:
@@ -131,7 +133,7 @@ FORBIDDEN_FRAGMENTS = (
 
 @pytest.fixture(scope="module")
 def artifacts(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """离线构建五个包，产物放临时目录。
+    """离线构建六个包，产物放临时目录。
 
     ``uv build`` 只读工作区与本地缓存，不访问索引；每次跑测试都重新构建，才能保证
     检查的是当前源码打出来的产物，而不是上一次留下的 ``dist/``。
@@ -150,7 +152,7 @@ def artifacts(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return out
 
 
-def test_build_produces_five_wheels_and_five_sdists(artifacts: Path) -> None:
+def test_build_produces_six_wheels_and_six_sdists(artifacts: Path) -> None:
     wheels = sorted(path.name for path in artifacts.glob("*.whl"))
     sdists = sorted(path.name for path in artifacts.glob("*.tar.gz"))
     assert len(wheels) == len(PACKAGES), wheels

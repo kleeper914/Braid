@@ -100,6 +100,12 @@ from braid_coding_agent.extensions import (
     SessionShutdownEvent,
     render_prompt_sections,
 )
+from braid_coding_agent.memory import (
+    MemoryContext,
+    MemoryInjection,
+    MemorySessionRef,
+    MemoryStatus,
+)
 from braid_coding_agent.observability.collector import ObservabilityCollector
 from braid_coding_agent.permissions.engine import PermissionEngine
 from braid_coding_agent.permissions.engine import build_request as build_permission_request
@@ -148,7 +154,9 @@ if TYPE_CHECKING:
     # 运行期再导入就会撞上"模块只执行了一半"。注解延迟求值，这里只借类型。
     from braid_coding_agent.config import AgentConfig
     from braid_coding_agent.credentials import Credentials
+    from braid_coding_agent.memory.automation_runtime import MemoryAutomationRuntime
     from braid_coding_agent.sandbox.operations import SandboxOperations
+    from braid_durable import AutomationTrigger
 
 logger = logging.getLogger(__name__)
 
@@ -286,6 +294,8 @@ class PromptBuilder:
     tool_guidelines: Mapping[str, Sequence[str]]
     context_files: Sequence[ContextFile] = ()
     skills: Sequence[Skill] = ()
+    #: 会话在运行时维护的额外分节。记忆分节在每次提问前按当前任务重算。
+    extra_sections: Mapping[str, str] = field(default_factory=dict[str, str])
     custom_prompt: str | None = None
     append_system_prompt: str = ""
     clock: Clock = field(default_factory=SystemClock)
@@ -305,6 +315,7 @@ class PromptBuilder:
             skills=self.skills,
             custom_prompt=self.custom_prompt,
             append_system_prompt=self.append_system_prompt,
+            sections=self.extra_sections,
         )
 
     def snippets(self) -> dict[str, str]:
@@ -759,6 +770,7 @@ class AgentSession:
         plan: PlanStore | None = None,
         verify: VerifyBudget | None = None,
         observability: ObservabilityCollector | None = None,
+        memory: MemoryContext | None = None,
     ) -> None:
         self._agent = agent
         self._session = session
@@ -793,6 +805,11 @@ class AgentSession:
         self._verify = verify
         #: 观测收集器。``None`` 表示本会话不采集任何可观测性数据。
         self._observability = observability
+        #: Core Memory。``None`` 表示本次会话没有装配记忆；提问流程按原样工作。
+        self._memory = memory
+        self._memory_injection: MemoryInjection | None = None
+        #: 会话事件驱动的记忆自动化。只在主会话且策略启用时创建。
+        self._memory_automation: MemoryAutomationRuntime | None = None
         #: 已经通知过界面的计划版本。构造时取当前版本：``/resume`` 恢复出的旧计划
         #: 不该再发一次"新计划"事件。
         self._plan_notified_revision = plan.state.revision if plan is not None else 0
@@ -918,6 +935,61 @@ class AgentSession:
     def observability(self) -> ObservabilityCollector | None:
         """本次运行的观测收集器。``None`` 表示未启用。``/status`` 从这里读 trace id。"""
         return self._observability
+
+    @property
+    def memory(self) -> MemoryContext | None:
+        """本次会话的记忆上下文。``None`` 表示未装配或已被禁止访问。"""
+        return self._memory
+
+    def memory_status(self) -> MemoryStatus | None:
+        """记忆范围、条数与最近一次注入的占用。"""
+        return None if self._memory is None else self._memory.status()
+
+    def memory_ref(self) -> MemorySessionRef | None:
+        """交给子代理的记忆位置与父会话授权范围。"""
+        context = self._memory
+        if context is None:
+            return None
+        return MemorySessionRef(
+            session_id=self._session.get_session_id(),
+            session_dir=context.store.session_dir,
+            scopes=context.store.access.scopes,
+            agent_id=context.agent_id,
+        )
+
+    def _memory_automation_runtime(self) -> MemoryAutomationRuntime | None:
+        """按需创建自动化运行时。子会话与只读会话不参与自动提取。"""
+        context = self._memory
+        if context is None or not context.store.access.writable:
+            return None
+        if context.agent_kind != "main":
+            return None
+        if self._memory_automation is not None:
+            return self._memory_automation
+        from braid_coding_agent.memory.durable_support import durable_available
+
+        if not durable_available():
+            return None
+        from braid_coding_agent.memory.automation_runtime import MemoryAutomationRuntime
+
+        self._memory_automation = MemoryAutomationRuntime(
+            context=context,
+            session=self,
+            models=self._models,
+            clock=self._clock,
+        )
+        return self._memory_automation
+
+    def _schedule_memory_automation(self, trigger: AutomationTrigger) -> None:
+        runtime = self._memory_automation_runtime()
+        if runtime is not None:
+            runtime.schedule(trigger)
+
+    def _maybe_schedule_memory_automation(self, event: SessionEvent) -> None:
+        if isinstance(event, AgentSettledEvent) and not event.aborted:
+            self._schedule_memory_automation("agent_end")
+        elif isinstance(event, CompactionEndEvent) and not event.aborted and not event.will_retry:
+            self._schedule_memory_automation("compaction_end")
 
     @property
     def model(self) -> Model:
@@ -1081,6 +1153,9 @@ class AgentSession:
             subagent_names=subagent_names,
             skill_names=skill_names,
             mcp_servers=mcp_servers,
+            memory_count=(
+                len(self._memory_injection.entries) if self._memory_injection is not None else 0
+            ),
         )
 
     def get_steering_messages(self) -> list[str]:
@@ -1544,6 +1619,9 @@ class AgentSession:
         task = self._run_task
         if task is not None and task is not asyncio.current_task():
             await asyncio.gather(task, return_exceptions=True)
+        if self._memory_automation is not None:
+            self._schedule_memory_automation("session_shutdown")
+            await self._memory_automation.shutdown()
         if self._extensions is not None:
             # 扩展在这里关掉自己开的资源。放在退订之前：处理器里可能还会读会话状态。
             await self._extensions.emit(SessionShutdownEvent(reason="quit"))
@@ -1756,6 +1834,7 @@ class AgentSession:
             result = listener(event)
             if inspect.isawaitable(result):
                 await result
+        self._maybe_schedule_memory_automation(event)
 
     # ------------------------------------------------- 重试与溢出恢复
 
@@ -2517,6 +2596,23 @@ class AgentSession:
         self._base_prompt = replace(self._base_prompt, skills=skills)
         self._prompt = replace(self._prompt, skills=skills)
 
+    async def _refresh_memory(self, text: str) -> None:
+        """按本次输入重算记忆分节；没有匹配条目时把该分节删掉。"""
+        context = self._memory
+        if context is None:
+            return
+        injection = await context.render_async(text)
+        self._memory_injection = injection
+        sections = dict(self._base_prompt.extra_sections)
+        if injection.section:
+            sections["memory"] = injection.section
+        else:
+            sections.pop("memory", None)
+        if sections == self._base_prompt.extra_sections:
+            return
+        self._base_prompt = replace(self._base_prompt, extra_sections=sections)
+        self._prompt = replace(self._prompt, extra_sections=sections)
+
     async def _prepare_prompts(
         self,
         text: str,
@@ -2533,6 +2629,7 @@ class AgentSession:
         self._refresh_tools()
         self._refresh_project_context()
         self._refresh_skills()
+        await self._refresh_memory(text)
         sections: Mapping[str, str] | None = None
         extra: Sequence[AgentMessage] = ()
         if self._extensions is not None and self._extensions.has_handlers("before_agent_start"):

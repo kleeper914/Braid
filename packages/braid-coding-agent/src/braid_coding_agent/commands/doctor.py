@@ -62,7 +62,7 @@ USAGE = """braid doctor [选项]
 
 退出码: 0 全部必须项通过；1 有必须处理的问题"""
 
-#: 程序声明的最低 Python 版本（与五个包的 ``requires-python`` 一致）。
+#: 程序声明的最低 Python 版本（与六个包的 ``requires-python`` 一致）。
 REQUIRED_PYTHON: tuple[int, int] = (3, 12)
 
 type CheckStatus = Literal["ok", "warn", "fail", "info"]

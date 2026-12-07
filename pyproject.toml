@@ -1,4 +1,4 @@
-# Braid 工作区根配置：固定解释器版本、聚合五个成员包、集中管理工具链。
+# Braid 工作区根配置：固定解释器版本、聚合六个成员包、集中管理工具链。
 
 [project]
 name = "braid"
@@ -11,6 +11,7 @@ dependencies = [
     "braid-ai",
     "braid-agent",
     "braid-coding-agent",
+    "braid-durable",
     "braid-mcp",
     "braid-tui",
 ]
@@ -19,6 +20,7 @@ dependencies = [
 braid-ai = { workspace = true }
 braid-agent = { workspace = true }
 braid-coding-agent = { workspace = true }
+braid-durable = { workspace = true }
 braid-mcp = { workspace = true }
 braid-tui = { workspace = true }
 
@@ -46,6 +48,7 @@ src = [
     "packages/braid-ai/src",
     "packages/braid-agent/src",
     "packages/braid-coding-agent/src",
+    "packages/braid-durable/src",
     "packages/braid-mcp/src",
     "packages/braid-tui/src",
     "tests",
@@ -75,7 +78,14 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["braid_ai", "braid_agent", "braid_coding_agent", "braid_mcp", "braid_tui"]
+known-first-party = [
+    "braid_ai",
+    "braid_agent",
+    "braid_coding_agent",
+    "braid_durable",
+    "braid_mcp",
+    "braid_tui",
+]
 
 # 压缩摘要提示词包含需要逐字保留的长文本，单行长度不受 lint 限制。
 [tool.ruff.lint.per-file-ignores]
@@ -87,6 +97,7 @@ include = [
     "packages/braid-ai/src",
     "packages/braid-agent/src",
     "packages/braid-coding-agent/src",
+    "packages/braid-durable/src",
     "packages/braid-mcp/src",
     "packages/braid-tui/src",
 ]
@@ -101,6 +112,7 @@ extraPaths = [
     "packages/braid-ai/src",
     "packages/braid-agent/src",
     "packages/braid-coding-agent/src",
+    "packages/braid-durable/src",
     "packages/braid-mcp/src",
     "packages/braid-tui/src",
 ]

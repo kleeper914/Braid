@@ -122,7 +122,7 @@ description: 一句话说明什么时候该派这个子代理
 # maxTurns: 20
 # skills: []                      # 预加载正文的技能名
 # mcpServers: []                  # 指定 MCP Server（当前只保留接口）
-# memory: none                    # none | user | project | session（当前只保留接口）
+# memory: none                    # none | user | project | session（子代理只读）
 # isolation: inherit              # inherit | none | worktree
 # hooks: {{}}                     # 专属生命周期 Hook（当前只保留接口）
 ---

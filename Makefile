@@ -57,12 +57,12 @@ fmt: ## 自动修复格式与可自动修复的 lint
 	uv run ruff format .
 	uv run ruff check --fix .
 
-dist: ## 构建五个成员包的 wheel 与 sdist 到 dist/
+dist: ## 构建六个成员包的 wheel 与 sdist 到 dist/
 	rm -rf dist
 	uv build --all-packages --out-dir dist
 
 # 烟雾测试在 .scratch/smoke-venv 建干净环境。第三方依赖按 uv.lock 导出精确版本后
-# 从包索引安装，五个本地产物从 dist/ 显式安装；真实 provider 的联网调用属于手工抽查。
+# 从包索引安装，六个本地产物从 dist/ 显式安装；真实 provider 的联网调用属于手工抽查。
 smoke: dist ## 干净环境安装本地产物并验证 braid 可启动
 	mkdir -p .scratch
 	uv export --frozen --no-dev --no-emit-workspace -o .scratch/smoke-requirements.txt
@@ -72,6 +72,7 @@ smoke: dist ## 干净环境安装本地产物并验证 braid 可启动
 		dist/braid_ai-*.whl \
 		dist/braid_agent-*.whl \
 		dist/braid_coding_agent-*.whl \
+		dist/braid_durable-*.whl \
 		dist/braid_mcp-*.whl \
 		dist/braid_tui-*.whl
 	.scratch/smoke-venv/bin/braid --version
@@ -94,7 +95,7 @@ doctor: ## 检查本机安装：Python、配置、凭证、沙箱、MCP 与终�
 checksums: ## 为 dist/ 与安装脚本生成 SHA256SUMS
 	uv run python scripts/generate_checksums.py dist --extra install.sh install.ps1
 
-release-check: ## 检查五个包版本，TAG=v0.1.0 时同时检查 Git 标签
+release-check: ## 检查六个包版本，TAG=v0.1.0 时同时检查 Git 标签
 	uv run python scripts/check_release_version.py --tag "$(TAG)"
 
 # 发布前的门禁：静态检查与全量测试（含 wheel / sdist 内容契约），
