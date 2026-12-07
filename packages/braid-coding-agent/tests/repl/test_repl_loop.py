@@ -248,7 +248,7 @@ async def test_one_turn_then_quit(workdir: Path) -> None:
 
     assert await repl.run() == 0
     output = out.getvalue()
-    assert "braid 0.1.0 · faux/faux-1" in output
+    assert "braid 0.1.1 · faux/faux-1" in output
     assert "第一句回答。" in output
     assert "再见" in output
     assert scripted.closed is True

@@ -28,7 +28,7 @@ curl -fsSL https://github.com/kleeper914/braid/releases/latest/download/install.
 安装指定版本：
 
 ```
-curl -fsSL https://github.com/kleeper914/braid/releases/latest/download/install.sh | BRAID_VERSION=0.1.0 bash
+curl -fsSL https://github.com/kleeper914/braid/releases/latest/download/install.sh | BRAID_VERSION=0.1.1 bash
 ```
 
 ### Windows
@@ -42,7 +42,7 @@ irm https://github.com/kleeper914/braid/releases/latest/download/install.ps1 | i
 安装指定版本：
 
 ```
-$env:BRAID_VERSION = "0.1.0"
+$env:BRAID_VERSION = "0.1.1"
 irm https://github.com/kleeper914/braid/releases/latest/download/install.ps1 | iex
 ```
 
@@ -367,7 +367,7 @@ make checksums
 | `make smoke`                    | 在干净环境中离线安装六个 wheel，并测试初始化和 faux 单发流程 |
 | `make release`                  | 执行完整验证、干净环境安装检查、版本检查并生成校验文件       |
 | `make checksums`                | 生成发行文件的 SHA256 校验文件                               |
-| `make release-check TAG=v0.1.0` | 检查 Git 标签与六个包的版本是否一致                          |
+| `make release-check TAG=v0.1.1` | 检查 Git 标签与六个包的版本是否一致                          |
 
 在源码仓库根目录执行 `make install`，可以构建六个包并将本地发行文件安装到独立的 uv 工具环境。该命令还会按需更新 Shell 的 `PATH`，最后执行 `braid setup`。
 

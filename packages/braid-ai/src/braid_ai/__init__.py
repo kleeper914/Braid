@@ -290,7 +290,7 @@ def __getattr__(name: str) -> object:
     return value
 
 
-__version__: Final[str] = "0.1.0"
+__version__: Final[str] = "0.1.1"
 
 __all__ = [
     "CACHE_ANCHORS",

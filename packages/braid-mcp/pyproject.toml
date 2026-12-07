@@ -1,6 +1,6 @@
 [project]
 name = "braid-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "MCP 客户端：JSON-RPC 2.0、initialize 握手、tools/list、tools/call"
 requires-python = ">=3.12"
 license = "MIT"
@@ -8,7 +8,7 @@ license-files = ["LICENSE"]
 # 只依赖 braid-ai 的内容块类型与取消令牌，保持客户端与会话层解耦。
 # typing-extensions 提供 3.12 上的 TypeIs（3.13 才进标准库）。
 # websockets 提供 Websocket 传输；手写帧解析会把协议细节变成没人维护的分支。
-dependencies = ["braid-ai>=0.1.0,<0.2", "typing-extensions>=4.10", "websockets>=15"]
+dependencies = ["braid-ai>=0.1.1,<0.2", "typing-extensions>=4.10", "websockets>=15"]
 
 [tool.uv.sources]
 # 显式声明依赖来自同一 workspace，避免去索引里找同名发行包。

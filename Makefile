@@ -95,7 +95,7 @@ doctor: ## 检查本机安装：Python、配置、凭证、沙箱、MCP 与终�
 checksums: ## 为 dist/ 与安装脚本生成 SHA256SUMS
 	uv run python scripts/generate_checksums.py dist --extra install.sh install.ps1
 
-release-check: ## 检查六个包版本，TAG=v0.1.0 时同时检查 Git 标签
+release-check: ## 检查六个包版本，TAG=v0.1.1 时同时检查 Git 标签
 	uv run python scripts/check_release_version.py --tag "$(TAG)"
 
 # 发布前的门禁：静态检查与全量测试（含 wheel / sdist 内容契约），

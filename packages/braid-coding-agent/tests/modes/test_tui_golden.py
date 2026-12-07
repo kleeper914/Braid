@@ -87,7 +87,7 @@ def fixed_snapshot() -> TuiSnapshot:
 def _frame(snapshot: TuiSnapshot, width: int) -> list[str]:
     state = TuiRenderState(
         color=False,
-        banner=("braid 0.1.0 · deepseek/flash", "/virtual/workspace", "/help 查看命令"),
+        banner=("braid 0.1.1 · deepseek/flash", "/virtual/workspace", "/help 查看命令"),
     )
     lines = render_snapshot(snapshot, state, width=width, theme=LIGHT_THEME)
     return ["".join(text for _, text in line).rstrip() for line in lines]
@@ -102,7 +102,7 @@ def test_golden_frame_matches(width: int) -> None:
 
 @pytest.mark.parametrize("width", [80, 36])
 def test_golden_frame_has_no_ansi_control_bytes(width: int) -> None:
-    state = TuiRenderState(color=False, banner=("braid 0.1.0",))
+    state = TuiRenderState(color=False, banner=("braid 0.1.1",))
     fragments = to_formatted_text(fixed_snapshot(), state, width=width, theme=LIGHT_THEME)
     for style, text, *_ in fragments:
         assert "\x1b" not in text

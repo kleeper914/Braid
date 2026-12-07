@@ -61,7 +61,7 @@ def test_piped_stdin_drives_turns_and_exits_cleanly() -> None:
         # 非 TTY：不染色、不做光标操作（日志里出现 \x1b 就是渲染层判断错了）。
         assert "\x1b" not in out
         assert "\r" not in out
-        assert "braid 0.1.0 · faux/faux-1" in out
+        assert "braid 0.1.1 · faux/faux-1" in out
         assert "会话：内存（不落盘）" in out
         # 输入被回显（管道没有终端回显，由 StdinInput 补）
         assert "braid> 读一下 notes.txt" in out

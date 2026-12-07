@@ -1,6 +1,6 @@
 [project]
 name = "braid-ai"
-version = "0.1.0"
+version = "0.1.1"
 description = "模型边界层：消息协议、流式事件与 Provider 适配"
 requires-python = ">=3.12"
 license = "MIT"

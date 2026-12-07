@@ -95,7 +95,7 @@ from braid_mcp.types import (
     ToolAnnotations,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "DEFAULT_HTTP_TIMEOUT_MS",

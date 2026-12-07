@@ -40,7 +40,7 @@ from braid_tui.renderer import (
 )
 from braid_tui.screen import Screen
 
-__version__: Final[str] = "0.1.0"
+__version__: Final[str] = "0.1.1"
 
 __all__ = [
     "CURSOR_MARKER",

@@ -206,7 +206,7 @@ def test_json_output_matches_the_text_report(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stderr
     payload: dict[str, Any] = json.loads(result.stdout)
-    assert payload["version"] == "0.1.0"
+    assert payload["version"] == "0.1.1"
     assert payload["failed"] == 0
     statuses = {check["status"] for check in payload["checks"]}
     assert statuses <= {"ok", "warn", "fail", "info"}

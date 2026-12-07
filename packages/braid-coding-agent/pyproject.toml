@@ -1,15 +1,15 @@
 [project]
 name = "braid-coding-agent"
-version = "0.1.0"
+version = "0.1.1"
 description = "产品组装层：会话、编码工具、提示词与命令行入口"
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
-    "braid-ai>=0.1.0,<0.2",
-    "braid-agent>=0.1.0,<0.2",
-    "braid-mcp>=0.1.0,<0.2",
-    "braid-tui>=0.1.0,<0.2",
+    "braid-ai>=0.1.1,<0.2",
+    "braid-agent>=0.1.1,<0.2",
+    "braid-mcp>=0.1.1,<0.2",
+    "braid-tui>=0.1.1,<0.2",
     # HTTP 服务的 SDK 客户端：同步/异步请求与 SSE 流式读取。
     # 服务端本身只用标准库 http.server。
     "httpx>=0.28",
@@ -27,7 +27,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # Durable 是可选的高级记忆管理能力；未安装时 Core Memory 与 /memory 基础命令照常工作。
-durable = ["braid-durable>=0.1.0,<0.2"]
+durable = ["braid-durable>=0.1.1,<0.2"]
 
 [project.scripts]
 braid = "braid_coding_agent.cli:main"

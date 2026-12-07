@@ -28,7 +28,7 @@ curl -fsSL https://github.com/kleeper914/braid/releases/latest/download/install.
 Install a specific version:
 
 ```
-curl -fsSL https://github.com/kleeper914/braid/releases/latest/download/install.sh | BRAID_VERSION=0.1.0 bash
+curl -fsSL https://github.com/kleeper914/braid/releases/latest/download/install.sh | BRAID_VERSION=0.1.1 bash
 ```
 
 ### Windows
@@ -42,7 +42,7 @@ irm https://github.com/kleeper914/braid/releases/latest/download/install.ps1 | i
 Install a specific version:
 
 ```
-$env:BRAID_VERSION = "0.1.0"
+$env:BRAID_VERSION = "0.1.1"
 irm https://github.com/kleeper914/braid/releases/latest/download/install.ps1 | iex
 ```
 
@@ -369,7 +369,7 @@ The commands serve the following purposes:
 | `make smoke`                    | Install the six wheels in a clean environment with locked runtime dependencies and test initialization and a single faux request |
 | `make release`                  | Run the full verification, clean-environment installation check, version check, and generate checksum files |
 | `make checksums`                | Generate SHA256 checksum files for release artifacts         |
-| `make release-check TAG=v0.1.0` | Check that the Git tag matches the versions of all six packages |
+| `make release-check TAG=v0.1.1` | Check that the Git tag matches the versions of all six packages |
 
 Run `make install` from the repository root to build the six packages and install the local release artifacts into an isolated uv tool environment. The command also updates the Shell `PATH` when needed and runs `braid setup` at the end.
 

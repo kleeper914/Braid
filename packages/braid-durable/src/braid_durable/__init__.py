@@ -168,7 +168,7 @@ from braid_durable.retrieval import (
 )
 from braid_durable.storage import SCHEMA_VERSION, DurableDatabase
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "AGENT_KINDS",

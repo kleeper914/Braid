@@ -93,7 +93,7 @@ def _internal_dependency_spec(package: str, dependency: str) -> str:
 )
 def test_internal_dependency_has_version_range(package: str, dependency: str) -> None:
     spec = _internal_dependency_spec(package, dependency)
-    assert spec == f"{dependency}>=0.1.0,<0.2", (
+    assert spec == f"{dependency}>=0.1.1,<0.2", (
         f"{package} 对 {dependency} 的依赖缺少同版本区间约束: {spec}"
     )
 

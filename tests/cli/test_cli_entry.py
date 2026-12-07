@@ -39,7 +39,7 @@ def run_cli(*args: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
 def test_braid_without_arguments_opens_interactive_session() -> None:
     result = run_cli(stdin="/quit\n")
     assert result.returncode == 0, result.stderr
-    assert "braid 0.1.0 · faux/faux-1" in result.stdout
+    assert "braid 0.1.1 · faux/faux-1" in result.stdout
     assert "输入 /help 查看命令" in result.stdout
     assert "再见" in result.stdout
 
@@ -72,16 +72,16 @@ def test_explicit_text_mode_without_prompt_keeps_usage_error() -> None:
 def test_theme_option_is_accepted_in_default_interactive_mode() -> None:
     result = run_cli("--theme", "dark", stdin="/quit\n")
     assert result.returncode == 0, result.stderr
-    assert "braid 0.1.0 · faux/faux-1" in result.stdout
+    assert "braid 0.1.1 · faux/faux-1" in result.stdout
 
 
 def test_auto_theme_is_accepted_and_is_the_default() -> None:
     result = run_cli("--theme", "auto", stdin="/quit\n")
     assert result.returncode == 0, result.stderr
-    assert "braid 0.1.0 · faux/faux-1" in result.stdout
+    assert "braid 0.1.1 · faux/faux-1" in result.stdout
     default = run_cli(stdin="/quit\n")
     assert default.returncode == 0, default.stderr
-    assert "braid 0.1.0 · faux/faux-1" in default.stdout
+    assert "braid 0.1.1 · faux/faux-1" in default.stdout
 
 
 def test_braid_theme_env_is_accepted() -> None:
@@ -109,7 +109,7 @@ def test_braid_theme_env_is_accepted() -> None:
         timeout=60.0,
     )
     assert result.returncode == 0, result.stderr
-    assert "braid 0.1.0 · faux/faux-1" in result.stdout
+    assert "braid 0.1.1 · faux/faux-1" in result.stdout
 
 
 def test_unknown_theme_reports_a_usage_error() -> None:

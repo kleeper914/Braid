@@ -91,4 +91,4 @@ def test_simple_runs_line_repl_over_pipe() -> None:
         timeout=60,
     )
     assert result.returncode == 0, result.stderr
-    assert "braid 0.1.0" in result.stdout
+    assert "braid 0.1.1" in result.stdout

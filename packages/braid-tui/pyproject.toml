@@ -1,6 +1,6 @@
 [project]
 name = "braid-tui"
-version = "0.1.0"
+version = "0.1.1"
 description = "差分渲染终端 UI：行 diff、ANSI 宽度、宽字符、resize 与光标定位"
 requires-python = ">=3.12"
 license = "MIT"

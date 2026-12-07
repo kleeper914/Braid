@@ -171,7 +171,7 @@ def test_banner_uses_a_session_card_on_a_tty() -> None:
     repl, out = build_repl(color=True)
     repl._show_banner()
     value = out.getvalue()
-    assert "braid 0.1.0" in value
+    assert "braid 0.1.1" in value
     assert "交互会话" in value
     assert "工作目录" in value
     assert "█" in value or "░" in value
@@ -181,7 +181,7 @@ def test_banner_keeps_plain_lines_without_color() -> None:
     repl, out = build_repl(color=False)
     repl._show_banner()
     value = out.getvalue()
-    assert "braid 0.1.0 · faux/faux-1" in value
+    assert "braid 0.1.1 · faux/faux-1" in value
     assert "会话：内存（不落盘）" in value
     assert "\x1b" not in value
 

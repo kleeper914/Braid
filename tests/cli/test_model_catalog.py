@@ -288,7 +288,7 @@ def test_bare_model_id_is_resolved_across_providers(tmp_path: Path) -> None:
     result = repl(project, tmp_path / "home", "--model", "gpt-6.1-sol", stdin="/quit\n")
 
     assert result.returncode == 0, result.stderr
-    assert "braid 0.1.0 · openai/gpt-6.1-sol" in result.stdout
+    assert "braid 0.1.1 · openai/gpt-6.1-sol" in result.stdout
 
 
 def test_provider_flag_takes_a_bare_model_id(tmp_path: Path) -> None:
@@ -306,7 +306,7 @@ def test_provider_flag_takes_a_bare_model_id(tmp_path: Path) -> None:
     )
 
     assert result.returncode == 0, result.stderr
-    assert "braid 0.1.0 · local/coder-32b" in result.stdout
+    assert "braid 0.1.1 · local/coder-32b" in result.stdout
 
 
 def test_broken_config_stops_before_the_session_file(tmp_path: Path) -> None:

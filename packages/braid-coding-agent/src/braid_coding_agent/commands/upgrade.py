@@ -1,7 +1,7 @@
 """``braid upgrade``：查一次索引，有新版就由用户确认后装。
 
 ```text
-braid upgrade --check                     只查：当前 0.1.0，索引里最新 0.2.0
+braid upgrade --check                     只查：当前 0.1.1，索引里最新 0.2.0
 braid upgrade                             询问"现在升级？"，回车确认后执行
 braid upgrade --yes                       不询问（脚本与 CI 用）
 braid upgrade --dist dist/                从本地产物重装（不查索引）
@@ -167,7 +167,7 @@ def latest_local_version(dist: Path) -> Version:
     wheels = sorted(dist.glob("braid_coding_agent-*.whl"))
     if not wheels:
         raise CommandError(f"{dist} 里没有 braid_coding_agent-*.whl；先运行 make dist")
-    # 文件名形如 braid_coding_agent-0.1.0-py3-none-any.whl，版本在第二个连字符段。
+    # 文件名形如 braid_coding_agent-0.1.1-py3-none-any.whl，版本在第二个连字符段。
     stem = wheels[-1].name[: -len(".whl")]
     parts = stem.split("-")
     if len(parts) < 2:

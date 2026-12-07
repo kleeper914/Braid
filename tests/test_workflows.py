@@ -175,7 +175,7 @@ def test_release_keeps_tag_dispatch_and_install_verification() -> None:
     assert triggers["push"] == {"tags": ["v*"]}
     version = triggers["workflow_dispatch"]["inputs"]["version"]
     assert version["required"] is True
-    assert version["default"] == "v0.1.0"
+    assert version["default"] == "v0.1.1"
     assert data["env"]["RELEASE_TAG"] == (
         "${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}"
     )

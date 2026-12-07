@@ -65,12 +65,12 @@ def run(
 
 
 def test_up_to_date_check_reports_and_exits_zero(tmp_path: Path, index: PypiIndex) -> None:
-    index.version = "0.1.0"
+    index.version = "0.1.1"
 
     result = run(tmp_path, "--check", "--index", index.base)
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "已是最新版本（0.1.0）" in result.stdout
+    assert "已是最新版本（0.1.1）" in result.stdout
     assert index.requests == ["/braid-coding-agent/json"]
 
 
@@ -82,7 +82,7 @@ def test_newer_version_check_exits_ten_and_shows_the_command(
     result = run(tmp_path, "--check", "--index", index.base)
 
     assert result.returncode == UPDATE_PENDING
-    assert "当前 0.1.0，最新 0.2.0" in result.stdout
+    assert "当前 0.1.1，最新 0.2.0" in result.stdout
     assert "tool install --reinstall --force braid-coding-agent==0.2.0" in result.stdout
 
 
@@ -119,7 +119,7 @@ def test_incompatible_requires_python_is_refused(tmp_path: Path, index: PypiInde
 
     assert result.returncode == 1
     assert "要求 Python >=3.99" in result.stderr
-    assert "0.1.0" in result.stderr
+    assert "0.1.1" in result.stderr
 
 
 def test_unpublished_package_points_at_local_artifacts(tmp_path: Path, index: PypiIndex) -> None:

@@ -37,7 +37,7 @@ wheels = [
 
 [[package]]
 name = "braid"
-version = "0.1.0"
+version = "0.1.1"
 source = { virtual = "." }
 dependencies = [
     { name = "braid-agent" },
@@ -78,7 +78,7 @@ dev = [
 
 [[package]]
 name = "braid-agent"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "packages/braid-agent" }
 dependencies = [
     { name = "braid-ai" },
@@ -89,7 +89,7 @@ requires-dist = [{ name = "braid-ai", editable = "packages/braid-ai" }]
 
 [[package]]
 name = "braid-ai"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "packages/braid-ai" }
 dependencies = [
     { name = "httpx" },
@@ -104,7 +104,7 @@ requires-dist = [
 
 [[package]]
 name = "braid-coding-agent"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "packages/braid-coding-agent" }
 dependencies = [
     { name = "braid-agent" },
@@ -146,12 +146,12 @@ provides-extras = ["durable"]
 
 [[package]]
 name = "braid-durable"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "packages/braid-durable" }
 
 [[package]]
 name = "braid-mcp"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "packages/braid-mcp" }
 dependencies = [
     { name = "braid-ai" },
@@ -168,7 +168,7 @@ requires-dist = [
 
 [[package]]
 name = "braid-tui"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "packages/braid-tui" }
 
 [[package]]

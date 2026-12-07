@@ -1,5 +1,5 @@
 ╭─  braid  ────────────────────────╮
-│ braid 0.1.0 · deepseek/flash     │
+│ braid 0.1.1 · deepseek/flash     │
 │ /virtual/workspace               │
 │ /help 查看命令                   │
 ╰──────────────────────────────────╯
