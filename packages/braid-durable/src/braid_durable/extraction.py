@@ -39,7 +39,7 @@ from braid_durable.models import (
 from braid_durable.protocol import ChatModel, MemoryExtractor, MemoryRepository
 from braid_durable.repositories import CandidateRepository, ExtractionRepository
 
-__all__ = ["ExtractionService", "LLMMemoryExtractor"]
+__all__ = ["ExtractionService", "LLMMemoryExtractor", "is_sensitive_text"]
 
 _EXTRACTION_SYSTEM_PROMPT = """\
 You extract durable memories from a conversation for a coding agent.
@@ -416,7 +416,9 @@ def _validate_draft(
         return None, [f"跳过{label}：模型给出的范围 {draft.scope!r} 与请求范围 {scope!r} 不一致"]
     if draft.confidence < min_confidence:
         return None, [f"跳过{label}：置信度 {draft.confidence:.2f} 低于阈值 {min_confidence:.2f}"]
-    if _is_sensitive(draft.content) or any(_is_sensitive(item.quote) for item in draft.evidence):
+    if is_sensitive_text(draft.content) or any(
+        is_sensitive_text(item.quote) for item in draft.evidence
+    ):
         return None, [f"跳过{label}：可能包含敏感信息"]
 
     valid_evidence: list[Evidence] = []
@@ -501,7 +503,8 @@ def _extraction_provenance(
     )
 
 
-def _is_sensitive(text: str) -> bool:
+def is_sensitive_text(text: str) -> bool:
+    """判断文本是否包含常见凭据、私钥或支付卡号。"""
     return any(pattern.search(text) for pattern in _SENSITIVE_PATTERNS)
 
 

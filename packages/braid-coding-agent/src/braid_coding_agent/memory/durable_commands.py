@@ -18,15 +18,24 @@ from braid_coding_agent.memory.durable_support import DURABLE_ACTIONS
 from braid_coding_agent.memory.presentation import KIND_LABELS, SCOPE_LABELS
 from braid_coding_agent.session.entries import SessionMessageEntry, ms_from_iso
 from braid_durable import (
+    AGENT_KINDS,
+    AUTOMATION_JOB_KINDS,
+    AUTOMATION_JOB_STATUSES,
     CANDIDATE_STATUSES,
     MEMORY_KINDS,
+    MEMORY_PERMISSIONS,
     MEMORY_SCOPES,
     PROPOSAL_STATUSES,
+    AutomationJob,
+    AutomationPolicy,
+    AutomationStatus,
     CandidateStatus,
     ConsolidationOutcome,
     ConsolidationProposal,
+    ContributionRecord,
     Conversation,
     ConversationTurn,
+    CuratorReport,
     DurableError,
     DurableMemoryManager,
     DurableStats,
@@ -39,6 +48,7 @@ from braid_durable import (
     LifecycleMaintenanceReport,
     LifecycleRecord,
     MemoryCandidate,
+    MemoryGrant,
     MemoryHistory,
     MemoryKind,
     MemoryRecord,
@@ -47,6 +57,7 @@ from braid_durable import (
     ProposalStatus,
     ProposedChange,
     ProvenanceRecord,
+    QualityMetrics,
     RetrievalFilters,
     RetrievalHit,
     RetrievalResult,
@@ -61,6 +72,7 @@ __all__ = [
     "DURABLE_ACTIONS",
     "DurableCommandService",
     "DurablePresenter",
+    "build_conversation",
     "run_durable_command",
 ]
 
@@ -116,36 +128,7 @@ class DurableCommandService:
 
     def conversation(self, last: int) -> Conversation:
         """把当前活动分支里的标准消息转成 Durable 的会话输入。"""
-        if last <= 0:
-            raise DurableValidationError("提取轮数必须大于 0")
-        turns: list[ConversationTurn] = []
-        for entry in self._session.session.build_context_entries():
-            if not isinstance(entry, SessionMessageEntry):
-                continue
-            message = entry.message
-            if not isinstance(message, (UserMessage, AssistantMessage, ToolResultMessage)):
-                continue
-            text = content_text(message.content).strip()
-            if not text:
-                continue
-            if len(text) > _MAX_TURN_CHARS:
-                text = f"{text[:_MAX_TURN_CHARS]}\n（已截断）"
-            turns.append(
-                ConversationTurn(
-                    turn_id=entry.id,
-                    role="tool" if isinstance(message, ToolResultMessage) else message.role,
-                    content=text,
-                    timestamp=ms_from_iso(entry.timestamp),
-                )
-            )
-        selected = turns[-last:]
-        if not selected:
-            raise DurableValidationError("当前会话没有可提取的对话")
-        return Conversation(
-            conversation_id=self._session.session.get_session_id(),
-            turns=tuple(selected),
-            metadata=(("session", self._session.session.get_session_id()),),
-        )
+        return build_conversation(self._session, last)
 
     def list_extractions(self, scope: MemoryScope | None = None) -> tuple[ExtractionRecord, ...]:
         return self.manager.list_extractions(scope=scope)
@@ -287,6 +270,118 @@ class DurableCommandService:
 
     def stats(self, scope: MemoryScope | None = None) -> DurableStats:
         return self.manager.stats(scope=scope)
+
+    def automation_status(self) -> AutomationStatus:
+        return self.manager.automation_status()
+
+    async def automation_run(self, limit: int | None = None) -> tuple[AutomationJob, ...]:
+        return await self.manager.automation_run(limit=limit)
+
+    def automation_pause(self) -> AutomationPolicy:
+        return self.manager.automation_pause()
+
+    def automation_resume(self) -> AutomationPolicy:
+        return self.manager.automation_resume()
+
+    def automation_history(
+        self,
+        *,
+        status: str | None = None,
+        kind: str | None = None,
+        limit: int = 100,
+    ) -> tuple[AutomationJob, ...]:
+        return self.manager.automation_history(status=status, kind=kind, limit=limit)
+
+    def automation_cancel(self, job_id: str) -> AutomationJob:
+        return self.manager.automation_cancel(job_id)
+
+    def automation_policy(self) -> AutomationPolicy:
+        return self.manager.automation_policy()
+
+    def save_automation_policy(self, policy: AutomationPolicy) -> AutomationPolicy:
+        return self.manager.save_automation_policy(policy)
+
+    async def curator_run(
+        self,
+        *,
+        scope: MemoryScope | None,
+        apply: bool,
+        mode: str,
+    ) -> CuratorReport:
+        return await self.manager.run_curator(
+            mode=mode,  # pyright: ignore[reportArgumentType]
+            scope=scope,
+            apply=apply,
+        )
+
+    def curator_status(self) -> CuratorReport | None:
+        return self.manager.curator_latest()
+
+    def curator_report(self, run_id: str) -> CuratorReport:
+        return self.manager.curator_report(run_id)
+
+    def curator_history(self, limit: int = 20) -> tuple[CuratorReport, ...]:
+        return self.manager.curator_history(limit=limit)
+
+    def schedule_curator(self, scope: MemoryScope) -> AutomationJob | None:
+        return self.manager.schedule_curator(scope=scope, trigger="manual")
+
+    def sharing_list(
+        self,
+        *,
+        grantee_id: str | None = None,
+        include_revoked: bool = False,
+    ) -> tuple[MemoryGrant, ...]:
+        return self.manager.list_grants(
+            grantee_id=grantee_id,
+            include_revoked=include_revoked,
+        )
+
+    def sharing_grant(
+        self,
+        *,
+        grantee_id: str,
+        grantee_kind: str,
+        scope: MemoryScope,
+        permissions: tuple[str, ...],
+        memory_ids: tuple[str, ...] = (),
+        expires_at: int | None = None,
+    ) -> MemoryGrant:
+        return self.manager.grant(
+            grantee_id=grantee_id,
+            grantee_kind=grantee_kind,
+            scope=scope,
+            permissions=permissions,  # pyright: ignore[reportArgumentType]
+            memory_ids=memory_ids,
+            expires_at=expires_at,
+        )
+
+    def sharing_revoke(self, grant_id: str, reason: str) -> MemoryGrant:
+        return self.manager.revoke_grant(grant_id, reason=reason)
+
+    def sharing_status(
+        self,
+    ) -> tuple[tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]]:
+        return self.manager.sharing_status()
+
+    def list_contributions(
+        self,
+        *,
+        agent_id: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> tuple[ContributionRecord, ...]:
+        return self.manager.list_contributions(
+            agent_id=agent_id,
+            status=status,
+            limit=limit,
+        )
+
+    def get_contribution(self, contribution_id: str) -> ContributionRecord:
+        return self.manager.get_contribution(contribution_id)
+
+    async def quality_metrics(self) -> QualityMetrics:
+        return await self.manager.quality_metrics()
 
 
 async def run_durable_command(
@@ -453,8 +548,503 @@ async def _dispatch(
         case "stats":
             scope = parse_scope(args)
             _present_stats(service.stats(scope), presenter)
+        case "quality":
+            _require_no_args(args, "/memory quality")
+            _present_quality(await service.quality_metrics(), presenter)
+        case "automation":
+            await _dispatch_automation(service, args, presenter)
+        case "curator":
+            await _dispatch_curator(service, args, presenter)
+        case "policy":
+            _dispatch_policy(service, args, presenter)
+        case "sharing":
+            _dispatch_sharing(service, args, presenter)
+        case "contributions":
+            _dispatch_contributions(service, args, presenter)
         case _:
             raise DurableValidationError(f"未知的高级记忆命令：{action}")
+
+
+async def _dispatch_automation(
+    service: DurableCommandService,
+    args: str,
+    presenter: DurablePresenter,
+) -> None:
+    tokens = args.split()
+    if not tokens:
+        raise DurableValidationError(
+            "用法：/memory automation status|run|pause|resume|history|cancel"
+        )
+    command, rest = tokens[0], tokens[1:]
+    match command:
+        case "status":
+            _require_no_args(rest, "/memory automation status")
+            _present_automation_status(service.automation_status(), presenter)
+        case "run":
+            limit = _parse_limit(rest, "/memory automation run [--limit N]")
+            jobs = await service.automation_run(limit)
+            presenter.section(f"自动化执行（{len(jobs)} 个任务）：")
+            if not jobs:
+                presenter.notice("没有可执行的任务")
+            for job in jobs:
+                presenter.write_line(_automation_job_line(job))
+        case "pause":
+            _require_no_args(rest, "/memory automation pause")
+            policy = service.automation_pause()
+            presenter.notice(f"自动化已暂停（策略版本 {policy.version}）")
+        case "resume":
+            _require_no_args(rest, "/memory automation resume")
+            policy = service.automation_resume()
+            presenter.notice(f"自动化已恢复（策略版本 {policy.version}）")
+        case "history":
+            status: str | None = None
+            kind: str | None = None
+            limit = 100
+            index = 0
+            while index < len(rest):
+                token = rest[index]
+                if token in ("--status", "--kind", "--limit") and index + 1 < len(rest):
+                    value = rest[index + 1]
+                    if token == "--status":
+                        if value not in AUTOMATION_JOB_STATUSES:
+                            raise DurableValidationError(f"未知的任务状态：{value}")
+                        status = value
+                    elif token == "--kind":
+                        if value not in AUTOMATION_JOB_KINDS:
+                            raise DurableValidationError(f"未知的任务类型：{value}")
+                        kind = value
+                    else:
+                        limit = _positive_int(value, "--limit")
+                    index += 2
+                    continue
+                raise DurableValidationError(
+                    "用法：/memory automation history [--status S] [--kind K] [--limit N]"
+                )
+            jobs = service.automation_history(status=status, kind=kind, limit=limit)
+            presenter.section(f"自动化任务（{len(jobs)} 条）：")
+            if not jobs:
+                presenter.notice("没有自动化任务")
+            for job in jobs:
+                presenter.write_line(_automation_job_line(job))
+        case "cancel":
+            if len(rest) != 1 or not rest[0].startswith("job-"):
+                raise DurableValidationError("用法：/memory automation cancel <job-id>")
+            job = service.automation_cancel(rest[0])
+            presenter.notice(f"任务 {job.id} 状态：{job.status}")
+        case _:
+            raise DurableValidationError(f"未知的 automation 子命令：{command}")
+
+
+async def _dispatch_curator(
+    service: DurableCommandService,
+    args: str,
+    presenter: DurablePresenter,
+) -> None:
+    tokens = args.split()
+    if not tokens:
+        raise DurableValidationError("用法：/memory curator run|status|report|history|schedule")
+    command, rest = tokens[0], tokens[1:]
+    match command:
+        case "run":
+            scope: MemoryScope | None = None
+            apply = False
+            mode = "manual"
+            index = 0
+            while index < len(rest):
+                token = rest[index]
+                if token in MEMORY_SCOPES:
+                    scope = _scope(token)
+                    index += 1
+                    continue
+                if token == "--apply":
+                    apply = True
+                    index += 1
+                    continue
+                if token == "--mode" and index + 1 < len(rest):
+                    mode = rest[index + 1]
+                    if mode not in ("manual", "event", "scheduled", "maintenance"):
+                        raise DurableValidationError(f"未知的 Curator 模式：{mode}")
+                    index += 2
+                    continue
+                raise DurableValidationError(
+                    "用法：/memory curator run [范围] [--apply] [--mode M]"
+                )
+            report = await service.curator_run(scope=scope, apply=apply, mode=mode)
+            _present_curator_report(report, presenter)
+        case "status":
+            _require_no_args(rest, "/memory curator status")
+            report = service.curator_status()
+            if report is None:
+                presenter.notice("还没有 Curator 运行记录")
+                return
+            _present_curator_report(report, presenter)
+        case "report":
+            if len(rest) != 1 or not rest[0].startswith("cur-"):
+                raise DurableValidationError("用法：/memory curator report <cur-id>")
+            _present_curator_report(service.curator_report(rest[0]), presenter)
+        case "history":
+            limit = _parse_limit(rest, "/memory curator history [--limit N]")
+            reports = service.curator_history(limit=limit or 20)
+            presenter.section(f"Curator 运行记录（{len(reports)} 条）：")
+            if not reports:
+                presenter.notice("没有 Curator 运行记录")
+            for report in reports:
+                presenter.write_line(
+                    f"{report.id} {report.mode} {report.status} "
+                    f"扫描 {report.scanned} 发现 {len(report.findings)} "
+                    f"自动处理 {report.applied_count} · {_time(report.started_at)}"
+                )
+        case "schedule":
+            scope = None if not rest else _scope(rest[0])
+            if len(rest) > 1:
+                raise DurableValidationError("用法：/memory curator schedule [范围]")
+            if scope is None:
+                raise DurableValidationError("排队 Curator 任务需要指定范围")
+            job = service.schedule_curator(scope)
+            if job is None:
+                presenter.notice("自动化策略没有允许该 Curator 任务")
+                return
+            presenter.notice(f"已排队 Curator 任务 {job.id}，可用 /memory automation run 执行")
+        case _:
+            raise DurableValidationError(f"未知的 curator 子命令：{command}")
+
+
+def _dispatch_policy(
+    service: DurableCommandService,
+    args: str,
+    presenter: DurablePresenter,
+) -> None:
+    tokens = args.split()
+    if not tokens:
+        raise DurableValidationError("用法：/memory policy show|list|validate")
+    command, rest = tokens[0], tokens[1:]
+    policy = service.automation_policy()
+    match command:
+        case "show" | "list":
+            _require_no_args(rest, f"/memory policy {command}")
+            _present_policy(policy, presenter, detailed=command == "list")
+        case "validate":
+            _require_no_args(rest, "/memory policy validate")
+            AutomationPolicy.from_payload(policy.to_payload())
+            presenter.notice(f"策略有效（版本 {policy.version}）")
+        case _:
+            raise DurableValidationError(f"未知的 policy 子命令：{command}")
+
+
+def _dispatch_sharing(
+    service: DurableCommandService,
+    args: str,
+    presenter: DurablePresenter,
+) -> None:
+    tokens = args.split()
+    if not tokens:
+        raise DurableValidationError("用法：/memory sharing list|grant|revoke|status")
+    command, rest = tokens[0], tokens[1:]
+    match command:
+        case "list":
+            grantee_id: str | None = None
+            include_revoked = False
+            index = 0
+            while index < len(rest):
+                token = rest[index]
+                if token == "--all":
+                    include_revoked = True
+                    index += 1
+                    continue
+                if token == "--grantee" and index + 1 < len(rest):
+                    grantee_id = rest[index + 1]
+                    index += 2
+                    continue
+                raise DurableValidationError("用法：/memory sharing list [--grantee ID] [--all]")
+            grants = service.sharing_list(
+                grantee_id=grantee_id,
+                include_revoked=include_revoked,
+            )
+            presenter.section(f"共享授权（{len(grants)} 条）：")
+            if not grants:
+                presenter.notice("没有共享授权")
+            for grant in grants:
+                presenter.write_line(_grant_line(grant))
+        case "grant":
+            if len(rest) < 4:
+                raise DurableValidationError(
+                    "用法：/memory sharing grant <kind> <agent-id> <scope> <权限,...> "
+                    "[--memory id,...] [--expires-ms N]"
+                )
+            grantee_kind, grantee_id, scope_text, permission_text = rest[:4]
+            if grantee_kind not in AGENT_KINDS:
+                raise DurableValidationError(f"未知的 Agent 类型：{grantee_kind}")
+            scope = _scope(scope_text)
+            permissions = tuple(item.strip() for item in permission_text.split(",") if item.strip())
+            if not permissions:
+                raise DurableValidationError("至少需要一项权限")
+            for permission in permissions:
+                if permission not in MEMORY_PERMISSIONS:
+                    raise DurableValidationError(f"未知的记忆权限：{permission}")
+            memory_ids: tuple[str, ...] = ()
+            expires_at: int | None = None
+            index = 4
+            while index < len(rest):
+                token = rest[index]
+                if token == "--memory" and index + 1 < len(rest):
+                    memory_ids = tuple(
+                        item.strip() for item in rest[index + 1].split(",") if item.strip()
+                    )
+                    index += 2
+                    continue
+                if token == "--expires-ms" and index + 1 < len(rest):
+                    expires_at = _positive_int(rest[index + 1], "--expires-ms")
+                    index += 2
+                    continue
+                raise DurableValidationError(f"未知的授权参数：{token}")
+            grant = service.sharing_grant(
+                grantee_id=grantee_id,
+                grantee_kind=grantee_kind,
+                scope=scope,
+                permissions=permissions,
+                memory_ids=memory_ids,
+                expires_at=expires_at,
+            )
+            presenter.notice(f"已创建共享授权 {grant.id}")
+            presenter.write_line(_grant_line(grant))
+        case "revoke":
+            if len(rest) < 2:
+                raise DurableValidationError("用法：/memory sharing revoke <grant-id> <原因>")
+            grant = service.sharing_revoke(rest[0], " ".join(rest[1:]))
+            presenter.notice(f"已撤销共享授权 {grant.id}")
+        case "status":
+            _require_no_args(rest, "/memory sharing status")
+            by_kind, by_permission = service.sharing_status()
+            presenter.section("共享授权状态：")
+            presenter.write_line(
+                "对象：" + ("、".join(f"{kind}={count}" for kind, count in by_kind) or "无")
+            )
+            presenter.write_line(
+                "权限：" + ("、".join(f"{name}={count}" for name, count in by_permission) or "无")
+            )
+        case _:
+            raise DurableValidationError(f"未知的 sharing 子命令：{command}")
+
+
+def _dispatch_contributions(
+    service: DurableCommandService,
+    args: str,
+    presenter: DurablePresenter,
+) -> None:
+    tokens = args.split()
+    if tokens and tokens[0] == "show":
+        if len(tokens) != 2 or not tokens[1].startswith("contrib-"):
+            raise DurableValidationError("用法：/memory contributions show <contrib-id>")
+        _present_contribution(service.get_contribution(tokens[1]), presenter)
+        return
+    agent_id: str | None = None
+    status: str | None = None
+    limit = 100
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in ("--agent", "--status", "--limit") and index + 1 < len(tokens):
+            value = tokens[index + 1]
+            if token == "--agent":
+                agent_id = value
+            elif token == "--status":
+                if value not in ("pending", "proposed", "adopted", "rejected", "failed"):
+                    raise DurableValidationError(f"未知的贡献状态：{value}")
+                status = value
+            else:
+                limit = _positive_int(value, "--limit")
+            index += 2
+            continue
+        raise DurableValidationError(
+            "用法：/memory contributions [--agent ID] [--status S] [--limit N]"
+        )
+    records = service.list_contributions(agent_id=agent_id, status=status, limit=limit)
+    presenter.section(f"Agent 贡献（{len(records)} 条）：")
+    if not records:
+        presenter.notice("没有 Agent 贡献")
+    for record in records:
+        presenter.write_line(
+            f"{record.id} {record.agent_id}({record.agent_kind}) "
+            f"[{SCOPE_LABELS[record.scope]}] {record.status} "
+            f"candidate={record.candidate_id} proposal={record.proposal_id or '-'}"
+        )
+
+
+def _require_no_args(tokens: Sequence[str], usage: str) -> None:
+    if tokens:
+        raise DurableValidationError(f"用法：{usage}")
+
+
+def _positive_int(value: str, name: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise DurableValidationError(f"{name} 必须是整数") from exc
+    if number <= 0:
+        raise DurableValidationError(f"{name} 必须大于 0")
+    return number
+
+
+def _parse_limit(tokens: Sequence[str], usage: str) -> int | None:
+    if not tokens:
+        return None
+    if len(tokens) == 2 and tokens[0] == "--limit":
+        return _positive_int(tokens[1], "--limit")
+    raise DurableValidationError(f"用法：{usage}")
+
+
+def _present_automation_status(status: AutomationStatus, presenter: DurablePresenter) -> None:
+    policy = status.policy
+    presenter.section("记忆自动化：")
+    presenter.write_line(
+        f"策略版本 {policy.version} · 自动化{'开启' if policy.enabled else '关闭'} · "
+        f"自动写入{'开启' if policy.auto_apply else '关闭'}"
+    )
+    presenter.write_line(
+        f"提取{'开启' if policy.extraction_enabled else '关闭'} · "
+        f"整合{'开启' if policy.consolidation_enabled else '关闭'} · "
+        f"Curator{'开启' if policy.curator_enabled else '关闭'}"
+    )
+    presenter.write_line(
+        "触发：" + "、".join(policy.event_triggers) + " · 范围：" + "、".join(policy.allowed_scopes)
+    )
+    presenter.write_line(
+        "任务状态：" + "、".join(f"{name}={count}" for name, count in status.jobs_by_status)
+    )
+    presenter.write_line(
+        f"尝试 {status.total_attempts} 次 · 重试 {status.retried_jobs} 个 · "
+        f"平均耗时 {status.average_duration_ms} ms"
+    )
+    if status.recent_jobs:
+        presenter.write_line("最近任务：")
+        for job in status.recent_jobs:
+            presenter.write_line("  " + _automation_job_line(job))
+
+
+def _automation_job_line(job: AutomationJob) -> str:
+    summary = job.result_summary or job.error
+    return (
+        f"{job.id} {job.kind} {job.status} {job.trigger} "
+        f"attempts={job.attempts}/{job.max_attempts} "
+        f"[{SCOPE_LABELS[job.scope]}] {summary[:100]}"
+    )
+
+
+def _present_curator_report(report: CuratorReport, presenter: DurablePresenter) -> None:
+    presenter.section(f"Curator {report.id}：")
+    presenter.write_line(
+        f"模式 {report.mode} · 状态 {report.status} · 扫描 {report.scanned} 条 · "
+        f"发现 {len(report.findings)} 项 · 自动处理 {report.applied_count} 项"
+    )
+    if report.error:
+        presenter.notice(f"错误：{report.error}")
+    if not report.findings:
+        presenter.notice("没有发现问题")
+        return
+    for finding in report.findings:
+        targets = ",".join((*finding.memory_ids, *finding.candidate_ids, *finding.proposal_ids))
+        applied = " · 已自动处理" if finding.auto_applied else ""
+        presenter.write_line(
+            f"{finding.category} [{finding.severity}] {targets or '-'} "
+            f"{finding.description} → {finding.recommendation}{applied}"
+        )
+
+
+def _present_policy(
+    policy: AutomationPolicy, presenter: DurablePresenter, *, detailed: bool
+) -> None:
+    presenter.section(f"自动化策略（版本 {policy.version}）：")
+    payload = policy.to_payload()
+    keys = (
+        list(payload)
+        if detailed
+        else [
+            "enabled",
+            "extraction_enabled",
+            "consolidation_enabled",
+            "curator_enabled",
+            "event_triggers",
+            "allowed_scopes",
+            "auto_apply",
+            "auto_apply_scopes",
+            "auto_apply_kinds",
+            "auto_apply_operations",
+            "max_concurrent_jobs",
+            "max_attempts",
+            "timeout_seconds",
+            "max_chain_depth",
+            "curator_auto_archive",
+            "curator_auto_reject_low_quality",
+        ]
+    )
+    for key in keys:
+        presenter.write_line(f"{key} = {payload[key]}")
+
+
+def _grant_line(grant: MemoryGrant) -> str:
+    now = int(datetime.now().timestamp() * 1_000)
+    if grant.revoked_at is not None:
+        state = "已撤销"
+    elif grant.expires_at is not None and grant.expires_at <= now:
+        state = "已过期"
+    else:
+        state = "有效"
+    memory_ids = ",".join(grant.memory_ids) or "*"
+    expires = "" if grant.expires_at is None else f" expires={_time(grant.expires_at)}"
+    return (
+        f"{grant.id} {grant.grantee_id}({grant.grantee_kind}) "
+        f"[{SCOPE_LABELS[grant.scope]}] {','.join(grant.permissions)} "
+        f"memory={memory_ids} {state}{expires} source={grant.source}"
+    )
+
+
+def _present_contribution(record: ContributionRecord, presenter: DurablePresenter) -> None:
+    presenter.section(f"Agent 贡献 {record.id}：")
+    presenter.write_line(
+        f"提交者 {record.agent_id}（{record.agent_kind}） · "
+        f"父 Agent {record.parent_agent_id or '-'} · 会话 {record.session_id or '-'}"
+    )
+    presenter.write_line(
+        f"范围 {SCOPE_LABELS[record.scope]} · 状态 {record.status} · 任务 {record.task_ref or '-'}"
+    )
+    presenter.write_line(
+        f"候选 {record.candidate_id} · 提案 {record.proposal_id or '-'} · "
+        f"正式记忆 {record.adopted_memory_id or '-'} · 授权 {record.authorization_id or '-'}"
+    )
+
+
+def build_conversation(session: AgentSession, last: int) -> Conversation:
+    """把会话活动分支里的标准消息转成 Durable 的会话输入。"""
+    if last <= 0:
+        raise DurableValidationError("提取轮数必须大于 0")
+    turns: list[ConversationTurn] = []
+    for entry in session.session.build_context_entries():
+        if not isinstance(entry, SessionMessageEntry):
+            continue
+        message = entry.message
+        if not isinstance(message, (UserMessage, AssistantMessage, ToolResultMessage)):
+            continue
+        text = content_text(message.content).strip()
+        if not text:
+            continue
+        if len(text) > _MAX_TURN_CHARS:
+            text = f"{text[:_MAX_TURN_CHARS]}\n（已截断）"
+        turns.append(
+            ConversationTurn(
+                turn_id=entry.id,
+                role="tool" if isinstance(message, ToolResultMessage) else message.role,
+                content=text,
+                timestamp=ms_from_iso(entry.timestamp),
+            )
+        )
+    selected = turns[-last:]
+    if not selected:
+        raise DurableValidationError("当前会话没有可提取的对话")
+    return Conversation(
+        conversation_id=session.session.get_session_id(),
+        turns=tuple(selected),
+        metadata=(("session", session.session.get_session_id()),),
+    )
 
 
 def parse_extract_args(text: str) -> tuple[MemoryScope, int]:
@@ -914,6 +1504,33 @@ def _present_stats(stats: DurableStats, presenter: DurablePresenter) -> None:
     )
     if stats.embedding_profile:
         presenter.write_line(f"Embedding：{stats.embedding_profile}")
+
+
+def _present_quality(metrics: QualityMetrics, presenter: DurablePresenter) -> None:
+    presenter.section("记忆质量指标：")
+    presenter.write_line(
+        f"候选：总数 {metrics.candidate_total} · 待处理 {metrics.candidate_pending} · "
+        f"已应用 {metrics.candidate_applied} · 已拒绝 {metrics.candidate_rejected} · "
+        f"拒绝率 {metrics.candidate_rejection_rate:.1%}"
+    )
+    applied_rate = (
+        0.0 if metrics.proposal_total == 0 else metrics.proposal_applied / metrics.proposal_total
+    )
+    presenter.write_line(
+        f"提案：总数 {metrics.proposal_total} · 待处理 {metrics.proposal_pending} · "
+        f"已应用 {metrics.proposal_applied} · 已拒绝 {metrics.proposal_rejected} · "
+        f"应用率 {applied_rate:.1%}"
+    )
+    presenter.write_line(
+        f"重复正式记忆：{metrics.duplicate_memories} · 冲突提案：{metrics.conflict_total}"
+    )
+    presenter.write_line(
+        f"Agent 贡献：总数 {metrics.contribution_total} · 采纳 {metrics.contribution_adopted} · "
+        f"拒绝 {metrics.contribution_rejected} · "
+        f"采纳率 {metrics.contribution_adoption_rate:.1%}"
+    )
+    presenter.write_line(f"共享授权：有效 {metrics.grant_active} · 已撤销 {metrics.grant_revoked}")
+    presenter.write_line(f"检索记录：{metrics.retrieval_events} · 审计记录：{metrics.audit_events}")
 
 
 def _time(ms: int) -> str:

@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from braid_ai.types import JsonValue
+
+if TYPE_CHECKING:
+    from braid_durable import AutomationPolicy
 
 #: 文件名。位置是 ``agent_dir / SETTINGS_FILE_NAME``（默认 ``~/.braid/settings.json``）。
 SETTINGS_FILE_NAME = "settings.json"
@@ -102,6 +105,84 @@ class MemoryLifecycleSettings:
 
 
 @dataclass(slots=True, frozen=True)
+class MemoryAutomationSettings:
+    """自动提取、自动整合与 Curator 的默认策略。"""
+
+    enabled: bool = False
+    extraction_enabled: bool = True
+    consolidation_enabled: bool = True
+    curator_enabled: bool = True
+    event_triggers: tuple[str, ...] = ("manual", "agent_end", "compaction_end")
+    allowed_scopes: tuple[str, ...] = ("project", "session")
+    allowed_kinds: tuple[str, ...] = (
+        "preference",
+        "fact",
+        "decision",
+        "lesson",
+        "workflow",
+    )
+    auto_apply: bool = False
+    auto_apply_scopes: tuple[str, ...] = ()
+    auto_apply_kinds: tuple[str, ...] = ()
+    auto_apply_operations: tuple[str, ...] = ()
+    require_approval: tuple[str, ...] = (
+        "user_scope",
+        "preference",
+        "conflict",
+        "delete",
+        "sharing",
+        "approval",
+    )
+    min_turns: int = 4
+    min_chars: int = 200
+    cooldown_seconds: int = 300
+    max_concurrent_jobs: int = 1
+    max_attempts: int = 3
+    timeout_seconds: float = 120.0
+    max_candidates: int = 20
+    max_jobs_per_run: int = 10
+    max_chain_depth: int = 2
+    curator_auto_archive: bool = False
+    curator_auto_reject_low_quality: bool = False
+    curator_max_findings: int = 200
+    curator_min_interval_seconds: int = 3_600
+
+    def to_policy(self) -> AutomationPolicy:
+        """构造 Durable 的 :class:`AutomationPolicy`。只在启用 Durable 时导入。"""
+        from braid_durable import AutomationPolicy
+        from braid_durable.governance import AutomationTrigger
+        from braid_durable.models import ChangeOperation, MemoryKind, MemoryScope
+
+        return AutomationPolicy(
+            enabled=self.enabled,
+            extraction_enabled=self.extraction_enabled,
+            consolidation_enabled=self.consolidation_enabled,
+            curator_enabled=self.curator_enabled,
+            event_triggers=cast("tuple[AutomationTrigger, ...]", self.event_triggers),
+            allowed_scopes=cast("tuple[MemoryScope, ...]", self.allowed_scopes),
+            allowed_kinds=cast("tuple[MemoryKind, ...]", self.allowed_kinds),
+            auto_apply=self.auto_apply,
+            auto_apply_scopes=cast("tuple[MemoryScope, ...]", self.auto_apply_scopes),
+            auto_apply_kinds=cast("tuple[MemoryKind, ...]", self.auto_apply_kinds),
+            auto_apply_operations=cast("tuple[ChangeOperation, ...]", self.auto_apply_operations),
+            require_approval=self.require_approval,
+            min_turns=self.min_turns,
+            min_chars=self.min_chars,
+            cooldown_seconds=self.cooldown_seconds,
+            max_concurrent_jobs=self.max_concurrent_jobs,
+            max_attempts=self.max_attempts,
+            timeout_seconds=self.timeout_seconds,
+            max_candidates=self.max_candidates,
+            max_jobs_per_run=self.max_jobs_per_run,
+            max_chain_depth=self.max_chain_depth,
+            curator_auto_archive=self.curator_auto_archive,
+            curator_auto_reject_low_quality=self.curator_auto_reject_low_quality,
+            curator_max_findings=self.curator_max_findings,
+            curator_min_interval_seconds=self.curator_min_interval_seconds,
+        )
+
+
+@dataclass(slots=True, frozen=True)
 class MemorySettings:
     """``settings.json`` 的 ``memory`` 节。"""
 
@@ -113,6 +194,7 @@ class MemorySettings:
     retrieval: MemoryRetrievalSettings = field(default_factory=MemoryRetrievalSettings)
     decay: MemoryDecaySettings = field(default_factory=MemoryDecaySettings)
     lifecycle: MemoryLifecycleSettings = field(default_factory=MemoryLifecycleSettings)
+    automation: MemoryAutomationSettings = field(default_factory=MemoryAutomationSettings)
 
     def to_durable_config(self) -> object:
         """构造 Durable 配置对象。只有启用 Durable 能力时才导入该包。"""
@@ -182,6 +264,7 @@ _MEMORY_KEYS = frozenset(
         "retrieval",
         "decay",
         "lifecycle",
+        "automation",
     }
 )
 _MEMORY_RETRIEVAL_KEYS = frozenset(
@@ -223,7 +306,55 @@ _MEMORY_DECAY_KEYS = frozenset(
 _MEMORY_LIFECYCLE_KEYS = frozenset(
     {"default_valid_days", "archive_after_days", "archive_importance_threshold"}
 )
+_MEMORY_AUTOMATION_KEYS = frozenset(
+    {
+        "enabled",
+        "extraction_enabled",
+        "consolidation_enabled",
+        "curator_enabled",
+        "event_triggers",
+        "allowed_scopes",
+        "allowed_kinds",
+        "auto_apply",
+        "auto_apply_scopes",
+        "auto_apply_kinds",
+        "auto_apply_operations",
+        "require_approval",
+        "min_turns",
+        "min_chars",
+        "cooldown_seconds",
+        "max_concurrent_jobs",
+        "max_attempts",
+        "timeout_seconds",
+        "max_candidates",
+        "max_jobs_per_run",
+        "max_chain_depth",
+        "curator_auto_archive",
+        "curator_auto_reject_low_quality",
+        "curator_max_findings",
+        "curator_min_interval_seconds",
+    }
+)
 _RETRIEVAL_MODES = frozenset({"exact", "keyword", "fulltext", "semantic", "hybrid"})
+_AUTOMATION_TRIGGERS = frozenset(
+    {
+        "manual",
+        "agent_end",
+        "compaction_end",
+        "session_shutdown",
+        "scheduler",
+        "maintenance",
+        "curator",
+        "contribution",
+        "api",
+    }
+)
+_AUTOMATION_SCOPES = frozenset({"user", "project", "session"})
+_AUTOMATION_KINDS = frozenset({"preference", "fact", "decision", "lesson", "workflow"})
+_AUTOMATION_OPERATIONS = frozenset({"add", "update", "merge", "supersede", "noop", "conflict"})
+_AUTOMATION_APPROVAL_REASONS = frozenset(
+    {"user_scope", "preference", "conflict", "delete", "sharing", "approval"}
+)
 
 
 def _object(value: JsonValue, *, where: str) -> dict[str, JsonValue]:
@@ -267,6 +398,23 @@ def _text(value: JsonValue, *, where: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise SettingsError(f"{where}: 必须是非空字符串")
     return value.strip()
+
+
+def _string_tuple(
+    value: JsonValue,
+    *,
+    where: str,
+    allowed: frozenset[str],
+) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise SettingsError(f"{where}: 必须是字符串数组")
+    items: list[str] = []
+    for index, item in enumerate(value):
+        if not isinstance(item, str) or item not in allowed:
+            raise SettingsError(f"{where}[{index}]: 只能是 {', '.join(sorted(allowed))}")
+        if item not in items:
+            items.append(item)
+    return tuple(items)
 
 
 def _parse_embedding(
@@ -487,6 +635,151 @@ def _parse_lifecycle(
     )
 
 
+def _parse_automation(
+    value: JsonValue,
+    *,
+    where: str,
+    base: MemoryAutomationSettings,
+) -> MemoryAutomationSettings:
+    raw = _object(value, where=where)
+    _unknown(raw, _MEMORY_AUTOMATION_KEYS, where=where)
+    allowed_kinds = _string_tuple(
+        raw.get("allowed_kinds", list(base.allowed_kinds)),
+        where=f"{where}.allowed_kinds",
+        allowed=_AUTOMATION_KINDS,
+    )
+    auto_apply = _bool(raw.get("auto_apply", base.auto_apply), where=f"{where}.auto_apply")
+    auto_apply_scopes = _string_tuple(
+        raw.get("auto_apply_scopes", list(base.auto_apply_scopes)),
+        where=f"{where}.auto_apply_scopes",
+        allowed=_AUTOMATION_SCOPES,
+    )
+    auto_apply_kinds = _string_tuple(
+        raw.get("auto_apply_kinds", list(base.auto_apply_kinds)),
+        where=f"{where}.auto_apply_kinds",
+        allowed=_AUTOMATION_KINDS,
+    )
+    auto_apply_operations = _string_tuple(
+        raw.get("auto_apply_operations", list(base.auto_apply_operations)),
+        where=f"{where}.auto_apply_operations",
+        allowed=_AUTOMATION_OPERATIONS,
+    )
+    if auto_apply and not (auto_apply_scopes and auto_apply_kinds and auto_apply_operations):
+        raise SettingsError(f"{where}.auto_apply: 启用自动应用时必须同时限定范围、类别与操作")
+    return MemoryAutomationSettings(
+        enabled=_bool(raw.get("enabled", base.enabled), where=f"{where}.enabled"),
+        extraction_enabled=_bool(
+            raw.get("extraction_enabled", base.extraction_enabled),
+            where=f"{where}.extraction_enabled",
+        ),
+        consolidation_enabled=_bool(
+            raw.get("consolidation_enabled", base.consolidation_enabled),
+            where=f"{where}.consolidation_enabled",
+        ),
+        curator_enabled=_bool(
+            raw.get("curator_enabled", base.curator_enabled),
+            where=f"{where}.curator_enabled",
+        ),
+        event_triggers=_string_tuple(
+            raw.get("event_triggers", list(base.event_triggers)),
+            where=f"{where}.event_triggers",
+            allowed=_AUTOMATION_TRIGGERS,
+        ),
+        allowed_scopes=_string_tuple(
+            raw.get("allowed_scopes", list(base.allowed_scopes)),
+            where=f"{where}.allowed_scopes",
+            allowed=_AUTOMATION_SCOPES,
+        ),
+        allowed_kinds=allowed_kinds,
+        auto_apply=auto_apply,
+        auto_apply_scopes=auto_apply_scopes,
+        auto_apply_kinds=auto_apply_kinds,
+        auto_apply_operations=auto_apply_operations,
+        require_approval=_string_tuple(
+            raw.get("require_approval", list(base.require_approval)),
+            where=f"{where}.require_approval",
+            allowed=_AUTOMATION_APPROVAL_REASONS,
+        ),
+        min_turns=_int(
+            raw.get("min_turns", base.min_turns),
+            where=f"{where}.min_turns",
+            minimum=1,
+            maximum=10_000,
+        ),
+        min_chars=_int(
+            raw.get("min_chars", base.min_chars),
+            where=f"{where}.min_chars",
+            minimum=1,
+            maximum=10_000_000,
+        ),
+        cooldown_seconds=_int(
+            raw.get("cooldown_seconds", base.cooldown_seconds),
+            where=f"{where}.cooldown_seconds",
+            minimum=0,
+            maximum=86_400,
+        ),
+        max_concurrent_jobs=_int(
+            raw.get("max_concurrent_jobs", base.max_concurrent_jobs),
+            where=f"{where}.max_concurrent_jobs",
+            minimum=1,
+            maximum=64,
+        ),
+        max_attempts=_int(
+            raw.get("max_attempts", base.max_attempts),
+            where=f"{where}.max_attempts",
+            minimum=1,
+            maximum=100,
+        ),
+        timeout_seconds=_float(
+            raw.get("timeout_seconds", base.timeout_seconds),
+            where=f"{where}.timeout_seconds",
+            minimum=1.0,
+            maximum=86_400.0,
+        ),
+        max_candidates=_int(
+            raw.get("max_candidates", base.max_candidates),
+            where=f"{where}.max_candidates",
+            minimum=1,
+            maximum=1_000,
+        ),
+        max_jobs_per_run=_int(
+            raw.get("max_jobs_per_run", base.max_jobs_per_run),
+            where=f"{where}.max_jobs_per_run",
+            minimum=1,
+            maximum=1_000,
+        ),
+        max_chain_depth=_int(
+            raw.get("max_chain_depth", base.max_chain_depth),
+            where=f"{where}.max_chain_depth",
+            minimum=1,
+            maximum=64,
+        ),
+        curator_auto_archive=_bool(
+            raw.get("curator_auto_archive", base.curator_auto_archive),
+            where=f"{where}.curator_auto_archive",
+        ),
+        curator_auto_reject_low_quality=_bool(
+            raw.get(
+                "curator_auto_reject_low_quality",
+                base.curator_auto_reject_low_quality,
+            ),
+            where=f"{where}.curator_auto_reject_low_quality",
+        ),
+        curator_max_findings=_int(
+            raw.get("curator_max_findings", base.curator_max_findings),
+            where=f"{where}.curator_max_findings",
+            minimum=1,
+            maximum=10_000,
+        ),
+        curator_min_interval_seconds=_int(
+            raw.get("curator_min_interval_seconds", base.curator_min_interval_seconds),
+            where=f"{where}.curator_min_interval_seconds",
+            minimum=0,
+            maximum=604_800,
+        ),
+    )
+
+
 def parse_memory_settings(
     value: JsonValue | None, *, where: str, base: MemorySettings | None = None
 ) -> MemorySettings:
@@ -505,6 +798,13 @@ def parse_memory_settings(
     lifecycle = current.lifecycle
     if "lifecycle" in raw:
         lifecycle = _parse_lifecycle(raw["lifecycle"], where=f"{where}.lifecycle", base=lifecycle)
+    automation = current.automation
+    if "automation" in raw:
+        automation = _parse_automation(
+            raw["automation"],
+            where=f"{where}.automation",
+            base=automation,
+        )
     return MemorySettings(
         enabled=_bool(raw.get("enabled", current.enabled), where=f"{where}.enabled"),
         max_injected_chars=_int(
@@ -534,6 +834,7 @@ def parse_memory_settings(
         retrieval=retrieval,
         decay=decay,
         lifecycle=lifecycle,
+        automation=automation,
     )
 
 

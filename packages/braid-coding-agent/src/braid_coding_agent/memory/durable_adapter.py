@@ -34,6 +34,7 @@ from braid_coding_agent.memory.model import (
 )
 from braid_coding_agent.memory.store import MemoryStore
 from braid_durable import (
+    AutomationPolicy,
     DurableDatabase,
     DurableError,
     DurableMemoryConfig,
@@ -204,6 +205,11 @@ def build_durable_manager(
         decay_config=None if config is None else config.decay,
         lifecycle_config=None if config is None else config.lifecycle,
         writable=context.store.access.writable,
+        identity=context.durable_identity(),
+        automation_policy=cast(
+            "AutomationPolicy | None",
+            context.automation_policy(),
+        ),
     )
 
 

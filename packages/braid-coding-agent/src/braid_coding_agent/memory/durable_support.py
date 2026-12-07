@@ -25,6 +25,12 @@ DURABLE_ACTIONS: frozenset[str] = frozenset(
         "restore",
         "rebuild-index",
         "maintenance",
+        "quality",
+        "automation",
+        "curator",
+        "policy",
+        "sharing",
+        "contributions",
     }
 )
 

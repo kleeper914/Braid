@@ -154,7 +154,9 @@ if TYPE_CHECKING:
     # 运行期再导入就会撞上"模块只执行了一半"。注解延迟求值，这里只借类型。
     from braid_coding_agent.config import AgentConfig
     from braid_coding_agent.credentials import Credentials
+    from braid_coding_agent.memory.automation_runtime import MemoryAutomationRuntime
     from braid_coding_agent.sandbox.operations import SandboxOperations
+    from braid_durable import AutomationTrigger
 
 logger = logging.getLogger(__name__)
 
@@ -806,6 +808,8 @@ class AgentSession:
         #: Core Memory。``None`` 表示本次会话没有装配记忆；提问流程按原样工作。
         self._memory = memory
         self._memory_injection: MemoryInjection | None = None
+        #: 会话事件驱动的记忆自动化。只在主会话且策略启用时创建。
+        self._memory_automation: MemoryAutomationRuntime | None = None
         #: 已经通知过界面的计划版本。构造时取当前版本：``/resume`` 恢复出的旧计划
         #: 不该再发一次"新计划"事件。
         self._plan_notified_revision = plan.state.revision if plan is not None else 0
@@ -950,7 +954,42 @@ class AgentSession:
             session_id=self._session.get_session_id(),
             session_dir=context.store.session_dir,
             scopes=context.store.access.scopes,
+            agent_id=context.agent_id,
         )
+
+    def _memory_automation_runtime(self) -> MemoryAutomationRuntime | None:
+        """按需创建自动化运行时。子会话与只读会话不参与自动提取。"""
+        context = self._memory
+        if context is None or not context.store.access.writable:
+            return None
+        if context.agent_kind != "main":
+            return None
+        if self._memory_automation is not None:
+            return self._memory_automation
+        from braid_coding_agent.memory.durable_support import durable_available
+
+        if not durable_available():
+            return None
+        from braid_coding_agent.memory.automation_runtime import MemoryAutomationRuntime
+
+        self._memory_automation = MemoryAutomationRuntime(
+            context=context,
+            session=self,
+            models=self._models,
+            clock=self._clock,
+        )
+        return self._memory_automation
+
+    def _schedule_memory_automation(self, trigger: AutomationTrigger) -> None:
+        runtime = self._memory_automation_runtime()
+        if runtime is not None:
+            runtime.schedule(trigger)
+
+    def _maybe_schedule_memory_automation(self, event: SessionEvent) -> None:
+        if isinstance(event, AgentSettledEvent) and not event.aborted:
+            self._schedule_memory_automation("agent_end")
+        elif isinstance(event, CompactionEndEvent) and not event.aborted and not event.will_retry:
+            self._schedule_memory_automation("compaction_end")
 
     @property
     def model(self) -> Model:
@@ -1580,6 +1619,9 @@ class AgentSession:
         task = self._run_task
         if task is not None and task is not asyncio.current_task():
             await asyncio.gather(task, return_exceptions=True)
+        if self._memory_automation is not None:
+            self._schedule_memory_automation("session_shutdown")
+            await self._memory_automation.shutdown()
         if self._extensions is not None:
             # 扩展在这里关掉自己开的资源。放在退订之前：处理器里可能还会读会话状态。
             await self._extensions.emit(SessionShutdownEvent(reason="quit"))
@@ -1792,6 +1834,7 @@ class AgentSession:
             result = listener(event)
             if inspect.isawaitable(result):
                 await result
+        self._maybe_schedule_memory_automation(event)
 
     # ------------------------------------------------- 重试与溢出恢复
 

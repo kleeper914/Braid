@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
 from braid_durable import (
+    AgentIdentity,
+    AutomationPolicy,
     CandidateDraft,
     Conversation,
     ConversationTurn,
@@ -218,6 +221,9 @@ def manager(
     embedding_provider: EmbeddingProvider | None = None,
     reranker: Reranker | None = None,
     retrieval_config: RetrievalConfig | None = None,
+    automation_policy: AutomationPolicy | None = None,
+    identity: AgentIdentity | None = None,
+    conversation_loader: Callable[[str], Conversation | None] | None = None,
 ) -> DurableMemoryManager:
     return DurableMemoryManager(
         database=DurableDatabase(database),
@@ -230,4 +236,7 @@ def manager(
         embedding_provider=embedding_provider,
         reranker=reranker,
         retrieval_config=retrieval_config,
+        automation_policy=automation_policy,
+        identity=identity,
+        conversation_loader=conversation_loader,
     )

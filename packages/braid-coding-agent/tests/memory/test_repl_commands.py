@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import re
 from pathlib import Path
 
 from braid_agent import Agent
@@ -29,6 +30,7 @@ from braid_coding_agent.modes.repl_commands import parse_slash_command
 from braid_coding_agent.render import RenderStyle, StreamRenderer
 from braid_coding_agent.session import AgentSession, PromptBuilder, SessionManager
 from braid_durable import (
+    AgentIdentity,
     CandidateDraft,
     Conversation,
     ConversationTurn,
@@ -299,3 +301,72 @@ async def test_durable_command_without_memory_context_explains(tmp_path: Path) -
     await run(repl, "/memory stats")
 
     assert "没有装配 Core Memory" in out.getvalue()
+
+
+async def test_phase4_management_commands(tmp_path: Path) -> None:
+    repl, out, _ = build_repl(tmp_path)
+
+    await run(repl, "/memory automation status")
+    assert "记忆自动化" in out.getvalue()
+    assert "自动化关闭" in out.getvalue()
+
+    await run(repl, "/memory automation pause")
+    assert "自动化已暂停" in out.getvalue()
+    await run(repl, "/memory automation resume")
+    assert "自动化已恢复" in out.getvalue()
+    await run(repl, "/memory automation history")
+    assert "自动化任务" in out.getvalue()
+    await run(repl, "/memory automation run")
+    assert "没有可执行的任务" in out.getvalue()
+
+    await run(repl, "/memory policy show")
+    assert "自动化策略" in out.getvalue()
+    await run(repl, "/memory policy list")
+    assert "allowed_kinds" in out.getvalue()
+    await run(repl, "/memory policy validate")
+    assert "策略有效" in out.getvalue()
+    await run(repl, "/memory quality")
+    assert "记忆质量指标" in out.getvalue()
+
+    await run(repl, "/memory sharing grant subagent sub-2 project read,search")
+    match = re.search(r"grant-[a-z0-9]+", out.getvalue())
+    assert match is not None
+    grant_id = match.group(0)
+    await run(repl, "/memory sharing list")
+    assert "sub-2" in out.getvalue()
+    await run(repl, "/memory sharing status")
+    assert "权限：" in out.getvalue()
+    await run(repl, f"/memory sharing revoke {grant_id} 任务结束")
+    assert "已撤销共享授权" in out.getvalue()
+
+    manager = repl._session.memory._durable_manager()  # pyright: ignore[reportPrivateUsage]
+    manager.grant(
+        grantee_id="sub-1",
+        grantee_kind="subagent",
+        scope="project",
+        permissions=("read", "contribute"),
+    )
+    contribution = manager.contribute(
+        identity=AgentIdentity.subagent(
+            "sub-1",
+            parent_id="main-1",
+            session_id=None,
+        ),
+        content="项目使用 uv 管理依赖",
+        kind="fact",
+        scope="project",
+        evidence=(Evidence(turn_id="turn-1", quote="项目使用 uv 管理依赖"),),
+    ).contribution
+    await run(repl, "/memory contributions")
+    assert contribution.id in out.getvalue()
+    await run(repl, f"/memory contributions show {contribution.id}")
+    assert "提交者 sub-1" in out.getvalue()
+
+    await run(repl, "/memory curator schedule project")
+    assert "已排队 Curator 任务" in out.getvalue()
+    await run(repl, "/memory automation run")
+    assert "curator succeeded" in out.getvalue()
+    await run(repl, "/memory curator status")
+    assert "Curator cur-" in out.getvalue()
+    await run(repl, "/memory curator history")
+    assert "Curator 运行记录" in out.getvalue()

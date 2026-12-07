@@ -56,6 +56,7 @@ class MemorySessionRef:
     session_id: str
     session_dir: Path
     scopes: tuple[MemoryScope, ...]
+    agent_id: str = ""
 
 
 def resolve_project_root(cwd: str | Path) -> Path:

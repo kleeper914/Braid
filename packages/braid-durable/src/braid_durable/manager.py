@@ -7,18 +7,50 @@ Manager 把提取、候选、整合、审批与来源查询组织成一组明确
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import hashlib
+from collections.abc import Callable, Sequence
 
+from braid_durable.access import MemoryAccessService
 from braid_durable.approval import ApprovalService
+from braid_durable.automation import AutomationService
 from braid_durable.clock import Clock, SystemClock
+from braid_durable.collaboration import ContributionService, GrantService
 from braid_durable.config import DecayConfig, LifecycleConfig, RetrievalConfig
 from braid_durable.consolidation import ConsolidationService
+from braid_durable.curator import CuratorService
 from braid_durable.errors import (
     DurableNotFoundError,
     DurableStateError,
     DurableValidationError,
 )
 from braid_durable.extraction import ExtractionService
+from braid_durable.governance import (
+    AgentIdentity,
+    AuditEvent,
+    AutomationJob,
+    AutomationPolicy,
+    AutomationStatus,
+    AutomationTrigger,
+    ContributionOutcome,
+    ContributionRecord,
+    CuratorMode,
+    CuratorReport,
+    MemoryGrant,
+    MemoryPermission,
+    QualityMetrics,
+    SharedMemoryHit,
+)
+from braid_durable.governance_repository import (
+    AuditRepository,
+    AutomationEventRepository,
+    AutomationJobRepository,
+    ContributionRepository,
+    CuratorRepository,
+    GrantRepository,
+    PolicyRepository,
+    RetrievalUsageRepository,
+    quality_metrics,
+)
 from braid_durable.index import (
     EmbeddingProvider,
     IndexRepairReport,
@@ -44,6 +76,7 @@ from braid_durable.models import (
     ConsolidationProposal,
     Conversation,
     DurableStats,
+    Evidence,
     ExtractionOutcome,
     ExtractionRecord,
     MemoryCandidate,
@@ -55,6 +88,8 @@ from braid_durable.models import (
     ProposalExecution,
     ProposalStatus,
     ProvenanceRecord,
+    content_digest,
+    new_id,
 )
 from braid_durable.protocol import MemoryExtractor, MemoryRepository
 from braid_durable.provenance import build_provenance, extracted_record
@@ -100,6 +135,9 @@ class DurableMemoryManager:
         embedding_provider: EmbeddingProvider | None = None,
         reranker: Reranker | None = None,
         writable: bool = True,
+        identity: AgentIdentity | None = None,
+        automation_policy: AutomationPolicy | None = None,
+        conversation_loader: Callable[[str], Conversation | None] | None = None,
     ) -> None:
         if not project_id.strip():
             raise DurableValidationError("project_id 不能为空")
@@ -135,6 +173,20 @@ class DurableMemoryManager:
             lifecycle_config if lifecycle_config is not None else LifecycleConfig()
         )
         self._writable = writable
+        if identity is None:
+            identity = _default_identity(
+                project_id=project_id,
+                session_id=session_id,
+                scopes=self._scopes,
+                writable=writable,
+            )
+        if tuple(identity.scopes) != tuple(self._scopes):
+            raise DurableValidationError("Agent 身份范围必须与 Manager 范围一致")
+        self._identity = identity
+        self._default_automation_policy = (
+            automation_policy if automation_policy is not None else AutomationPolicy()
+        )
+        self._conversation_loader = conversation_loader
         database.initialize()
         self._extractions = ExtractionRepository(database)
         self._candidates = CandidateRepository(database)
@@ -143,6 +195,20 @@ class DurableMemoryManager:
         self._stats = StatsRepository(database)
         self._lifecycle = LifecycleRepository(database)
         self._versions = VersionRepository(database)
+        self._policies = PolicyRepository(database)
+        self._automation_events = AutomationEventRepository(database)
+        self._automation_jobs = AutomationJobRepository(database)
+        self._grants_repo = GrantRepository(database)
+        self._contribution_repo = ContributionRepository(database)
+        self._audit_repo = AuditRepository(database)
+        self._curator_repo = CuratorRepository(database)
+        self._retrieval_usage = RetrievalUsageRepository(database)
+        self._access = MemoryAccessService(
+            grants=self._grants_repo,
+            audit=self._audit_repo,
+            clock=self._clock,
+            namespace_for=self._namespace,
+        )
         self._embedding = embedding_provider
         if (
             self._embedding is None
@@ -217,6 +283,66 @@ class DurableMemoryManager:
             namespace_for=self._namespace,
             writable=writable,
         )
+        self._grant_service = GrantService(
+            grants=self._grants_repo,
+            access=self._access,
+            audit=self._audit_repo,
+            clock=self._clock,
+            scopes=self._scopes,
+            namespace_for=self._namespace,
+        )
+        self._contribution_service = ContributionService(
+            contributions=self._contribution_repo,
+            extractions=self._extractions,
+            candidates=self._candidates,
+            consolidation=self._consolidation_service,
+            grants=self._grants_repo,
+            access=self._access,
+            audit=self._audit_repo,
+            clock=self._clock,
+            scopes=self._scopes,
+            namespace_for=self._namespace,
+        )
+        self._curator_service = CuratorService(
+            repository=repository,
+            lifecycle=self._lifecycle,
+            lifecycle_service=self._lifecycle_service,
+            index=self._index,
+            candidates=self._candidates,
+            proposals=self._proposals,
+            provenance=self._provenance,
+            curator=self._curator_repo,
+            audit=self._audit_repo,
+            access=self._access,
+            clock=self._clock,
+            policy_provider=self._automation_policy_value,
+            scopes=self._scopes,
+            namespace_for=self._namespace,
+            run_namespace=self._governance_namespace(),
+            decay_config=self._decay_config,
+            lifecycle_config=self._lifecycle_config,
+            contribution_sync=self._sync_candidate_rejection,
+        )
+        self._automation_service = AutomationService(
+            policies=self._policies,
+            events=self._automation_events,
+            jobs=self._automation_jobs,
+            audit=self._audit_repo,
+            access=self._access,
+            extraction=self._extraction_service,
+            consolidation=self._consolidation_service,
+            approval=self._approval_service,
+            clock=self._clock,
+            default_policy=self._default_automation_policy,
+            project_id=project_id,
+            scopes=self._scopes,
+            namespace_for=self._namespace,
+            conversation_loader=conversation_loader,
+            candidate_lister=self._automation_candidates,
+            curator_runner=self._run_curator_job,
+            maintenance_runner=self._run_maintenance_job,
+            contribution_sync=self._sync_contribution_proposal,
+        )
 
     @property
     def scopes(self) -> tuple[MemoryScope, ...]:
@@ -230,6 +356,31 @@ class DurableMemoryManager:
     def retriever(self) -> MemoryRetriever:
         return self._retriever
 
+    @property
+    def identity(self) -> AgentIdentity:
+        """当前 Manager 的默认访问主体。"""
+        return self._identity
+
+    @property
+    def access(self) -> MemoryAccessService:
+        return self._access
+
+    @property
+    def grants(self) -> GrantService:
+        return self._grant_service
+
+    @property
+    def contributions(self) -> ContributionService:
+        return self._contribution_service
+
+    @property
+    def automation(self) -> AutomationService:
+        return self._automation_service
+
+    @property
+    def curator(self) -> CuratorService:
+        return self._curator_service
+
     async def extract(
         self,
         conversation: Conversation,
@@ -239,6 +390,12 @@ class DurableMemoryManager:
         """从标准化会话提取候选并持久化。"""
         if self._extractor is None or self._extraction_service is None:
             raise DurableStateError("当前 Manager 没有配置 MemoryExtractor，不能执行提取")
+        self._access.require(
+            self._identity,
+            "contribute",
+            scope=scope,
+            action="extract",
+        )
         return await self._extraction_service.run(
             conversation,
             scope=scope,
@@ -312,9 +469,18 @@ class DurableMemoryManager:
         *,
         reviewer: str = "",
         note: str = "",
+        actor: AgentIdentity | None = None,
     ) -> MemoryCandidate:
         """把候选标记为已批准。批准本身不写入正式记忆。"""
         candidate = self.get_candidate(candidate_id)
+        selected = actor if actor is not None else AgentIdentity.user()
+        self._access.require(
+            selected,
+            "approve",
+            scope=candidate.scope,
+            memory_id=None,
+            action="approve-candidate",
+        )
         if candidate.status == "approved":
             return candidate
         if candidate.status != "pending":
@@ -343,12 +509,25 @@ class DurableMemoryManager:
         *,
         reason: str,
         reviewer: str = "",
+        actor: AgentIdentity | None = None,
     ) -> MemoryCandidate:
         """拒绝候选。已拒绝的候选重复拒绝是幂等的。"""
         if not reason.strip():
             raise DurableValidationError("拒绝候选必须给出原因")
         candidate = self.get_candidate(candidate_id)
+        selected = actor if actor is not None else AgentIdentity.user()
+        self._access.require(
+            selected,
+            "approve",
+            scope=candidate.scope,
+            memory_id=None,
+            action="reject-candidate",
+        )
         if candidate.status == "rejected":
+            self._contribution_service.mark_candidate_rejected(
+                candidate_id,
+                namespace=candidate.namespace,
+            )
             return candidate
         if candidate.status == "applied":
             raise DurableStateError(f"候选 {candidate_id} 已写入正式记忆，不能拒绝")
@@ -361,7 +540,7 @@ class DurableMemoryManager:
             now=now,
             detail=f"reviewer={reviewer} reason={reason}",
         )
-        return self._candidates.update(
+        rejected = self._candidates.update(
             candidate_id,
             status="rejected",
             updated_at=now,
@@ -370,14 +549,27 @@ class DurableMemoryManager:
             provenance=[provenance],
             expected_statuses=("pending", "approved", "failed"),
         )
+        self._contribution_service.mark_candidate_rejected(
+            candidate_id,
+            namespace=candidate.namespace,
+        )
+        return rejected
 
     async def consolidate(
         self,
         *,
         scope: MemoryScope = "project",
         candidate_ids: Sequence[str] | None = None,
+        actor: AgentIdentity | None = None,
     ) -> ConsolidationOutcome:
         """把候选与正式记忆比较，生成待审批提案。"""
+        selected = actor if actor is not None else self._identity
+        self._access.require(
+            selected,
+            "propose",
+            scope=scope,
+            action="consolidate",
+        )
         return await self._consolidation_service.run(
             namespace=self._namespace(scope),
             scope=scope,
@@ -436,14 +628,32 @@ class DurableMemoryManager:
         *,
         reviewer: str = "",
         note: str = "",
+        actor: AgentIdentity | None = None,
     ) -> ProposalExecution:
         """批准并执行提案。重复批准不会重复写入。"""
-        self.get_proposal(proposal_id)
-        return await self._approval_service.approve(
+        proposal = self.get_proposal(proposal_id)
+        selected = actor if actor is not None else AgentIdentity.user()
+        self._access.require(
+            selected,
+            "approve",
+            scope=proposal.scope,
+            action="approve-proposal",
+        )
+        execution = await self._approval_service.approve(
             proposal_id,
             reviewer=reviewer,
             note=note,
         )
+        applied_ids: dict[str, str] = {}
+        for result in execution.results:
+            if result.memory_id is None:
+                continue
+            applied_ids[proposal.changes[result.change_index].candidate_id] = result.memory_id
+        self._contribution_service.sync_proposal(
+            execution.proposal,
+            applied_memory_ids=applied_ids,
+        )
+        return execution
 
     def reject_proposal(
         self,
@@ -451,16 +661,26 @@ class DurableMemoryManager:
         *,
         reason: str,
         reviewer: str = "",
+        actor: AgentIdentity | None = None,
     ) -> ConsolidationProposal:
         """拒绝提案。已拒绝的提案重复拒绝是幂等的。"""
         if not reason.strip():
             raise DurableValidationError("拒绝提案必须给出原因")
-        self.get_proposal(proposal_id)
-        return self._approval_service.reject(
+        proposal = self.get_proposal(proposal_id)
+        selected = actor if actor is not None else AgentIdentity.user()
+        self._access.require(
+            selected,
+            "approve",
+            scope=proposal.scope,
+            action="reject-proposal",
+        )
+        proposal = self._approval_service.reject(
             proposal_id,
             reviewer=reviewer,
             reason=reason,
         )
+        self._contribution_service.sync_proposal(proposal)
+        return proposal
 
     async def memory_history(self, memory_id: str) -> MemoryHistory:
         """一条正式记忆的来源链与历史变更。"""
@@ -818,6 +1038,498 @@ class DurableMemoryManager:
             apply=apply,
         )
 
+    # ------------------------------------------------------------ 多 Agent 协作
+
+    def grant(
+        self,
+        *,
+        grantee_id: str,
+        grantee_kind: str,
+        scope: MemoryScope,
+        permissions: Sequence[MemoryPermission],
+        owner_id: str | None = None,
+        memory_ids: Sequence[str] = (),
+        expires_at: int | None = None,
+        source: str = "manual",
+        actor: AgentIdentity | None = None,
+    ) -> MemoryGrant:
+        """签发共享授权。默认由用户身份执行，必须拥有 manage 权限。"""
+        selected = actor if actor is not None else AgentIdentity.user()
+        return self._grant_service.grant(
+            selected,
+            grantee_id=grantee_id,
+            grantee_kind=grantee_kind,
+            owner_id=self._owner_id(scope) if owner_id is None else owner_id,
+            scope=scope,
+            permissions=permissions,
+            memory_ids=memory_ids,
+            expires_at=expires_at,
+            source=source,
+        )
+
+    def revoke_grant(
+        self,
+        grant_id: str,
+        *,
+        reason: str,
+        actor: AgentIdentity | None = None,
+    ) -> MemoryGrant:
+        selected = actor if actor is not None else AgentIdentity.user()
+        return self._grant_service.revoke(selected, grant_id, reason=reason)
+
+    def list_grants(
+        self,
+        *,
+        grantee_id: str | None = None,
+        include_revoked: bool = False,
+        limit: int = 200,
+        actor: AgentIdentity | None = None,
+    ) -> tuple[MemoryGrant, ...]:
+        selected = actor if actor is not None else AgentIdentity.user()
+        return self._grant_service.list(
+            selected,
+            grantee_id=grantee_id,
+            include_revoked=include_revoked,
+            limit=limit,
+        )
+
+    def sharing_status(
+        self, *, actor: AgentIdentity | None = None
+    ) -> tuple[tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]]:
+        selected = actor if actor is not None else AgentIdentity.user()
+        return self._grant_service.status(selected)
+
+    def contribute(
+        self,
+        *,
+        identity: AgentIdentity,
+        content: str,
+        kind: MemoryKind,
+        scope: MemoryScope,
+        evidence: Sequence[Evidence],
+        tags: Sequence[str] = (),
+        importance: float = 0.6,
+        confidence: float = 0.6,
+        task_ref: str = "",
+        authorization_id: str | None = None,
+    ) -> ContributionOutcome:
+        return self._contribution_service.contribute(
+            identity,
+            content=content,
+            kind=kind,
+            scope=scope,
+            evidence=evidence,
+            tags=tags,
+            importance=importance,
+            confidence=confidence,
+            task_ref=task_ref,
+            authorization_id=authorization_id,
+        )
+
+    async def propose_contribution(
+        self,
+        contribution_id: str,
+        *,
+        identity: AgentIdentity,
+    ) -> ConsolidationProposal:
+        return await self._contribution_service.propose(identity, contribution_id)
+
+    def list_contributions(
+        self,
+        *,
+        agent_id: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+        actor: AgentIdentity | None = None,
+    ) -> tuple[ContributionRecord, ...]:
+        selected = actor if actor is not None else AgentIdentity.user()
+        return self._contribution_service.list(
+            selected,
+            agent_id=agent_id,
+            status=status,
+            limit=limit,
+        )
+
+    def get_contribution(
+        self,
+        contribution_id: str,
+        *,
+        actor: AgentIdentity | None = None,
+    ) -> ContributionRecord:
+        selected = actor if actor is not None else AgentIdentity.user()
+        return self._contribution_service.get(selected, contribution_id)
+
+    async def shared_get(self, identity: AgentIdentity, memory_id: str) -> MemoryRecord:
+        """按授权读取一条正式记忆。"""
+        record = await self._repository.get_memory(memory_id)
+        if record is None:
+            raise DurableNotFoundError(f"没有找到记忆 {memory_id!r}")
+        if record.scope not in self._scopes:
+            raise DurableNotFoundError(f"没有找到记忆 {memory_id!r}")
+        grant = self._access.require(
+            identity,
+            "read",
+            scope=record.scope,
+            memory_id=memory_id,
+            action="shared-read",
+        )
+        lifecycle = self._lifecycle.get(memory_id, self._namespace(record.scope))
+        if lifecycle is not None and lifecycle.effective_state(self._clock.now_ms()) != "active":
+            raise DurableNotFoundError(f"没有找到有效记忆 {memory_id!r}")
+        if grant is not None:
+            now = self._clock.now_ms()
+            self._audit_repo.record(
+                AuditEvent(
+                    id=new_id("audit"),
+                    actor_id=identity.id,
+                    actor_kind=identity.kind,
+                    action="shared-read",
+                    target_type="memory",
+                    target_id=memory_id,
+                    scope=record.scope,
+                    permission="read",
+                    outcome="granted",
+                    detail=f"grant={grant.id}",
+                    created_at=now,
+                    namespace=self._namespace(record.scope),
+                )
+            )
+        return record
+
+    async def shared_search(
+        self,
+        identity: AgentIdentity,
+        text: str,
+        *,
+        scopes: Sequence[MemoryScope] = (),
+        kinds: Sequence[MemoryKind] = (),
+        limit: int | None = None,
+    ) -> tuple[SharedMemoryHit, ...]:
+        """按授权范围检索共享记忆。撤销授权之后不会继续返回结果。"""
+        visible = set(self._access.visible_scopes(identity)) & set(self._scopes)
+        requested = set(scopes) if scopes else visible
+        allowed_scopes = tuple(sorted(visible & requested))
+        if not allowed_scopes:
+            return ()
+        started = self._clock.now_ms()
+        result = await self.retrieve(
+            text=text,
+            filters=RetrievalFilters(
+                scopes=allowed_scopes,
+                kinds=tuple(kinds),
+            ),
+            limit=limit,
+        )
+        hits: list[SharedMemoryHit] = []
+        for hit in result.hits:
+            if not self._access.allows(
+                identity,
+                "search",
+                scope=hit.memory.scope,
+                memory_id=hit.memory.id,
+            ):
+                continue
+            grant = self._matching_grant_id(identity, hit.memory.scope, hit.memory.id)
+            hits.append(
+                SharedMemoryHit(
+                    memory=hit.memory,
+                    grant_id=grant,
+                    owner_id=self._owner_id(hit.memory.scope),
+                    permission="search",
+                    score=hit.score,
+                )
+            )
+        self._retrieval_usage.record(
+            usage_id=new_id("usage"),
+            agent_id=identity.id,
+            namespace=self._governance_namespace(),
+            scope=",".join(allowed_scopes),
+            query_digest=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            hits=len(hits),
+            latency_ms=max(0, self._clock.now_ms() - started),
+            created_at=self._clock.now_ms(),
+        )
+        return tuple(hits)
+
+    # ------------------------------------------------------------ 自动化与治理
+
+    def automation_status(self) -> AutomationStatus:
+        return self._automation_service.status()
+
+    def automation_history(
+        self,
+        *,
+        status: str | None = None,
+        kind: str | None = None,
+        limit: int = 100,
+    ) -> tuple[AutomationJob, ...]:
+        return self._automation_service.history(
+            status=status,
+            kind=kind,  # pyright: ignore[reportArgumentType]
+            limit=limit,
+        )
+
+    async def automation_run(
+        self,
+        *,
+        limit: int | None = None,
+        actor: AgentIdentity | None = None,
+    ) -> tuple[AutomationJob, ...]:
+        selected = actor if actor is not None else AgentIdentity.user()
+        return await self._automation_service.run_once(actor=selected, limit=limit)
+
+    async def automation_extract(
+        self,
+        *,
+        conversation: Conversation,
+        scope: MemoryScope,
+        trigger: AutomationTrigger = "manual",
+        actor: AgentIdentity | None = None,
+        force: bool = True,
+    ) -> AutomationJob | None:
+        selected = actor if actor is not None else AgentIdentity.user()
+        return await self._automation_service.run_extraction_now(
+            selected,
+            conversation=conversation,
+            scope=scope,
+            trigger=trigger,
+            force=force,
+        )
+
+    async def automation_consolidate(
+        self,
+        *,
+        scope: MemoryScope,
+        candidate_ids: Sequence[str] | None = None,
+        trigger: AutomationTrigger = "manual",
+        actor: AgentIdentity | None = None,
+        force: bool = True,
+    ) -> AutomationJob | None:
+        selected = actor if actor is not None else AgentIdentity.user()
+        return await self._automation_service.run_consolidation_now(
+            selected,
+            scope=scope,
+            trigger=trigger,
+            candidate_ids=candidate_ids,
+            force=force,
+        )
+
+    def schedule_curator(
+        self,
+        *,
+        scope: MemoryScope,
+        trigger: AutomationTrigger = "scheduler",
+        actor: AgentIdentity | None = None,
+        force: bool = False,
+        origin: str = "system",
+    ) -> AutomationJob | None:
+        """把 Curator 检查排入持久化任务队列，由 ``automation_run`` 或外部调度器执行。"""
+        selected = actor if actor is not None else AgentIdentity.user()
+        return self._automation_service.enqueue_curator(
+            selected,
+            scope=scope,
+            trigger=trigger,
+            force=force,
+            origin=origin,
+        )
+
+    def schedule_maintenance(
+        self,
+        *,
+        scope: MemoryScope,
+        trigger: AutomationTrigger = "scheduler",
+        actor: AgentIdentity | None = None,
+        force: bool = False,
+        origin: str = "system",
+    ) -> AutomationJob | None:
+        """把生命周期维护检查排入持久化任务队列。"""
+        selected = actor if actor is not None else AgentIdentity.user()
+        return self._automation_service.enqueue_maintenance(
+            selected,
+            scope=scope,
+            trigger=trigger,
+            force=force,
+            origin=origin,
+        )
+
+    def automation_pause(self, *, actor: AgentIdentity | None = None) -> AutomationPolicy:
+        selected = actor if actor is not None else AgentIdentity.user()
+        return self._automation_service.pause(selected)
+
+    def automation_resume(self, *, actor: AgentIdentity | None = None) -> AutomationPolicy:
+        selected = actor if actor is not None else AgentIdentity.user()
+        return self._automation_service.resume(selected)
+
+    def automation_cancel(
+        self, job_id: str, *, actor: AgentIdentity | None = None
+    ) -> AutomationJob:
+        selected = actor if actor is not None else AgentIdentity.user()
+        return self._automation_service.cancel(selected, job_id)
+
+    def automation_policy(self) -> AutomationPolicy:
+        return self._automation_service.policy()
+
+    def save_automation_policy(
+        self,
+        policy: AutomationPolicy,
+        *,
+        actor: AgentIdentity | None = None,
+    ) -> AutomationPolicy:
+        selected = actor if actor is not None else AgentIdentity.user()
+        return self._automation_service.save_policy(selected, policy)
+
+    async def run_curator(
+        self,
+        *,
+        mode: CuratorMode = "manual",
+        scope: MemoryScope | None = None,
+        apply: bool = False,
+        actor: AgentIdentity | None = None,
+    ) -> CuratorReport:
+        selected = (
+            actor
+            if actor is not None
+            else AgentIdentity.curator(f"curator-{self._project_id}", scopes=self._scopes)
+        )
+        return await self._curator_service.run(selected, mode=mode, scope=scope, apply=apply)
+
+    def curator_latest(self) -> CuratorReport | None:
+        return self._curator_service.latest()
+
+    def curator_report(self, run_id: str) -> CuratorReport:
+        return self._curator_service.report(run_id)
+
+    def curator_history(self, *, limit: int = 20) -> tuple[CuratorReport, ...]:
+        return self._curator_service.history(limit=limit)
+
+    def curator_counts(self) -> tuple[tuple[str, int], ...]:
+        return self._curator_service.finding_counts()
+
+    def audit_events(self, *, limit: int = 100) -> tuple[AuditEvent, ...]:
+        return self._audit_repo.list(
+            namespaces=self._metric_namespaces(),
+            limit=limit,
+        )
+
+    async def quality_metrics(self) -> QualityMetrics:
+        stats = self.stats()
+        candidate_counts = dict(stats.candidates_by_status)
+        proposal_counts = dict(stats.proposals_by_status)
+        duplicates = 0
+        for current in self._scopes:
+            seen: set[str] = set()
+            for record in await self._repository.list_memories(current):
+                digest = content_digest(record.content)
+                if digest in seen:
+                    duplicates += 1
+                else:
+                    seen.add(digest)
+        namespaces = self._governance_namespaces()
+        metric_namespaces = self._metric_namespaces()
+        contribution_total, contribution_adopted, contribution_rejected = (
+            self._contribution_repo.counts(namespaces)
+        )
+        grant_active, grant_revoked = self._grants_repo.counts(namespaces)
+        return quality_metrics(
+            candidate_total=sum(candidate_counts.values()),
+            candidate_pending=candidate_counts.get("pending", 0),
+            candidate_applied=candidate_counts.get("applied", 0),
+            candidate_rejected=candidate_counts.get("rejected", 0),
+            proposal_total=sum(proposal_counts.values()),
+            proposal_pending=proposal_counts.get("pending", 0),
+            proposal_applied=proposal_counts.get("applied", 0),
+            proposal_rejected=proposal_counts.get("rejected", 0),
+            conflict_total=stats.conflicts,
+            duplicate_memories=duplicates,
+            contribution_total=contribution_total,
+            contribution_adopted=contribution_adopted,
+            contribution_rejected=contribution_rejected,
+            grant_active=grant_active,
+            grant_revoked=grant_revoked,
+            retrieval_events=self._retrieval_usage.count(metric_namespaces),
+            audit_events=self._audit_repo.count(metric_namespaces),
+        )
+
+    async def _run_curator_job(
+        self,
+        actor: AgentIdentity,
+        mode: str,
+        scope: MemoryScope | None,
+    ) -> CuratorReport:
+        return await self._curator_service.run(
+            actor,
+            mode=mode,  # pyright: ignore[reportArgumentType]
+            scope=scope,
+            apply=True,
+        )
+
+    async def _run_maintenance_job(
+        self,
+        actor: AgentIdentity,
+        scope: MemoryScope | None,
+    ) -> object:
+        records: list[MemoryRecord] = []
+        for current in self._selected_scopes(scope):
+            self._access.require(actor, "read", scope=current, action="maintenance")
+            records.extend(await self._repository.list_memories(current))
+        return await self._lifecycle_service.maintenance(
+            records,
+            namespace_for=self._namespace,
+            apply=False,
+        )
+
+    def _sync_contribution_proposal(
+        self,
+        proposal: ConsolidationProposal,
+        applied_memory_ids: dict[str, str] | None,
+    ) -> None:
+        self._contribution_service.sync_proposal(
+            proposal,
+            applied_memory_ids=applied_memory_ids,
+        )
+
+    def _sync_candidate_rejection(self, candidate_id: str, namespace: str) -> None:
+        self._contribution_service.mark_candidate_rejected(
+            candidate_id,
+            namespace=namespace,
+        )
+
+    def _automation_policy_value(self) -> AutomationPolicy:
+        return self._automation_service.policy()
+
+    def _automation_candidates(self, scope: MemoryScope) -> tuple[MemoryCandidate, ...]:
+        return self._candidates.list(
+            namespace=self._namespace(scope),
+            scope=scope,
+            status="pending",
+            limit=1_000,
+        )
+
+    def _matching_grant_id(
+        self,
+        identity: AgentIdentity,
+        scope: MemoryScope,
+        memory_id: str,
+    ) -> str | None:
+        for grant in self._access.active_grants(identity):
+            if grant.allows(
+                "search",
+                scope=scope,
+                memory_id=memory_id,
+                now_ms=self._clock.now_ms(),
+            ):
+                return grant.id
+        return None
+
+    def _owner_id(self, scope: MemoryScope) -> str:
+        if scope == "user":
+            return "user"
+        if scope == "project":
+            return f"project-{self._project_id}"
+        if self._session_id is None:
+            raise DurableValidationError("session 范围需要 session_id")
+        return f"session-{self._session_id}"
+
     def _selected_scopes(self, scope: MemoryScope | None) -> tuple[MemoryScope, ...]:
         if scope is None:
             return self._scopes
@@ -836,6 +1548,39 @@ class DurableMemoryManager:
             raise DurableValidationError("session 范围需要 session_id")
         return f"session:{self._session_id}"
 
+    def _governance_namespace(self) -> str:
+        return f"project:{self._project_id}"
+
+    def _governance_namespaces(self) -> tuple[str, ...]:
+        return tuple(self._namespace(scope) for scope in self._scopes)
+
+    def _metric_namespaces(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys((*self._governance_namespaces(), self._governance_namespace())))
+
     def _authorize_namespace(self, namespace: str, scope: MemoryScope) -> None:
         if scope not in self._scopes or namespace != self._namespace(scope):
             raise DurableNotFoundError("记录不属于当前项目的可访问范围")
+
+
+def _default_identity(
+    *,
+    project_id: str,
+    session_id: str | None,
+    scopes: tuple[MemoryScope, ...],
+    writable: bool,
+) -> AgentIdentity:
+    """未显式提供身份时，按 Manager 的读写能力生成一个稳定身份。"""
+    suffix = hashlib.sha256(f"{project_id}:{session_id or ''}".encode()).hexdigest()[:12]
+    if writable:
+        return AgentIdentity.main_agent(
+            f"main-{suffix}",
+            scopes=scopes,
+            session_id=session_id,
+        )
+    parent = hashlib.sha256(project_id.encode("utf-8")).hexdigest()[:12]
+    return AgentIdentity.subagent(
+        f"subagent-{suffix}",
+        parent_id=f"main-{parent}",
+        session_id=session_id,
+        scopes=scopes,
+    )

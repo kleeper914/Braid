@@ -2362,6 +2362,12 @@ class Repl:
         self._renderer.notice("/memory rebuild-index")
         self._renderer.notice("/memory maintenance [--apply]")
         self._renderer.notice("/memory stats [范围]")
+        self._renderer.notice("/memory automation status|run|pause|resume|history|cancel")
+        self._renderer.notice("/memory curator run|status|report|history|schedule")
+        self._renderer.notice("/memory policy show|list|validate")
+        self._renderer.notice("/memory quality")
+        self._renderer.notice("/memory sharing list|grant|revoke|status")
+        self._renderer.notice("/memory contributions [show <id>]")
         from braid_coding_agent.memory.durable_support import (
             durable_available,
             durable_unavailable_message,

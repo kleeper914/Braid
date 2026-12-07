@@ -14,6 +14,7 @@ __all__ = [
     "DurableValidationError",
     "ExtractionError",
     "IndexSyncError",
+    "MemoryAccessDeniedError",
     "ProposalConflictError",
     "ProposalExecutionError",
     "RepositoryConflictError",
@@ -54,6 +55,10 @@ class IndexSyncError(DurableStateError):
 
 class RetrievalProviderError(DurableError):
     """Embedding 或 Reranker Provider 不可用。"""
+
+
+class MemoryAccessDeniedError(DurableError, PermissionError):
+    """调用者身份没有完成这次记忆操作所需的权限。"""
 
 
 class RepositoryError(DurableError):

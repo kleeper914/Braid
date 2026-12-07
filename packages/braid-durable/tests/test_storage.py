@@ -22,7 +22,7 @@ from braid_durable import (
     DurableDatabase,
     DurableStorageError,
 )
-from braid_durable.storage import _MIGRATION_V2_STATEMENTS, _SCHEMA_V1
+from braid_durable.storage import _MIGRATION_V2_STATEMENTS, _SCHEMA_V1, _SCHEMA_V3
 
 
 def test_database_initializes_with_current_schema_and_private_permissions(
@@ -100,6 +100,55 @@ def test_v2_database_migrates_to_current_schema(tmp_path: Path) -> None:
         "memory_index_meta",
         "memory_fts",
     } <= tables
+
+
+def test_v3_database_migrates_to_governance_schema(tmp_path: Path) -> None:
+    path = tmp_path / "memory.db"
+    connection = sqlite3.connect(path, isolation_level=None)
+    try:
+        connection.executescript(_SCHEMA_V1)
+        connection.execute("ALTER TABLE provenance ADD COLUMN namespace TEXT NOT NULL DEFAULT ''")
+        connection.executescript(_MIGRATION_V2_STATEMENTS)
+        connection.executescript(_SCHEMA_V3)
+        connection.execute("PRAGMA user_version = 3")
+    finally:
+        connection.close()
+
+    DurableDatabase(path).initialize()
+
+    with sqlite3.connect(path) as reopened:
+        version = reopened.execute("PRAGMA user_version").fetchone()
+        tables = {
+            row[0]
+            for row in reopened.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        job_columns = {
+            row[1] for row in reopened.execute("PRAGMA table_info(memory_automation_jobs)")
+        }
+        governance_columns = {
+            table: {row[1] for row in reopened.execute(f"PRAGMA table_info({table})")}
+            for table in (
+                "memory_grants",
+                "memory_contributions",
+                "memory_audit",
+                "memory_retrieval_usage",
+                "memory_curator_runs",
+            )
+        }
+    assert version == (SCHEMA_VERSION,)
+    assert {
+        "memory_automation_policy",
+        "memory_automation_events",
+        "memory_automation_jobs",
+        "memory_grants",
+        "memory_contributions",
+        "memory_audit",
+        "memory_curator_runs",
+        "memory_curator_findings",
+        "memory_retrieval_usage",
+    } <= tables
+    assert "namespace" in job_columns
+    assert all("namespace" in columns for columns in governance_columns.values())
 
 
 async def test_candidate_and_proposal_state_survive_reopen(tmp_path: Path) -> None:

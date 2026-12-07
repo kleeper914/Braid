@@ -9,7 +9,7 @@ import pytest
 
 from braid_coding_agent.config import ConfigError, load_config
 from braid_coding_agent.settings import MemorySettings
-from braid_durable import DurableMemoryConfig
+from braid_durable import AutomationPolicy, DurableMemoryConfig
 
 
 def write(path: Path, document: dict[str, object]) -> Path:
@@ -63,6 +63,20 @@ def test_nested_memory_table_is_parsed(tmp_path: Path) -> None:
                     "archive_after_days": 90,
                     "archive_importance_threshold": 0.3,
                 },
+                "automation": {
+                    "enabled": True,
+                    "event_triggers": ["manual", "scheduler"],
+                    "allowed_scopes": ["project"],
+                    "allowed_kinds": ["fact", "decision"],
+                    "auto_apply": True,
+                    "auto_apply_scopes": ["project"],
+                    "auto_apply_kinds": ["fact"],
+                    "auto_apply_operations": ["add"],
+                    "require_approval": ["user_scope", "preference"],
+                    "curator_auto_archive": True,
+                    "curator_max_findings": 50,
+                    "curator_min_interval_seconds": 600,
+                },
             }
         },
     )
@@ -76,11 +90,24 @@ def test_nested_memory_table_is_parsed(tmp_path: Path) -> None:
     assert settings.retrieval.hybrid.rrf_k == 30
     assert settings.decay.category_half_life_days == (("preference", 365.0),)
     assert settings.lifecycle.default_valid_days == 30
+    assert settings.automation.enabled is True
+    assert settings.automation.event_triggers == ("manual", "scheduler")
+    assert settings.automation.allowed_kinds == ("fact", "decision")
+    assert settings.automation.auto_apply is True
+    assert settings.automation.require_approval == ("user_scope", "preference")
+    assert settings.automation.curator_max_findings == 50
+    assert settings.automation.curator_min_interval_seconds == 600
 
     config = settings.to_durable_config()
     assert isinstance(config, DurableMemoryConfig)
     assert config.retrieval.mode == "fulltext"
     assert config.decay.category_half_life_days == (("preference", 365.0),)
+
+    policy = settings.automation.to_policy()
+    assert isinstance(policy, AutomationPolicy)
+    assert policy.allowed_kinds == ("fact", "decision")
+    assert policy.auto_apply is True
+    assert policy.curator_max_findings == 50
 
 
 @pytest.mark.parametrize(
@@ -92,6 +119,9 @@ def test_nested_memory_table_is_parsed(tmp_path: Path) -> None:
         {"memory": {"decay": {"category_half_life_days": {"unknown": 10}}}},
         {"memory": {"unknown": True}},
         {"memory": {"enabled": "yes"}},
+        {"memory": {"automation": {"event_triggers": ["unknown"]}}},
+        {"memory": {"automation": {"allowed_kinds": ["unknown"]}}},
+        {"memory": {"automation": {"auto_apply": True}}},
     ],
 )
 def test_invalid_memory_settings_are_rejected(tmp_path: Path, document: dict[str, object]) -> None:

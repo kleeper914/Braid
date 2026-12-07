@@ -9,10 +9,11 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, replace
 from html import escape
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, cast
 
 from braid_ai.utils.clock import Clock
 from braid_coding_agent.memory.access import resolve_memory_access
@@ -36,6 +37,8 @@ from braid_coding_agent.settings import MemorySettings
 
 if TYPE_CHECKING:
     from braid_durable import DurableMemoryManager
+    from braid_durable.governance import AgentIdentity
+    from braid_durable.models import MemoryScope as DurableMemoryScope
 
 __all__ = ["MemoryContext", "MemoryInjection", "MemoryStatus", "build_session_memory"]
 
@@ -129,6 +132,9 @@ class MemoryContext:
         baseline_importance: float = 0.75,
         memory_settings: MemorySettings | None = None,
         context_token_budget: int = 0,
+        agent_id: str = "main",
+        agent_kind: str = "main",
+        parent_agent_id: str | None = None,
     ) -> None:
         self._store = store
         self._durable_database = durable_database
@@ -139,6 +145,9 @@ class MemoryContext:
         self._baseline_importance = baseline_importance
         self._memory_settings = memory_settings
         self._context_token_budget = max(0, context_token_budget)
+        self._agent_id = agent_id
+        self._agent_kind = agent_kind
+        self._parent_agent_id = parent_agent_id
         self._manager: DurableMemoryManager | None = None
         self._manager_error: str | None = None
         self._last_mode = "core"
@@ -178,6 +187,46 @@ class MemoryContext:
     @property
     def last_injection(self) -> MemoryInjection:
         return self._last
+
+    @property
+    def agent_id(self) -> str:
+        """当前记忆访问主体的稳定 id。"""
+        return self._agent_id
+
+    @property
+    def agent_kind(self) -> str:
+        return self._agent_kind
+
+    @property
+    def parent_agent_id(self) -> str | None:
+        return self._parent_agent_id
+
+    def durable_identity(self) -> AgentIdentity:
+        """把当前会话身份转成 Durable 的访问主体。"""
+        from braid_durable import AgentIdentity
+
+        scopes = cast(
+            "tuple[DurableMemoryScope, ...]",
+            tuple(scope for scope in self._store.access.scopes if scope != "none"),
+        )
+        if self._agent_kind == "subagent":
+            return AgentIdentity.subagent(
+                self._agent_id,
+                parent_id=self._parent_agent_id or "main",
+                session_id=self._store.session_id,
+                scopes=scopes,
+            )
+        return AgentIdentity.main_agent(
+            self._agent_id,
+            scopes=scopes,
+            session_id=self._store.session_id,
+        )
+
+    def automation_policy(self) -> object | None:
+        """``settings.json`` 里的自动化默认策略。未配置时为 ``None``。"""
+        if self._memory_settings is None:
+            return None
+        return self._memory_settings.automation.to_policy()
 
     def render(self, query: str) -> MemoryInjection:
         """按查询生成注入分节。查询为空时只加载基础记忆。"""
@@ -387,6 +436,19 @@ def build_session_memory(
         parent=parent,
         clock=clock,
     )
+    suffix = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:12]
+    if requested is None:
+        agent_id = f"main-{suffix}"
+        agent_kind = "main"
+        parent_agent_id = None
+    else:
+        agent_id = f"subagent-{suffix}"
+        agent_kind = "subagent"
+        parent_agent_id = parent.agent_id if parent is not None and parent.agent_id else None
+        if parent_agent_id is None and parent is not None:
+            parent_agent_id = (
+                f"main-{hashlib.sha256(parent.session_id.encode('utf-8')).hexdigest()[:12]}"
+            )
     return MemoryContext(
         store,
         durable_database=options.agent_dir / "durable" / "memory.db",
@@ -399,6 +461,9 @@ def build_session_memory(
         context_token_budget=(
             0 if options.settings is None else options.settings.retrieval.context_token_budget
         ),
+        agent_id=agent_id,
+        agent_kind=agent_kind,
+        parent_agent_id=parent_agent_id,
     )
 
 

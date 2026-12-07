@@ -19,7 +19,7 @@ from braid_durable.errors import DurableStorageError
 
 __all__ = ["SCHEMA_VERSION", "DurableDatabase"]
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 6
 
 _SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS extractions (
@@ -242,6 +242,208 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
 );
 """
 
+_SCHEMA_V4 = """
+CREATE TABLE IF NOT EXISTS memory_automation_policy (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    version INTEGER NOT NULL,
+    policy_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    updated_by TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memory_automation_events (
+    id TEXT PRIMARY KEY,
+    event_key TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    root_id TEXT NOT NULL,
+    causation_id TEXT,
+    depth INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    detail TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_automation_events_created
+    ON memory_automation_events(created_at, id);
+
+CREATE TABLE IF NOT EXISTS memory_automation_jobs (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    event_key TEXT NOT NULL,
+    source_ref TEXT NOT NULL,
+    source_digest TEXT NOT NULL,
+    policy_version INTEGER NOT NULL,
+    parent_job_id TEXT,
+    root_id TEXT NOT NULL,
+    depth INTEGER NOT NULL,
+    attempts INTEGER NOT NULL,
+    max_attempts INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER,
+    heartbeat_at INTEGER,
+    error TEXT NOT NULL,
+    result_summary TEXT NOT NULL,
+    candidate_ids_json TEXT NOT NULL,
+    proposal_ids_json TEXT NOT NULL,
+    candidate_count INTEGER NOT NULL,
+    proposal_count INTEGER NOT NULL,
+    applied_count INTEGER NOT NULL,
+    warning_count INTEGER NOT NULL,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (kind, event_key)
+);
+CREATE INDEX IF NOT EXISTS idx_automation_jobs_status
+    ON memory_automation_jobs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_automation_jobs_root
+    ON memory_automation_jobs(root_id, depth);
+
+CREATE TABLE IF NOT EXISTS memory_grants (
+    id TEXT PRIMARY KEY,
+    grantee_id TEXT NOT NULL,
+    grantee_kind TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    permissions_json TEXT NOT NULL,
+    memory_ids_json TEXT NOT NULL,
+    issued_by TEXT NOT NULL,
+    issued_at INTEGER NOT NULL,
+    expires_at INTEGER,
+    revoked_at INTEGER,
+    revoke_reason TEXT NOT NULL,
+    source TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_grants_grantee
+    ON memory_grants(grantee_id, revoked_at, expires_at);
+CREATE INDEX IF NOT EXISTS idx_memory_grants_scope
+    ON memory_grants(scope, issued_at);
+
+CREATE TABLE IF NOT EXISTS memory_contributions (
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    agent_kind TEXT NOT NULL,
+    parent_agent_id TEXT,
+    session_id TEXT,
+    scope TEXT NOT NULL,
+    task_ref TEXT NOT NULL,
+    authorization_id TEXT,
+    status TEXT NOT NULL,
+    candidate_id TEXT NOT NULL,
+    proposal_id TEXT,
+    adopted_memory_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_contributions_agent
+    ON memory_contributions(agent_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_memory_contributions_proposal
+    ON memory_contributions(proposal_id);
+CREATE INDEX IF NOT EXISTS idx_memory_contributions_status
+    ON memory_contributions(status, created_at);
+
+CREATE TABLE IF NOT EXISTS memory_audit (
+    id TEXT PRIMARY KEY,
+    actor_id TEXT NOT NULL,
+    actor_kind TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    permission TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    correlation_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_memory_audit_actor
+    ON memory_audit(actor_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_memory_audit_action
+    ON memory_audit(action, created_at);
+
+CREATE TABLE IF NOT EXISTS memory_curator_runs (
+    id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    scope TEXT,
+    started_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    scanned INTEGER NOT NULL,
+    finding_count INTEGER NOT NULL,
+    applied_count INTEGER NOT NULL,
+    error TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_curator_runs_started
+    ON memory_curator_runs(started_at DESC);
+
+CREATE TABLE IF NOT EXISTS memory_curator_findings (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES memory_curator_runs(id),
+    category TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    memory_ids_json TEXT NOT NULL,
+    candidate_ids_json TEXT NOT NULL,
+    proposal_ids_json TEXT NOT NULL,
+    description TEXT NOT NULL,
+    recommendation TEXT NOT NULL,
+    auto_applied INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_curator_findings_run
+    ON memory_curator_findings(run_id, category);
+
+CREATE TABLE IF NOT EXISTS memory_retrieval_usage (
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    query_digest TEXT NOT NULL,
+    hits INTEGER NOT NULL,
+    latency_ms INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_retrieval_usage_created
+    ON memory_retrieval_usage(created_at);
+"""
+
+_MIGRATION_V5_STATEMENTS = """
+ALTER TABLE memory_automation_events
+    ADD COLUMN namespace TEXT NOT NULL DEFAULT '';
+ALTER TABLE memory_automation_jobs
+    ADD COLUMN namespace TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_automation_jobs_namespace_status
+    ON memory_automation_jobs(namespace, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_automation_events_namespace
+    ON memory_automation_events(namespace, created_at);
+"""
+
+_MIGRATION_V6_STATEMENTS = """
+ALTER TABLE memory_grants
+    ADD COLUMN namespace TEXT NOT NULL DEFAULT '';
+ALTER TABLE memory_contributions
+    ADD COLUMN namespace TEXT NOT NULL DEFAULT '';
+ALTER TABLE memory_audit
+    ADD COLUMN namespace TEXT NOT NULL DEFAULT '';
+ALTER TABLE memory_retrieval_usage
+    ADD COLUMN namespace TEXT NOT NULL DEFAULT '';
+ALTER TABLE memory_curator_runs
+    ADD COLUMN namespace TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_memory_grants_namespace
+    ON memory_grants(namespace, grantee_id, revoked_at);
+CREATE INDEX IF NOT EXISTS idx_memory_contributions_namespace
+    ON memory_contributions(namespace, agent_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_memory_audit_namespace
+    ON memory_audit(namespace, created_at);
+CREATE INDEX IF NOT EXISTS idx_retrieval_usage_namespace
+    ON memory_retrieval_usage(namespace, created_at);
+CREATE INDEX IF NOT EXISTS idx_curator_runs_namespace
+    ON memory_curator_runs(namespace, started_at DESC);
+"""
+
 
 class DurableDatabase:
     """一个 Durable SQLite 数据库。"""
@@ -289,6 +491,15 @@ class DurableDatabase:
                 version = 2
             if version < 3:
                 _apply_script(connection, _SCHEMA_V3, version=3)
+                version = 3
+            if version < 4:
+                _apply_script(connection, _SCHEMA_V4, version=4)
+                version = 4
+            if version < 5:
+                _apply_script(connection, _MIGRATION_V5_STATEMENTS, version=5)
+                version = 5
+            if version < 6:
+                _apply_script(connection, _MIGRATION_V6_STATEMENTS, version=6)
         except sqlite3.Error as exc:
             raise DurableStorageError(f"初始化 Durable 数据库失败 {self._path}: {exc}") from exc
         finally:

@@ -136,3 +136,44 @@ async def test_memory_history_does_not_expose_another_project(tmp_path: Path) ->
 
     assert history.provenance == ()
     assert history.changes == ()
+
+
+async def test_concurrent_updates_do_not_silently_overwrite(tmp_path: Path) -> None:
+    clock = StepClock()
+    repository = InMemoryRepository(clock)
+    database = tmp_path / "durable" / "memory.db"
+    record = repository.seed(content="项目使用 uv 管理依赖")
+    first = manager(
+        database,
+        repository,
+        FixedExtractor(response(candidate("项目使用 uv 管理依赖并锁定版本"))),
+    )
+    second = manager(
+        database,
+        repository,
+        FixedExtractor(response(candidate("项目使用 uv 管理依赖并固定版本号"))),
+    )
+    first_outcome = await first.extract(
+        conversation("项目使用 uv 管理依赖并锁定版本"),
+        scope="project",
+    )
+    second_outcome = await second.extract(
+        conversation("项目使用 uv 管理依赖并固定版本号"),
+        scope="project",
+    )
+    first_proposal = await first.consolidate(
+        candidate_ids=(first_outcome.candidates[0].id,),
+    )
+    second_proposal = await second.consolidate(
+        candidate_ids=(second_outcome.candidates[0].id,),
+    )
+    assert first_proposal.proposal.changes[0].target_memory_id == record.id
+    assert second_proposal.proposal.changes[0].target_memory_id == record.id
+
+    await first.approve_proposal(first_proposal.proposal.id)
+    execution = await second.approve_proposal(second_proposal.proposal.id)
+
+    assert execution.results[0].status == "failed"
+    assert "已被其他操作修改" in execution.results[0].error
+    current = repository.memories[record.id]
+    assert current.content == "项目使用 uv 管理依赖并锁定版本"
