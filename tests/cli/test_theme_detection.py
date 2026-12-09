@@ -48,8 +48,13 @@ def _run_with_background(osc_reply: str) -> str:
             ],
         )
 
+    # 应答在子进程发出查询之前就写进主端：终端驱动会把它留在输入队列里，
+    # 子进程切到 raw 模式后直接读到。这样测试不依赖父进程在 150ms 探测窗口内
+    # 被调度，并行全量任务下不会因为调度延迟错过应答。
+    os.write(fd, f"\x1b]11;rgb:{osc_reply}\x07".encode())
+
     output = b""
-    replied = False
+    queried = False
     quit_sent = False
     deadline = time.time() + 15
     while time.time() < deadline:
@@ -62,11 +67,9 @@ def _run_with_background(osc_reply: str) -> str:
             if not chunk:
                 break
             output += chunk
-        if not replied and b"\x1b]11;?" in output:
-            time.sleep(0.05)
-            os.write(fd, f"\x1b]11;rgb:{osc_reply}\x07".encode())
-            replied = True
-        if replied and not quit_sent and b"braid>" in output:
+        if not queried and b"\x1b]11;?" in output:
+            queried = True
+        if queried and not quit_sent and b"braid>" in output:
             time.sleep(0.2)
             os.write(fd, b"/quit\n")
             quit_sent = True
