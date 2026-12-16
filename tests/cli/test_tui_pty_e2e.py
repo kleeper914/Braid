@@ -198,11 +198,14 @@ def test_tui_transcript_is_readable_and_scrollable() -> None:
     assert code == 0
 
 
-def test_tui_rewind_opens_history_picker() -> None:
-    """/rewind 回车弹出对话历史选择框，而不是把占位符填进输入行。"""
+def test_tui_rewind_opens_history_picker(tmp_path: Path) -> None:
+    """/rewind 回车弹出对话历史选择框，不把占位符填进输入行。"""
+    target = tmp_path / "notes.jsonl"
+    shutil.copy(FIXTURES / "sessions" / "notes.jsonl", target)
     code, output = _run_tui_in_pty(
-        first_keys="你好\r".encode(),
-        steps=(("faux 模型".encode(), b"/rewind\r"),),
+        first_keys=b"",
+        resume_path=str(target),
+        steps=(("还剩三条".encode(), b"/rewind\r"),),
         hold_seconds=0.8,
     )
     assert "回退到哪一轮提问".encode() in output, "应弹出回退清单"
