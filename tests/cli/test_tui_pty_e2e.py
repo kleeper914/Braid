@@ -206,6 +206,8 @@ def test_tui_rewind_opens_history_picker(tmp_path: Path) -> None:
         first_keys=b"",
         resume_path=str(target),
         steps=(("还剩三条".encode(), b"/rewind\r"),),
+        exit_after="回退到哪一轮提问".encode(),
+        extra_args=("--no-checkpoint",),
         hold_seconds=0.8,
     )
     assert "回退到哪一轮提问".encode() in output, "应弹出回退清单"
